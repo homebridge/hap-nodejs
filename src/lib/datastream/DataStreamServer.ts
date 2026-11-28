@@ -11,12 +11,16 @@ import net from 'node:net'
 
 import createDebug from 'debug'
 
+import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage, errorStack } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as hapCrypto from '../util/hapCrypto.js'
 import { DataStreamParser, DataStreamReader, DataStreamWriter, Int64 } from './DataStreamParser.js'
 
 const debug = createDebug('HAP-NodeJS:DataStream:Server')
+
+// A destroyed server answers every prepare it still holds, and every later one, with this message.
+const SERVER_DESTROYED_MESSAGE = 'The data stream server was destroyed.'
 
 /**
  * @group HomeKit Data Streams (HDS)
@@ -171,6 +175,8 @@ enum ServerState {
   BINDING, // server is created and is currently trying to bind
   LISTENING, // server is created and currently listening for new connections
   CLOSING,
+  // The server was destroyed and never starts again. It comes last: a check for a state below CLOSING never matches a destroyed server.
+  DESTROYED,
 }
 
 enum ConnectionState {
@@ -307,7 +313,6 @@ export class DataStreamServer extends EventEmitter {
 
   preparedSessions: PreparedDataStreamSession[] = []
   private readonly connections: DataStreamConnection[] = []
-  private removeListenersOnceClosed = false
 
   private readonly internalEventEmitter: EventEmitter = new EventEmitter() // used for message event and message request handlers
 
@@ -407,12 +412,20 @@ export class DataStreamServer extends EventEmitter {
 
   private timeoutPreparedSession(preparedSession: PreparedDataStreamSession) {
     debug('Prepared HDS session timed out since no connection was opened for 10 seconds (%s)', preparedSession.connection.sessionID)
+    this.dropPreparedSession(preparedSession)
+
+    this.checkCloseable()
+  }
+
+  // Forgets a prepared session and stops its connect timer: it neither identifies a later connection nor times out into checkCloseable.
+  private dropPreparedSession(preparedSession: PreparedDataStreamSession): void {
+    clearTimeout(preparedSession.connectTimeout)
+    preparedSession.connectTimeout = undefined
+
     const index = this.preparedSessions.indexOf(preparedSession)
     if (index >= 0) {
       this.preparedSessions.splice(index, 1)
     }
-
-    this.checkCloseable()
   }
 
   private checkTCPServerEstablished(preparedSession: PreparedDataStreamSession, callback: (error?: Error) => void) {
@@ -442,6 +455,11 @@ export class DataStreamServer extends EventEmitter {
       case ServerState.CLOSING:
         debug('TCP socket is currently closing. Trying again when server is fully closed and opening a new one then.')
         this.tcpServer!.once('close', () => setTimeout(() => this.checkTCPServerEstablished(preparedSession, callback), 10))
+        break
+      case ServerState.DESTROYED:
+        debug('Refusing to prepare a data stream session on a destroyed server (%s)', preparedSession.connection.sessionID)
+        this.dropPreparedSession(preparedSession)
+        callback(new Error(SERVER_DESTROYED_MESSAGE))
         break
     }
   }
@@ -490,11 +508,7 @@ export class DataStreamServer extends EventEmitter {
    */
   private failPendingBinds(error: Error) {
     for (const { preparedSession, callback } of this.pendingBinds.splice(0)) {
-      clearTimeout(preparedSession.connectTimeout)
-      const index = this.preparedSessions.indexOf(preparedSession)
-      if (index >= 0) {
-        this.preparedSessions.splice(index, 1)
-      }
+      this.dropPreparedSession(preparedSession)
       callback(error)
     }
   }
@@ -529,13 +543,7 @@ export class DataStreamServer extends EventEmitter {
 
     if (identifiedSession) {
       debug('[%s] Connection was successfully identified (linked with sessionId: %s)', connection.remoteAddress, identifiedSession.connection.sessionID)
-      const index = this.preparedSessions.indexOf(identifiedSession)
-      if (index >= 0) {
-        this.preparedSessions.splice(index, 1)
-      }
-
-      clearTimeout(identifiedSession.connectTimeout)
-      identifiedSession.connectTimeout = undefined
+      this.dropPreparedSession(identifiedSession)
 
       // we have currently no experience with data stream connections, maybe it would be good to index active connections
       // by their hap sessionId in order to clear out old but still open connections when the controller opens a new one
@@ -581,9 +589,14 @@ export class DataStreamServer extends EventEmitter {
     this.emit(DataStreamServerEvent.CONNECTION_CLOSED, connection)
 
     this.checkCloseable()
+    this.releaseListenersOnceDestroyed()
+  }
 
-    if (this.state === ServerState.CLOSING && this.removeListenersOnceClosed && this.connections.length === 0) {
-      this.removeAllListeners() // see this.destroy()
+  // A destroyed server drops its own listeners once it holds no connection: at the destroy itself when it holds none, and otherwise after its last
+  // connection's CONNECTION_CLOSED, which is why a listener registered before the destroy still hears the close of every connection the destroy ends.
+  private releaseListenersOnceDestroyed(): void {
+    if (this.state === ServerState.DESTROYED && this.connections.length === 0) {
+      this.removeAllListeners()
     }
   }
 
@@ -598,36 +611,38 @@ export class DataStreamServer extends EventEmitter {
   }
 
   /**
-   * This method will fully stop the DataStreamServer
+   * This method will fully stop the DataStreamServer.
+   * A destroyed server stays destroyed: it never starts a TCP server again, and every later `prepareSession` is answered with an error.
    */
   public destroy(): void {
     if (this.tcpServer && this.state < ServerState.CLOSING) {
-      // Only a TCP server reports `close`, which is what leaves the closing state again.
-      // A server which never started would stay in it for ever, and could not prepare a session anymore.
+      // Only a running TCP server is closed. The closing state holds while the waiting prepares are answered below, and the destroyed state follows.
       this.state = ServerState.CLOSING
       this.tcpServer.close()
       for (const connection of this.connections) {
         connection.close()
       }
-
-      // A server which is closed before it listens never reports `listening`,
-      // so nobody would answer those who still wait for its port.
-      this.failPendingBinds(new Error('The HomeKit Data Stream server was destroyed before it started to listen'))
     }
 
-    if (this.connections.length > 0) {
-      this.removeListenersOnceClosed = true // the connections still have to report that they closed
-    } else {
-      this.removeAllListeners()
+    // A prepare still waiting for the TCP server's port is answered here whatever state the destroy finds, since a destroyed server never listens again.
+    this.failPendingBinds(new Error(SERVER_DESTROYED_MESSAGE))
+
+    for (const preparedSession of [...this.preparedSessions]) {
+      this.dropPreparedSession(preparedSession)
     }
+
+    this.state = ServerState.DESTROYED
     this.internalEventEmitter.removeAllListeners()
+    this.releaseListenersOnceDestroyed()
   }
 
   private closed() {
     this.tcpServer = undefined
     this.tcpPort = undefined
 
-    this.state = ServerState.UNINITIALIZED
+    if (this.state !== ServerState.DESTROYED) {
+      this.state = ServerState.UNINITIALIZED
+    }
   }
 }
 
@@ -726,14 +741,16 @@ export class DataStreamConnection extends EventEmitter {
   private incompleteFrameLength = 0
   private incompleteFrameNeeded = 0 // the total length the bytes need before there is something new to decode
 
-  private readonly hapConnectionClosedListener: () => void
+  // What the connection releases once its socket closes: the HAP connection's close listener with the listener allowance made for it, and the socket's
+  // end timer. Each release is deferred as its resource is taken.
+  private readonly stack = new DisposableStack()
+
   private protocolHandlers: Record<string, DataStreamProtocolHandler> = {} // used to store protocolHandlers identified by their protocol name
 
   private responseHandlers: Record<number, ResponseHandler> = {} // used to store responseHandlers indexed by their respective requestId
   private responseTimers: Record<number, NodeJS.Timeout> = {} // used to store response timeouts indexed by their respective requestId
 
   private helloTimer?: NodeJS.Timeout
-  private socketEndTimer?: NodeJS.Timeout
 
   constructor(socket: Socket) {
     super()
@@ -747,8 +764,6 @@ export class DataStreamConnection extends EventEmitter {
     this.accessoryToControllerNonceBuffer = Buffer.alloc(8)
     this.controllerToAccessoryNonce = 0
     this.controllerToAccessoryNonceBuffer = Buffer.alloc(8)
-
-    this.hapConnectionClosedListener = this.onHAPSessionClosed.bind(this)
 
     this.addProtocolHandler(Protocols.CONTROL, {
       requestHandler: {
@@ -941,9 +956,17 @@ export class DataStreamConnection extends EventEmitter {
           this.controllerToAccessoryEncryptionKey = identifiedSession.controllerToAccessoryEncryptionKey
           this.state = ConnectionState.EXPECTING_HELLO
 
-          // below listener is removed in .close()
-          this.connection.setMaxListeners(this.connection.getMaxListeners() + 1)
-          this.connection.on(HAPConnectionEvent.CLOSED, this.hapConnectionClosedListener) // register close listener
+          // The HAP connection's close closes this connection too. Its listener and the allowance made for it are released from the stack once the
+          // socket closes.
+          const hapConnection = identifiedSession.connection
+          const hapConnectionClosed = (): void => this.onHAPSessionClosed()
+
+          hapConnection.setMaxListeners(hapConnection.getMaxListeners() + 1)
+          hapConnection.on(HAPConnectionEvent.CLOSED, hapConnectionClosed)
+          this.stack.defer(() => {
+            hapConnection.removeListener(HAPConnectionEvent.CLOSED, hapConnectionClosed)
+            hapConnection.setMaxListeners(hapConnection.getMaxListeners() - 1)
+          })
 
           debug('[%s] Registering CLOSED handler to HAP connection. Connection currently has %d close handlers!',
             this.remoteAddress, this.connection.listenerCount(HAPConnectionEvent.CLOSED))
@@ -1291,11 +1314,13 @@ export class DataStreamConnection extends EventEmitter {
     this.socket.end()
 
     // a remote which never closes its side would otherwise keep the half-closed socket (and this connection) around forever
-    this.socketEndTimer = setTimeout(() => {
+    const socketEndTimer = setTimeout(() => {
       debug('[%s] Remote did not close the socket in time. Destroying it now.', this.remoteAddress)
       this.socket.destroy()
     }, DataStreamConnection.SOCKET_END_TIMEOUT)
-    this.socketEndTimer.unref()
+
+    socketEndTimer.unref()
+    this.stack.defer(() => clearTimeout(socketEndTimer))
   }
 
   isConsideredClosed(): boolean {
@@ -1317,10 +1342,6 @@ export class DataStreamConnection extends EventEmitter {
     // this instance is now considered completely dead
     this.state = ConnectionState.CLOSED
 
-    if (this.socketEndTimer) {
-      clearTimeout(this.socketEndTimer)
-      this.socketEndTimer = undefined
-    }
     if (this.helloTimer) {
       clearTimeout(this.helloTimer)
       this.helloTimer = undefined
@@ -1342,9 +1363,7 @@ export class DataStreamConnection extends EventEmitter {
     }
 
     this.emit(DataStreamConnectionEvent.CLOSED)
-
-    this.connection?.removeListener(HAPConnectionEvent.CLOSED, this.hapConnectionClosedListener)
-    this.connection?.setMaxListeners(this.connection.getMaxListeners() - 1)
+    this.stack.dispose()
     this.removeAllListeners()
   }
 }
