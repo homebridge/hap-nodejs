@@ -14,6 +14,7 @@ import {
   CharacteristicDeprecatedNames,
   CharacteristicHidden,
   CharacteristicManualAdditions,
+  CharacteristicManualOverlaps,
   CharacteristicNameOverrides,
   CharacteristicOverriding,
   CharacteristicSinceInformation,
@@ -21,6 +22,7 @@ import {
   ServiceCharacteristicConfigurationOverrides,
   ServiceDeprecatedNames,
   ServiceManualAdditions,
+  ServiceManualOverlaps,
   ServiceNameOverrides,
   ServiceSinceInformation,
 } from './generator-configuration.js'
@@ -170,6 +172,34 @@ export interface GeneratedService {
   optionalCharacteristics?: string[]
 }
 
+// A definition namespace as the guards read it: the manual additions merged into it and the overlaps with the plist those additions declare.
+interface Namespace {
+  kind: 'characteristic' | 'service'
+  manualAdditions: ReadonlyMap<string, GeneratedCharacteristic | GeneratedService>
+  overlaps: ReadonlyMap<string, string>
+  overlapsName: string
+}
+
+// A namespace's plist record as read before its manual additions merge into it.
+interface PlistIndex {
+  ids: ReadonlySet<string>
+  idsByUUID: ReadonlyMap<string, string>
+}
+
+const CHARACTERISTICS: Namespace = {
+  kind: 'characteristic',
+  manualAdditions: CharacteristicManualAdditions,
+  overlaps: CharacteristicManualOverlaps,
+  overlapsName: 'CharacteristicManualOverlaps',
+}
+
+const SERVICES: Namespace = {
+  kind: 'service',
+  manualAdditions: ServiceManualAdditions,
+  overlaps: ServiceManualOverlaps,
+  overlapsName: 'ServiceManualOverlaps',
+}
+
 const plistData = plist.readFileSync(metadataFile) as PlistMetadata
 const simulatorPlistData = plist.readFileSync(defaultPlist) as SimulatorMetadata
 const simulatorMfiPlistData = fs.existsSync(defaultMfiPlist)
@@ -240,20 +270,11 @@ for (const definition of Object.values(categories)) {
   }
 }
 
-const characteristicOutput = fs.createWriteStream(path.join(import.meta.dirname, 'CharacteristicDefinitions.ts'))
-
-characteristicOutput.write('// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n')
-characteristicOutput.write(`// V=${plistData.Version}\n`)
-characteristicOutput.write('\n')
-
-characteristicOutput.write('import { Access, Characteristic, Formats, Perms, Units } from "../Characteristic.js";\n\n')
-
 /**
  * Characteristics
  */
 
 const generatedCharacteristics: Record<string, GeneratedCharacteristic> = {} // indexed by id
-const writtenCharacteristicEntries: Record<string, GeneratedCharacteristic> = {} // indexed by class name
 
 for (const [id, definition] of Object.entries(characteristics)) {
   try {
@@ -326,127 +347,22 @@ for (const [id, definition] of Object.entries(characteristics)) {
     CharacteristicOverriding.get(id)?.(generatedCharacteristic)
 
     generatedCharacteristics[id] = generatedCharacteristic
-    writtenCharacteristicEntries[className] = generatedCharacteristic
-    if (deprecatedClassName) {
-      writtenCharacteristicEntries[deprecatedClassName] = generatedCharacteristic
-    }
   } catch (error) {
     throw new Error(`Error thrown generating characteristic '${id}' (${definition.DefaultDescription}): ${errorMessage(error)}`, { cause: error })
   }
 }
 
+const plistCharacteristics = plistIndex(generatedCharacteristics)
 for (const [id, generated] of CharacteristicManualAdditions) {
+  checkManualAddition(CHARACTERISTICS, plistCharacteristics, id, generated.UUID)
   generatedCharacteristics[id] = generated
-  writtenCharacteristicEntries[generated.className] = generated
-  if (generated.deprecatedClassName) {
-    writtenCharacteristicEntries[generated.deprecatedClassName] = generated
-  }
 }
-
-for (const generated of Object.values(generatedCharacteristics)
-  .sort((a, b) => a.className.localeCompare(b.className))) {
-  try {
-    characteristicOutput.write('/**\n')
-    characteristicOutput.write(` * Characteristic "${generated.name}"\n`)
-    if (generated.since) {
-      characteristicOutput.write(` * @since iOS ${generated.since}\n`)
-    }
-    if (generated.deprecatedNotice) {
-      characteristicOutput.write(` * @deprecated ${generated.deprecatedNotice}\n`)
-    }
-    characteristicOutput.write(' */\n')
-
-    characteristicOutput.write(`export class ${generated.className} extends Characteristic {\n\n`)
-
-    characteristicOutput.write(`  public static readonly UUID: string = "${generated.UUID}";\n\n`)
-
-    const classAdditions = generated.classAdditions
-    if (classAdditions) {
-      characteristicOutput.write(`${classAdditions.map(line => `  ${line}\n`).join('')}\n`)
-    }
-
-    const validValuesEntries = Object.entries(generated.validValues ?? {})
-    if (validValuesEntries.length) {
-      for (const [value, name] of validValuesEntries) {
-        if (!name) {
-          continue
-        }
-        const cleanName = name.replace(/_+$/, '') // remove any underscores at the end of the name
-        characteristicOutput.write(`  public static readonly ${cleanName} = ${value};\n`)
-      }
-      characteristicOutput.write('\n')
-    }
-    if (generated.validBitMasks) {
-      for (const [value, name] of Object.entries(generated.validBitMasks)) {
-        characteristicOutput.write(`  public static readonly ${name} = ${value};\n`)
-      }
-      characteristicOutput.write('\n')
-    }
-
-    characteristicOutput.write('  constructor() {\n')
-    characteristicOutput.write(`    super("${generated.name}", ${generated.className}.UUID, {\n`)
-    characteristicOutput.write(`      format: Formats.${characteristicFormat(generated.format)},\n`)
-    characteristicOutput.write(`      perms: [${generatePermsString(generated.properties)}],\n`)
-    if (generated.units && !undefinedUnits.includes(generated.units)) {
-      characteristicOutput.write(`      unit: Units.${characteristicUnit(generated.units)},\n`)
-    }
-    if (generated.minValue != null) {
-      characteristicOutput.write(`      minValue: ${generated.minValue},\n`)
-    }
-    if (generated.maxValue != null) {
-      characteristicOutput.write(`      maxValue: ${generated.maxValue},\n`)
-    }
-    if (generated.stepValue != null) {
-      characteristicOutput.write(`      minStep: ${generated.stepValue},\n`)
-    }
-    if (generated.maxLength != null) {
-      characteristicOutput.write(`      maxLen: ${generated.maxLength},\n`)
-    }
-    if (validValuesEntries.length) {
-      characteristicOutput.write(`      validValues: [${validValuesEntries.map(([value]) => value).join(', ')}],\n`)
-    }
-    if (generated.adminOnlyAccess) {
-      characteristicOutput.write(`      adminOnlyAccess: [${
-        generated.adminOnlyAccess.map(value => `Access.${characteristicAccess(value)}`).join(', ')}],\n`)
-    }
-    characteristicOutput.write('    });\n')
-    characteristicOutput.write('    this.value = this.getDefaultValue();\n')
-    characteristicOutput.write('  }\n')
-    characteristicOutput.write('}\n')
-    if (generated.deprecatedClassName) {
-      characteristicOutput.write('// noinspection JSDeprecatedSymbols\n')
-      characteristicOutput.write(`Characteristic.${generated.deprecatedClassName} = ${generated.className};\n`)
-    }
-    if (generated.deprecatedNotice) {
-      characteristicOutput.write('// noinspection JSDeprecatedSymbols\n')
-    }
-    characteristicOutput.write(`Characteristic.${generated.className} = ${generated.className};\n\n`)
-  } catch (error) {
-    throw new Error(`Error thrown writing characteristic '${generated.id}' (${generated.className}): ${errorMessage(error)}`, { cause: error })
-  }
-}
-
-characteristicOutput.end()
-
-const characteristicProperties = Object.entries(writtenCharacteristicEntries).sort(([a], [b]) => a.localeCompare(b))
-rewriteProperties('Characteristic', characteristicProperties)
-writeCharacteristicTestFile()
 
 /**
  * Services
  */
 
-const serviceOutput = fs.createWriteStream(path.join(import.meta.dirname, 'ServiceDefinitions.ts'))
-
-serviceOutput.write('// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n')
-serviceOutput.write(`// V=${plistData.Version}\n`)
-serviceOutput.write('\n')
-
-serviceOutput.write('import { Characteristic } from "../Characteristic.js";\n')
-serviceOutput.write('import { Service } from "../Service.js";\n\n')
-
 const generatedServices: Record<string, GeneratedService> = {} // indexed by id
-const writtenServiceEntries: Record<string, GeneratedService> = {} // indexed by class name
 
 for (const [id, definition] of Object.entries(services)) {
   try {
@@ -509,91 +425,196 @@ for (const [id, definition] of Object.entries(services)) {
       optionalCharacteristics,
     }
     generatedServices[id] = generatedService
-    writtenServiceEntries[className] = generatedService
-    if (deprecatedClassName) {
-      writtenServiceEntries[deprecatedClassName] = generatedService
-    }
   } catch (error) {
     throw new Error(`Error thrown generating service '${id}' (${definition.DefaultDescription}): ${errorMessage(error)}`, { cause: error })
   }
 }
 
+const plistServices = plistIndex(generatedServices)
 for (const [id, generated] of ServiceManualAdditions) {
+  checkManualAddition(SERVICES, plistServices, id, generated.UUID)
   generatedServices[id] = generated
-  writtenServiceEntries[generated.className] = generated
-  if (generated.deprecatedClassName) {
-    writtenServiceEntries[generated.deprecatedClassName] = generated
+}
+
+/**
+ * Validation
+ */
+
+// Every guard runs before the first output file opens: a regeneration that fails one leaves the committed files untouched.
+checkOverlaps(CHARACTERISTICS, plistCharacteristics)
+checkOverlaps(SERVICES, plistServices)
+checkClassNames()
+checkUUIDs(CHARACTERISTICS, generatedCharacteristics)
+checkUUIDs(SERVICES, generatedServices)
+checkServiceCharacteristics()
+
+/**
+ * Output
+ */
+
+let characteristicOutput = ''
+
+characteristicOutput += '// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n'
+characteristicOutput += `// V=${plistData.Version}\n`
+characteristicOutput += '\n'
+
+characteristicOutput += 'import { Access, Characteristic, Formats, Perms, Units } from \'../Characteristic.js\'\n'
+
+for (const generated of Object.values(generatedCharacteristics)
+  .sort((a, b) => a.className.localeCompare(b.className))) {
+  try {
+    characteristicOutput += '\n/**\n'
+    characteristicOutput += ` * Characteristic "${generated.name}"\n`
+    if (generated.since) {
+      characteristicOutput += ` * @since iOS ${generated.since}\n`
+    }
+    if (generated.deprecatedNotice) {
+      characteristicOutput += ` * @deprecated ${generated.deprecatedNotice}\n`
+    }
+    characteristicOutput += ' */\n'
+
+    characteristicOutput += `export class ${generated.className} extends Characteristic {\n`
+
+    characteristicOutput += `  public static readonly UUID: string = ${quote(generated.UUID)}\n\n`
+
+    const classAdditions = generated.classAdditions
+    if (classAdditions) {
+      characteristicOutput += `${classAdditions.map(line => `  ${line}\n`).join('')}\n`
+    }
+
+    const validValuesEntries = Object.entries(generated.validValues ?? {})
+    if (validValuesEntries.length) {
+      for (const [value, name] of validValuesEntries) {
+        if (!name) {
+          continue
+        }
+        const cleanName = name.replace(/_+$/, '') // remove any underscores at the end of the name
+        characteristicOutput += `  public static readonly ${cleanName} = ${value}\n`
+      }
+      characteristicOutput += '\n'
+    }
+    if (generated.validBitMasks) {
+      for (const [value, name] of Object.entries(generated.validBitMasks)) {
+        characteristicOutput += `  public static readonly ${name} = ${value}\n`
+      }
+      characteristicOutput += '\n'
+    }
+
+    characteristicOutput += '  constructor() {\n'
+    characteristicOutput += `    super(${quote(generated.name)}, ${generated.className}.UUID, {\n`
+    characteristicOutput += `      format: Formats.${characteristicFormat(generated.format)},\n`
+    characteristicOutput += `      perms: ${arrayLiteral(generatePerms(generated.properties), '      ')},\n`
+    if (generated.units && !undefinedUnits.includes(generated.units)) {
+      characteristicOutput += `      unit: Units.${characteristicUnit(generated.units)},\n`
+    }
+    if (generated.minValue != null) {
+      characteristicOutput += `      minValue: ${generated.minValue},\n`
+    }
+    if (generated.maxValue != null) {
+      characteristicOutput += `      maxValue: ${generated.maxValue},\n`
+    }
+    if (generated.stepValue != null) {
+      characteristicOutput += `      minStep: ${generated.stepValue},\n`
+    }
+    if (generated.maxLength != null) {
+      characteristicOutput += `      maxLen: ${generated.maxLength},\n`
+    }
+    if (validValuesEntries.length) {
+      characteristicOutput += `      validValues: ${arrayLiteral(Object.keys(generated.validValues!), '      ')},\n`
+    }
+    if (generated.adminOnlyAccess) {
+      const access = generated.adminOnlyAccess.map(value => `Access.${characteristicAccess(value)}`)
+      characteristicOutput += `      adminOnlyAccess: ${arrayLiteral(access, '      ')},\n`
+    }
+    characteristicOutput += '    })\n'
+    characteristicOutput += '    this.value = this.getDefaultValue()\n'
+    characteristicOutput += '  }\n'
+    characteristicOutput += '}\n'
+    if (generated.deprecatedClassName) {
+      characteristicOutput += '// noinspection JSDeprecatedSymbols\n'
+      characteristicOutput += `Characteristic.${generated.deprecatedClassName} = ${generated.className}\n`
+    }
+    if (generated.deprecatedNotice) {
+      characteristicOutput += '// noinspection JSDeprecatedSymbols\n'
+    }
+    characteristicOutput += `Characteristic.${generated.className} = ${generated.className}\n`
+  } catch (error) {
+    throw new Error(`Error thrown writing characteristic '${generated.id}' (${generated.className}): ${errorMessage(error)}`, { cause: error })
   }
 }
+
+let serviceOutput = ''
+
+serviceOutput += '// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n'
+serviceOutput += `// V=${plistData.Version}\n`
+serviceOutput += '\n'
+
+serviceOutput += 'import { Characteristic } from \'../Characteristic.js\'\n'
+serviceOutput += 'import { Service } from \'../Service.js\'\n'
 
 for (const generated of Object.values(generatedServices)
   .sort((a, b) => a.className.localeCompare(b.className))) {
   try {
-    serviceOutput.write('/**\n')
-    serviceOutput.write(` * Service "${generated.name}"\n`)
+    serviceOutput += '\n/**\n'
+    serviceOutput += ` * Service "${generated.name}"\n`
     if (generated.since) {
-      serviceOutput.write(` * @since iOS ${generated.since}\n`)
+      serviceOutput += ` * @since iOS ${generated.since}\n`
     }
     if (generated.deprecatedNotice) {
-      serviceOutput.write(` * @deprecated ${generated.deprecatedNotice}\n`)
+      serviceOutput += ` * @deprecated ${generated.deprecatedNotice}\n`
     }
-    serviceOutput.write(' */\n')
+    serviceOutput += ' */\n'
 
-    serviceOutput.write(`export class ${generated.className} extends Service {\n\n`)
+    serviceOutput += `export class ${generated.className} extends Service {\n`
 
-    serviceOutput.write(`  public static readonly UUID: string = "${generated.UUID}";\n\n`)
+    serviceOutput += `  public static readonly UUID: string = ${quote(generated.UUID)}\n\n`
 
-    serviceOutput.write('  constructor(displayName?: string, subtype?: string) {\n')
-    serviceOutput.write(`    super(displayName, ${generated.className}.UUID, subtype);\n\n`)
+    serviceOutput += '  constructor(displayName?: string, subtype?: string) {\n'
+    serviceOutput += `    super(displayName, ${generated.className}.UUID, subtype)\n\n`
 
-    serviceOutput.write('    // Required Characteristics\n')
+    serviceOutput += '    // Required Characteristics\n'
     for (const required of generated.requiredCharacteristics) {
-      const characteristic = generatedCharacteristics[required]
-      if (!characteristic) {
-        console.warn(`Could not find required characteristic ${required} for ${generated.className}`)
-        continue
-      }
-
       if (required === 'name') {
-        serviceOutput.write('    if (!this.testCharacteristic(Characteristic.Name)) { // workaround for Name characteristic collision in constructor\n')
-        serviceOutput.write('      this.addCharacteristic(Characteristic.Name).updateValue("Unnamed Service");\n')
-        serviceOutput.write('    }\n')
+        serviceOutput += '    if (!this.testCharacteristic(Characteristic.Name)) { // workaround for Name characteristic collision in constructor\n'
+        serviceOutput += `      this.addCharacteristic(Characteristic.Name).updateValue(${quote('Unnamed Service')})\n`
+        serviceOutput += '    }\n'
       } else {
-        serviceOutput.write(`    this.addCharacteristic(Characteristic.${characteristic.className});\n`)
+        serviceOutput += `    this.addCharacteristic(Characteristic.${generatedCharacteristics[required].className})\n`
       }
     }
 
     if (generated.optionalCharacteristics?.length) {
-      serviceOutput.write('\n    // Optional Characteristics\n')
+      serviceOutput += '\n    // Optional Characteristics\n'
       for (const optional of generated.optionalCharacteristics) {
-        const characteristic = generatedCharacteristics[optional]
-        if (!characteristic) {
-          console.warn(`Could not find optional characteristic ${optional} for ${generated.className}`)
-          continue
-        }
-        serviceOutput.write(`    this.addOptionalCharacteristic(Characteristic.${characteristic.className});\n`)
+        serviceOutput += `    this.addOptionalCharacteristic(Characteristic.${generatedCharacteristics[optional].className})\n`
       }
     }
 
-    serviceOutput.write('  }\n}\n')
+    serviceOutput += '  }\n}\n'
     if (generated.deprecatedClassName) {
-      serviceOutput.write('// noinspection JSDeprecatedSymbols\n')
-      serviceOutput.write(`Service.${generated.deprecatedClassName} = ${generated.className};\n`)
+      serviceOutput += '// noinspection JSDeprecatedSymbols\n'
+      serviceOutput += `Service.${generated.deprecatedClassName} = ${generated.className}\n`
     }
     if (generated.deprecatedNotice) {
-      serviceOutput.write('// noinspection JSDeprecatedSymbols\n')
+      serviceOutput += '// noinspection JSDeprecatedSymbols\n'
     }
-    serviceOutput.write(`Service.${generated.className} = ${generated.className};\n\n`)
+    serviceOutput += `Service.${generated.className} = ${generated.className}\n`
   } catch (error) {
     throw new Error(`Error thrown writing service '${generated.id}' (${generated.className}): ${errorMessage(error)}`, { cause: error })
   }
 }
 
-serviceOutput.end()
-
-const serviceProperties = Object.entries(writtenServiceEntries).sort(([a], [b]) => a.localeCompare(b))
-rewriteProperties('Service', serviceProperties)
-writeServicesTestFile()
+// Every generated file renders before the first is written: a throw while rendering any file leaves each one as it was.
+const outputs = new Map<string, string>()
+  .set(path.join(import.meta.dirname, 'CharacteristicDefinitions.ts'), characteristicOutput)
+  .set(classFile('Characteristic'), rewriteProperties('Characteristic', staticProperties(generatedCharacteristics)))
+  .set(path.resolve(import.meta.dirname, './CharacteristicDefinitions.spec.ts'), renderCharacteristicTestFile())
+  .set(path.join(import.meta.dirname, 'ServiceDefinitions.ts'), serviceOutput)
+  .set(classFile('Service'), rewriteProperties('Service', staticProperties(generatedServices)))
+  .set(path.resolve(import.meta.dirname, './ServiceDefinitions.spec.ts'), renderServicesTestFile())
+for (const [filePath, content] of outputs) {
+  fs.writeFileSync(filePath, content, { encoding: 'utf8' })
+}
 
 // ------------------------ utils ------------------------
 function checkDefined<T>(input: T): T {
@@ -659,7 +680,7 @@ function characteristicPerm(id: string): string | undefined {
   }
 }
 
-function generatePermsString(propertiesBitMap: number): string {
+function generatePerms(propertiesBitMap: number): string[] {
   const perms: string [] = []
 
   for (const [bitMap, name] of properties) {
@@ -672,9 +693,23 @@ function generatePermsString(propertiesBitMap: number): string {
     }
   }
 
-  const result = perms.join(', ')
-  assert(!!result, `perms string cannot be empty (${propertiesBitMap})`)
-  return result
+  assert(perms.length > 0, `perms cannot be empty (${propertiesBitMap})`)
+  return perms
+}
+
+// The generated files are committed as the linter formats them, which is why the generator writes that text itself: a lint run with no fix checks it after every run.
+function quote(value: string): string {
+  return `'${value.replaceAll('\\', '\\\\').replaceAll('\'', '\\\'')}'`
+}
+
+// An array of four or more items whose inline form runs past 40 characters breaks one item per line, the defaults of antfu/reasonable-newline.
+function arrayLiteral(items: string[], indent: string): string {
+  const inline = `[${items.join(', ')}]`
+  if (items.length < 4 || inline.length <= 40) {
+    return inline
+  }
+
+  return `[\n${items.map(item => `${indent}  ${item},\n`).join('')}${indent}]`
 }
 
 function checkWrittenVersion(filePath: string, parsingVersion: number): boolean {
@@ -690,8 +725,116 @@ function checkWrittenVersion(filePath: string, parsingVersion: number): boolean 
   return parsingVersion >= version
 }
 
-function rewriteProperties(className: string, properties: [key: string, value: GeneratedCharacteristic | GeneratedService][]): void {
-  const filePath = path.resolve(import.meta.dirname, `../${className}.ts`)
+function plistIndex(records: Record<string, GeneratedCharacteristic | GeneratedService>): PlistIndex {
+  return {
+    ids: new Set(Object.keys(records)),
+    idsByUUID: new Map(Object.entries(records).map(([id, record]) => [record.UUID, id])),
+  }
+}
+
+function label(namespace: Namespace, id: string): string {
+  const origin = namespace.manualAdditions.has(id)
+    ? 'manual'
+    : 'plist'
+  return `${origin} ${namespace.kind} '${id}'`
+}
+
+// A manual addition replaces a plist definition of its id, or shares a UUID with one, only where its namespace's overlap map declares it.
+function checkManualAddition(namespace: Namespace, plist: PlistIndex, id: string, uuid: string): void {
+  if (plist.ids.has(id) && namespace.overlaps.get(id) !== id) {
+    throw new Error(`The ${label(namespace, id)} shadows the plist ${namespace.kind} of the same id, `
+      + `and ${namespace.overlapsName} does not declare the overlap.`)
+  }
+
+  const plistId = plist.idsByUUID.get(uuid)
+  if (plistId !== undefined && plistId !== id && namespace.overlaps.get(id) !== plistId) {
+    throw new Error(`The ${label(namespace, id)} uses UUID ${uuid} of the plist ${namespace.kind} '${plistId}', `
+      + `and ${namespace.overlapsName} does not declare the overlap.`)
+  }
+}
+
+// Each overlap entry must describe an overlap that occurs, because an entry left standing would silently waive the overlap checks for a later one nobody reviewed.
+function checkOverlaps(namespace: Namespace, plist: PlistIndex): void {
+  for (const [id, plistId] of namespace.overlaps) {
+    const addition = namespace.manualAdditions.get(id)
+    const occurs = addition !== undefined && ((id === plistId && plist.ids.has(id)) || plist.idsByUUID.get(addition.UUID) === plistId)
+    if (!occurs) {
+      throw new Error(`The ${namespace.overlapsName} entry for '${id}' declares an overlap with the plist ${namespace.kind} '${plistId}' that does not occur.`)
+    }
+  }
+}
+
+// The definitions barrel exports every generated class side by side. A class name is unique across the characteristic and service namespaces together.
+function checkClassNames(): void {
+  const owners = new Map<string, string>()
+  const claim = (namespace: Namespace, record: GeneratedCharacteristic | GeneratedService): void => {
+    for (const name of [record.className, record.deprecatedClassName]) {
+      if (name === undefined) {
+        continue
+      }
+
+      const owner = `the ${label(namespace, record.id)}`
+      const previous = owners.get(name)
+      if (previous !== undefined) {
+        throw new Error(`The class name ${name} is used by both ${previous} and ${owner}.`)
+      }
+      owners.set(name, owner)
+    }
+  }
+
+  for (const record of Object.values(generatedCharacteristics)) {
+    claim(CHARACTERISTICS, record)
+  }
+  for (const record of Object.values(generatedServices)) {
+    claim(SERVICES, record)
+  }
+}
+
+function checkUUIDs(namespace: Namespace, records: Record<string, GeneratedCharacteristic | GeneratedService>): void {
+  const owners = new Map<string, string>()
+  for (const record of Object.values(records)) {
+    const previous = owners.get(record.UUID)
+    if (previous !== undefined && namespace.overlaps.get(previous) !== record.id && namespace.overlaps.get(record.id) !== previous) {
+      throw new Error(`The ${namespace.kind} UUID ${record.UUID} is used by both the ${label(namespace, previous)} and the ${label(namespace, record.id)}, `
+        + `and ${namespace.overlapsName} does not declare the overlap.`)
+    }
+    owners.set(record.UUID, record.id)
+  }
+}
+
+// A plist service listing a characteristic the plist lacks is answered by a removedRequired or removedOptional override in the configuration.
+function checkServiceCharacteristics(): void {
+  for (const service of Object.values(generatedServices)) {
+    for (const id of service.requiredCharacteristics.concat(service.optionalCharacteristics ?? [])) {
+      if (!Object.hasOwn(generatedCharacteristics, id)) {
+        if (CharacteristicHidden.has(id)) {
+          throw new Error(`The ${label(SERVICES, service.id)} lists the characteristic '${id}', which CharacteristicHidden hides.`)
+        }
+        throw new Error(`The ${label(SERVICES, service.id)} lists the characteristic '${id}', which neither the plist nor a manual addition defines.`)
+      }
+    }
+  }
+}
+
+// A class file declares one static property per class name the merged definitions assign, and a plist record that a manual addition replaces leaves no property behind.
+function staticProperties(records: Record<string, GeneratedCharacteristic | GeneratedService>): [key: string, value: GeneratedCharacteristic | GeneratedService][] {
+  const properties: [key: string, value: GeneratedCharacteristic | GeneratedService][] = []
+  for (const record of Object.values(records)) {
+    for (const name of [record.className, record.deprecatedClassName]) {
+      if (name !== undefined) {
+        properties.push([name, record])
+      }
+    }
+  }
+  return properties.sort(([a], [b]) => a.localeCompare(b))
+}
+
+function classFile(className: string): string {
+  return path.resolve(import.meta.dirname, `../${className}.ts`)
+}
+
+function rewriteProperties(className: string, properties: [key: string, value: GeneratedCharacteristic | GeneratedService][]): string {
+  const filePath = classFile(className)
   if (!fs.existsSync(filePath)) {
     throw new Error(`File '${filePath}' does not exist!`)
   }
@@ -741,10 +884,15 @@ function rewriteProperties(className: string, properties: [key: string, value: G
     throw new Error('Could not find stop pattern in file!')
   }
 
+  // The import block takes the natural order perfectionist/sort-named-imports checks, where PM2_5Density precedes PM10Density, while the static
+  // properties below keep the plain localeCompare order the corpus was written in.
   const importSize = importEnd - importStart - 1
+  const naturalOrder = new Intl.Collator('en', { numeric: true }).compare
   const newImports = properties
     .filter(([key, value]) => key === value.className)
-    .map(([key]) => `  ${key},`)
+    .map(([key]) => key)
+    .sort(naturalOrder)
+    .map(key => `  ${key},`)
   lines.splice(importStart + 1, importSize, ...newImports) // remove current imports
 
   const importDelta = newImports.length - importSize
@@ -772,91 +920,90 @@ function rewriteProperties(className: string, properties: [key: string, value: G
     }
     line += '   */\n'
 
-    line += `  public static ${key}: typeof ${value.className};`
+    line += `  public static ${key}: typeof ${value.className}`
     return line
   })
   lines.splice(startIndex + 1, amount, ...newContentLines) // insert new lines
 
-  const resultContent = lines.join('\n')
-  fs.writeFileSync(filePath, resultContent, { encoding: 'utf8' })
+  return lines.join('\n')
 }
 
-function writeCharacteristicTestFile(): void {
+function renderCharacteristicTestFile(): string {
   const characteristics = Object.values(generatedCharacteristics).sort((a, b) => a.className.localeCompare(b.className))
 
-  const testOutput = fs.createWriteStream(path.resolve(import.meta.dirname, './CharacteristicDefinitions.spec.ts'), { encoding: 'utf8' })
-  testOutput.write('// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n')
-  testOutput.write('import { describe, expect, it } from "vitest";\n')
-  testOutput.write('import "./index.js";\n\n')
-  testOutput.write('import { Characteristic } from "../Characteristic.js";\n\n')
-  testOutput.write('describe("CharacteristicDefinitions", () => {')
+  let testOutput = ''
+  testOutput += '// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n'
+  testOutput += 'import { describe, expect, it } from \'vitest\'\n\n'
+  testOutput += 'import { Characteristic } from \'../Characteristic.js\'\n\n'
+  testOutput += 'import \'./index.js\'\n\n'
+  testOutput += 'describe(\'CharacteristicDefinitions\', () => {'
 
   for (const generated of characteristics) {
-    testOutput.write('\n')
-    testOutput.write(`  describe("${generated.className}", () => {\n`)
+    testOutput += '\n'
+    testOutput += `  describe(${quote(generated.className)}, () => {\n`
 
     // first test is just calling the constructor
-    testOutput.write('    it("should be able to construct", () => {\n')
-    testOutput.write(`      expect(() => new Characteristic.${generated.className}()).not.toThrow();\n`)
+    testOutput += '    it(\'should be able to construct\', () => {\n'
+    testOutput += `      expect(() => new Characteristic.${generated.className}()).not.toThrow()\n`
     if (generated.deprecatedClassName) {
-      testOutput.write('      // noinspection JSDeprecatedSymbols\n')
-      testOutput.write(`      expect(() => new Characteristic.${generated.deprecatedClassName}()).not.toThrow();\n`)
+      testOutput += '      // noinspection JSDeprecatedSymbols\n'
+      testOutput += `      expect(() => new Characteristic.${generated.deprecatedClassName}()).not.toThrow()\n`
     }
-    testOutput.write('    });\n')
+    testOutput += '    })\n'
 
-    testOutput.write('  });\n')
+    testOutput += '  })\n'
   }
 
-  testOutput.write('});\n')
-  testOutput.end()
+  testOutput += '})\n'
+  return testOutput
 }
 
-function writeServicesTestFile(): void {
+function renderServicesTestFile(): string {
   const services = Object.values(generatedServices).sort((a, b) => a.className.localeCompare(b.className))
 
-  const testOutput = fs.createWriteStream(path.resolve(import.meta.dirname, './ServiceDefinitions.spec.ts'), { encoding: 'utf8' })
-  testOutput.write('// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n')
-  testOutput.write('import { describe, expect, it } from "vitest";\n')
-  testOutput.write('import "./index.js";\n\n')
-  testOutput.write('import { Characteristic } from "../Characteristic.js";\n')
-  testOutput.write('import { Service } from "../Service.js";\n\n')
-  testOutput.write('describe("ServiceDefinitions", () => {')
+  let testOutput = ''
+  testOutput += '// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n'
+  testOutput += 'import { describe, expect, it } from \'vitest\'\n\n'
+  testOutput += 'import { Characteristic } from \'../Characteristic.js\'\n'
+  testOutput += 'import { Service } from \'../Service.js\'\n\n'
+  testOutput += 'import \'./index.js\'\n\n'
+  testOutput += 'describe(\'ServiceDefinitions\', () => {'
 
   for (const generated of services) {
-    testOutput.write('\n')
-    testOutput.write(`  describe("${generated.className}", () => {\n`)
+    testOutput += '\n'
+    testOutput += `  describe(${quote(generated.className)}, () => {\n`
 
     // first test is just calling the constructor
-    testOutput.write('    it("should be able to construct", () => {\n')
+    testOutput += '    it(\'should be able to construct\', () => {\n'
 
-    testOutput.write(`      const service0 = new Service.${generated.className}();\n`)
-    testOutput.write(`      const service1 = new Service.${generated.className}("test name");\n`)
-    testOutput.write(`      const service2 = new Service.${generated.className}("test name", "test sub type");\n\n`)
+    testOutput += `      const service0 = new Service.${generated.className}()\n`
+    testOutput += `      const service1 = new Service.${generated.className}('test name')\n`
+    testOutput += `      const service2 = new Service.${generated.className}('test name', 'test sub type')\n\n`
 
-    testOutput.write('      expect(service0.displayName).toBe("");\n')
-    testOutput.write(`      expect(service0.testCharacteristic(Characteristic.Name)).toBe(${generated.requiredCharacteristics.includes('name')});\n`)
-    testOutput.write('      expect(service0.subtype).toBeUndefined();\n\n')
+    testOutput += '      expect(service0.displayName).toBe(\'\')\n'
+    testOutput += `      expect(service0.testCharacteristic(Characteristic.Name)).toBe(${generated.requiredCharacteristics.includes('name')})\n`
+    testOutput += '      expect(service0.subtype).toBeUndefined()\n\n'
 
-    testOutput.write('      expect(service1.displayName).toBe("test name");\n')
-    testOutput.write('      expect(service1.testCharacteristic(Characteristic.Name)).toBe(true);\n')
-    testOutput.write('      expect(service1.getCharacteristic(Characteristic.Name).value).toBe("test name");\n')
-    testOutput.write('      expect(service1.subtype).toBeUndefined();\n\n')
+    testOutput += '      expect(service1.displayName).toBe(\'test name\')\n'
+    testOutput += '      expect(service1.testCharacteristic(Characteristic.Name)).toBe(true)\n'
+    testOutput += '      expect(service1.getCharacteristic(Characteristic.Name).value).toBe(\'test name\')\n'
+    testOutput += '      expect(service1.subtype).toBeUndefined()\n\n'
 
-    testOutput.write('      expect(service2.displayName).toBe("test name");\n')
-    testOutput.write('      expect(service2.testCharacteristic(Characteristic.Name)).toBe(true);\n')
-    testOutput.write('      expect(service2.getCharacteristic(Characteristic.Name).value).toBe("test name");\n')
-    testOutput.write('      expect(service2.subtype).toBe("test sub type");\n')
+    testOutput += '      expect(service2.displayName).toBe(\'test name\')\n'
+    testOutput += '      expect(service2.testCharacteristic(Characteristic.Name)).toBe(true)\n'
+    testOutput += '      expect(service2.getCharacteristic(Characteristic.Name).value).toBe(\'test name\')\n'
+    testOutput += '      expect(service2.subtype).toBe(\'test sub type\')\n'
 
     if (generated.deprecatedClassName) {
-      testOutput.write('      // noinspection JSDeprecatedSymbols\n')
-      testOutput.write(`\n      expect(() => new Service.${generated.deprecatedClassName}()).not.toThrow();\n`)
+      testOutput += '\n      // noinspection JSDeprecatedSymbols\n'
+      testOutput += `      expect(() => new Service.${generated.deprecatedClassName}()).not.toThrow()\n`
     }
 
-    testOutput.write('    });\n')
+    testOutput += '    })\n'
 
-    testOutput.write('  });\n')
+    testOutput += '  })\n'
   }
 
-  testOutput.write('});\n')
-  testOutput.end()
+  testOutput += '})\n'
+  return testOutput
 }

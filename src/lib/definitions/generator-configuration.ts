@@ -410,18 +410,6 @@ export const CharacteristicManualAdditions: Map<string, GeneratedCharacteristic>
     },
   ],
   [
-    'version',
-    { // don't know why, but version has notify permission even if it shouldn't have one
-      id: 'version',
-      UUID: '00000037-0000-1000-8000-0026BB765291',
-      name: 'Version',
-      className: 'Version',
-      format: 'string',
-      properties: 2, // paired read
-      maxLength: 64,
-    },
-  ],
-  [
     'crypto-hash',
     {
       id: 'crypto-hash',
@@ -642,6 +630,17 @@ export const ServiceManualAdditions: Map<string, GeneratedService> = new Map([
       ],
     },
   ],
+])
+
+/**
+ * Manual additions that deliberately overlap a plist definition, each mapped to the id of the plist definition it overlaps. Regeneration fails on every
+ * other overlap: a manual id the plist also defines, a manual UUID the plist gives another id, and a UUID repeated within one namespace.
+ */
+export const CharacteristicManualOverlaps: Map<string, string> = new Map([])
+
+export const ServiceManualOverlaps: Map<string, string> = new Map([
+  // The original Speaker service shares its UUID with the plist speaker service, which generates as TelevisionSpeaker.
+  ['og-speaker', 'speaker'],
 ])
 
 export const CharacteristicSinceInformation: Map<string, string> = new Map([
