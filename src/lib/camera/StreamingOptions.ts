@@ -1,3 +1,52 @@
+import type { Buffer } from 'node:buffer'
+
+import type { CameraSensorIntent, CameraVideoStreamCapabilities, SensorConfiguration, SensorDimensions } from './capabilities/cameraSensors.js'
+import type { SupportedAudioStreamTiersPayload, SupportedVideoStreamTiersPayload, VideoStreamTier } from './capabilities/streamTiers.js'
+import type { MotionZones } from './MotionZonesManagement.js'
+import type { CameraChangeReason } from './OperatingModePolicy.js'
+
+import { counted } from '../util/counted.js'
+import * as uuid from '../util/uuid.js'
+import { CAMERA_SENSOR_INTENT_VALUES, CameraSensorType } from './capabilities/cameraSensors.js'
+import {
+  CAMERA_VIDEO_QUALITY_VALUES,
+  CameraVideoQuality,
+  encodeSupportedAudioStreamTiers,
+  encodeSupportedVideoStreamTiers,
+  TieredAudioBitDepth,
+  TieredAudioCodecType,
+  TieredAudioSampleRate,
+  TieredVideoCodecType,
+} from './capabilities/streamTiers.js'
+
+/**
+ * What a tier's stream has carried since its demand started, its picture and its sound together: the RTP packets the library sent the tier's RTP sessions,
+ * summed over them, and the consumers the tier serves. A consumer the library hands whole frames is counted among the consumers and in none of the packet
+ * counts.
+ *
+ * @group Camera
+ */
+export interface TierStreamStatistics {
+  /**
+   * The RTP packets the library cut from the stream's picture and sound and sent the tier's RTP sessions, one for each packet and session.
+   */
+  readonly packets: number
+  /**
+   * The bytes of those packets, their RTP headers included.
+   */
+  readonly bytes: number
+  /**
+   * Each sample of the stream the library refused, counted once, and each packet an RTP session's send refused under pressure, one for each packet and
+   * session.
+   */
+  readonly drops: number
+  /**
+   * Every join of the tier's stream, of every kind: each RTP session once for each medium it takes, one whose Start is still waiting among them, each
+   * consumer it hands whole frames, and the library's own hold of the tier, which joins with no consumer.
+   */
+  readonly consumers: number
+}
+
 /**
  * How a plugin registers what it makes on a handle the library gives it, for something whose life the library decides: the plugin registers each resource
  * as it makes it, and the library releases every registration once, where the handle's life ends, whichever way it ends, and the plugin releases none of
@@ -34,4 +83,943 @@ export interface ResourceScope {
    * @param release - The function.
    */
   defer(release: () => unknown): void
+}
+
+/**
+ * The handle a plugin writes one video tier's stream through, valid from the tier's `tierDemandStarted` to the demand's end, where the library releases
+ * what was registered on it, as {@link ResourceScope} sets out, after which a write is ignored. The stream carries its tier, the video tier its encoding is
+ * for, as the camera settled it. The stream is fragmented MP4, fMP4, the form an encoder or a camera's controller delivers: the initialization segment
+ * first, then fragments in the `default_base_moof` layout, whose runs place their data from their own `moof`. Its picture is the stream's first video track, HEVC
+ * under an `hvc1` or `hev1` sample entry whose samples write each NAL unit's length in four octets, and its sound is the stream's first Opus track. A
+ * stream without an Opus track is a tier without sound. Where the tier's sensor states its audio's {@link CameraAudioTier.source} `'shared'`, the library
+ * ignores the Opus track of every tier's stream but the sound's tier's, the one tier whose {@link TierStream.tier} reads `sound` true. A later initialization
+ * segment replaces everything read from the one before it. From ffmpeg, that is an fMP4 output with `-movflags empty_moov+default_base_moof`, each fragment
+ * cut by duration with `-frag_duration`, at any frame rate, a frame's length in microseconds giving the least delay; fragments written without
+ * `default_base_moof` place their data by an absolute file offset, which a stream cannot follow, and fail the tier.
+ *
+ * The library reads the stream as it arrives, with nothing decoded, and makes every RTP packet an RTP session is sent: it times the picture and the sound
+ * on one run of times, every tier of a video sensor on the sensor's one clock, puts the initialization segment's parameter sets in each picture keyframe
+ * it sends that holds fewer than each of HEVC's video, sequence and picture parameter sets, after its access unit delimiter or at its front, sends one
+ * that holds each of them as its sample's octets, and cuts each sample into the tier's packets and numbers them. A run opens at its first sample, picture
+ * or sound, from that sample's decode time, and places each sample at its presentation time's distance from that decode time, picture and sound each at
+ * its own rate, and the distance between them is the stream's own; a sound timed before that decode time is dropped and counted. A run ends at a
+ * discontinuity, at an initialization segment and at a sample timed more than a second ahead of where the one before it of its track and the time since
+ * that one arrived put it, with no discontinuity marked, and the next sample opens a later run for picture and sound alike. A viewer at home takes its
+ * sound from the tier it started where that tier's `sound` reads true, and otherwise from the sensor's sound tier, which it joins for its sound alone,
+ * and a viewer from away takes its sound from the sensor's sound tier, as {@link CameraAudioTier.source} sets out.
+ *
+ * The tier has one pacer for every viewer, at home and from away. The library keeps each sample in the tier's camera buffer as it arrives, and the pacer
+ * releases it at the moment it falls due on one schedule, read from the stream's own times and the moments its fragments arrived, as `write` sets out: to
+ * every viewer joined then, or to none, a picture to no viewer of the live pictures still waiting for a keyframe, as the paragraph below sets out. A
+ * fragment is paced from its last byte: the stream's fragment length sets the delay a viewer sees and how many frames the library holds while it paces
+ * them alike, and a plugin that wants a short delay writes short fragments, a frame's length the shortest.
+ *
+ * A view opens from the camera buffer. A viewer that joins a tier whose buffer keeps a picture keyframe the pacer has released is handed the pictures
+ * from the latest such keyframe on, on timestamps that begin past every timestamp the tier has sent and run at many times the stream's speed, lower for a
+ * stretch heavier than the specification's heaviest maximum so its burst stays that of a stream at the maximum, each as the live releases reach it and at
+ * home as fast as its session's sender has room, and then each picture the pacer releases, which is why its picture starts at once and is level with the live
+ * releases within a small fraction of the stretch where its sender has room, while its sound joins the live releases at once.
+ * A viewer that joins a tier whose buffer keeps no keyframe the pacer has released is sent each sound the pacer releases from its join on and no picture
+ * before the next keyframe the pacer releases, whether the buffer holds it already or the stream has yet to bring it, and its picture starts at that
+ * keyframe. Each run's opening holds every viewer of the live pictures the same way: after a restart a viewer is sent no picture before the run's first
+ * keyframe while its sound flows meanwhile, and a view opened from the camera buffer starts at a keyframe already. A viewer still opening when the
+ * buffer lets its keyframe go, at a restart, a ceiling or as the buffer moves on, carries on from the latest keyframe the pacer has released that the
+ * buffer keeps, its timestamps beginning afresh, and with none waits, sent nothing, and opens from the next keyframe as the pacer releases it, which means it is
+ * never sent a picture it cannot decode.
+ *
+ * A viewer's keyframe request, a report of a lost picture or an ask for a full intra frame, at home from its session and from away from its stream, opens
+ * the consumer it came through again from the latest keyframe the pacer has released, as a joining viewer opens, once for each keyframe: a lost
+ * picture comes back after a replay of a fraction of a second, and no other viewer is touched. A request during the viewer's own opening is passed by,
+ * since its opening sends it that stretch already. A request the buffer cannot answer, where it keeps no keyframe the pacer has released or its latest
+ * is the one the viewer was last answered from, since a replay that did not take is never sent again, opens nothing, and the viewer's picture comes back
+ * at the stream's next keyframe.
+ *
+ * A tier's stream is expected to stay within the bitrates its tier advertises, its {@link CameraVideoTier.bitrate} on average and its
+ * {@link CameraVideoTier.peakBitrate} at its peak. A heavier stream is accepted and never refused, but a view of it can start rough, its recovery from a
+ * lost picture can wait for the stream's next keyframe, and its picture can stand behind live. A view's opening and the replay that answers a keyframe
+ * request each send the stretch since the latest keyframe the pacer has released, and a replay's size is the stream's rate times the time since that
+ * keyframe. A stream that runs past twice its tier's peak over that stretch, read over a second at least, is told of once for its demand, a `stream-fault`
+ * problem on the camera's channel under the camera capabilities block's `strict` and a debug event under `HAP-NodeJS:Camera:Tier` otherwise, and a tier
+ * whose {@link CameraVideoTier.bitrate} is above the specification's maximum for its resolution is refused under `strict` and accepted with a debug event
+ * under `HAP-NodeJS:Camera:Controller` otherwise.
+ *
+ * @group Camera
+ */
+export interface TierStream extends ResourceScope {
+  /**
+   * The video tier the stream is for, its sensor's entry as the camera settled it and froze: its peak at its default where the entry gives none, its
+   * `keepRunning` and `recorded` marks as booleans, `recorded` true on the tier the camera records, its sensor's UUID in lowercase, and `sound`, true on a
+   * tier whose stream must carry the sensor's sound: every tier where the sensor's audio states its {@link CameraAudioTier.source} `'tier'` or states none,
+   * and the sound's tier alone where it states `'shared'`, which is how a plugin reads at a start whether to encode Opus for the stream. Every demand of one tier
+   * carries the same object.
+   */
+  readonly tier: Readonly<Required<CameraVideoTier>> & { readonly sensorUUID: string, readonly sound: boolean }
+  /**
+   * Writes the stream's next bytes, which may end anywhere in a box. The library keeps each sample in the tier's camera buffer as the write completes its
+   * octets and those of every sample the stream places before it, and the tier's one pacer sends it to every consumer of the tier later, a picture to none
+   * still waiting for a keyframe, in a turn of its own and never inside this call: a fragment once its last byte is written, its first picture held to the
+   * lateness the stream's recent fragments arrived at, by at most 200 milliseconds, and each later sample at its decode time's distance from that picture.
+   * A plugin writes each fragment as it has it and the library sends every viewer one steady schedule. A chunk belongs to the library once written: the
+   * plugin never changes or reuses it, since the library may keep a view of it. A sample whose octets the library cannot send, a picture whose lengths do
+   * not tile it or a sound of no octets, is dropped and counted and reaches no consumer. A sound too long for one packet is dropped and counted as it is
+   * cut for the sessions at home alone, and still reaches every other consumer. A picture keyframe whose sample and initialization segment lack HEVC's
+   * video, sequence or picture parameter set between them is sent as it stands, with one `stream-fault` problem for such a keyframe. Bytes the library
+   * cannot read, a sample whose decode time does not rise past the one before it in its track since the stream's last initialization segment or
+   * discontinuity, a stream whose initialization segment holds no video track, and a silence, no picture within the bounds
+   * {@link MultiTierStreamingDelegate.tierDemandStarted} sets out whatever sound is written, fail the tier with a `stream-failed` problem saying what was
+   * wrong, as {@link TierStream.fail} does, after which nothing more of the stream is sent and every chunk is ignored. A version 0 `tfdt`'s 32-bit decode
+   * time that wraps to zero past its last value is no step back: the stream's decode times carry on past the wrap.
+   * @param chunk - The bytes.
+   */
+  write(chunk: Buffer): void
+  /**
+   * Marks the source's restart, at a reconnect: the octets of a box read so far and a fragment waiting for its media data are dropped, the tracks read stay,
+   * and the next sample opens a new run of times for picture and sound alike, a fragment with no decode time of its own counting from zero. Inside a
+   * fragment's media data, the samples already read are sent in the pacer's next turn, with every sample of the run still waiting, and the rest of the box
+   * is dropped, and the next chunk is read from a box's first octet.
+   */
+  discontinuity(): void
+  /**
+   * Fails the tier with one `stream-failed` problem on the camera's channel: every consumer joined to the tier ends through its holder, one still waiting
+   * on the tier's start among them, and a controller whose session ends with it is answered nothing. From the failure on nothing more of the stream is
+   * sent, the samples the pacer had not yet sent among them, and every chunk written is ignored. A failure reported once the demand has ended does
+   * nothing, which is why a listener on an encoder's exit may report it: the exit the library's own kill brings arrives after that end.
+   * @param reason - Why the tier failed, which the problem's sentence names.
+   */
+  fail(reason: string): void
+  /**
+   * What the stream has carried since its tier's demand started.
+   * @returns The stream's statistics.
+   */
+  statistics(): TierStreamStatistics
+}
+
+/**
+ * One talker's handle, which `talkbackStarted` is handed: the sensor's UUID, and what the plugin registers on it for the talker, such as its decoder, as
+ * {@link ResourceScope} sets out. The library releases every registration once where the talker's talkback ends: from away where the session stops holding
+ * its viewer's key, removed by the hub or dropped past the store's bound; at its session's teardown, at home and from away; at home inside a sink's own
+ * `write` that ends its session, by failing its tier's stream for one, before that `write` returns, and from away a turn later, at the session's teardown;
+ * and at every decline, after which no packet is written. A viewer whose key the hub removes in one update and writes again in a later one is a new
+ * talker, handed a handle of its own, and a key removed and written again within one update keeps its talker.
+ *
+ * @group Camera
+ */
+export interface Talker extends ResourceScope {
+  /**
+   * The UUID of the sensor whose stream the talker talks on, in lowercase.
+   */
+  readonly sensorUUID: string
+}
+
+/**
+ * The plugin's receiver of one talker's talkback, the audio a viewer sends while its user talks, from the talker's first talkback packet to the end of its
+ * talkback, on a multi-tier stream at home and on a WebRTC stream from a view away from home alike. Each talker takes a sink of its own, at home a
+ * controller's session and from away a viewer of the view: talkers at once never share one and a plugin decides who is heard on both paths alike. A
+ * plugin that plays one voice at a time takes a sink for every talker and chooses which to play: a decline lasts the talker's whole time in the view and
+ * the library asks no second time, which is why a plugin declines only a talker it will never play.
+ *
+ * A sink is an object with `write`, and the library asks nothing else of it. What the talker's talkback needs released at its end is registered on the
+ * {@link Talker}. A sink that carries a dispose method and is not registered on its talker is not disposed, and nothing is reported, since a plugin may
+ * share one decoder among talkers. A class with `write` and a dispose method is registered and answered in one line, since `use` answers its value.
+ *
+ * @example
+ * A decoder class whose instance is the sink, registered on its talker, which the library disposes where the talker's talkback ends:
+ *
+ * ```ts
+ * const delegate = {
+ *   talkbackStarted: (talker: Talker): TalkbackSink => talker.use(new TalkbackDecoder(talker.sensorUUID)),
+ * }
+ * ```
+ *
+ * @group Camera
+ */
+export interface TalkbackSink {
+  /**
+   * Takes one talkback packet: a plain RTP packet, header included, carrying {@link TALKBACK_PAYLOAD_TYPE}, the payload type of the sensor's audio, whose
+   * format it carries. At home it is the packet exactly as the controller sent it once unprotected, with the controller's SSRC, sequence numbers and
+   * timestamps. From away the library writes each packet's RTP header itself, with that payload type, one SSRC for the sink and sequence numbers and
+   * timestamps that run on, the timestamps the viewer's own clock, which is why time not written stays a gap. The payload is the viewer's own Opus packet, whose
+   * bandwidth and length may change from one packet to the next, a packet holding 40 milliseconds where one at home holds 20, which a decoder reads from
+   * each packet. Packets are written as they arrive, which from away can be in clumps well behind their timestamps: a sink that plays live paces by the
+   * timestamps. Each packet arrives in a buffer of its own, which the sink may keep, and the library holds no reference to it after the call. The call is
+   * synchronous and the library waits for nothing. A sink whose decoder is still starting buffers or drops inside the sink. A throw, or the rejection
+   * of a promise it returns, is a `plugin-failure` problem on the camera's channel, printed where nothing subscribes, and the session goes on.
+   * @param packet - The packet.
+   */
+  write(packet: Buffer): void
+}
+
+/**
+ * The encoder side of multi-tier streaming: the plugin starts and stops each video tier's encoding as consumers come and go, and writes each encoding's
+ * stream, picture and sound together, to the tier's {@link TierStream}. The library owns every session. The delegate never sees one, and the sensor's
+ * audio tier, which describes the sound the sensor's streams carry, raises no demand of its own. A rejection of the promise a method returns is a
+ * `plugin-failure` problem on the camera's channel, printed where nothing subscribes.
+ *
+ * A tier's joiners are the viewers at home and from away, which the tier's one pacer sends the stream to, and the library itself, which holds a tier
+ * with no viewer while the camera is in service, its accessory published and its source not stated away: the recorded tier while the user's switch
+ * allows recording, and each tier marked {@link CameraVideoTier.keepRunning} while the user's switch allows streaming. An opening needs the tier's stream
+ * already running, its frames since its latest keyframe kept in its camera buffer: a view starts at once on a tier the library holds, while the first
+ * viewer of any other tier waits for that tier's stream to start and bring its first keyframe. A plugin marks a tier `keepRunning` when its views
+ * should start at once, at the cost of that tier's encoding running while nobody watches, and leaves unmarked a tier whose encoding costs too much to run
+ * unwatched.
+ *
+ * Each tier's encoding is expected to stay within the bitrates the tier advertises. A heavier stream is accepted and never refused, at the cost
+ * {@link TierStream} sets out for the views on it.
+ *
+ * @group Camera
+ */
+export interface MultiTierStreamingDelegate {
+  /**
+   * Called when a video tier gains its first joiner, its demand carrying the tier's picture and the sound that comes in its stream. A consumer joins a tier
+   * in one step: one of the picture that finds a keyframe the tier's pacer has released in the tier's camera buffer is handed the pictures from the latest
+   * such keyframe on and then each picture the pacer releases, and any other is sent each sample the pacer releases from its join on, a picture from the
+   * next keyframe, as {@link TierStream} sets out. A stream written inside the call reaches every consumer joined by the time it is released, the one
+   * whose join raised the demand among them, an RTP session whose Start raised it too. A rejection of the promise refuses the demand: each join waiting on
+   * it is refused, an RTP session's Start as busy, the stream ignores every write and what the start registered on it is released. A start not settled
+   * within 30 seconds of its call, whoever joined the tier since, is withdrawn: its signal is aborted and every join waiting on it is refused, an RTP
+   * session's Start as busy, as at a rejection.
+   *
+   * A started stream is held to its silence bounds, whoever joined the tier: its first picture within 30 seconds of the start's settling, a picture written
+   * inside the call counting, and each later picture within 10 seconds of the one before. Sound counts for neither. A stream that misses a bound fails
+   * the tier as {@link TierStream.fail} does: every join ends, a view from away among them, which joins every video tier of its sensor, and the first
+   * join after the last release raises a fresh demand and calls this method again. The tier's silence is told by one `stream-failed` problem, and by none
+   * more until the tier hands over a picture again. A source stated reconnecting through {@link CameraController.updateSourceState} holds a running
+   * stream for 30 seconds from the statement, once, until its next picture.
+   *
+   * The start registers on its stream what it makes, as it makes it, through {@link ResourceScope.use} and {@link ResourceScope.defer}, and the library
+   * releases every registration once, where the demand ends, whichever way it ends: as the tier loses its last joiner, at a refused start and at a
+   * withdrawal, after which the stream ignores a write. The library ends every demand of a camera as the camera goes out of service, its accessory
+   * unpublished, destroyed or taken off its bridge or its source stated away, releasing what each start registered, which is why a plugin writes no shutdown code
+   * for it: Homebridge's shutdown unpublishes every accessory before its plugins hear the shutdown event. The start's answer is read for when it settles,
+   * and for nothing else: a settled value other than nothing is one `plugin-failure` problem, the delegate's failure, and nothing is released for it,
+   * since what a start makes is released through its registration alone. A later start of the same tier can arrive in the turn the last demand's cleanups
+   * were called, and the rest of an asynchronous cleanup can overlap it.
+   *
+   * The signal is aborted only where the library stops waiting on a start still pending, as it withdraws the demand at the start's bound, at a reset, at
+   * the camera's removal and as the camera goes out of service, and never once the library has read the start settled, which for a start that answers at
+   * once is a microtask after it returns: such a start may leave the signal unread, and one that awaits hands it to what it awaits. A start cut while it
+   * is pending has its signal aborted first and then what it registered released, while its own code may still be running: a start whose every wait takes
+   * the signal has stopped by then, and one that waits on something that takes no signal calls `signal.throwIfAborted()` after that wait, before it
+   * touches what it registered. A rejection that follows that abort raises no problem. A listener on the signal runs outside the library's guard: a
+   * throw from it is an uncaught exception that ends the process. A child process started with the signal raises an error when the signal aborts,
+   * which ends the process where the plugin listens for no `error` on that child process.
+   *
+   * @example
+   * A start that spawns the tier's encoder and registers the process, which the library kills at the demand's end through its `[Symbol.dispose]`, and
+   * that fails the tier where the encoder cannot start or ends by itself. A signal that stops the plugin's process can reach its encoders too, and an
+   * encoder's exit can then come before the library has ended its stream: a plugin that has begun its own stop fails no tier for an exit after that.
+   *
+   * ```ts
+   * const delegate = {
+   *   tierDemandStarted: (stream: TierStream): void => {
+   *     const encoder = stream.use(spawn('ffmpeg', argsFor(stream.tier)))
+   *
+   *     encoder.on('error', (error: Error) => stream.fail(error.message))
+   *     encoder.on('exit', (code, signal) => stream.fail(`The encoder ended with ${signal ?? `code ${code}`}.`))
+   *     encoder.stdout.on('data', (chunk: Buffer) => stream.write(chunk))
+   *   },
+   * }
+   * ```
+   * @example
+   * A start that awaits a camera's feed, handing the wait its signal, and registers the feed's close once it has the feed:
+   *
+   * ```ts
+   * const delegate = {
+   *   tierDemandStarted: async (stream: TierStream, signal: AbortSignal): Promise<void> => {
+   *     const feed = await camera.openFeed(stream.tier, { signal })
+   *
+   *     stream.defer(() => feed.close())
+   *     feed.on('segment', (segment: Buffer) => stream.write(segment))
+   *   },
+   * }
+   * ```
+   * @param stream - The handle the tier's stream is written through, which carries its tier and takes what the start registers.
+   * @param signal - Aborted where the library stops waiting on the start while it is pending.
+   * @returns Nothing, or a promise of nothing.
+   */
+  tierDemandStarted(stream: TierStream, signal: AbortSignal): void | Promise<void>
+  /**
+   * Called once for each talker, at home at a session's first talkback packet and from away at the first packet that says voice of each viewer the library
+   * follows, with the talker's {@link Talker}, and answers the sink that packet and every later one of that talker is written to, until the talker's
+   * talkback ends. At home that packet is the first that authenticates under the controller's audio key, and from away it is the first whose own Opus voice
+   * flag says voice, which a device sends as its talk goes on and before the first word. The silence a viewer sends as a view opens starts nothing. A
+   * viewer whose key the hub removes in one update and writes again in a later one is a new talker. While the camera's Speaker is muted the library writes
+   * no talkback packet to a sink and starts none, at home and from away: no packet starts a talker, and a sink already started stays started and is
+   * written again once the Speaker is unmuted. The call returns at once and takes no signal, since the library waits on nothing it answers. A plugin
+   * whose decoder takes time to start buffers or drops inside its sink.
+   *
+   * The call registers on its talker what it makes for the talker, as it makes it, through {@link ResourceScope.use} and {@link ResourceScope.defer}, and
+   * the library releases every registration once where the talker's talkback ends, as {@link Talker} sets out. It answers the sink itself, and every other
+   * answer declines talkback for that talker: an answer of nothing, `undefined` among them; a throw, and an answer whose `then` throws when read, each a
+   * `plugin-failure` problem on the camera's channel as the call's failure; a promise, reported as such a problem once, which the library never awaits and
+   * whose sink it never writes; and an answer with no `write` function, reported as such a problem once. Each decline releases what the call registered,
+   * and what a promise's function registers after it is released as it is registered. A declined talker's later talkback packets are dropped, and a
+   * decline lasts the talker's whole time in the view, at home its session and from away for as long as the session holds the viewer's key, a key replaced
+   * under its ID included, and the library asks no second time. A delegate without this method takes no talkback at all. A camera publishes its Speaker
+   * exactly when its delegate has this method: a controller at home offers talkback to that camera, and a plugin builds each camera's delegate with the
+   * method where the camera has a speaker and without it elsewhere.
+   *
+   * @example
+   * A delegate given the method only for a camera that has a speaker, which means a camera without one publishes no Speaker:
+   *
+   * ```ts
+   * const delegate: MultiTierStreamingDelegate = {
+   *   tierDemandStarted: async (stream: TierStream, signal: AbortSignal): Promise<void> => await device.openFeed(stream, { signal }),
+   * }
+   *
+   * if (device.hasSpeaker) {
+   *   delegate.talkbackStarted = (talker: Talker): TalkbackSink => talker.use(new TalkbackDecoder(talker.sensorUUID))
+   * }
+   * ```
+   * @example
+   * A decoder class whose instance is the sink, registered on the talker and answered in one line:
+   *
+   * ```ts
+   * const delegate = {
+   *   talkbackStarted: (talker: Talker): TalkbackSink => talker.use(new TalkbackDecoder(talker.sensorUUID)),
+   * }
+   * ```
+   * @example
+   * A decoder with a stop of its own, registered on the talker, and a sink that writes to it:
+   *
+   * ```ts
+   * const delegate = {
+   *   talkbackStarted: (talker: Talker): TalkbackSink => {
+   *     const decoder = startDecoder(talker.sensorUUID)
+   *
+   *     talker.defer(() => decoder.stop())
+   *
+   *     return { write: (packet: Buffer) => decoder.send(packet) }
+   *   },
+   * }
+   * ```
+   * @param talker - The talker's handle, which carries the sensor's UUID and takes what the call registers.
+   * @returns The talker's sink, or `undefined` to decline.
+   */
+  talkbackStarted?(talker: Talker): TalkbackSink | undefined
+}
+
+/**
+ * One video tier of a video sensor, an encoding of the sensor's picture the plugin runs while the tier has a joiner and writes to the tier's
+ * {@link TierStream}. The library advertises it to a hub twice, as one of the sensor's stream tiers and as one of its capabilities in Camera
+ * Capabilities, both derived from these members.
+ *
+ * @group Camera
+ */
+export interface CameraVideoTier {
+  /**
+   * The tier's identifier, a whole number each tier of the sensor holds alone. The library derives the capability's UUID from it and the sensor's UUID,
+   * which is why a tier keeps its identifier for as long as it stays the same encoding.
+   */
+  id: number
+  /**
+   * The width of the tier's picture, in pixels.
+   */
+  width: number
+  /**
+   * The height of the tier's picture, in pixels.
+   */
+  height: number
+  /**
+   * The frames a second the tier's picture runs at.
+   */
+  frameRate: number
+  /**
+   * The tier's target average bitrate, in kbps.
+   */
+  bitrate: number
+  /**
+   * The tier's quality, how a controller ranks it among the sensor's tiers.
+   */
+  quality: CameraVideoQuality
+  /**
+   * The tier's peak bitrate, in kbps: by default the specification's maximum for the tier's resolution where the bitrate is at or under it, and the
+   * bitrate where the resolution is in no class the specification lists or the bitrate is above that maximum. The camera controller's constructor throws
+   * a `TypeError` for a peak below the bitrate.
+   */
+  peakBitrate?: number
+  /**
+   * Whether the library holds the tier while the user's switch allows streaming and the camera is in service, its accessory published and its source
+   * not stated away, raising its demand through `tierDemandStarted` with no viewer and asking for it again after a failure, as it holds the recorded tier
+   * while the user's switch allows recording and the camera is in service. A tier left unmarked is raised only on demand. `false` by default.
+   */
+  keepRunning?: boolean
+  /**
+   * Whether the camera records the tier from its camera buffer, for one tier of the camera at most: by default the first sensor's best tier, the one with
+   * the most pixels, the higher bitrate deciding between two of one size. `false` by default. The camera controller's constructor throws a `TypeError` for
+   * a second tier marked.
+   */
+  recorded?: boolean
+}
+
+/**
+ * The sound a video sensor's streams carry, Opus at 48 kHz with 16 bits a sample, which the library advertises as the sensor's audio tier and reads from
+ * each tier's stream, or from the sound's tier's stream alone, as {@link CameraAudioTier.source} states.
+ *
+ * @group Camera
+ */
+export interface CameraAudioTier {
+  /**
+   * The sound's target average bitrate, in kbps, the plugin's own encoder's.
+   */
+  bitrate: number
+  /**
+   * The length of the sound in one packet, in milliseconds, 20 by default.
+   */
+  packetTime?: number
+  /**
+   * The sound's channels, one by default.
+   */
+  channels?: number
+  /**
+   * Where the sound of the sensor's views comes from. `'tier'`, the default, has each tier's stream carry its own sound as its first Opus track. `'shared'`
+   * has one tier's sound, the sound's tier, serve every view of the sensor: the camera's recorded tier where the sensor holds it, and the sensor's best tier
+   * otherwise. The Opus track of every other tier's stream is then ignored, and a recording of the recorded tier carries that tier's own sound. Sound and
+   * picture are in exact sync on the sound's tier's own pictures, and only approximate on another tier's pictures, the two lined up by the moment each
+   * tier's run opened and not by the media's own times. A view at home of another tier joins the sound's tier for its sound alone: it starts and runs on
+   * its own tier, its sound joining as the sound's tier runs, which runs for the view where nothing else holds it, and where the sound's tier is refused,
+   * cut or fails, a silence of its pictures among the failures, the view goes on silent until it is opened again, the failure told as that tier's own
+   * problem. A stream of the sound's tier that carries no Opus track raises one `stream-fault` problem for its demand, and no view of the sensor then has
+   * sound.
+   *
+   * A plugin that can hand Opus inside every tier's stream leaves the setting at `'tier'`, the better path, since each view's sound then comes from the
+   * stream of its own pictures. `'shared'` serves a plugin that cannot: it encodes sound for the sound's tier alone and writes every other tier's stream as
+   * it has it, reading `stream.tier.sound` at each `tierDemandStarted` to know which streams carry the sound, rather than working the choice out. The camera
+   * controller's constructor throws a `TypeError` for a value that is neither.
+   */
+  source?: 'shared' | 'tier'
+}
+
+/**
+ * One video sensor of a camera with the camera capabilities block, stated once: the library derives from it the sensor's Sensor Configuration in Camera
+ * Capabilities, the stream tiers its stream services advertise and, where it takes zones, its Camera Motion Zones service. The camera lists its sensors in
+ * the order the block gives them, the first labelled Primary and the rest Generic, in Camera Capabilities and in its stream services alike, because a
+ * controller shows the sensor that comes first. The library fills in each value only it chooses: each sensor's type, one capability for each tier, HEVC
+ * video, Opus audio and both payload types.
+ *
+ * @group Camera
+ */
+export interface CameraVideoSensor {
+  /**
+   * The sensor's UUID, its HomeKit identity, in any case. Derive it from stable device identity, such as a hardware address, and never generate it at
+   * startup. The camera controller's constructor throws a `TypeError` for a UUID that is not a UUID and for sensors that share one, the error naming the
+   * sensor's index in `videoSensors`.
+   */
+  uuid: string
+  /**
+   * The sensor's width and height in pixels, which bound every vertex of its motion zones. The camera controller's constructor throws a `TypeError` for a
+   * sensor without them.
+   */
+  dimensions: SensorDimensions
+  /**
+   * What the sensor watches, as Camera Capabilities advertises it.
+   */
+  intent: CameraSensorIntent
+  /**
+   * The sensor's video tiers, at least one, each identifier once. The specification asks for at least three. The camera controller's constructor throws a
+   * `TypeError` for a tier that is not an object, the error naming the tier's index in `tiers`.
+   */
+  tiers: CameraVideoTier[]
+  /**
+   * The sound the sensor's streams carry, in each tier's stream or in the sound's tier's alone, as its `source` states.
+   */
+  audio: CameraAudioTier
+  /**
+   * Applies the zones a hub draws over the sensor to its motion detection, and gives the sensor a Camera Motion Zones service by being present. The
+   * library calls it as a plain function, with no receiver: it reads no `this`.
+   *
+   * It is called at each write of the sensor's Camera Zones or `Active`, a hub's or the plugin's own `setValue`, and awaited, one write at a time in the
+   * order the writes arrive. A rejection, or a call still unsettled at the bound the library sets on every awaited delegate call, fails the write and
+   * keeps the zones in force. The library also calls it with the zones in force at a restore and at a factory reset without awaiting it. A reset's
+   * call can arrive while a write's call is unsettled, and the library makes no call at a start with no saved zones, when `Active` is on and no zone is set.
+   *
+   * Each call is handed a signal of its own. A write's call's signal is aborted where the library stops waiting on that call: at the write's bound, at a
+   * factory reset and at the camera's removal, and at a reset before the reset's own call is made, which is why a plugin hears that a write is not wanted before it
+   * hears the defaults. A restore's or a reset's call is handed a signal that never aborts, and every rejection of such a call is a `plugin-failure`
+   * problem on the camera's channel. A plugin hands the signal to the work the call awaits and to nothing that outlives the call. A rejection that follows
+   * a write's abort raises no problem. A listener on the signal runs outside the library's guard: a throw from it is an uncaught exception that ends
+   * the process. A child process started with the signal raises an error when the signal aborts, which ends the process where the plugin listens for
+   * no `error` on that child process.
+   * @param zones - The zones in force once a write's call settles, or in force already at a restore or a reset.
+   * @param reason - `'write'` for a write, `'restore'` for a restore and `'reset'` for a factory reset.
+   * @param signal - For a write, aborted where the library stops waiting on the call; for a restore or a reset, never aborted.
+   */
+  motionZones?: (zones: MotionZones, reason: CameraChangeReason, signal: AbortSignal) => Promise<void>
+}
+
+/**
+ * One video sensor's tier set, which the options boundary builds from the sensor's entry and the stream internals read: the stream tiers the sensor's
+ * services advertise, each video tier's entry as the boundary settled it, and whether the camera was given strict, which the camera keeps for its life
+ * with the set.
+ */
+export interface SensorStreamTiers {
+  /**
+   * The sensor's UUID, in lowercase.
+   */
+  sensorUUID: string
+  /**
+   * The sensor's video stream tiers.
+   */
+  videoStreamTiers: SupportedVideoStreamTiersPayload
+  /**
+   * The sensor's audio stream tier, exactly one.
+   */
+  audioStreamTiers: SupportedAudioStreamTiersPayload
+  /**
+   * Where the sound of the sensor's views comes from, as its audio states it, `'tier'` where it states none.
+   */
+  audioSource: 'shared' | 'tier'
+  /**
+   * The identifier of the sensor's sound tier, the tier a view from away takes its sound from: under `'shared'` the camera's recorded tier where the sensor
+   * holds it and the sensor's best tier otherwise, and under `'tier'` the sensor's best tier.
+   */
+  soundTierId: number
+  /**
+   * Each video tier's entry by its identifier, settled and frozen: its peak at its default where none is given, `keepRunning` and `recorded` as booleans,
+   * `recorded` true on the tier the camera records whether marked or by default, the sensor's UUID in lowercase, and `sound`, true on a tier whose stream
+   * must carry the sensor's sound, every tier under `'tier'` and the sound's tier alone under `'shared'`.
+   */
+  tiers: ReadonlyMap<number, TierStream['tier']>
+  /**
+   * Whether the camera was given strict, under which a tier's stream that runs past twice its tier's peak over the stretch a view opens on,
+   * read over a second at least, raises one `stream-fault` problem for its demand rather than writing a debug event.
+   */
+  strict: boolean
+}
+
+/**
+ * A camera's multi-tier streaming: one delegate for every tier of every video sensor, and the bound on each sensor's sessions.
+ *
+ * @group Camera
+ */
+export interface MultiTierStreamingOptions {
+  /**
+   * The delegate every sensor's tiers report their demand to.
+   */
+  delegate: MultiTierStreamingDelegate
+  /**
+   * The most sessions each video sensor's service holds at once, prepared or streaming: a positive integer, 5 by default, the specification's floor. A
+   * value below the floor is taken as given, with a debug event under `HAP-NodeJS:Camera:Controller`, and refused under the camera capabilities block's
+   * `strict`.
+   */
+  maxSessions?: number
+}
+
+/**
+ * What the options boundary answers for a camera's video sensors, each sensor in the plugin's order.
+ */
+export interface ValidatedVideoSensors {
+  /**
+   * Each sensor's Sensor Configuration, the first Primary and the rest Generic, which the sensor registry encodes.
+   */
+  readonly configurations: SensorConfiguration[]
+  /**
+   * Each sensor's tier set.
+   */
+  readonly tierSets: SensorStreamTiers[]
+  /**
+   * Each zoned sensor's `motionZones` function, by the sensor's UUID in lowercase.
+   */
+  readonly motionZones: ReadonlyMap<string, NonNullable<CameraVideoSensor['motionZones']>>
+  /**
+   * The recorded sensor, by its UUID in lowercase, and its recorded tier: the tier marked recorded, or the first sensor's best tier.
+   */
+  readonly recorded: { readonly sensorUUID: string, readonly tierId: number }
+  /**
+   * The most sessions each sensor's multi-tier service holds, the block's own or the specification's floor by default, which each management takes.
+   */
+  readonly maxSessions: number
+  /**
+   * The sentence of each minimum of the specification the configuration falls below, in the order they are read, which the camera controller reads once
+   * every refusal of its options has passed.
+   */
+  readonly minimums: readonly string[]
+}
+
+/**
+ * The payload type of every talkback packet a {@link TalkbackSink} is written, and of the sound of every stream a video sensor's services send, from RFC
+ * 3551's dynamic range: the one payload type a plugin's talkback decoder states.
+ *
+ * @group Camera
+ */
+export const TALKBACK_PAYLOAD_TYPE = 110
+
+// The payload type of every video tier's picture, from RFC 3551's dynamic range, and the identifier of each sensor's one audio tier.
+const VIDEO_PAYLOAD_TYPE = 99
+const AUDIO_TIER_IDENTIFIER = 1
+
+// A sensor's audio packet time in milliseconds and its channels, where its entry gives neither: the specification's own.
+const DEFAULT_PACKET_TIME = 20
+const DEFAULT_CHANNELS = 1
+
+// The specification's floor of simultaneous RTP sessions per video sensor, and the default capacity of each sensor's service.
+export const MINIMUM_SESSIONS = 5
+
+type ResolutionClass = '4K' | '2K' | '1080p' | '720p' | '360p or 240p'
+
+interface ResolutionLimit {
+  readonly resolutionClass: ResolutionClass
+  readonly maximumKbps: number
+}
+
+// The resolution classes the specification lists, each with every resolution it names for the class and the class's maximum bitrate in kbps. A tier at a
+// resolution outside them carries no class and no maximum.
+const RESOLUTION_CLASSES: readonly (ResolutionLimit & { readonly resolutions: string })[] = [
+  { resolutionClass: '4K', maximumKbps: 5000, resolutions: '3840x2160 2160x3840 2880x2160 2400x3200 2880x2880 3200x2400' },
+  { resolutionClass: '2K', maximumKbps: 3000, resolutions: '2560x1440 1440x2560 2048x1536 1536x2048 1920x1920' },
+  { resolutionClass: '1080p', maximumKbps: 1800, resolutions: '1920x1080 1080x1920 1600x1200 1200x1600 1440x1440' },
+  { resolutionClass: '720p', maximumKbps: 800, resolutions: '1280x720 720x1280 1440x1080 960x1280 1080x1080' },
+  { resolutionClass: '360p or 240p', maximumKbps: 190, resolutions: '640x360 360x640 640x480 480x640 480x480 480x360 427x240 320x240' },
+]
+
+const RESOLUTION_LIMITS: ReadonlyMap<string, ResolutionLimit> = new Map(
+  RESOLUTION_CLASSES.flatMap(limit => limit.resolutions.split(' ').map(resolution => [resolution, limit] as const)),
+)
+
+function resolutionLimit(tier: Pick<VideoStreamTier, 'height' | 'width'>): ResolutionLimit | undefined {
+  return RESOLUTION_LIMITS.get(`${tier.width}x${tier.height}`)
+}
+
+// A tier's peak where its entry gives none: its class's maximum where the bitrate is at or under it, and the bitrate where it has no class or exceeds it.
+function defaultPeak(tier: CameraVideoTier): number {
+  const maximum = resolutionLimit(tier)?.maximumKbps
+
+  return (maximum !== undefined) && (tier.bitrate <= maximum)
+    ? maximum
+    : tier.bitrate
+}
+
+/* The refusals of one sensor's entry the stream tier codec cannot make for itself, each a TypeError naming its member: tiers missing or empty, audio or its
+ * bitrate missing, an audio source that is neither 'shared' nor 'tier', dimensions that are no object, a motionZones that is no function, an intent that is
+ * no sensor intent, a tier that is no object, named by its index, two tiers sharing an identifier, a quality that is no video quality, a keepRunning or a
+ * recorded that is no boolean and a peak below its bitrate. The sensor's UUID was refused already where it is no UUID, and each sentence names it in
+ * lowercase.
+ */
+function refuseSensor(sensor: CameraVideoSensor): void {
+  const sensorUUID = sensor.uuid.toLowerCase()
+  const { audio, dimensions, motionZones, tiers } = sensor
+
+  if (!Array.isArray(tiers) || (tiers.length === 0)) {
+    throw new TypeError(`The tiers of the video sensor "${sensorUUID}" are missing or empty, but each sensor takes at least one.`)
+  }
+
+  if ((typeof audio !== 'object') || (audio === null)) {
+    throw new TypeError(`The video sensor "${sensorUUID}" has no audio, which each sensor states with its bitrate.`)
+  }
+
+  if (audio.bitrate === undefined) {
+    throw new TypeError(`The audio of the video sensor "${sensorUUID}" has no bitrate, which each sensor's audio states.`)
+  }
+
+  if ((audio.source !== undefined) && (audio.source !== 'shared') && (audio.source !== 'tier')) {
+    throw new TypeError(`The audio of the video sensor "${sensorUUID}" takes a source of 'shared' or 'tier', but ${String(audio.source)} is neither.`)
+  }
+
+  if ((typeof dimensions !== 'object') || (dimensions === null)) {
+    throw new TypeError(`The video sensor "${sensorUUID}" has no dimensions, which each sensor states with its width and height.`)
+  }
+
+  if ((motionZones !== undefined) && (typeof motionZones !== 'function')) {
+    throw new TypeError(`The motionZones of the video sensor "${sensorUUID}" is not a function.`)
+  }
+
+  if (!CAMERA_SENSOR_INTENT_VALUES.has(sensor.intent)) {
+    throw new TypeError(`The intent of the video sensor "${sensorUUID}", ${String(sensor.intent)}, is not a sensor intent.`)
+  }
+
+  const identifiers = new Set<number>()
+
+  for (const [index, tier] of tiers.entries()) {
+    if ((typeof tier !== 'object') || (tier === null)) {
+      throw new TypeError(`The tiers of the video sensor "${sensorUUID}" hold an entry at index ${index} that is not an object.`)
+    }
+
+    if (identifiers.has(tier.id)) {
+      throw new TypeError(`The video sensor "${sensorUUID}" has two tiers with the id ${tier.id}.`)
+    }
+
+    identifiers.add(tier.id)
+
+    if (!CAMERA_VIDEO_QUALITY_VALUES.has(tier.quality)) {
+      throw new TypeError(`The quality of the tier ${tier.id} of the video sensor "${sensorUUID}", ${String(tier.quality)}, is not a video quality.`)
+    }
+
+    for (const mark of ['keepRunning', 'recorded'] as const) {
+      if ((tier[mark] !== undefined) && (typeof tier[mark] !== 'boolean')) {
+        throw new TypeError(`The ${mark} of the tier ${tier.id} of the video sensor "${sensorUUID}" is not a boolean.`)
+      }
+    }
+
+    if ((tier.peakBitrate !== undefined) && (tier.peakBitrate < tier.bitrate)) {
+      throw new TypeError(`The peakBitrate of the tier ${tier.id} of the video sensor "${sensorUUID}", ${tier.peakBitrate} kbps, is below its bitrate of `
+        + `${tier.bitrate} kbps.`)
+    }
+  }
+}
+
+/**
+ * Refuses a list of video sensor UUIDs, each read as the plugin gave it, with a `TypeError` for an entry that is not a UUID, one that is no string among
+ * them, and for two that share one in any case, the first fault found in the plugin's order, an index the error names being the sensor's index in the
+ * plugin's list. The options boundary runs it before it reads a UUID, and the sensor registry's constructor runs it over its configurations.
+ * @param sensorUUIDs - Each video sensor's UUID, in the plugin's order.
+ */
+export function validateSensorUUIDs(sensorUUIDs: readonly string[]): void {
+  const indexes = new Map<string, number>()
+
+  for (const [index, given] of sensorUUIDs.entries()) {
+    if (!uuid.isValid(given)) {
+      throw new TypeError(`The video sensor at index ${index} has the sensor UUID "${given}", which is not a UUID.`)
+    }
+
+    const sensorUUID = given.toLowerCase()
+    const first = indexes.get(sensorUUID)
+    if (first !== undefined) {
+      throw new TypeError(`The video sensors at index ${first} and index ${index} share the sensor UUID "${sensorUUID}", but each sensor needs its own.`)
+    }
+    indexes.set(sensorUUID, index)
+  }
+}
+
+/**
+ * The best of a sensor's video tiers as they are advertised: the one with the most pixels, the higher target bitrate deciding between two of one size, and
+ * the earlier advertised between two alike in size and bitrate. It is the sensor's sound tier, which a view from away takes its sound from, unless the
+ * sensor's audio states its source `'shared'` and the sensor holds the camera's recorded tier, and a camera records the first sensor's unless its plugin
+ * marks a tier recorded.
+ * @param tiers - The sensor's video tiers, in the order they are advertised.
+ * @returns The best tier, or `undefined` for a sensor that offers none.
+ */
+export function bestStreamTier(tiers: Iterable<VideoStreamTier>): VideoStreamTier | undefined {
+  let best: VideoStreamTier | undefined
+  let bestPixels = 0
+
+  for (const tier of tiers) {
+    const { height, targetAverageBitrate, width } = tier
+    const pixels = width * height
+
+    if ((best === undefined) || (pixels > bestPixels) || ((pixels === bestPixels) && (targetAverageBitrate > best.targetAverageBitrate))) {
+      best = tier
+      bestPixels = pixels
+    }
+  }
+
+  return best
+}
+
+/**
+ * Validates a camera's video sensors and builds from them what the camera advertises and streams: each sensor's Sensor Configuration, its tier set, which
+ * carries its sound's source and its sound tier, its `motionZones` function and the recorded tier, every value only the library chooses filled in. The
+ * recorded tier and each sound tier are chosen here alone, once for the camera's life. A rule that keeps the entries coherent throws a `TypeError` naming
+ * its member, and a minimum of the specification throws nothing here: its sentence is answered, read over the built tier sets once every rule has passed,
+ * and the camera controller writes it as a debug event, or throws the first as a `TypeError` under `strict`, once every refusal of its options has passed.
+ * Each entry is read as given and copied, never kept, and a later change to the plugin's objects reaches nothing the camera built.
+ * @param sensors - The block's video sensors, in the plugin's order.
+ * @param streaming - The block's multi-tier streaming, whose session bound is defaulted and validated here.
+ * @param strict - Whether the camera was given strict, which each tier set carries, which means a running stream past twice its tier's peak raises a `stream-fault`
+ * problem under it. Under it, the camera controller throws a specification minimum rather than writing a debug event.
+ * @returns The configurations, the tier sets, the zones functions, the recorded tier, the session bound and the sentence of each minimum the
+ * configuration falls below, each sensor in the plugin's order.
+ */
+export function validateVideoSensors(sensors: readonly CameraVideoSensor[], streaming: MultiTierStreamingOptions, strict: boolean): ValidatedVideoSensors {
+  // The block's shape is refused before any entry is read, since an untyped caller can give any value. A refusal names the member rather than a property
+  // read that fails on it.
+  if (!Array.isArray(sensors as unknown)) {
+    throw new TypeError('The camera capabilities block has no videoSensors list, which states each video sensor.')
+  }
+
+  if ((typeof streaming !== 'object') || (streaming === null)) {
+    throw new TypeError('The camera capabilities block has no streaming member, which states the multi-tier streaming delegate.')
+  }
+
+  if (typeof streaming.delegate?.tierDemandStarted !== 'function') {
+    throw new TypeError('The camera capabilities block\'s streaming delegate has no tierDemandStarted function, which starts each video tier\'s stream.')
+  }
+
+  for (const [index, sensor] of sensors.entries()) {
+    if ((typeof sensor !== 'object') || (sensor === null)) {
+      throw new TypeError(`The video sensor at index ${index} is not an object.`)
+    }
+  }
+
+  // The registry's refusals of a sensor's UUID run next, by the plugin's index: every sentence after them names a sensor by its UUID in lowercase.
+  validateSensorUUIDs(sensors.map(sensor => sensor.uuid))
+
+  if (sensors.length === 0) {
+    throw new TypeError('The camera capabilities block lists no video sensors, but it needs at least one.')
+  }
+
+  const { maxSessions = MINIMUM_SESSIONS } = streaming
+
+  if (!Number.isInteger(maxSessions) || (maxSessions < 1)) {
+    throw new TypeError(`The multi-tier streaming takes a maxSessions that is a positive integer, but ${maxSessions} is not one.`)
+  }
+
+  const built = sensors.map((sensor) => {
+    refuseSensor(sensor)
+
+    const sensorUUID = sensor.uuid.toLowerCase()
+    const videoStreamTiers: SupportedVideoStreamTiersPayload = {
+      codec: TieredVideoCodecType.H265,
+      payloadType: VIDEO_PAYLOAD_TYPE,
+      tiers: sensor.tiers.map(tier => ({
+        identifier: tier.id,
+        quality: tier.quality,
+        targetAverageBitrate: tier.bitrate,
+        width: tier.width,
+        height: tier.height,
+        frameRate: tier.frameRate,
+      })),
+    }
+    const audioStreamTiers: SupportedAudioStreamTiersPayload = {
+      codec: TieredAudioCodecType.OPUS,
+      payloadType: TALKBACK_PAYLOAD_TYPE,
+      tiers: [
+        {
+          identifier: AUDIO_TIER_IDENTIFIER,
+          targetAverageBitrate: sensor.audio.bitrate * 1000,
+          sampleRate: TieredAudioSampleRate.KHZ_48,
+          bitDepth: TieredAudioBitDepth.BITS_16,
+          packetTime: sensor.audio.packetTime ?? DEFAULT_PACKET_TIME,
+          numberOfChannels: sensor.audio.channels ?? DEFAULT_CHANNELS,
+        },
+      ],
+    }
+
+    try {
+      encodeSupportedVideoStreamTiers(videoStreamTiers)
+      encodeSupportedAudioStreamTiers(audioStreamTiers)
+    } catch (error) {
+      throw new TypeError(`The video sensor "${sensorUUID}" has tiers the stream tier codec cannot encode.`, { cause: error })
+    }
+
+    return {
+      audioStreamTiers,
+      sensor,
+      sensorUUID,
+      videoStreamTiers,
+    }
+  })
+
+  // One tier of the camera at most is marked recorded, and with none the first sensor's best tier is.
+  const marked = built.flatMap(({ sensor, sensorUUID }) => sensor.tiers.filter(tier => tier.recorded === true).map(tier => ({ sensorUUID, tierId: tier.id })))
+
+  if (marked.length > 1) {
+    const [first, second] = marked
+
+    throw new TypeError(`The tier ${second.tierId} of the video sensor "${second.sensorUUID}" is marked recorded beside the tier ${first.tierId} of the `
+      + `video sensor "${first.sensorUUID}", but a camera records one tier.`)
+  }
+
+  const recorded = marked[0] ?? { sensorUUID: built[0].sensorUUID, tierId: bestStreamTier(built[0].videoStreamTiers.tiers)!.identifier }
+  const configurations: SensorConfiguration[] = []
+  const tierSets: SensorStreamTiers[] = []
+  const motionZones = new Map<string, NonNullable<CameraVideoSensor['motionZones']>>()
+
+  for (const [index, { audioStreamTiers, sensor, sensorUUID, videoStreamTiers }] of built.entries()) {
+    const capabilities: CameraVideoStreamCapabilities[] = []
+    const tiers = new Map<number, TierStream['tier']>()
+    // The sensor's sound tier, which a view from away takes its sound from, chosen here once so no reader of the sound chooses it again: under a shared
+    // source the recorded tier where the sensor holds it, which means a recording reads its picture and its sound from one stream.
+    // Otherwise the sound tier is the best tier.
+    const audioSource = sensor.audio.source ?? 'tier'
+    const soundTierId = (audioSource === 'shared') && (sensorUUID === recorded.sensorUUID)
+      ? recorded.tierId
+      : bestStreamTier(videoStreamTiers.tiers)!.identifier
+
+    for (const tier of sensor.tiers) {
+      const peakBitrate = tier.peakBitrate ?? defaultPeak(tier)
+
+      capabilities.push({
+        identifier: uuid.generate(`${sensorUUID}:${tier.id}`),
+        videoQuality: tier.quality,
+        width: tier.width,
+        height: tier.height,
+        framesPerSecond: tier.frameRate,
+        averageBitRate: tier.bitrate,
+        peakBitRate: peakBitrate,
+      })
+      tiers.set(tier.id, Object.freeze({
+        bitrate: tier.bitrate,
+        frameRate: tier.frameRate,
+        height: tier.height,
+        id: tier.id,
+        keepRunning: tier.keepRunning ?? false,
+        peakBitrate,
+        quality: tier.quality,
+        recorded: (sensorUUID === recorded.sensorUUID) && (tier.id === recorded.tierId),
+        sensorUUID,
+        sound: (audioSource === 'tier') || (tier.id === soundTierId),
+        width: tier.width,
+      }))
+    }
+
+    configurations.push({
+      sensorDimensions: { width: sensor.dimensions.width, height: sensor.dimensions.height },
+      sensorUUID: sensor.uuid,
+      sensorType: index === 0
+        ? CameraSensorType.PRIMARY
+        : CameraSensorType.GENERIC,
+      sensorIntent: sensor.intent,
+      videoStreamCapabilities: capabilities,
+    })
+    tierSets.push({
+      audioSource,
+      audioStreamTiers,
+      sensorUUID,
+      soundTierId,
+      strict,
+      tiers,
+      videoStreamTiers,
+    })
+
+    if (sensor.motionZones !== undefined) {
+      motionZones.set(sensorUUID, sensor.motionZones)
+    }
+  }
+
+  /* A minimum is answered rather than thrown. A configuration below the specification still runs, a hub taking such a configuration and a plugin
+   * stating what its camera has, and the controller reads every minimum once its refusals have passed: it writes each as a debug event, and throws the first
+   * under strict.
+   */
+  const minimums: string[] = []
+
+  if (maxSessions < MINIMUM_SESSIONS) {
+    minimums.push(`The multi-tier streaming holds at most ${counted(maxSessions, 'session')} per video sensor, but the specification requires at least five.`)
+  }
+
+  for (const { sensorUUID, videoStreamTiers, audioStreamTiers } of tierSets) {
+    const videoTiers = videoStreamTiers.tiers
+    const [audioTier] = audioStreamTiers.tiers
+
+    if (videoTiers.length < 3) {
+      minimums.push(`The video sensor "${sensorUUID}" offers ${counted(videoTiers.length, 'video stream tier')}, but the specification requires at least three.`)
+    }
+
+    if ((audioTier.sampleRate !== TieredAudioSampleRate.KHZ_48) || (audioTier.packetTime !== 20) || (audioTier.numberOfChannels !== 1)) {
+      minimums.push(`The audio stream tier ${audioTier.identifier} of the video sensor "${sensorUUID}" is not at 48 kHz with a 20 ms packet time and one channel.`)
+    }
+
+    const classes = new Set(videoTiers.map(tier => resolutionLimit(tier)?.resolutionClass))
+    if (videoTiers.some(tier => tier.quality === CameraVideoQuality.HIGHEST) && !(classes.has('4K') && classes.has('2K'))) {
+      minimums.push(`The video sensor "${sensorUUID}" offers a Highest video stream tier without both a 4K and a 2K tier.`)
+    }
+
+    for (const tier of videoTiers) {
+      const { identifier, targetAverageBitrate: bitrate } = tier
+      const maximum = resolutionLimit(tier)?.maximumKbps
+
+      if ((maximum !== undefined) && (bitrate > maximum)) {
+        minimums.push(`The video stream tier ${identifier} of the video sensor "${sensorUUID}" targets ${bitrate} kbps, above the specification's maximum `
+          + `of ${maximum} kbps.`)
+      }
+    }
+  }
+
+  return {
+    configurations,
+    maxSessions,
+    minimums,
+    motionZones,
+    recorded,
+    tierSets,
+  }
 }

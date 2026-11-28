@@ -1,0 +1,1104 @@
+import type { WithUUID } from '../../types.js'
+import type { CharacteristicChange } from '../Characteristic.js'
+import type { StateChangeDelegate } from '../controller/index.js'
+import type {
+  CameraCapabilities,
+  CameraGlobalOperatingMode,
+  CameraOperatingMode,
+  CameraRecordingManagement,
+  CameraRTPStreamManagement,
+  MotionSensor,
+} from '../definitions/index.js'
+import type { Service } from '../Service.js'
+
+import { Access, ChangeReason, Characteristic, CharacteristicEventTypes, Formats } from '../Characteristic.js'
+import { ServiceEventTypes } from '../Service.js'
+import { DisposableStack } from '../util/disposableStack.js'
+
+/**
+ * A camera's persisted operating mode, one boolean per field the operating-mode policy owns. The optional fields are the ones only a camera with the
+ * camera capabilities block projects, which a layout saved without the block carries none of. While more than one characteristic projects a field, a direct
+ * assignment to any one of them reaches no gate, because no change event carries it to the others, which is why a plugin writes a field through its characteristic's
+ * set path or `updateValue`.
+ */
+export interface OperatingModeState {
+  /**
+   * Service `CameraRecordingManagement`; Characteristic `Active`
+   */
+  recordingActive: boolean
+  /**
+   * Service `CameraRecordingManagement`; Characteristic `RecordingAudioActive`
+   */
+  recordingAudioActive: boolean
+  /**
+   * Service `CameraOperatingMode`; Characteristic `EventSnapshotsActive`
+   */
+  eventSnapshotsActive: boolean
+  /**
+   * Services `CameraOperatingMode` and `CameraGlobalOperatingMode`; Characteristic `HomeKitCameraActive`
+   */
+  homeKitCameraActive: boolean
+  /**
+   * Service `CameraOperatingMode`; Characteristic `PeriodicSnapshotsActive`
+   */
+  periodicSnapshotsActive: boolean
+  /**
+   * Service `CameraGlobalOperatingMode`; Characteristic `StreamingEnabled`
+   */
+  globalStreamingEnabled?: boolean
+  /**
+   * Services `CameraGlobalOperatingMode` and, when the plugin adds it, `CameraOperatingMode`; Characteristic `CameraOperatingModeIndicator`
+   */
+  operatingModeIndicator?: boolean
+  /**
+   * Services `CameraGlobalOperatingMode`, `CameraCapabilities` and `CameraOperatingMode`, each when the plugin adds it; Characteristic `ManuallyDisabled`
+   */
+  manuallyDisabled?: boolean
+  /**
+   * Services `CameraGlobalOperatingMode` and `CameraOperatingMode`, each when the plugin adds it; Characteristic `NightVision`
+   */
+  nightVision?: boolean
+  /**
+   * Services `CameraGlobalOperatingMode` and `CameraOperatingMode`, each when the plugin adds it; Characteristic `ThirdPartyCameraActive`
+   */
+  thirdPartyCameraActive?: boolean
+  /**
+   * Service `MotionSensor` on a camera with the camera capabilities block; Characteristic `MotionEnabled`
+   */
+  motionEnabled?: boolean
+}
+
+/**
+ * The name of one operating-mode field.
+ *
+ * @group Camera
+ */
+export type OperatingModeField = keyof OperatingModeState
+
+/**
+ * Why a piece of a camera's state changed, as an operating-mode field, a stream service's Streaming Enabled and a video sensor's motion zones each report it.
+ *
+ * - `'write'`: a HomeKit controller wrote a characteristic that holds the state, or the plugin called its `setValue`.
+ * - `'update'`: the plugin surfaced a value it holds: an `updateValue`, a get handler that returned a new value, or an event notification.
+ * - `'restore'`: the camera restored its persisted state.
+ * - `'reset'`: a factory reset gave the state its default.
+ *
+ * @group Camera
+ */
+export type CameraChangeReason = 'write' | 'update' | 'restore' | 'reset'
+
+/**
+ * One change of an operating-mode field, as the camera controller's operating-mode event reports it.
+ *
+ * @group Camera
+ */
+export interface OperatingModeChange {
+  /**
+   * The field that changed.
+   */
+  readonly field: OperatingModeField
+  /**
+   * The field's value, which a write that leaves it unchanged reports again.
+   */
+  readonly value: boolean
+  /**
+   * Why the field changed.
+   */
+  readonly reason: CameraChangeReason
+}
+
+/**
+ * One change of a multi-tier or WebRTC stream service's Streaming Enabled, as the camera controller's streaming-enabled event reports it.
+ *
+ * @group Camera
+ */
+export interface StreamingEnabledChange {
+  /**
+   * The video sensor whose service changed, in lowercase.
+   */
+  readonly sensorUUID: string
+  /**
+   * Whether the change is for views at home, the sensor's Camera Multi-Tier RTP Stream Management changing, or for views from away, its Camera WebRTC
+   * Stream Management changing.
+   */
+  readonly where: 'home' | 'away'
+  /**
+   * The value of Streaming Enabled, which a write that leaves it unchanged reports again.
+   */
+  readonly value: boolean
+  /**
+   * Why it changed.
+   */
+  readonly reason: CameraChangeReason
+}
+
+/**
+ * What a camera's operating-mode policy is made with. A policy made without them announces no field change and reads its camera in service.
+ */
+export interface OperatingModePolicyOptions {
+  /**
+   * Called once for each change of a field, after its subscribers and before the state-change delegate. A restore and a reset store every field they
+   * write before the first call they make, and each call of theirs reads the camera's whole restored or reset state.
+   */
+  readonly fieldChanged?: (change: OperatingModeChange) => void
+  /**
+   * Whether the camera's accessory is published, as the camera controller reads it from the context its accessory last handed it, read at each query of
+   * whether the camera is in service. Published by default.
+   */
+  readonly published?: () => boolean
+  /**
+   * Whether the plugin has stated its camera's source away, as the camera controller holds it, read at each query of whether the camera is in service.
+   * Not away by default.
+   */
+  readonly sourceAway?: () => boolean
+}
+
+/**
+ * What a stream service's gate reads: `open` where the service may start a stream, `switched off` where the user's switch does not allow streaming or
+ * the service's own Streaming Enabled is off, and `out of service` where the user's switches allow it and the camera is out of service. The user's switch
+ * is read first: a camera switched off and out of service at once reads `switched off`.
+ */
+export type StreamGate = 'open' | 'switched off' | 'out of service'
+
+type OperatingModeSubscriber = (value: boolean) => void
+
+type DerivationListener = (value: boolean) => void
+
+// The derivations of the whole camera, in the order a recompute tells them: the user's switches alone first, then each together with the camera in
+// service, which means going out of service tells the kept tiers, then the recordings, then each stream service, and last recording allowed together with the
+// accessory published, which reads nothing of the source. A switch-off or an unpublish ends the recording before the clips.
+const CAMERA_DERIVATIONS = [
+  'streamingAllowed',
+  'recordingAllowed',
+  'streamingInService',
+  'recordingInService',
+  'recordingPublished',
+] as const
+
+type CameraDerivation = typeof CAMERA_DERIVATIONS[number]
+
+// The derivations of each stream service, by its key, in the order a recompute and a change of the service's own Streaming Enabled tell them, after the
+// camera's own: whether the service may start or hold a stream before its Status Active. A switch-off ends a service's sessions before its Status Active
+// is written.
+const SERVICE_DERIVATIONS = [
+  'streamOpen',
+  'statusActive',
+] as const
+
+type ServiceDerivation = typeof SERVICE_DERIVATIONS[number]
+
+// A derivation keeps its listeners and the value they last heard: a recompute that leaves the value unmoved tells none of them.
+interface Derivation {
+  readonly compute: () => boolean
+  readonly listeners: DerivationListener[]
+  last: boolean
+}
+
+// A projection pairs the characteristic that projects a field with the service that carries it. A pass over that service can tell which of its projections it dropped.
+interface Projection {
+  readonly characteristic: Characteristic
+  readonly service: Service
+}
+
+// A stream service's bound Streaming Enabled and the policy's listener on it, kept together so a rebind of the key removes that listener at once.
+interface StreamingEnabledBinding {
+  readonly characteristic: Characteristic
+  readonly listener: () => void
+}
+
+type FieldCharacteristic = readonly [OperatingModeField, WithUUID<{ new (): Characteristic }>]
+
+// One field a restore or a reset writes and the value it writes there.
+interface FieldWrite {
+  readonly field: OperatingModeField
+  readonly value: boolean
+}
+
+// A field no characteristic projects holds the value a factory reset gives it.
+const DEFAULTS: Readonly<Required<OperatingModeState>> = {
+  recordingActive: false,
+  recordingAudioActive: false,
+  eventSnapshotsActive: true,
+  homeKitCameraActive: true,
+  periodicSnapshotsActive: true,
+  globalStreamingEnabled: true,
+  operatingModeIndicator: true,
+  manuallyDisabled: false,
+  nightVision: false,
+  thirdPartyCameraActive: false,
+  motionEnabled: true,
+}
+
+// These are the fields only a camera with the camera capabilities block projects, which a layout saved without the block lacks.
+const CAPABILITY_BLOCK_FIELDS = [
+  'globalStreamingEnabled',
+  'operatingModeIndicator',
+  'manuallyDisabled',
+  'nightVision',
+  'thirdPartyCameraActive',
+  'motionEnabled',
+] as const
+
+// A restore and a reset store the fields in this order and then tell of them in it, the camera state the sensors mirror coming after the snapshot fields.
+const WRITE_ORDER: readonly OperatingModeField[] = [
+  'recordingActive',
+  'recordingAudioActive',
+  'eventSnapshotsActive',
+  'periodicSnapshotsActive',
+  'homeKitCameraActive',
+  ...CAPABILITY_BLOCK_FIELDS,
+]
+
+// Every projection of these fields takes admin-only write. A write through any projection, which the refresh carries to every other, needs an admin.
+const ADMIN_ONLY_FIELDS: ReadonlySet<OperatingModeField> = new Set<OperatingModeField>([
+  'recordingActive',
+  'eventSnapshotsActive',
+  'periodicSnapshotsActive',
+  'homeKitCameraActive',
+  'operatingModeIndicator',
+  'motionEnabled',
+])
+
+// Each of these lists the field characteristics one subscribed service can carry, read when a pass runs, after the definitions have populated the characteristic types.
+function globalOperatingModeFields(): FieldCharacteristic[] {
+  return [
+    ['homeKitCameraActive', Characteristic.HomeKitCameraActive],
+    ['globalStreamingEnabled', Characteristic.StreamingEnabled],
+    ['operatingModeIndicator', Characteristic.CameraOperatingModeIndicator],
+    ['manuallyDisabled', Characteristic.ManuallyDisabled],
+    ['nightVision', Characteristic.NightVision],
+    ['thirdPartyCameraActive', Characteristic.ThirdPartyCameraActive],
+  ]
+}
+
+function cameraCapabilitiesFields(): FieldCharacteristic[] {
+  return [
+    ['manuallyDisabled', Characteristic.ManuallyDisabled],
+  ]
+}
+
+function motionSensorFields(): FieldCharacteristic[] {
+  return [
+    ['motionEnabled', Characteristic.MotionEnabled],
+  ]
+}
+
+function cameraOperatingModeFields(): FieldCharacteristic[] {
+  return [
+    ['homeKitCameraActive', Characteristic.HomeKitCameraActive],
+    ['eventSnapshotsActive', Characteristic.EventSnapshotsActive],
+    ['periodicSnapshotsActive', Characteristic.PeriodicSnapshotsActive],
+    ['operatingModeIndicator', Characteristic.CameraOperatingModeIndicator],
+    ['manuallyDisabled', Characteristic.ManuallyDisabled],
+    ['nightVision', Characteristic.NightVision],
+    ['thirdPartyCameraActive', Characteristic.ThirdPartyCameraActive],
+  ]
+}
+
+// A write from HomeKit or the plugin's setValue is a write, and every other change is the plugin surfacing a value it holds. A stream service's own
+// Streaming Enabled reports its changes through the same mapping.
+export function changeReason(reason: ChangeReason): CameraChangeReason {
+  return reason === ChangeReason.WRITE
+    ? 'write'
+    : 'update'
+}
+
+// The refresh writes a field's value as its projection's format holds it: it writes what a HomeKit controller would.
+function projectedValue(characteristic: Characteristic, value: boolean): boolean | number {
+  if (characteristic.props.format === Formats.BOOL) {
+    return value
+  }
+
+  return value
+    ? 1
+    : 0
+}
+
+/**
+ * The one owner of a camera's operating mode. Each characteristic that expresses a field is its projection, and how the policy holds the field follows the
+ * number of projections. With none, the field reads its default and a restore or a reset writes nothing: no value reaches a gate that no characteristic
+ * could change. A restore on a camera with the capabilities block, which the policy knows by the global service's bind, holds a field only the block projects
+ * instead, for `serialize` and for the field's first projection, which the bind seeds with it, and a reset drops it. With one, the policy reads the field
+ * through it, and every write that reaches the characteristic, a direct assignment of its value included, reaches the gates that query the policy. With two
+ * or more, the policy stores the field, seeded from the first projection when the second binds, and a write through any projection sets the stored value and
+ * refreshes every other one; a direct assignment to one projection then reaches no gate, because no change event carries it to the others.
+ *
+ * A write stores the field in its projections and then tells of it, in one order: the field's subscribers, the derivations, the field-change hook, then the
+ * state-change delegate. A change event's write tells as soon as it stores. A restore and a reset store every field they write before they tell of any.
+ * Each change they tell is read against the camera's whole restored or reset state, never one where a field they write still holds its earlier value,
+ * and a field a listener writes to another value while they tell stands, told by that write's own change and not again by them. A characteristic's own
+ * change event arrives as its field is stored, which means a write a listener of one makes while a restore or a reset still stores is a change event's write like
+ * any other: it is told at once, against the fields stored so far, and a field later in the write order then takes the restore's or the reset's value and
+ * is told again. The refresh writes each projection under a guard naming the field, and the change event it causes returns at the policy's own listener
+ * rather than running the write again. A binding or an unbinding moves the field only when the source of its reading changes, and runs no subscriber, hook
+ * or delegate.
+ *
+ * Beside the user's switches the policy answers whether the camera is in service: its accessory is published, which the camera controller reads from the
+ * context its accessory hands it, and the plugin has not stated its source away, which the controller holds, the policy reading each through its option
+ * at each query and storing neither. `streamingAllowed` and `recordingAllowed` keep the user's switches alone, and the library's own gates read each
+ * together with the camera in service, through `streamingInService` and `recordingInService`, and a stream service's gate, {@link streamGate}, reads
+ * streaming in service beside the service's own Streaming Enabled. A hub's clips read `recordingPublished`, recording allowed together with the accessory
+ * published and nothing of the source. A source stated away leaves a clip in flight to finish. The controller calls {@link serviceChanged} at each
+ * change of a cause, which recomputes every derivation.
+ */
+export class OperatingModePolicy implements Disposable {
+  private readonly projections = new Map<OperatingModeField, Projection[]>()
+  private readonly stored = new Map<OperatingModeField, boolean>()
+  private readonly subscribers = new Map<OperatingModeField, OperatingModeSubscriber[]>()
+  private readonly streams: Characteristic[] = []
+  private readonly streamingEnabled = new Map<string, StreamingEnabledBinding>()
+  private readonly serviceDerivations: Readonly<Record<ServiceDerivation, Map<string, Derivation>>> = {
+    statusActive: new Map(),
+    streamOpen: new Map(),
+  }
+
+  private readonly cameraDerivations = new Map<CameraDerivation, Derivation>()
+  private readonly published: () => boolean
+  private readonly sourceAway: () => boolean
+  private fieldChanged?: (change: OperatingModeChange) => void
+  private stateChangeDelegate?: StateChangeDelegate
+
+  /**
+   * The removal of every listener the policy adds to a characteristic or a service, run once at disposal.
+   */
+  private readonly listeners = new DisposableStack()
+
+  /**
+   * The capability block fields a restore wrote on a camera with the block while no characteristic projected them, each kept until its first projection
+   * binds.
+   */
+  private readonly held = new Map<OperatingModeField, boolean>()
+
+  /**
+   * The camera's `CameraOperatingMode` service, kept from the recording bind so the global service's bind can reach its optional characteristics.
+   */
+  private cameraOperatingMode?: CameraOperatingMode
+
+  /**
+   * The camera's `CameraGlobalOperatingMode` service, while one projects the fields only it carries. Its bind also marks a camera with the capabilities
+   * block, which `restore` and `serialize` read to tell such a camera from one without the block.
+   */
+  private globalOperatingMode?: CameraGlobalOperatingMode
+
+  /**
+   * The field the refresh is writing. The change event each of its writes causes returns at the policy's listener.
+   */
+  private refreshing?: OperatingModeField
+
+  /**
+   * A restored slice that defines a field no service of this camera projects, carried untouched so `serialize` writes it back until a factory reset.
+   */
+  private carried?: OperatingModeState
+
+  /**
+   * @param options - The field-change hook and the readers of whether the camera's accessory is published, published by default, and whether its source
+   * is away, not away by default.
+   * @param options.fieldChanged - Called once for each change of a field, after its subscribers and before the state-change delegate, a restore and a
+   * reset storing every field they write before the first call they make. Each call of theirs reads the camera's whole restored or reset state.
+   * @param options.published - Whether the camera's accessory is published, read at each query of whether the camera is in service.
+   * @param options.sourceAway - Whether the camera's source is stated away, read at each query of whether the camera is in service.
+   */
+  constructor({ fieldChanged, published = () => true, sourceAway = () => false }: OperatingModePolicyOptions = {}) {
+    this.fieldChanged = fieldChanged
+    this.published = published
+    this.sourceAway = sourceAway
+  }
+
+  /**
+   * Whether recording is active, as `CameraRecordingManagement`'s `Active` projects it.
+   */
+  get recordingActive(): boolean {
+    return this.read('recordingActive')
+  }
+
+  /**
+   * Whether recordings carry audio, as `CameraRecordingManagement`'s `RecordingAudioActive` projects it.
+   */
+  get recordingAudioActive(): boolean {
+    return this.read('recordingAudioActive')
+  }
+
+  /**
+   * Whether event snapshots are allowed, as `CameraOperatingMode`'s `EventSnapshotsActive` projects it.
+   */
+  get eventSnapshotsActive(): boolean {
+    return this.read('eventSnapshotsActive')
+  }
+
+  /**
+   * Whether the camera is on, as each `HomeKitCameraActive` projects it.
+   */
+  get homeKitCameraActive(): boolean {
+    return this.read('homeKitCameraActive')
+  }
+
+  /**
+   * Whether periodic snapshots are allowed, as `CameraOperatingMode`'s `PeriodicSnapshotsActive` projects it.
+   */
+  get periodicSnapshotsActive(): boolean {
+    return this.read('periodicSnapshotsActive')
+  }
+
+  /**
+   * Whether the camera streams at all, as `CameraGlobalOperatingMode`'s `StreamingEnabled` projects it.
+   */
+  get globalStreamingEnabled(): boolean {
+    return this.read('globalStreamingEnabled')
+  }
+
+  /**
+   * Whether the camera's status light is on, as each `CameraOperatingModeIndicator` projects it.
+   */
+  get operatingModeIndicator(): boolean {
+    return this.read('operatingModeIndicator')
+  }
+
+  /**
+   * Whether the camera is manually disabled, as each `ManuallyDisabled` projects it.
+   */
+  get manuallyDisabled(): boolean {
+    return this.read('manuallyDisabled')
+  }
+
+  /**
+   * Whether night vision is on, as each `NightVision` projects it.
+   */
+  get nightVision(): boolean {
+    return this.read('nightVision')
+  }
+
+  /**
+   * Whether another ecosystem is using the camera, as each `ThirdPartyCameraActive` projects it.
+   */
+  get thirdPartyCameraActive(): boolean {
+    return this.read('thirdPartyCameraActive')
+  }
+
+  /**
+   * Whether motion detection is on, as the motion sensor's `MotionEnabled` projects it.
+   */
+  get motionEnabled(): boolean {
+    return this.read('motionEnabled')
+  }
+
+  /**
+   * Whether a legacy stream's `Active` is on.
+   * @param index - The stream's index.
+   * @returns The stream's `Active`.
+   */
+  streamActive(index: number): boolean {
+    return !!this.streams[index].value
+  }
+
+  /**
+   * The legacy streaming rule: a stream is disabled while its `Active`, the camera or streaming as a whole is off, or while the camera is manually disabled.
+   * @param index - The stream's index.
+   * @returns Whether the stream refuses to stream.
+   */
+  legacyStreamingDisabled(index: number): boolean {
+    return !this.streamActive(index) || !this.homeKitCameraActive || !this.globalStreamingEnabled || this.manuallyDisabled
+  }
+
+  /**
+   * Whether the camera lets any stream run: it is on, streaming as a whole is on, and it is not manually disabled.
+   * @returns Whether streaming is allowed.
+   */
+  streamingAllowed(): boolean {
+    return this.homeKitCameraActive && this.globalStreamingEnabled && !this.manuallyDisabled
+  }
+
+  /**
+   * Whether the camera lets a recording run: recording is active, the camera is on, and it is not manually disabled.
+   * @returns Whether recording is allowed.
+   */
+  recordingAllowed(): boolean {
+    return this.recordingActive && this.homeKitCameraActive && !this.manuallyDisabled
+  }
+
+  /**
+   * Whether the camera is in service: its accessory is published and its source is not stated away.
+   * @returns Whether the camera is in service.
+   */
+  inService(): boolean {
+    return this.published() && !this.sourceAway()
+  }
+
+  /**
+   * Whether the library's own streams may run: streaming is allowed and the camera is in service.
+   * @returns Whether streaming is allowed and the camera is in service.
+   */
+  streamingInService(): boolean {
+    return this.streamingAllowed() && this.inService()
+  }
+
+  /**
+   * Whether the library's own recordings may run: recording is allowed and the camera is in service.
+   * @returns Whether recording is allowed and the camera is in service.
+   */
+  recordingInService(): boolean {
+    return this.recordingAllowed() && this.inService()
+  }
+
+  /**
+   * Whether a hub's clips may run: recording is allowed and the camera's accessory is published, whatever the plugin states of the camera's source. A
+   * clip a hub uploads finishes with what its recording served while the source is away, and the user's switches and an unpublish still end it.
+   * @returns Whether recording is allowed and the accessory is published.
+   */
+  recordingPublished(): boolean {
+    return this.recordingAllowed() && this.published()
+  }
+
+  /**
+   * A stream service's Status Active: its gate is not switched off, which means it follows the user's switches and the service's own Streaming Enabled alone and
+   * stays on while the camera is out of service.
+   * @param serviceKey - The stream service's key in the camera's service map.
+   * @returns Whether the user's switches and the service's Streaming Enabled allow the service to stream.
+   */
+  statusActive(serviceKey: string): boolean {
+    return this.streamGate(serviceKey) !== 'switched off'
+  }
+
+  /**
+   * Whether a stream service may start or hold a stream: its gate is open, the user's switches and its own Streaming Enabled allowing it and the camera in
+   * service.
+   * @param serviceKey - The stream service's key in the camera's service map.
+   * @returns Whether the service may start or hold a stream.
+   */
+  streamOpen(serviceKey: string): boolean {
+    return this.streamGate(serviceKey) === 'open'
+  }
+
+  /**
+   * A stream service's gate: `switched off` while streaming is not allowed or the service's own `StreamingEnabled` is off, `out of service` while the
+   * user's switches allow it and the camera is out of service, and `open` otherwise. A service's Status Active reads it not switched off, a service starts
+   * or holds a stream where it reads open, and a Setup Endpoints or a Solicit Offer write fails with the communication failure where it reads out of
+   * service, a WebRTC service's Solicit Offer answering Privacy Mode Active where it reads switched off.
+   * @param serviceKey - The stream service's key in the camera's service map.
+   * @returns The service's gate.
+   */
+  streamGate(serviceKey: string): StreamGate {
+    const streamingEnabled = this.streamingEnabled.get(serviceKey)
+
+    if (!this.streamingAllowed() || ((streamingEnabled !== undefined) && !streamingEnabled.characteristic.value)) {
+      return 'switched off'
+    }
+
+    return this.inService()
+      ? 'open'
+      : 'out of service'
+  }
+
+  /**
+   * Recomputes every derivation after a cause of whether the camera is in service changed, telling each listener of a derivation that moved.
+   */
+  serviceChanged(): void {
+    this.recomputeDerivations()
+  }
+
+  /**
+   * Binds each field the recording services project to its characteristic and marks the admin-only ones.
+   * @param recordingManagement - The camera's `CameraRecordingManagement` service.
+   * @param operatingMode - The camera's `CameraOperatingMode` service.
+   */
+  bindRecording(recordingManagement: CameraRecordingManagement, operatingMode: CameraOperatingMode): void {
+    this.cameraOperatingMode = operatingMode
+
+    this.bind('recordingActive', recordingManagement.getCharacteristic(Characteristic.Active), recordingManagement)
+    this.bind('recordingAudioActive', recordingManagement.getCharacteristic(Characteristic.RecordingAudioActive), recordingManagement)
+    this.bind('homeKitCameraActive', operatingMode.getCharacteristic(Characteristic.HomeKitCameraActive), operatingMode)
+    this.bind('eventSnapshotsActive', operatingMode.getCharacteristic(Characteristic.EventSnapshotsActive), operatingMode)
+    this.bind('periodicSnapshotsActive', operatingMode.getCharacteristic(Characteristic.PeriodicSnapshotsActive), operatingMode)
+  }
+
+  /**
+   * Binds the fields `CameraGlobalOperatingMode` projects, then the optional characteristics of a recording camera's `CameraOperatingMode`, which only a
+   * camera with the global service projects, and follows each of the services' configuration changes. A field characteristic a plugin adds later is
+   * bound and one it removes is dropped.
+   * @param service - The camera's `CameraGlobalOperatingMode` service.
+   */
+  bindGlobalOperatingMode(service: CameraGlobalOperatingMode): void {
+    this.globalOperatingMode = service
+
+    this.bind('homeKitCameraActive', service.getCharacteristic(Characteristic.HomeKitCameraActive), service)
+    this.bind('globalStreamingEnabled', service.getCharacteristic(Characteristic.StreamingEnabled), service)
+    this.bind('operatingModeIndicator', service.getCharacteristic(Characteristic.CameraOperatingModeIndicator), service)
+    this.follow(service, globalOperatingModeFields)
+
+    if (this.cameraOperatingMode) {
+      this.follow(this.cameraOperatingMode, cameraOperatingModeFields)
+    }
+  }
+
+  /**
+   * Binds `CameraCapabilities`' `ManuallyDisabled` while the service carries it and follows the service's configuration changes, as the global service's
+   * bind does.
+   * @param service - The camera's `CameraCapabilities` service.
+   */
+  bindCameraCapabilities(service: CameraCapabilities): void {
+    this.follow(service, cameraCapabilitiesFields)
+  }
+
+  /**
+   * Binds the motion sensor's `MotionEnabled`, adding it when the service lacks it, and follows the service's configuration changes, as the global service's
+   * bind does. Only a camera with the capabilities block calls it.
+   * @param service - The camera's `MotionSensor` service.
+   */
+  bindMotionSensor(service: MotionSensor): void {
+    const added = !service.testCharacteristic(Characteristic.MotionEnabled)
+    const characteristic = service.getCharacteristic(Characteristic.MotionEnabled)
+
+    // A new boolean characteristic reads false, and the first projection becomes the field's source, which is why one this bind adds takes the field's reading first.
+    // A value a restore held reaches it at the bind.
+    if (added) {
+      characteristic.updateValue(this.read('motionEnabled'))
+    }
+
+    this.follow(service, motionSensorFields)
+  }
+
+  /**
+   * Binds a stream service's `StreamingEnabled`, which {@link streamGate} reads for the service's key. A change of it recomputes that key's derivations
+   * alone, whether it may stream and then its Status Active, because the stream service that owns it saves it in its own slice. Binding the key to another
+   * characteristic removes the policy's listener from the earlier one at once, and a write to that one tells the key's derivations nothing.
+   * @param serviceKey - The stream service's key in the camera's service map.
+   * @param characteristic - The service's `StreamingEnabled`.
+   */
+  bindStreamingEnabled(serviceKey: string, characteristic: Characteristic): void {
+    const previous = this.streamingEnabled.get(serviceKey)
+
+    if (previous?.characteristic === characteristic) {
+      return
+    }
+
+    previous?.characteristic.removeListener(CharacteristicEventTypes.CHANGE, previous.listener)
+
+    const listener = (): void => this.notifyService(serviceKey)
+    characteristic.on(CharacteristicEventTypes.CHANGE, listener)
+    this.listeners.defer(() => characteristic.removeListener(CharacteristicEventTypes.CHANGE, listener))
+    this.streamingEnabled.set(serviceKey, { characteristic, listener })
+    this.notifyService(serviceKey)
+  }
+
+  /**
+   * Binds a legacy stream's `Active`, which {@link streamActive} and {@link legacyStreamingDisabled} read for the stream's index.
+   * @param index - The stream's index.
+   * @param service - The stream's `CameraRTPStreamManagement` service.
+   */
+  bindStream(index: number, service: CameraRTPStreamManagement): void {
+    this.streams[index] = service.getCharacteristic(Characteristic.Active)
+  }
+
+  /**
+   * Registers a side effect of a field, run once for each change of the field, before the state-change delegate.
+   * @param field - The field.
+   * @param subscriber - The side effect, given the field's new value.
+   */
+  subscribe(field: OperatingModeField, subscriber: OperatingModeSubscriber): void {
+    const subscribers = this.subscribers.get(field)
+    if (subscribers) {
+      subscribers.push(subscriber)
+    } else {
+      this.subscribers.set(field, [subscriber])
+    }
+  }
+
+  /**
+   * Registers a listener of a derivation of the whole camera, told the new value each time it moves: `streamingAllowed` and `recordingAllowed`, the
+   * user's switches alone, `streamingInService` and `recordingInService`, each of those together with the camera in service, or `recordingPublished`,
+   * recording allowed together with the accessory published, which reads nothing of the source and is told after `recordingInService`.
+   * @param derivation - The derivation.
+   * @param listener - The listener.
+   */
+  subscribeDerivation(derivation: CameraDerivation, listener: DerivationListener): void
+  /**
+   * Registers a listener of a stream service's derivation, told the new value each time it moves: `statusActive`, its Status Active, which the user's
+   * switches and its own Streaming Enabled move, or `streamOpen`, whether it may start or hold a stream, which the camera's service moves as well. Every
+   * key's `streamOpen` listeners are told before any key's `statusActive` listeners.
+   * @param derivation - `statusActive` or `streamOpen`.
+   * @param listener - The listener.
+   * @param serviceKey - The stream service's key in the camera's service map.
+   */
+  subscribeDerivation(derivation: 'statusActive' | 'streamOpen', listener: DerivationListener, serviceKey: string): void
+  subscribeDerivation(derivation: CameraDerivation | ServiceDerivation, listener: DerivationListener, serviceKey = ''): void {
+    if ((derivation !== 'statusActive') && (derivation !== 'streamOpen')) {
+      let camera = this.cameraDerivations.get(derivation)
+      if (!camera) {
+        camera = this.derivation(() => this[derivation]())
+        this.cameraDerivations.set(derivation, camera)
+      }
+
+      camera.listeners.push(listener)
+      return
+    }
+
+    const keyed = this.serviceDerivations[derivation]
+    let service = keyed.get(serviceKey)
+    if (!service) {
+      service = this.derivation(() => this[derivation](serviceKey))
+      keyed.set(serviceKey, service)
+    }
+
+    service.listeners.push(listener)
+  }
+
+  /**
+   * Restores a persisted operating mode, writing each field the slice defines and leaving a field it lacks as the policy holds it. Every field it writes is
+   * stored before any is told: a subscriber, a derivation listener and the field-change hook each read the whole restored state at every change it
+   * tells, and a derivation it moves is told once, a write made from a characteristic's own change event while it stores apart, as the class comment
+   * states. On a camera without the capabilities block, which the policy knows by the absence of the global service's bind, a slice that defines a field
+   * only the block projects is carried for {@link serialize}. On a camera with the block, such a field none of the camera's characteristics projects is
+   * held for {@link serialize} and for its first projection, which the bind seeds with it, and reaches no gate meanwhile.
+   * @param state - The persisted operating mode.
+   */
+  restore(state: Partial<OperatingModeState>): void {
+    if (!this.globalOperatingMode) {
+      this.carried = CAPABILITY_BLOCK_FIELDS.some(field => state[field] !== undefined)
+        ? this.carry(state)
+        : undefined
+    }
+
+    const writes: FieldWrite[] = []
+
+    for (const field of WRITE_ORDER) {
+      const value = state[field]
+
+      if (value === undefined) {
+        continue
+      }
+
+      if (this.globalOperatingMode && (this.projections.get(field) ?? []).length === 0 && (CAPABILITY_BLOCK_FIELDS as readonly OperatingModeField[]).includes(field)) {
+        this.held.set(field, value)
+      } else {
+        writes.push({ field, value })
+      }
+    }
+
+    this.writeAll(writes, 'restore')
+  }
+
+  /**
+   * Gives every field its default and drops a carried slice and every held field, as a factory reset does. Every default is stored before any field is
+   * told, as at a restore, and each change reads the whole reset state.
+   */
+  reset(): void {
+    this.carried = undefined
+    this.held.clear()
+    this.writeAll(WRITE_ORDER.map(field => ({ field, value: DEFAULTS[field] })), 'reset')
+  }
+
+  /**
+   * The operating mode to persist: the fields while a characteristic projects any, a held field at the value a restore held for it, each field only a camera
+   * with the capabilities block projects taken from a carried slice on a camera without the block, and otherwise the carried slice.
+   * @returns The operating mode, or `undefined` when no characteristic projects it and no slice is carried.
+   */
+  serialize(): OperatingModeState | undefined {
+    if (!this.projected()) {
+      return this.carried && { ...this.carried }
+    }
+
+    const state: OperatingModeState = {
+      recordingActive: this.recordingActive,
+      recordingAudioActive: this.recordingAudioActive,
+      eventSnapshotsActive: this.eventSnapshotsActive,
+      homeKitCameraActive: this.homeKitCameraActive,
+      periodicSnapshotsActive: this.periodicSnapshotsActive,
+    }
+
+    for (const field of CAPABILITY_BLOCK_FIELDS) {
+      const value = this.globalOperatingMode
+        ? this.held.get(field) ?? this.read(field)
+        : this.carried?.[field]
+
+      if (value !== undefined) {
+        state[field] = value
+      }
+    }
+
+    return state
+  }
+
+  /**
+   * Sets the delegate each change of a field calls after the field's side effects, which is how the camera's state is saved.
+   * @param delegate - The delegate, or `undefined` to call none.
+   */
+  setupStateChangeDelegate(delegate?: StateChangeDelegate): void {
+    this.stateChangeDelegate = delegate
+  }
+
+  /**
+   * Removes every listener the policy added and drops every subscriber, every derivation listener, the field-change hook and the state-change delegate.
+   * No change reaches anyone afterward. It keeps answering reads through the characteristics it bound, because a stream a removed camera held still
+   * queries it. Safe to call more than once.
+   */
+  [Symbol.dispose](): void {
+    this.listeners.dispose()
+    this.subscribers.clear()
+    this.cameraDerivations.clear()
+
+    for (const name of SERVICE_DERIVATIONS) {
+      this.serviceDerivations[name].clear()
+    }
+
+    this.fieldChanged = undefined
+    this.stateChangeDelegate = undefined
+  }
+
+  private projected(): boolean {
+    for (const projections of this.projections.values()) {
+      if (projections.length > 0) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  private read(field: OperatingModeField): boolean {
+    const projections = this.projections.get(field) ?? []
+
+    switch (projections.length) {
+      case 0:
+        return DEFAULTS[field]
+      case 1:
+        return !!projections[0].characteristic.value
+      default:
+        return this.stored.get(field) ?? DEFAULTS[field]
+    }
+  }
+
+  // A change event's path, which tells of the field as soon as it stores it. The event names its origin, which the store skips, since it holds the value
+  // already.
+  private write(field: OperatingModeField, value: boolean, reason: CameraChangeReason, origin?: Characteristic): void {
+    if (this.store(field, value, origin)) {
+      this.tell(field, value, reason)
+    }
+  }
+
+  // A restore's and a reset's path. It stores every write and then tells of each stored field in the order it was handed: each change it tells is read
+  // against the camera's whole restored or reset state. A field that reads another value than the one stored here was written by a listener since, and
+  // that write told of it already, which is why the field is skipped.
+  private writeAll(writes: readonly FieldWrite[], reason: CameraChangeReason): void {
+    const stored: FieldWrite[] = []
+
+    for (const write of writes) {
+      if (this.store(write.field, write.value)) {
+        stored.push(write)
+      }
+    }
+
+    for (const { field, value } of stored) {
+      if (this.read(field) === value) {
+        this.tell(field, value, reason)
+      }
+    }
+  }
+
+  // Writes the value to the field's projections, every one but a change event's origin, and answers whether any characteristic projects the field, since
+  // a field none projects reads its default and has nothing to tell.
+  private store(field: OperatingModeField, value: boolean, origin?: Characteristic): boolean {
+    const projections = this.projections.get(field) ?? []
+
+    if (projections.length === 0) {
+      return false
+    }
+
+    if (projections.length > 1) {
+      this.stored.set(field, value)
+      this.refresh(field, value, projections.filter(projection => projection.characteristic !== origin))
+    } else if (!origin) {
+      this.refresh(field, value, projections)
+    }
+
+    return true
+  }
+
+  // Tells of a stored field in one order: its subscribers, the derivations, the field-change hook, then the state-change delegate.
+  private tell(field: OperatingModeField, value: boolean, reason: CameraChangeReason): void {
+    for (const subscriber of this.subscribers.get(field) ?? []) {
+      subscriber(value)
+    }
+
+    this.recomputeDerivations()
+    this.fieldChanged?.({ field, value, reason })
+    this.stateChangeDelegate?.()
+  }
+
+  // Writes the value to each projection under the guard, put back afterward: the change event each write causes returns at the listener.
+  private refresh(field: OperatingModeField, value: boolean, projections: readonly Projection[]): void {
+    const previous = this.refreshing
+    this.refreshing = field
+
+    try {
+      for (const { characteristic } of projections) {
+        characteristic.updateValue(projectedValue(characteristic, value))
+      }
+    } finally {
+      this.refreshing = previous
+    }
+  }
+
+  // Refreshes only the projections that read a value other than the field's, as a bind or an unbind does, and one that agrees fires no change event.
+  private align(field: OperatingModeField, value: boolean, projections: readonly Projection[]): void {
+    this.refresh(field, value, projections.filter(projection => !!projection.characteristic.value !== value))
+  }
+
+  private bind(field: OperatingModeField, characteristic: Characteristic, service: Service): void {
+    let projections = this.projections.get(field)
+    if (!projections) {
+      projections = []
+      this.projections.set(field, projections)
+    }
+
+    if (projections.some(projection => projection.characteristic === characteristic)) {
+      return
+    }
+
+    projections.push({ characteristic, service })
+
+    const listener = (change: CharacteristicChange): void => {
+      if (this.refreshing !== field) {
+        this.write(field, !!change.newValue, changeReason(change.reason), characteristic)
+      }
+    }
+    characteristic.on(CharacteristicEventTypes.CHANGE, listener)
+    this.listeners.defer(() => characteristic.removeListener(CharacteristicEventTypes.CHANGE, listener))
+
+    // The first projection becomes the field's source, taking under the refresh guard a value a restore held for it, and the seed runs no write. The second
+    // seeds the stored value from the first, and a later one takes the stored value.
+    if (projections.length === 1) {
+      const held = this.held.get(field)
+
+      if (held !== undefined) {
+        this.held.delete(field)
+        this.refresh(field, held, projections)
+      }
+
+      this.recomputeDerivations()
+    } else {
+      if (projections.length === 2) {
+        this.stored.set(field, !!projections[0].characteristic.value)
+      }
+
+      this.align(field, this.stored.get(field) ?? DEFAULTS[field], [projections[projections.length - 1]])
+    }
+
+    // The mark lands after the bind, and the configuration change its setProps emits finds the characteristic already held.
+    if (ADMIN_ONLY_FIELDS.has(field)) {
+      characteristic.setProps({
+        adminOnlyAccess: [Access.WRITE],
+      })
+    }
+  }
+
+  // The listeners a removed characteristic carried went with it, and dropping it leaves only the field's source to settle.
+  private unbind(field: OperatingModeField, projection: Projection): void {
+    const projections = this.projections.get(field) ?? []
+    projections.splice(projections.indexOf(projection), 1)
+
+    if (projections.length === 0) {
+      this.recomputeDerivations()
+    } else if (projections.length === 1) {
+      const value = this.stored.get(field) ?? DEFAULTS[field]
+      this.stored.delete(field)
+      this.align(field, value, projections)
+    }
+  }
+
+  // Runs one pass over the service at once and another at each of its configuration changes. A pass that finds the projections unchanged does nothing: a
+  // change that adds or removes no field characteristic, the admin-only mark's own setProps among them, costs nothing.
+  private follow(service: Service, fields: () => FieldCharacteristic[]): void {
+    this.reconcile(service, fields())
+
+    const listener = (): void => this.reconcile(service, fields())
+    service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, listener)
+    this.listeners.defer(() => service.removeListener(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, listener))
+  }
+
+  // Drops each projection whose characteristic the service has removed, then binds each field characteristic it carries that the policy does not hold,
+  // telling them apart by identity, which is why a characteristic a plugin replaces is dropped and its replacement bound.
+  private reconcile(service: Service, fields: readonly FieldCharacteristic[]): void {
+    for (const [field] of fields) {
+      const dropped = (this.projections.get(field) ?? [])
+        .filter(projection => projection.service === service && !service.characteristics.includes(projection.characteristic))
+
+      for (const projection of dropped) {
+        this.unbind(field, projection)
+      }
+    }
+
+    for (const [field, type] of fields) {
+      const characteristic = service.characteristics.find(candidate => candidate.UUID === type.UUID)
+
+      if (characteristic) {
+        this.bind(field, characteristic, service)
+      }
+    }
+  }
+
+  private derivation(compute: () => boolean): Derivation {
+    return {
+      compute,
+      listeners: [],
+      last: compute(),
+    }
+  }
+
+  // The camera's own derivations first, then every key's derivations of each kind in turn: every key's streamOpen listeners hear before any key's
+  // statusActive listeners.
+  private recomputeDerivations(): void {
+    for (const name of CAMERA_DERIVATIONS) {
+      this.notify(this.cameraDerivations.get(name))
+    }
+
+    for (const name of SERVICE_DERIVATIONS) {
+      for (const derivation of this.serviceDerivations[name].values()) {
+        this.notify(derivation)
+      }
+    }
+  }
+
+  // One key's derivations, at a change of the service's own Streaming Enabled, which moves nothing of any other key.
+  private notifyService(serviceKey: string): void {
+    for (const name of SERVICE_DERIVATIONS) {
+      this.notify(this.serviceDerivations[name].get(serviceKey))
+    }
+  }
+
+  private notify(derivation?: Derivation): void {
+    if (!derivation) {
+      return
+    }
+
+    const value = derivation.compute()
+    if (value === derivation.last) {
+      return
+    }
+
+    derivation.last = value
+    for (const listener of derivation.listeners) {
+      listener(value)
+    }
+  }
+
+  // A carried slice keeps every field the restored slice defines and fills a persisted field it lacks with the policy's reading. The slice serialize
+  // writes back is whole.
+  private carry(state: Partial<OperatingModeState>): OperatingModeState {
+    const carried: OperatingModeState = {
+      recordingActive: state.recordingActive ?? this.recordingActive,
+      recordingAudioActive: state.recordingAudioActive ?? this.recordingAudioActive,
+      eventSnapshotsActive: state.eventSnapshotsActive ?? this.eventSnapshotsActive,
+      homeKitCameraActive: state.homeKitCameraActive ?? this.homeKitCameraActive,
+      periodicSnapshotsActive: state.periodicSnapshotsActive ?? this.periodicSnapshotsActive,
+    }
+
+    for (const field of CAPABILITY_BLOCK_FIELDS) {
+      const value = state[field]
+
+      if (value !== undefined) {
+        carried[field] = value
+      }
+    }
+
+    return carried
+  }
+}

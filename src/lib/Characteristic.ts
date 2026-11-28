@@ -312,6 +312,7 @@ import {
   numericUpperBound,
 } from './util/request-util.js'
 import { BASE_UUID, toShortForm } from './util/uuid.js'
+import { lendGuardInstall } from './util/valueGuard.js'
 
 const debug = createDebug('HAP-NodeJS:Characteristic')
 
@@ -1948,6 +1949,25 @@ export class Characteristic extends EventEmitter {
    */
   public static WiFiSatelliteStatus: typeof WiFiSatelliteStatus
   // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+
+  /* The class lends the one way to give a single characteristic a clean-up step of its own, which the library's guards install. Every path that stores
+   * or answers a value a plugin supplies runs the class's step first, through the characteristic itself, which means that characteristic alone runs anything more:
+   * its own step runs the class's and answers the guard's value for the result, and its disposal deletes it. The class's step shows again. An
+   * accessory listing that asks no read handler answers the held value as stored, with no step.
+   */
+  static {
+    lendGuardInstall((characteristic, guard) => {
+      const clean = characteristic.validateUserInput.bind(characteristic)
+
+      characteristic.validateUserInput = (value, warningType) => guard(clean(value, warningType))
+
+      return {
+        [Symbol.dispose]: () => {
+          Reflect.deleteProperty(characteristic, 'validateUserInput')
+        },
+      }
+    })
+  }
 
   // NOTICE: when adding/changing properties, remember to possibly adjust the serialize/deserialize functions
   public displayName: string
