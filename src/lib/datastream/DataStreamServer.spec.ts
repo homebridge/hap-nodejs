@@ -1,26 +1,29 @@
 import type { Socket } from 'node:net'
+import type { Mock } from 'vitest'
 
 import type { HAPConnection } from '../util/eventedhttp.js'
-import type { DataStreamConnection, PreparedDataStreamSession } from './DataStreamServer.js'
+import type { DataStreamConnection, PreparedDataStreamSession, PrepareSessionCallback, ResponseHandler } from './DataStreamServer.js'
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import net from 'node:net'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import * as hapCrypto from '../util/hapCrypto.js'
-import { DataStreamParser, DataStreamReader, DataStreamWriter } from './DataStreamParser.js'
-import { DataStreamServer, DataStreamServerEvent, HDSConnectionError, HDSStatus } from './DataStreamServer.js'
-
-class FakeSocket extends EventEmitter {
-  remoteAddress = '192.0.2.1'
-  setNoDelay = vi.fn()
-  setKeepAlive = vi.fn()
-  write = vi.fn()
-  end = vi.fn()
-  destroy = vi.fn()
-}
+import {
+  DataStreamClient,
+  encryptedFrame,
+  FAKE_SERVER_PORT,
+  FakeServer,
+  FakeSocket,
+  messagePayload,
+  sentFrame,
+  verifiedConnection,
+} from '../../test-utils/dataStreamClient.js'
+import { HAPConnectionEvent } from '../util/eventedhttp.js'
+import { DataStreamManagement } from './DataStreamManagement.js'
+import { DataStreamServer, DataStreamServerEvent, HDSConnectionError, HDSConnectionErrorType, HDSStatus, Protocols, Topics } from './DataStreamServer.js'
 
 interface TestSession {
   server: DataStreamServer
@@ -56,31 +59,11 @@ function setupSession(): TestSession {
   }
 }
 
-// builds a frame encrypted with the controller-to-accessory key of the session
-function encryptedFrame(session: TestSession, payload: Buffer): Buffer {
-  const header = Buffer.from([0x01, 0, 0, 0])
-  header.writeUIntBE(payload.length, 1, 3)
-
-  const nonce = Buffer.alloc(8)
-  hapCrypto.writeUInt64LE(session.nonce++, nonce)
-  const encrypted = hapCrypto.chacha20_poly1305_encryptAndSeal(session.prepared.controllerToAccessoryEncryptionKey, nonce, header, payload)
-
-  return Buffer.concat([header, encrypted.ciphertext, encrypted.authTag])
-}
-
-function messagePayload(header: Record<string, unknown>, message: unknown = {}): Buffer {
-  const headerWriter = new DataStreamWriter()
-  const messageWriter = new DataStreamWriter()
-  DataStreamParser.encode(header, headerWriter)
-  DataStreamParser.encode(message, messageWriter)
-
-  return Buffer.concat([
-    Buffer.from([
-      headerWriter.length(),
-    ]),
-    headerWriter.getData(),
-    messageWriter.getData(),
-  ])
+// A session whose connection was identified by its hello, the hello's answer the first frame the accessory wrote.
+function identifiedSession(): TestSession {
+  const session = setupSession()
+  session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'control', request: 'hello', id: 1 })))
+  return session
 }
 
 describe('DataStreamServer', () => {
@@ -99,6 +82,7 @@ describe('DataStreamServer', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    vi.restoreAllMocks()
   })
 
   describe('tcp server errors', () => {
@@ -151,22 +135,18 @@ describe('DataStreamServer', () => {
   })
 
   describe('destroy of a server which never started', () => {
-    it('should still prepare a session afterwards', async () => {
-      vi.useRealTimers()
+    it('should refuse a session prepared afterwards', () => {
       const server = new DataStreamServer()
+      const callback = vi.fn()
 
       server.destroy()
-      expect((server as any).state).toBe(0) // not closing: there is no tcp server which could report that it closed
+      expect((server as any).state).toBe(4) // destroyed, although there is no tcp server which could report that it closed
 
-      const session = await new Promise<PreparedDataStreamSession | undefined>((resolve, reject) => {
-        server.prepareSession(hapConnection(), crypto.randomBytes(32), (error, prepared) => error
-          ? reject(error)
-          : resolve(prepared))
-      })
-      expect(session?.port).toBeGreaterThan(0)
+      server.prepareSession(hapConnection(), crypto.randomBytes(32), callback)
 
-      server.destroy()
-      clearTimeout(session?.connectTimeout)
+      expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The data stream server was destroyed.'))
+      expect((server as any).tcpServer).toBeUndefined()
+      expect((server as any).preparedSessions).toHaveLength(0)
     })
 
     it('should remove all listeners', () => {
@@ -211,7 +191,29 @@ describe('DataStreamServer', () => {
       }
       expect((server as any).preparedSessions).toHaveLength(0)
       expect((server as any).pendingBinds).toHaveLength(0)
-      expect((server as any).state).toBe(0) // the next session starts a new server
+      expect((server as any).state).toBe(4) // destroyed: every later session is refused
+    })
+
+    it('should answer a prepare still waiting on a closing server once with the destroyed error', async () => {
+      const server = new DataStreamServer()
+      const callback = vi.fn()
+      server.prepareSession(hapConnection(), crypto.randomBytes(32), callback)
+      const tcpServer = (server as any).tcpServer
+      const closed = new Promise(resolve => tcpServer.once('close', resolve))
+
+      // The server binds (state 1) with the prepare waiting for its port. The prepared session's connect timer runs out before the server listens, and the
+      // server begins to close (state 3) with the prepare still unanswered.
+      expect((server as any).state).toBe(1)
+      vi.advanceTimersByTime(10000)
+      expect((server as any).state).toBe(3)
+      expect(callback).not.toHaveBeenCalled()
+
+      // The destroy answers the waiting prepare once, and the server reads destroyed (state 4).
+      server.destroy()
+      await closed
+
+      expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The data stream server was destroyed.'))
+      expect((server as any).state).toBe(4)
     })
   })
 
@@ -240,12 +242,6 @@ describe('DataStreamServer', () => {
   })
 
   describe('malformed frames', () => {
-    function identifiedSession(): TestSession {
-      const session = setupSession()
-      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'control', request: 'hello', id: 1 })))
-      return session
-    }
-
     it.each([
       [
         'an empty payload',
@@ -417,6 +413,221 @@ describe('DataStreamServer', () => {
 
       vi.advanceTimersByTime(5000)
       expect(socket.destroy).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('hello', () => {
+    it('should end a connection that sends no hello at 10 seconds, not before', () => {
+      const { socket } = setupSession()
+
+      vi.advanceTimersByTime(9999)
+      expect(socket.end).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(1)
+      expect(socket.end).toHaveBeenCalledTimes(1)
+    })
+
+    it('should stop the hello timer of a connection whose socket closed before its hello, which then writes and ends nothing', () => {
+      const { socket } = setupSession()
+
+      socket.emit('close')
+      expect(vi.getTimerCount()).toBe(0)
+
+      vi.advanceTimersByTime(10000)
+      expect(socket.write).not.toHaveBeenCalled()
+      expect(socket.end).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('destroying', () => {
+    // Every TCP server the data stream server creates, in order.
+    let tcpServers: FakeServer[]
+
+    beforeEach(() => {
+      tcpServers = []
+      vi.spyOn(net, 'createServer').mockImplementation(() => {
+        const tcpServer = new FakeServer()
+        tcpServers.push(tcpServer)
+        return tcpServer as unknown as net.Server
+      })
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    function hapConnection(): HAPConnection {
+      return Object.assign(new EventEmitter(), {
+        encryption: {
+          sharedSecret: crypto.randomBytes(32),
+        },
+        sessionID: crypto.randomUUID(),
+      }) as unknown as HAPConnection
+    }
+
+    function prepare(server: DataStreamServer): Mock<PrepareSessionCallback> {
+      const callback = vi.fn<PrepareSessionCallback>()
+      server.prepareSession(hapConnection(), crypto.randomBytes(32), callback)
+      return callback
+    }
+
+    // Prepares a session on a TCP server that binds, opens the server's one connection on it and identifies that connection by its hello.
+    function listeningSession(server: DataStreamServer): TestSession {
+      const callback = prepare(server)
+      const tcpServer = tcpServers.at(-1)!
+      tcpServer.emit('listening')
+
+      const socket = new FakeSocket()
+      tcpServer.emit('connection', socket)
+      // @ts-expect-error: private property access
+      const connection: DataStreamConnection = server.connections[0]
+      const session: TestSession = {
+        server,
+        socket,
+        connection,
+        prepared: callback.mock.calls[0][1]!,
+        nonce: 0,
+      }
+      socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'control', request: 'hello', id: 1 })))
+
+      return session
+    }
+
+    it('should let a connection closing after the TCP server closed reach its listeners, and only then drop them', () => {
+      const server = new DataStreamServer()
+      const { connection, socket } = listeningSession(server)
+      const heard: { connection: DataStreamConnection, listeners: number }[] = []
+      server.on('connection-closed', (closed) => {
+        heard.push({
+          connection: closed,
+          listeners: server.listenerCount('connection-closed'),
+        })
+      })
+
+      server.destroy()
+      expect(socket.end).toHaveBeenCalledTimes(1)
+
+      // The TCP server's close arrives ahead of its last connection's close.
+      tcpServers[0].emit('close')
+      expect(server.listenerCount('connection-closed')).toBe(1)
+
+      expect(() => socket.emit('close')).not.toThrow()
+      expect(heard).toHaveLength(1)
+      expect(heard[0].connection).toBe(connection)
+      expect(heard[0].listeners).toBe(1)
+      expect(server.listenerCount('connection-closed')).toBe(0)
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+      expect(tcpServers).toHaveLength(1)
+    })
+
+    it('should drop a pending prepared session, and its timeout after the TCP server closed closes nothing', () => {
+      const server = new DataStreamServer()
+      prepare(server)
+      tcpServers[0].emit('listening')
+
+      server.destroy()
+      expect(server.preparedSessions).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+
+      tcpServers[0].emit('close')
+      expect(() => vi.advanceTimersByTime(10000)).not.toThrow()
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+      expect(tcpServers).toHaveLength(1)
+    })
+
+    it('should answer each prepare waiting for the TCP server to bind with the error a later prepare gets', () => {
+      const server = new DataStreamServer()
+      const first = prepare(server)
+      const second = prepare(server)
+
+      server.destroy()
+      // A TCP server closed while it binds emits close and never listening.
+      tcpServers[0].emit('close')
+
+      expect(first).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
+      expect(second).toHaveBeenCalledExactlyOnceWith(first.mock.calls[0][0])
+      expect(prepare(server)).toHaveBeenCalledExactlyOnceWith(first.mock.calls[0][0])
+      expect(server.preparedSessions).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(tcpServers).toHaveLength(1)
+    })
+
+    it.each([
+      [
+        'after its TCP server listened and closed',
+        (server: DataStreamServer): void => {
+          prepare(server)
+          tcpServers[0].emit('listening')
+          server.destroy()
+          tcpServers[0].emit('close')
+        },
+      ],
+      [
+        'before it ever started a TCP server',
+        (server: DataStreamServer): void => {
+          server.destroy()
+        },
+      ],
+    ])('should answer a prepare on a server destroyed %s with an error, holding no prepared session, timer or TCP server', (_, destroy) => {
+      const server = new DataStreamServer()
+      destroy(server)
+      const created = tcpServers.length
+      const callback = vi.fn<PrepareSessionCallback>()
+
+      expect(() => server.prepareSession(hapConnection(), crypto.randomBytes(32), callback)).not.toThrow()
+      expect(callback).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
+      expect(server.preparedSessions).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(tcpServers).toHaveLength(created)
+    })
+
+    it('should serve a new prepared session on a new TCP server once it closed after its last connection closed', () => {
+      const server = new DataStreamServer()
+      const first = listeningSession(server)
+
+      first.socket.emit('close')
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+      tcpServers[0].emit('close')
+
+      const next = listeningSession(server)
+      expect(tcpServers).toHaveLength(2)
+      expect(next.prepared.port).toBe(FAKE_SERVER_PORT)
+      // The one write is the hello response.
+      expect(next.socket.write).toHaveBeenCalledTimes(1)
+      expect(next.socket.end).not.toHaveBeenCalled()
+    })
+
+    it('should drop its own listeners at once when destroyed holding no connection', () => {
+      const server = new DataStreamServer()
+
+      server.on(DataStreamServerEvent.CONNECTION_OPENED, vi.fn())
+      server.on(DataStreamServerEvent.CONNECTION_CLOSED, vi.fn())
+      prepare(server)
+      tcpServers[0].emit('listening')
+      server.destroy()
+
+      expect(server.eventNames()).toEqual([])
+    })
+
+    it('should answer a prepare made while the TCP server closes with the next TCP server\'s port, once the old one closed and 10 ms passed', () => {
+      const server = new DataStreamServer()
+      const first = listeningSession(server)
+
+      first.socket.emit('close')
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+
+      const callback = prepare(server)
+      tcpServers[0].emit('close')
+
+      vi.advanceTimersByTime(9)
+      expect(tcpServers).toHaveLength(1)
+
+      vi.advanceTimersByTime(1)
+      expect(tcpServers).toHaveLength(2)
+
+      tcpServers[1].address.mockReturnValue({ address: '0.0.0.0', family: 'IPv4', port: FAKE_SERVER_PORT + 1 })
+      tcpServers[1].emit('listening')
+      expect(callback).toHaveBeenCalledExactlyOnceWith(undefined, expect.objectContaining({ port: FAKE_SERVER_PORT + 1 }))
     })
   })
 
@@ -662,26 +873,6 @@ describe('DataStreamServer', () => {
   })
 
   describe('unhandled requests', () => {
-    // decrypts the n-th frame the accessory wrote and returns its decoded header
-    function sentHeader(session: TestSession, index: number): unknown {
-      const frame: Buffer = session.socket.write.mock.calls[index][0]
-      const header = frame.subarray(0, 4)
-      const ciphertext = frame.subarray(4, frame.length - 16)
-      const authTag = frame.subarray(frame.length - 16)
-
-      const nonce = Buffer.alloc(8)
-      hapCrypto.writeUInt64LE(index, nonce)
-      const payload = hapCrypto.chacha20_poly1305_decryptAndVerify(session.prepared.accessoryToControllerEncryptionKey, nonce, header, ciphertext, authTag)
-
-      return DataStreamParser.decode(new DataStreamReader(payload.subarray(1, 1 + payload.readUInt8(0))))
-    }
-
-    function identifiedSession(): TestSession {
-      const session = setupSession()
-      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'control', request: 'hello', id: 1 })))
-      return session
-    }
-
     it.each([
       ['an unknown protocol', 'unknownProtocol'],
       ['a known protocol', 'control'],
@@ -691,7 +882,7 @@ describe('DataStreamServer', () => {
       session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, request: 'unknownTopic', id: 7 })))
 
       expect(session.socket.write).toHaveBeenCalledTimes(2) // hello response + our answer
-      expect(sentHeader(session, 1)).toEqual({
+      expect(sentFrame(session, 1).header).toEqual({
         protocol,
         response: 'unknownTopic',
         id: 7,
@@ -710,7 +901,7 @@ describe('DataStreamServer', () => {
       session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, request: topic, id: 7 })))
 
       expect(session.socket.write).toHaveBeenCalledTimes(2) // hello response + our answer
-      expect(sentHeader(session, 1)).toMatchObject({
+      expect(sentFrame(session, 1).header).toMatchObject({
         response: topic,
         id: 7,
         status: HDSStatus.MISSING_PROTOCOL,
@@ -726,6 +917,159 @@ describe('DataStreamServer', () => {
       }).not.toThrow()
 
       expect(session.socket.write).toHaveBeenCalledTimes(1) // only the hello response
+    })
+  })
+
+  describe('requests', () => {
+    it('should hand a response to its request\'s handler once and clear the request\'s timer', () => {
+      const session = identifiedSession()
+      const handler = vi.fn<ResponseHandler>()
+
+      session.connection.sendRequest('test', 'ping', { value: 1 }, handler)
+
+      const { header } = sentFrame(session, 1)
+      const response = messagePayload({
+        protocol: 'test',
+        response: 'ping',
+        id: header.id,
+        status: HDSStatus.SUCCESS,
+      }, { value: 2 })
+
+      session.socket.emit('data', encryptedFrame(session, response))
+      session.socket.emit('data', encryptedFrame(session, response))
+
+      expect(header).toMatchObject({ protocol: 'test', request: 'ping' })
+      expect(handler).toHaveBeenCalledExactlyOnceWith(undefined, HDSStatus.SUCCESS, { value: 2 })
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('should end the socket at a request unanswered for 10 seconds and tell its handler of the timeout', () => {
+      const session = identifiedSession()
+      const handler = vi.fn<ResponseHandler>()
+
+      session.connection.sendRequest('test', 'ping', {}, handler)
+
+      vi.advanceTimersByTime(9999)
+      expect(session.socket.end).not.toHaveBeenCalled()
+      expect(handler).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(1)
+      expect(session.socket.end).toHaveBeenCalledTimes(1)
+      expect(handler).toHaveBeenCalledExactlyOnceWith(new Error('timeout'), undefined, {})
+    })
+
+    it('should hand a request waiting at its socket\'s close the closed socket error, with no status and an empty message', async () => {
+      const client = await DataStreamClient.connect(new DataStreamManagement())
+      const handler = vi.fn<ResponseHandler>()
+
+      client.connection.sendRequest('test', 'ping', {}, handler)
+      client.closeSocket()
+
+      expect(handler).toHaveBeenCalledExactlyOnceWith(new HDSConnectionError('The connection was closed', HDSConnectionErrorType.CLOSED_SOCKET), undefined, {})
+      expect(handler.mock.calls[0][0]).toHaveProperty('type', HDSConnectionErrorType.CLOSED_SOCKET)
+    })
+  })
+
+  describe('the HAP connection', () => {
+    it('should end the socket when its HAP connection closes, and drop its listener and its listener allowance once the socket closes', async () => {
+      const hapConnection = verifiedConnection()
+      const listeners = hapConnection.listenerCount(HAPConnectionEvent.CLOSED)
+      const maxListeners = hapConnection.getMaxListeners()
+      const client = await DataStreamClient.connect(new DataStreamManagement(), hapConnection)
+
+      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners + 1)
+      expect(hapConnection.getMaxListeners()).toBe(maxListeners + 1)
+
+      hapConnection.emit(HAPConnectionEvent.CLOSED)
+      expect(client.socket.end).toHaveBeenCalledTimes(1)
+
+      client.closeSocket()
+      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners)
+      expect(hapConnection.getMaxListeners()).toBe(maxListeners)
+    })
+  })
+
+  describe('dispatch', () => {
+    it('should leave a request unanswered when its global handler throws', () => {
+      const session = identifiedSession()
+
+      session.server.onRequestMessage('test', 'fail', () => {
+        throw new Error('The handler failed.')
+      })
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'fail', id: 7 })))
+
+      // The one write is the hello response.
+      expect(session.socket.write).toHaveBeenCalledTimes(1)
+    })
+
+    it('should keep the first protocol handler when a second is added for its protocol', () => {
+      const session = identifiedSession()
+      const first = {
+        eventHandler: {
+          tick: vi.fn(),
+        },
+      }
+      const second = {
+        eventHandler: {
+          tick: vi.fn(),
+        },
+      }
+
+      expect(session.connection.addProtocolHandler('test', first)).toBe(true)
+      expect(session.connection.addProtocolHandler('test', second)).toBe(false)
+
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', event: 'tick' }, { value: 1 })))
+      expect(first.eventHandler.tick).toHaveBeenCalledExactlyOnceWith({ value: 1 })
+      expect(second.eventHandler.tick).not.toHaveBeenCalled()
+    })
+
+    it('should send a protocol\'s messages to its connection handler alone, refusing a request it cannot take, and to the global handlers once removed', async () => {
+      const management = new DataStreamManagement()
+      const handler = {
+        eventHandler: {
+          [Topics.DATA]: vi.fn(),
+        },
+      }
+      const whoami = vi.fn((connection: DataStreamConnection) => {
+        connection.addProtocolHandler(Protocols.DATA_SEND, handler)
+      })
+      const globalData = vi.fn()
+      const globalOpen = vi.fn()
+      const closed = vi.fn()
+
+      management.onEventMessage(Protocols.TARGET_CONTROL, Topics.WHOAMI, whoami)
+      management.onEventMessage(Protocols.DATA_SEND, Topics.DATA, globalData)
+      management.onRequestMessage(Protocols.DATA_SEND, Topics.OPEN, globalOpen)
+      management.onServerEvent(DataStreamServerEvent.CONNECTION_CLOSED, closed)
+
+      const client = await DataStreamClient.connect(management)
+
+      client.event(Protocols.TARGET_CONTROL, Topics.WHOAMI, { identifier: 1 })
+      client.event(Protocols.DATA_SEND, Topics.DATA, { streamId: 1 })
+
+      const refused = client.request(Protocols.DATA_SEND, Topics.OPEN, { streamId: 1 })
+
+      expect(whoami).toHaveBeenCalledExactlyOnceWith(client.connection, { identifier: 1 })
+      expect(handler.eventHandler[Topics.DATA]).toHaveBeenCalledExactlyOnceWith({ streamId: 1 })
+      expect(client.answerTo(refused)?.header).toEqual({
+        protocol: Protocols.DATA_SEND,
+        response: Topics.OPEN,
+        id: refused,
+        status: HDSStatus.MISSING_PROTOCOL,
+      })
+      expect(globalData).not.toHaveBeenCalled()
+      expect(globalOpen).not.toHaveBeenCalled()
+
+      client.connection.removeProtocolHandler(Protocols.DATA_SEND, handler)
+      client.event(Protocols.DATA_SEND, Topics.DATA, { streamId: 2 })
+
+      const heard = client.request(Protocols.DATA_SEND, Topics.OPEN, { streamId: 2 })
+
+      expect(globalData).toHaveBeenCalledExactlyOnceWith(client.connection, { streamId: 2 })
+      expect(globalOpen).toHaveBeenCalledExactlyOnceWith(client.connection, heard, { streamId: 2 })
+
+      client.closeSocket()
+      expect(closed).toHaveBeenCalledExactlyOnceWith(client.connection)
     })
   })
 })

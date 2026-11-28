@@ -14,6 +14,7 @@ import createDebug from 'debug'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { DisposableStack } from '../util/disposableStack.js'
 import * as tlv from '../util/tlv.js'
 import {
   DataStreamServer,
@@ -75,19 +76,21 @@ export class DataStreamManagement {
   private readonly supportedDataStreamTransportConfiguration: string
   private lastSetupDataStreamTransportResponse = '' // stripped. excludes ACCESSORY_KEY_SALT
 
+  // What destroy releases: the data stream server, adopted last so it is destroyed first, then the Setup Data Stream Transport read handler and every
+  // write listener.
+  private readonly stack = new DisposableStack()
+
   constructor(service?: DataStreamTransportManagement) {
     const supportedConfiguration: TransportType[] = [TransportType.HOMEKIT_DATA_STREAM]
     this.supportedDataStreamTransportConfiguration = this.buildSupportedDataStreamTransportConfigurationTLV(supportedConfiguration)
 
     this.dataStreamTransportManagementService = service || this.constructService()
     this.setupServiceHandlers()
+    this.stack.adopt(this.dataStreamServer, server => server.destroy())
   }
 
   public destroy(): void {
-    this.dataStreamServer.destroy() // removes ALL listeners
-    this.dataStreamTransportManagementService.getCharacteristic(Characteristic.SetupDataStreamTransport)
-      .removeOnGet()
-      .removeAllListeners(CharacteristicEventTypes.SET)
+    this.stack.dispose()
     this.lastSetupDataStreamTransportResponse = ''
   }
 
@@ -235,7 +238,10 @@ export class DataStreamManagement {
   }
 
   private setupServiceHandlers() {
-    this.dataStreamTransportManagementService.getCharacteristic(Characteristic.SetupDataStreamTransport)
+    const setupDataStreamTransport = this.dataStreamTransportManagementService.getCharacteristic(Characteristic.SetupDataStreamTransport)
+
+    this.stack.defer(() => setupDataStreamTransport.removeOnGet().removeAllListeners(CharacteristicEventTypes.SET))
+    setupDataStreamTransport
       .onGet(() => this.lastSetupDataStreamTransportResponse)
       .on(CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
         if (!connection) {

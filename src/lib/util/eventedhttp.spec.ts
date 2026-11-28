@@ -555,8 +555,8 @@ describe('EventedHTTPServer', () => {
       } finally {
         // @ts-expect-error: private access
         clearTimeout(server.connectionIdleTimeout)
-        vi.useRealTimers()
         vi.restoreAllMocks()
+        vi.useRealTimers()
       }
     })
   })
