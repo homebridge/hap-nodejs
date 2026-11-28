@@ -1,3 +1,5 @@
+import type { MacAddress } from '../../types.js'
+import type { AccessoryInformation } from '../definitions/index.js'
 import type { Service } from '../Service.js'
 
 /**
@@ -47,6 +49,33 @@ export type StateChangeDelegate = () => void
  */
 export interface ControllerConstructor {
   new(): Controller
+}
+
+/**
+ * The context of the accessory a {@link SerializableController} is configured on, which the accessory hands the controller through
+ * {@link SerializableController.handleAccessoryContext}.
+ *
+ * @group Controller API
+ */
+export interface ControllerAccessoryContext {
+  /**
+   * The accessory's Accessory Information service.
+   */
+  readonly accessoryInformation: AccessoryInformation
+  /**
+   * The accessory's UUID.
+   */
+  readonly accessoryUUID: string
+  /**
+   * Whether the accessory the controller is configured on is published, which for a bridged accessory is whether its bridge is published. It reads false in
+   * every context a destroy of the accessory, or of its bridge, hands, and in the context a controller being removed is handed.
+   */
+  readonly published: boolean
+  /**
+   * The username the accessory is published under, which for a bridged accessory is its bridge's username. It is absent before the accessory, or its bridge, is first
+   * published and after it is destroyed.
+   */
+  readonly username?: MacAddress
 }
 
 /**
@@ -188,6 +217,18 @@ export interface SerializableController<M extends ControllerServiceMap = Control
    * @param delegate - The {@link StateChangeDelegate} to call when controller state has changed
    */
   setupStateChangeDelegate(delegate?: StateChangeDelegate): void
+
+  /**
+   * This method is called with the context of the accessory the controller is configured on: at every configure of a controller on the accessory; at every
+   * publish of the accessory, or of its bridge, once its controller storage has restored what it holds, and again at the end of that publish; at the
+   * unpublish that follows it; at every link to or unlink from a bridge; at a destroy; and at the controller's own removal, before its factory reset.
+   * Because the calls repeat, a context whose username, UUID and `published` are unchanged means no change.
+   * A context carrying a username is handed only once the accessory's controller storage has restored the controller, which means the first one is the point at
+   * which the controller's restore has completed. A bridged accessory's context carries its bridge's username.
+   *
+   * @param context - The {@link ControllerAccessoryContext} of the accessory.
+   */
+  handleAccessoryContext?(context: ControllerAccessoryContext): void
 }
 
 /**

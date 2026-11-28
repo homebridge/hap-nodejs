@@ -1,0 +1,180 @@
+import type { CameraProblemReport } from './CameraReporter.js'
+import type { CameraProblem } from './problems.js'
+
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+
+import { namedReporter } from '../../../test-utils/reporterFixtures.js'
+import { settle } from '../../../test-utils/settle.js'
+import * as uuid from '../../util/uuid.js'
+import { cameraProblemsChannel, onCameraProblem } from './problems.js'
+
+// The synthetic camera whose problems the rows publish, and the video sensor its tier problems name.
+const CAMERA = uuid.generate('problems spec camera')
+const SENSOR = uuid.generate('problems spec sensor')
+
+// The problems the rows publish, each as a part of the camera reports it.
+const STALLED: CameraProblemReport = {
+  kind: 'tier-stalled',
+  level: 'warning',
+  sensorUUID: SENSOR,
+  sentence: 'The synthetic tier handed over no sample.',
+  tierId: 1,
+}
+const RESUMED: CameraProblemReport = {
+  kind: 'tier-resumed',
+  level: 'warning',
+  sensorUUID: SENSOR,
+  sentence: 'The synthetic tier hands over its samples again.',
+  tierId: 1,
+}
+const FAILED: CameraProblemReport = {
+  kind: 'tier-failed',
+  level: 'warning',
+  sensorUUID: SENSOR,
+  sentence: 'The synthetic tier failed, and the library asks for it again.',
+  tierId: 1,
+}
+
+// A subscription that ends as its row finishes, whatever the row reads. No row's subscriber hears another's problems.
+function subscribed(accessoryUUID: string, subscriber: (problem: CameraProblem) => void): Disposable {
+  const subscription = onCameraProblem(accessoryUUID, subscriber)
+
+  onTestFinished(() => {
+    subscription[Symbol.dispose]()
+  })
+
+  return subscription
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+describe('cameraProblemsChannel', () => {
+  it('names a camera\'s problems channel by its accessory\'s UUID', () => {
+    expect(cameraProblemsChannel(CAMERA)).toBe(`HAP-NodeJS:Camera:Problems:${CAMERA}`)
+  })
+})
+
+describe('onCameraProblem', () => {
+  it('hands each problem published from the subscription on to every subscriber in order, as one frozen object, and none published before it', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const reporter = namedReporter('Camera', CAMERA)
+    const first: CameraProblem[] = []
+    const second: CameraProblem[] = []
+
+    reporter.problem(STALLED)
+    subscribed(CAMERA, problem => first.push(problem))
+    subscribed(CAMERA, problem => second.push(problem))
+    reporter.problem(FAILED)
+    reporter.problem(RESUMED)
+    await settle()
+
+    expect(first).toEqual([
+      { ...FAILED, accessoryUUID: CAMERA },
+      { ...RESUMED, accessoryUUID: CAMERA },
+    ])
+    expect(second.map((problem, index) => problem === first[index])).toEqual([true, true])
+    expect(first.map(problem => Object.isFrozen(problem))).toEqual([true, true])
+    expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] ${STALLED.sentence}`)
+  })
+
+  it('logs a subscriber\'s throw and its rejection once each under the sentence that carries the problem\'s, and still calls the next subscriber, '
+    + 'raising no uncaught exception and no unhandled rejection', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const uncaught = vi.fn<(thrown: unknown) => void>()
+    const unhandled = vi.fn<(reason: unknown) => void>()
+    const thrown = new Error('The subscriber failed.')
+    const rejected = new Error('The subscriber rejected.')
+    const heard: string[] = []
+
+    process.on('uncaughtException', uncaught)
+    process.on('unhandledRejection', unhandled)
+    onTestFinished(() => {
+      process.off('uncaughtException', uncaught)
+      process.off('unhandledRejection', unhandled)
+    })
+    subscribed(CAMERA, () => {
+      throw thrown
+    })
+    subscribed(CAMERA, async () => {
+      throw rejected
+    })
+    subscribed(CAMERA, problem => heard.push(problem.kind))
+    namedReporter('Camera', CAMERA).problem(STALLED)
+    await settle()
+    await settle()
+
+    const failure = `A subscriber of the problems of the camera ${CAMERA} failed on the problem "${STALLED.sentence}"`
+
+    expect(error.mock.calls).toEqual([
+      [`${failure}: ${thrown.stack}`],
+      [`${failure}: ${rejected.stack}`],
+    ])
+    expect(heard).toEqual(['tier-stalled'])
+    expect([uncaught.mock.calls, unhandled.mock.calls]).toEqual([[], []])
+  })
+
+  it('calls a subscriber once the publishing call has returned and its microtasks run, in the order the problems were published, and hands a problem it '
+    + 'publishes from inside its call over in a later microtask', async () => {
+    const reporter = namedReporter('Camera', CAMERA)
+    const heard: string[] = []
+
+    subscribed(CAMERA, (problem) => {
+      heard.push(problem.kind)
+
+      if (problem.kind === 'tier-stalled') {
+        reporter.problem(RESUMED)
+        heard.push('published from inside')
+      }
+    })
+    reporter.problem(STALLED)
+    reporter.problem(FAILED)
+
+    expect(heard).toEqual([])
+
+    await settle()
+
+    expect(heard).toEqual([
+      'tier-stalled',
+      'published from inside',
+      'tier-failed',
+      'tier-resumed',
+    ])
+  })
+
+  it('ends a subscription at its disposal, dropping a problem published before it and not yet handed over, and does nothing at a second disposal', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const reporter = namedReporter('Camera', CAMERA)
+    const ended: string[] = []
+    const standing: string[] = []
+    const subscription = subscribed(CAMERA, problem => ended.push(problem.kind))
+
+    subscribed(CAMERA, problem => standing.push(problem.kind))
+    reporter.problem(STALLED)
+    subscription[Symbol.dispose]()
+    reporter.problem(RESUMED)
+    subscription[Symbol.dispose]()
+    reporter.problem(FAILED)
+    await settle()
+
+    expect([ended, standing]).toEqual([
+      [],
+      ['tier-stalled', 'tier-resumed', 'tier-failed'],
+    ])
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('hands a subscription made before any reporter of its camera exists the problems of a reporter made after it', async () => {
+    const later = uuid.generate('problems spec later camera')
+    const heard: CameraProblem[] = []
+
+    subscribed(later, problem => heard.push(problem))
+    namedReporter('Camera', later).problem(STALLED)
+    await settle()
+
+    expect(heard).toEqual([
+      { ...STALLED, accessoryUUID: later },
+    ])
+  })
+})

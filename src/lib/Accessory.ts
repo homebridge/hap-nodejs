@@ -26,6 +26,8 @@ import type {
   ControllerIdentifier,
   ControllerServiceMap,
 } from './controller/Controller.js'
+import type { ControllerAccessoryContext } from './controller/index.js'
+import type { AccessoryInformation } from './definitions/index.js'
 import type {
   AccessoriesCallback,
   AddPairingCallback,
@@ -83,6 +85,7 @@ import { clone } from './util/clone.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { once } from './util/once.js'
+import { callDelegate } from './util/promise-utils.js'
 import { extractHAPStatusFromError, formatOutgoingCharacteristicValue } from './util/request-util.js'
 import * as uuid from './util/uuid.js'
 import { toShortForm } from './util/uuid.js'
@@ -759,6 +762,7 @@ export class Accessory extends EventEmitter {
     this.bridgedAccessories.push(accessory)
 
     this.controllerStorage.linkAccessory(accessory) // init controllers of bridged accessory
+    accessory.handAccessoryContext()
 
     if (!deferUpdate) {
       this.enqueueConfigurationUpdate()
@@ -804,6 +808,7 @@ export class Accessory extends EventEmitter {
     }
 
     this.controllerStorage.unlinkAccessory(accessory)
+    accessory.handAccessoryContext()
 
     if (!deferUpdate) {
       this.enqueueConfigurationUpdate()
@@ -938,6 +943,8 @@ export class Accessory extends EventEmitter {
     if (controller instanceof CameraController) { // save CameraController for Snapshot handling
       this.activeCameraController = controller
     }
+
+    this.handAccessoryContext()
   }
 
   /**
@@ -961,6 +968,10 @@ export class Accessory extends EventEmitter {
       if (isSerializableController(controller)) {
         // this will reset the state change delegate before we call handleControllerRemoved()
         this.controllerStorage.untrackController(controller)
+        // The controller leaves the accessory, and it alone is handed a context reading not published, before its factory reset, through the hand's guard:
+        // a failure there is logged and the removal runs on.
+        callDelegate(() => controller.handleAccessoryContext?.(this.accessoryContext(false)),
+          `[${this.displayName}] A controller failed to take its accessory's context`)
       }
 
       if (controller.handleFactoryReset) {
@@ -983,6 +994,42 @@ export class Accessory extends EventEmitter {
 
     if (this.serializedControllers) {
       delete this.serializedControllers[id]
+    }
+  }
+
+  /* Hands each serializable controller of this accessory the accessory's context: its Accessory Information service, its UUID, the username it is
+   * published under and whether it is published, which it is while it holds a server, the username and the server read from its bridge for a bridged
+   * accessory. It runs at every controller configure, at every publish once the controller storage has restored what it holds and again at the publish's
+   * end, at the unpublish that drops the server, before its first wait, and at every link and unlink. A destroy hands it reading not published once its
+   * data is removed, and a controller being removed is handed it alone, reading not published, before its factory reset. A controller treats a context
+   * whose username, UUID and published state are unchanged as no change.
+   *
+   * Each controller's hand is guarded: a throw or a rejection is logged once as that controller's failure, and the hand goes on to the accessory's other
+   * controllers, a bridge's to every bridged accessory after it, and its caller runs to its end. A controller's handler writes characteristics, a camera's
+   * as it leaves service, and the library emits a characteristic's change event with no guard. A listener a plugin attached there can throw out of the
+   * hand, and Homebridge's shutdown calls unpublish with nothing above it to answer for a failure. A controller whose handler failed is left as far as its
+   * handler got.
+   */
+  private handAccessoryContext(published = (this.bridged ? this.bridge?._server : this._server) !== undefined): void {
+    const context = this.accessoryContext(published)
+
+    for (const { controller } of Object.values(this.controllers)) {
+      if (isSerializableController(controller)) {
+        callDelegate(() => controller.handleAccessoryContext?.(context), `[${this.displayName}] A controller failed to take its accessory's context`)
+      }
+    }
+  }
+
+  // The context a controller of this accessory is handed, its username read from its bridge for a bridged accessory.
+  private accessoryContext(published: boolean): ControllerAccessoryContext {
+    const accessoryInformation = this.getService(Service.AccessoryInformation) as AccessoryInformation
+    const username = (this.bridged ? this.bridge?._accessoryInfo : this._accessoryInfo)?.username
+
+    return {
+      accessoryInformation,
+      accessoryUUID: this.UUID,
+      published,
+      username,
     }
   }
 
@@ -1399,6 +1446,12 @@ export class Accessory extends EventEmitter {
       this.controllerStorage.load(info.username) // initializing controller data
     }
 
+    // The accessory's controllers and every bridged accessory's learn the username they are published under, after the first publish's restore above.
+    this.handAccessoryContext()
+    for (const accessory of this.bridgedAccessories) {
+      accessory.handAccessoryContext()
+    }
+
     // assign aid/iid
     this._assignIDs(this._identifierCache)
 
@@ -1491,12 +1544,21 @@ export class Accessory extends EventEmitter {
     this._server.listen(info.port, parsed.serverAddress)
 
     this.initialized = true
+
+    // The accessory's controllers and every bridged accessory's learn that it is published once it holds its server, in this call rather than at the
+    // server's listening event.
+    this.handAccessoryContext()
+    for (const accessory of this.bridgedAccessories) {
+      accessory.handAccessoryContext()
+    }
   }
 
   /**
    * Removes this Accessory from the local network
    * Accessory object will no longer be valid after invoking this method
    * Trying to invoke publish() on the object will result in undefined behavior
+   *
+   * Its controllers, and those of each accessory bridged to it, hear that it is not published, and a camera ends its own streams within the call.
    */
   public destroy(): Promise<void> {
     const promise = this.unpublish()
@@ -1509,11 +1571,23 @@ export class Accessory extends EventEmitter {
       this.controllerStorage.cancelQueuedSave() // it would write the file again which was just removed
       this.controllerStorage = new ControllerStorage(this)
     }
+
+    // The controllers and every bridged accessory's learn, once the data is removed, that the accessory is not published and, unless it is bridged, is
+    // published under no username: none writes its removed data again.
+    this.handAccessoryContext(false)
+    for (const accessory of this.bridgedAccessories) {
+      accessory.handAccessoryContext(false)
+    }
     this.removeAllListeners()
 
     return promise
   }
 
+  /**
+   * Removes this accessory from the network, closing its HAP server and ending its advertisement. Its controllers, and those of each accessory bridged to
+   * it, hear that it is not published before the call's first wait, which means a camera ends its own streams within the call's synchronous part. A controller's
+   * failure there is logged and stops nothing of the unpublish.
+   */
   public async unpublish(): Promise<void> {
     this.unpublishCount++ // cancels a publish() which is still checking its advertiser
     if (this.configurationChangeDebounceTimeout) {
@@ -1524,6 +1598,13 @@ export class Accessory extends EventEmitter {
     if (this._server) {
       this._server.destroy()
       this._server = undefined
+
+      // The controllers and every bridged accessory's learn that the accessory is not published before the first wait, which means the call's synchronous part
+      // tells them.
+      this.handAccessoryContext()
+      for (const accessory of this.bridgedAccessories) {
+        accessory.handAccessoryContext()
+      }
     }
     if (this._advertiser) {
       // noinspection JSIgnoredPromiseFromCall
