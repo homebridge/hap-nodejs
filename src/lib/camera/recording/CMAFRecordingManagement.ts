@@ -1,0 +1,1838 @@
+import type { Buffer } from 'node:buffer'
+import type { KeyObject } from 'node:crypto'
+
+import type { ControllerAccessoryContext, ControllerServiceMap } from '../../controller/index.js'
+import type { AccessoryInformation, CameraBufferManagement, CameraClientCertificateManagement, CameraKeyManagement } from '../../definitions/index.js'
+import type { RecordingProvisioningEntry } from '../../model/RecordingProvisioning.js'
+import type {
+  BufferActivityCommandRequest,
+  BufferEventCommandRequest,
+  BufferEventCommandResponse,
+  BufferUploadCommandRequest,
+  BufferUploadCommandResponse,
+  CameraRecordingPublishingPointPayload,
+} from '../capabilities/cameraBuffer.js'
+import type { CameraClientCertificateRequest, CameraClientCSRRequest, CameraClientCSRResponse, CameraKeyPayload } from '../capabilities/provisioning.js'
+import type { CameraReporter, DebugWriter } from '../diagnostics/CameraReporter.js'
+import type { OperatingModePolicy } from '../OperatingModePolicy.js'
+import type { CameraBufferEventInput } from './CameraEventQueue.js'
+import type { PlaylistSegment } from './clipPackaging.js'
+import type { ContentKey } from './clipSealing.js'
+import type { ServedFragment, ServedReader, ServedRecording, ServedRecordings, ServedRun } from './ServedRecording.js'
+
+import { X509Certificate } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+import { Access, Characteristic } from '../../Characteristic.js'
+import { HAPStatus } from '../../HAPServer.js'
+import { RecordingProvisioning } from '../../model/RecordingProvisioning.js'
+import { Service } from '../../Service.js'
+import { counted } from '../../util/counted.js'
+import { DisposableStack } from '../../util/disposableStack.js'
+import { errorMessage } from '../../util/errors.js'
+import { HapStatusError } from '../../util/hapStatusError.js'
+import { libraryVersion } from '../../util/libraryVersion.js'
+import {
+  BufferActivity,
+  BufferEventCommandType,
+  BufferUploadCommandType,
+  BufferUploadStopAction,
+  CameraBufferEventType,
+  CMAFError,
+  decodeBufferActivityCommandRequest,
+  decodeBufferEventCommandRequest,
+  decodeBufferUploadCommandRequest,
+  decodeCameraRecordingPublishingPoint,
+  encodeBufferEventCommandResponse,
+  encodeBufferUploadCommandResponse,
+  encodeCameraRecordingPublishingPoint,
+} from '../capabilities/cameraBuffer.js'
+import {
+  decodeCameraClientCertificateRequest,
+  decodeCameraClientCSRRequest,
+  decodeCameraKey,
+  encodeCameraClientCertificateRequest,
+  encodeCameraClientCertificateStatus,
+  encodeCameraClientCSRResponse,
+  encodeCameraKeyID,
+} from '../capabilities/provisioning.js'
+import { CAPABILITY_KEY_PREFIX } from '../capabilityKeys.js'
+import { debugChannel } from '../diagnostics/debugChannels.js'
+import { CommandQueue } from '../session/CommandQueue.js'
+import { wireControlPoint } from '../session/controlPoint.js'
+import { CameraEventQueue, SKIP_AHEAD } from './CameraEventQueue.js'
+import {
+  bandwidthsOf,
+  closingMediaPlaylist,
+  codecsOf,
+  CONTENT_TYPES,
+  EXTINF_DURATION_HEADER,
+  extinfDuration,
+  FIRST_SEGMENT,
+  initializationPath,
+  MEDIA_PLAYLIST,
+  MULTIVARIANT_PLAYLIST,
+  multivariantPlaylist,
+  openingMediaPlaylist,
+  segmentPath,
+  sessionFolder,
+} from './clipPackaging.js'
+import { contentKeyOf, keyAttributes, seal, SEALING_OVERHEAD } from './clipSealing.js'
+import { IngestError, IngestSession, parsePublishingPointURL } from './IngestSession.js'
+import { distance, SERVED_RECORDING_GRACE } from './ServedRecording.js'
+import { createSigningRequest } from './signingRequest.js'
+
+const CMAF_RECORDING_DEBUG = debugChannel('HAP-NodeJS:Camera:CMAFRecording')
+const PROVISIONING_DEBUG = debugChannel('HAP-NodeJS:RecordingProvisioning')
+
+// A certificate counts as needing an update from this long before its end, and the status is checked again this often while the camera runs.
+const RENEWAL_WINDOW = 7 * 24 * 60 * 60 * 1000
+const DAILY = 24 * 60 * 60 * 1000
+
+// A camera that cannot encrypt a clip raises an upload-refused problem at its first refused Start and again only once this long has passed since its last.
+const REFUSAL_WARNING_INTERVAL = 60 * 60 * 1000
+
+// A restored sequence mark at or past this reads as absent, and a queue built from it cannot wrap past 2^64.
+const MARK_LIMIT = 2n ** 64n - 2n * SKIP_AHEAD
+
+// A clip mark restored when the accessory hands its context is raised by this margin. A number whose save was lost is not used again.
+const CLIP_MARK_MARGIN = 16n
+
+// A clip repeats an object, in a new ingest session, at most this often and this long after its failure, and only for a failure a repeat can cure: a
+// 4xx or a refused credential will not change on a repeat.
+const MAX_REPEATS = 2
+const REPEAT_DELAY = 1000
+const REPEATED_ERRORS: ReadonlySet<CMAFError> = new Set<CMAFError>([
+  CMAFError.HTTP_INTERNAL_SERVER_ERROR,
+  CMAFError.HTTP_SERVICE_UNAVAILABLE,
+  CMAFError.REQUIRES_RETRY,
+  CMAFError.NO_RESPONSE,
+  CMAFError.TIMEOUT,
+  CMAFError.CONNECTION_FAILED,
+])
+
+// The answer to an object the folder already holds.
+const ALREADY_REPORTED = 208
+
+// An ended clip's Session ID answers its Clip ID this long, and a hub's late Stop or repeated Start is answered as the clip was.
+const ENDED_TAIL = 60 * 1000
+
+// A hub clears a part of the package by writing no bytes to its characteristic.
+const CLEAR = Symbol('clear')
+
+/**
+ * The services of the HKSV3 recording management, as a camera's service map holds them.
+ * @private
+ */
+export interface CMAFRecordingServices {
+  /**
+   * The Camera Buffer Management service.
+   */
+  buffer: CameraBufferManagement
+  /**
+   * The Camera Key Management service.
+   */
+  key: CameraKeyManagement
+  /**
+   * The Camera Client Certificate Management service.
+   */
+  certificate: CameraClientCertificateManagement
+}
+
+// The services in the order they are built and a camera's service map holds them.
+const SERVICE_PARTS = ['buffer', 'key', 'certificate'] as const satisfies readonly (keyof CMAFRecordingServices)[]
+
+/**
+ * What a camera hands its HKSV3 recording management beside its services.
+ * @private
+ */
+export interface CMAFRecordingManagementOptions {
+  /**
+   * The recordings the camera's recording stream serves, which its clips upload from.
+   */
+  feed: ServedRecordings
+  /**
+   * The camera's operating-mode policy, whose recording published, the user's switches allowing recording and the camera's accessory published, gates a
+   * clip's Start and ends every clip once it turns false.
+   */
+  policy: OperatingModePolicy
+  /**
+   * The camera's reporter, through which a clip's failed upload, a Start refused for want of a usable Camera Key and a failed write of the camera's
+   * recording provisioning record are the camera's problems.
+   */
+  reporter: CameraReporter
+}
+
+// The identity a context names, which the management holds the package of.
+interface Identity {
+  accessoryUUID: string
+  username: string
+}
+
+// The status's parts the hubs read: the entry is whole when it holds a credential, a Camera Key and a publishing point.
+function isWhole(entry: RecordingProvisioningEntry): boolean {
+  return entry.credential !== undefined && entry.cameraKey !== undefined && entry.publishingPoint !== undefined
+}
+
+// What a clip takes when it opens and keeps for its life, which means a clear or a replacement under it changes nothing it sends.
+interface ClipIdentity {
+  readonly contentKey: ContentKey
+  readonly credential: NonNullable<RecordingProvisioningEntry['credential']>
+  readonly point: CameraRecordingPublishingPointPayload
+  readonly userAgent: string
+}
+
+// Whether the held entry lets the camera upload: what a clip takes from it when it opens, or why the camera cannot upload, which is holding no credential
+// or no publishing point, holding no Camera Key, or holding a Camera Key no content key derives from, with the sentence its derivation refused it with.
+type UploadReadiness
+  = | Omit<ClipIdentity, 'userAgent'> & { kind: 'ready' }
+    | { kind: 'unprovisioned' }
+    | { kind: 'keyless' }
+    | { kind: 'unusable', reason: string }
+
+// The readiness an entry gives, its content key derived once here rather than at each clip's open.
+function readinessOf({ cameraKey, credential, publishingPoint }: RecordingProvisioningEntry): UploadReadiness {
+  if (credential === undefined || publishingPoint === undefined) {
+    return { kind: 'unprovisioned' }
+  }
+
+  if (cameraKey === undefined) {
+    return { kind: 'keyless' }
+  }
+
+  try {
+    return {
+      contentKey: contentKeyOf(cameraKey),
+      credential,
+      kind: 'ready',
+      point: publishingPoint,
+    }
+  } catch (error) {
+    return {
+      kind: 'unusable',
+      reason: errorMessage(error),
+    }
+  }
+}
+
+// What a clip asks of its management: the next clip number saved as the mark, an event queued, its end reported, the failure that ended its upload
+// reported as the camera's problem, and the camera's reporter, which its ingest session reports through, with its debug events on the management's
+// debug name.
+interface ClipContext {
+  readonly allocate: () => bigint
+  readonly debug: DebugWriter
+  readonly enqueue: (event: CameraBufferEventInput) => void
+  readonly ended: (clip: ClipSession) => void
+  readonly fail: (failure: string) => void
+  readonly reporter: CameraReporter
+}
+
+// One fragment a clip read, with the reader and recording it came from, its run and its duration in seconds.
+interface ReadFragment {
+  readonly fragment: ServedFragment & { readonly bytes: Buffer }
+  readonly reader: ServedReader
+  readonly recording: ServedRecording
+  readonly run: ServedRun
+  readonly seconds: number
+}
+
+// The objects a clip sends, in the order it sends them: the multivariant playlist, the opening media playlist, each run's initialization segment before its
+// first segment, each segment, and the closing media playlist.
+type ClipObject
+  = | { kind: 'multivariant' }
+    | { kind: 'opening' }
+    | { kind: 'initialization', read: ReadFragment }
+    | { kind: 'segment', read: ReadFragment }
+    | { kind: 'closing' }
+
+// How one send of an object went: answered with a 2xx status, its session ended idle with every object it sent answered, or its session failed.
+type Attempt
+  = | { kind: 'answered', status: number }
+    | { kind: 'idle' }
+    | { error: unknown, kind: 'failed' }
+
+type ClipState = 'uploading' | 'paused' | 'ended'
+
+// Why a session a clip could not send on ended: idle, with none of its objects lost, or with its one failure, which finish rejects with.
+async function sessionEnd(session: IngestSession): Promise<Attempt> {
+  try {
+    await session.finish()
+
+    return { kind: 'idle' }
+  } catch (error) {
+    return { error, kind: 'failed' }
+  }
+}
+
+// A field of the User-Agent's comment: printable ASCII with the comment's own syntax spaced out, runs of spaces collapsed, and `Unknown` when nothing is left.
+function userAgentField(value: unknown): string {
+  const field = String(value ?? '').replace(/[^\x20-\x7E]|[();]/g, ' ').replace(/ {2,}/g, ' ').trim()
+
+  return field === ''
+    ? 'Unknown'
+    : field
+}
+
+/* One clip session: the span of a served recording a hub commanded, keyed by the hub's Session ID and uploaded as an HLS session folder under the clip
+ * number the camera allocated. The clip reads fragments from its reader as they arrive, before it knows which it will send: it notices its recording's
+ * end, its unusability, a released fragment or its reader's end even while it waits on a verdict. It requests a fragment it read only once that fragment
+ * is known to lie inside its window: the fragment its Start names at once, a later one once a Should Record verdict on it or on a fragment after it
+ * arrives, or once a Stop puts it inside. A Should Not Record verdict on a fragment of its recording holds the clip at the fragment before that one, and
+ * until its Stop it sends nothing past the hold whatever later verdicts read; a later rejection only lowers the hold, and a Stop that reaches past it sends
+ * what it includes. A stop, once set, bounds the clip whatever later verdicts read. Every fragment requested is sent, in order, one object answered before
+ * the next, which means the folder holds exactly the segments its closing playlist lists.
+ *
+ * A clip's end is one routine guarded by its first step, which every path that ends it runs: a finalize, a failure, a disallow or an unpublish, a reset
+ * and a removal.
+ */
+class ClipSession {
+  readonly sessionID: bigint
+
+  readonly clipID: bigint
+
+  private readonly identity: ClipIdentity
+
+  private readonly context: ClipContext
+
+  private readonly controller = new AbortController()
+
+  // The fragments read and not yet requested, and those requested and not yet answered, each in order.
+  private readonly pending: ReadFragment[] = []
+
+  private readonly requested: ReadFragment[] = []
+
+  // Each segment the folder holds, in the order it was answered, for the closing playlist.
+  private readonly segments: PlaylistSegment[] = []
+
+  private readonly readings: Promise<void>[] = []
+
+  private readonly uploading: Promise<void>
+
+  private clipState: ClipState = 'uploading'
+
+  // The folder the clip sends under: its Clip ID until a 208 on its multivariant playlist moves it to a number no clip has used.
+  private folder: bigint
+
+  // The reader, its recording, and the index of the fragment its Start named, which goes at once.
+  private reader?: ServedReader
+
+  private recording: ServedRecording
+
+  private readerStart: number
+
+  // Whether the reader's iterator has ended on its own, at its recording's end, its unusability or a released fragment.
+  private readEnded = false
+
+  private lastRead?: number
+
+  private lastRequested?: number
+
+  // The stop, a fragment index on the reader's recording, or the place of a Stop whose fragment end is not yet served, and what the Stop does there.
+  private stop?: number
+
+  private stopPlace?: bigint
+
+  private action?: BufferUploadStopAction
+
+  // The hold, a fragment index on the reader's recording past which the clip sends nothing while no stop is set, lowered by each Should Not Record verdict
+  // on that recording and ended by a Stop or a resume.
+  private hold?: number
+
+  private grace?: ReturnType<typeof setTimeout>
+
+  private session?: IngestSession
+
+  private repeats = 0
+
+  private multivariantSent = false
+
+  private openingSent = false
+
+  // The run whose initialization segment the folder holds last, and how many initialization segments it holds.
+  private sentRun?: ServedRun
+
+  private initializations = 0
+
+  private wakeup?: () => void
+
+  constructor({ clipID, context, from, identity, recording, sessionID }: {
+    clipID: bigint
+    context: ClipContext
+    from: number
+    identity: ClipIdentity
+    recording: ServedRecording
+    sessionID: bigint
+  }) {
+    this.sessionID = sessionID
+    this.clipID = clipID
+    this.folder = clipID
+    this.identity = identity
+    this.context = context
+    this.recording = recording
+    this.readerStart = from
+
+    // The reader opens in the Start's own turn, before any object is sent, because until a reader holds it the fragment is kept only until the next verdict.
+    this.reader = recording.read(from, this.controller.signal)
+    this.readings.push(this.read(this.reader, recording))
+    this.uploading = this.upload()
+  }
+
+  /**
+   * Whether the clip is uploading, paused or ended.
+   */
+  get state(): ClipState {
+    return this.clipState
+  }
+
+  /**
+   * A Start with a paused clip's Session ID: the Pause's stop, a Stop place kept with it and any hold cleared, and a new reader opened at the fragment the
+   * Start names.
+   * @param recording - The recording holding the fragment.
+   * @param from - The fragment's index.
+   */
+  resume(recording: ServedRecording, from: number): void {
+    this.clipState = 'uploading'
+    this.stop = undefined
+    this.stopPlace = undefined
+    this.action = undefined
+    this.hold = undefined
+    this.recording = recording
+    this.readerStart = from
+    this.readEnded = false
+    this.lastRead = undefined
+    this.lastRequested = undefined
+    this.reader = recording.read(from, this.controller.signal)
+    this.readings.push(this.read(this.reader, recording))
+    this.context.debug('clip-resumed', () => ({
+      clipID: String(this.clipID),
+      sentence: `Clip ${this.clipID} resumes.`,
+    }))
+    this.wake()
+  }
+
+  /**
+   * A Stop. On a running clip it ends the hold and sets the stop at the fragment end the place matches, or at the latest fragment requested when the place
+   * ends before it, a place past an ended recording's last fragment clamping to it and one past the fragments served kept until a fragment's end matches
+   * it. On a paused clip a Finalize closes the folder and a Pause changes nothing.
+   * @param place - The Stop's place on the hub's timeline.
+   * @param action - What the clip does once it has drained to its stop.
+   */
+  stopAt(place: bigint, action: BufferUploadStopAction): void {
+    if (this.clipState === 'ended') {
+      return
+    }
+
+    if (this.clipState === 'paused') {
+      if (action === BufferUploadStopAction.FINALIZE) {
+        this.action = action
+        this.clipState = 'uploading'
+        this.wake()
+      }
+
+      return
+    }
+
+    this.action = action
+    this.hold = undefined
+    clearTimeout(this.grace)
+    this.grace = undefined
+
+    const matched = this.recording.fragmentAt(place, 'end')
+
+    if (matched !== undefined) {
+      this.setStop(matched.index)
+    } else if (!this.pastLastFragment(place)) {
+      this.setStop(this.lastRequested ?? this.readerStart)
+    } else if (this.recording.closed) {
+      this.setStop(this.recording.length - 1)
+    } else if (this.readEnded) {
+      this.setStop(this.lastRead ?? this.readerStart)
+    } else {
+      this.stop = undefined
+      this.stopPlace = place
+    }
+
+    this.reconsider()
+  }
+
+  /**
+   * A Should Not Record verdict on a fragment: on the clip's own recording it lowers the hold to the fragment before the one the verdict names, never
+   * raising it.
+   * @param recording - The recording the verdict names.
+   * @param index - The index of the fragment the verdict names.
+   */
+  holdBefore(recording: ServedRecording, index: number): void {
+    if (this.clipState === 'ended' || recording !== this.recording) {
+      return
+    }
+
+    this.hold = Math.min(this.hold ?? Number.POSITIVE_INFINITY, index - 1)
+  }
+
+  /**
+   * Reads the window again, after a verdict or any change to the clip: a kept Stop place resolved, each fragment read that the window lets in requested,
+   * and the upload woken.
+   */
+  reconsider(): void {
+    if (this.clipState === 'ended') {
+      return
+    }
+
+    this.resolveStopPlace()
+
+    while (this.pending.length > 0 && this.inside(this.pending[0].fragment.index)) {
+      const read = this.pending.shift()!
+
+      this.requested.push(read)
+      this.lastRequested = read.fragment.index
+    }
+
+    this.wake()
+  }
+
+  /**
+   * Ends the clip, queuing Session Stop when it finalized and the CMAF error that ended it otherwise, ends its reader and cancels its upload. A clip a
+   * failure ends raises its upload-failed problem here, once, because the camera's user reads no debug output. Safe to call more than once.
+   * @param cmafError - The error that ended the clip, or none when it finalized.
+   * @param failure - The sentence naming the failure that ended the clip, or none when the clip finalized or was canceled.
+   */
+  end(cmafError?: CMAFError, failure?: string): void {
+    if (this.clipState === 'ended') {
+      return
+    }
+
+    this.clipState = 'ended'
+    clearTimeout(this.grace)
+    this.grace = undefined
+
+    if (failure !== undefined) {
+      this.context.fail(failure)
+    }
+
+    this.context.enqueue(cmafError === undefined
+      ? { cmafSessionID: this.clipID, type: CameraBufferEventType.CMAF_SESSION_STOP }
+      : { cmafError, cmafSessionID: this.clipID, type: CameraBufferEventType.CMAF_ERROR })
+
+    // The abort ends the reader, cancels the session's request in flight and cuts a repeat's wait.
+    this.controller.abort()
+    this.reader = undefined
+    this.pending.length = 0
+    this.requested.length = 0
+    this.context.ended(this)
+    this.wake()
+  }
+
+  /**
+   * Waits for the clip's upload and readings to settle, its ingest session closed.
+   * @returns A promise that resolves once nothing of the clip runs.
+   */
+  async settled(): Promise<void> {
+    await this.uploading
+    await Promise.all(this.readings)
+  }
+
+  // Reads a reader's fragments as they arrive, requesting each the window lets in. An iterator that ends on its own, rather than at the clip's end of its
+  // reader, starts the grace. Nothing observes a reading, which is why a throw here ends the clip rather than rejecting.
+  private async read(reader: ServedReader, recording: ServedRecording): Promise<void> {
+    try {
+      for await (const fragment of reader) {
+        const { run } = recording
+
+        if (this.reader !== reader || run === undefined) {
+          break
+        }
+
+        this.pending.push({
+          fragment,
+          reader,
+          recording,
+          run,
+          seconds: Number(fragment.timescaleDuration) / run.video.timescale,
+        })
+        this.lastRead = fragment.index
+        this.reconsider()
+      }
+
+      if (this.reader === reader && this.clipState === 'uploading') {
+        this.readerFinished()
+      }
+    } catch (error) {
+      this.failed(error)
+    }
+  }
+
+  /* The reader's iterator ended with the clip running: a kept Stop place resolves at the last fragment read, and a stop past it clamps to it. With no Stop,
+   * the clip finalizes once the served recording's grace has run from this end, never from the arrival of the last fragment it read, unless the hub's
+   * Stop comes first. It then sends what the window holds at that moment, bounded by its hold, and nothing past it.
+   */
+  private readerFinished(): void {
+    this.readEnded = true
+
+    if (this.stop !== undefined) {
+      this.setStop(this.stop)
+    }
+
+    this.reconsider()
+
+    if (this.stop !== undefined || this.clipState !== 'uploading') {
+      return
+    }
+
+    this.grace = setTimeout(() => {
+      this.grace = undefined
+      this.action = BufferUploadStopAction.FINALIZE
+      this.setStop(this.lastRequested ?? this.readerStart)
+      this.context.debug('clip-finalizing', () => ({
+        clipID: String(this.clipID),
+        sentence: `Clip ${this.clipID} finalizes at the end of its grace.`,
+      }))
+      this.reconsider()
+    }, SERVED_RECORDING_GRACE)
+    this.grace.unref()
+  }
+
+  // Whether a fragment lies inside the window: the Start's fragment always, then every fragment at or before the stop once one is set, and otherwise every
+  // fragment at or before the latest one the hub judged Should Record and at or before the hold.
+  private inside(index: number): boolean {
+    if (index === this.readerStart) {
+      return true
+    }
+
+    if (this.stop !== undefined) {
+      return index <= this.stop
+    }
+
+    const latest = this.recording.latestShouldRecord
+
+    return latest !== undefined && index <= latest && (this.hold === undefined || index <= this.hold)
+  }
+
+  // Sets the stop at a fragment, never before the latest fragment requested and never past the last one a finished reader read.
+  private setStop(index: number): void {
+    const stop = Math.max(index, this.lastRequested ?? this.readerStart)
+
+    this.stop = this.readEnded && this.lastRead !== undefined
+      ? Math.min(stop, this.lastRead)
+      : stop
+    this.stopPlace = undefined
+  }
+
+  // A kept Stop place sets the stop once a fragment's end matches it, or at the last fragment read once the reader has finished.
+  private resolveStopPlace(): void {
+    if (this.stopPlace === undefined) {
+      return
+    }
+
+    const matched = this.recording.fragmentAt(this.stopPlace, 'end')
+
+    if (matched !== undefined) {
+      this.setStop(matched.index)
+    } else if (this.readEnded) {
+      this.setStop(this.lastRead ?? this.readerStart)
+    }
+  }
+
+  // Whether a place lies past the end of the recording's last fragment, by serial arithmetic modulo 2^64.
+  private pastLastFragment(place: bigint): boolean {
+    const last = this.recording.fragment(this.recording.length - 1)
+
+    return last !== undefined && distance(last.place + last.duration, place) > 0n
+  }
+
+  // Whether the clip has sent every fragment through its stop.
+  private drained(): boolean {
+    return this.stop !== undefined && this.lastRequested === this.stop && this.requested.length === 0
+  }
+
+  // The next object to send, or none while the clip waits on a fragment, a verdict or a command.
+  private next(): ClipObject | undefined {
+    if (this.clipState !== 'uploading') {
+      return undefined
+    }
+
+    if (!this.multivariantSent) {
+      return this.requested.length === 0
+        ? undefined
+        : { kind: 'multivariant' }
+    }
+
+    if (!this.openingSent) {
+      return { kind: 'opening' }
+    }
+
+    const [read] = this.requested
+
+    if (read !== undefined) {
+      return read.run === this.sentRun
+        ? { kind: 'segment', read }
+        : { kind: 'initialization', read }
+    }
+
+    return this.drained() && this.action === BufferUploadStopAction.FINALIZE
+      ? { kind: 'closing' }
+      : undefined
+  }
+
+  // Sends each object in turn until the clip ends, pausing once it has drained to a Pause's stop. Its ingest session is closed whatever ends it. Nothing
+  // observes the upload until a destroy waits for it, which is why a throw here ends the clip rather than rejecting.
+  private async upload(): Promise<void> {
+    try {
+      while (this.clipState !== 'ended') {
+        if (this.clipState === 'uploading' && this.drained() && this.action === BufferUploadStopAction.PAUSE) {
+          this.pause()
+        }
+
+        const object = this.next()
+
+        if (object === undefined) {
+          await this.change()
+          continue
+        }
+
+        await this.send(object)
+      }
+    } catch (error) {
+      this.failed(error)
+    }
+
+    await this.discardSession().catch(error => this.failed(error))
+  }
+
+  /* Sends one object until a 2xx answers it. A session that ended idle is opened again without spending a repeat; a failure a repeat can cure is repeated
+   * in a new session after the repeat delay, within the repeats a clip has, and any other ends the clip with its CMAF error. A 208 on the multivariant playlist, always
+   * its folder's first object, means another clip used the folder's number. The clip takes the next number from the mark and sends under it.
+   */
+  private async send(object: ClipObject): Promise<void> {
+    const { signal } = this.controller
+
+    for (;;) {
+      const attempt = await this.attempt(object)
+
+      // The clip's end aborts its signal, and an attempt it cut short is no failure of the upload's.
+      if (signal.aborted) {
+        return
+      }
+
+      if (attempt.kind === 'answered') {
+        if (attempt.status === ALREADY_REPORTED && object.kind === 'multivariant') {
+          if (!this.advance()) {
+            return
+          }
+
+          continue
+        }
+
+        // The closing playlist's answer is the folder's last: the session finishes before the clip ends and closes as finished. A session that fails as
+        // it finishes has had every object answered, which is why the clip finalizes all the same.
+        if (object.kind === 'closing') {
+          await this.session?.finish().catch(() => undefined)
+
+          if (signal.aborted) {
+            return
+          }
+        }
+
+        this.answered(object)
+
+        return
+      }
+
+      await this.discardSession()
+
+      if (signal.aborted) {
+        return
+      }
+
+      if (attempt.kind === 'idle') {
+        continue
+      }
+
+      const { error } = attempt
+      const failure = error instanceof IngestError
+        ? error
+        : undefined
+      const cmafError = failure?.cmafError ?? CMAFError.UNKNOWN
+
+      // An ingest failure is named by its message, its CMAF error and its status alone, never its cause or its body.
+      this.context.debug('object-send-failed', () => {
+        const message = failure?.message ?? String(error)
+        const status = failure?.status
+
+        return {
+          clipID: String(this.clipID),
+          cmafError,
+          message,
+          sentence: `Clip ${this.clipID} failed to send an object: ${message} (CMAF error ${cmafError}, status ${status}).`,
+          status,
+        }
+      })
+
+      if (!REPEATED_ERRORS.has(cmafError) || this.repeats >= MAX_REPEATS) {
+        this.end(cmafError, `${failure?.message ?? String(error)}${failure?.status === undefined
+          ? ''
+          : ` Its answer was status ${failure.status}.`}`)
+
+        return
+      }
+
+      this.repeats++
+      await sleep(REPEAT_DELAY, undefined, { ref: false, signal }).catch(() => undefined)
+
+      if (signal.aborted) {
+        return
+      }
+    }
+  }
+
+  // One send of an object on the clip's session, opened when it has none. A put refused before its request went out, or an answer the session's failure
+  // left unread, is read from how the session ended.
+  private async attempt(object: ClipObject): Promise<Attempt> {
+    const { body, contentType, headers, path } = this.payload(object)
+    let session = this.session
+
+    if (session === undefined) {
+      try {
+        session = await IngestSession.open({
+          clientCA: this.identity.credential.ca,
+          clientCertificate: this.identity.credential.certificate,
+          privateKey: this.identity.credential.privateKey,
+          reporter: this.context.reporter,
+          serverCAs: this.identity.point.serverCACertificates.map(({ certificate }) => certificate),
+          signal: this.controller.signal,
+          url: this.identity.point.url,
+          userAgent: this.identity.userAgent,
+        })
+      } catch (error) {
+        return { error, kind: 'failed' }
+      }
+
+      this.session = session
+    }
+
+    try {
+      const status = await (await session.put(`${sessionFolder(this.folder)}${path}`, contentType, body, headers)).answer
+
+      if (status !== undefined) {
+        return { kind: 'answered', status }
+      }
+    } catch {
+      // The session ended before the request went out, which how it ended tells apart from a failure.
+    }
+
+    return await sessionEnd(session)
+  }
+
+  // The bytes, content type, headers and path of an object: each media segment sealed under the clip's content key, each playlist naming that key, and
+  // the initialization segment as the camera served it.
+  private payload(object: ClipObject): { body: Uint8Array, contentType: string, headers?: Record<string, string>, path: string } {
+    const { contentKey } = this.identity
+
+    switch (object.kind) {
+      case 'multivariant': {
+        const reads = [
+          ...this.requested,
+          ...this.pending,
+        ]
+        const { run } = this.requested[0]
+        const video = run.sampleEntries.get(run.video.id)
+
+        // Each segment's bit rate counts it as sent, sealing's IV and tag around its bytes.
+        const { average, peak } = bandwidthsOf(reads.map(({ fragment, seconds }) => ({ bytes: fragment.bytes.length + SEALING_OVERHEAD, seconds })))
+
+        return {
+          body: new TextEncoder().encode(multivariantPlaylist({
+            average,
+            codecs: codecsOf(run.sampleEntries.values()),
+            keyAttributes: keyAttributes(contentKey),
+            peak,
+            resolution: video?.width === undefined || video.height === undefined
+              ? undefined
+              : { height: video.height, width: video.width },
+          })),
+          contentType: CONTENT_TYPES.playlist,
+          path: MULTIVARIANT_PLAYLIST,
+        }
+      }
+
+      case 'opening':
+        return {
+          body: new TextEncoder().encode(openingMediaPlaylist({
+            keyAttributes: keyAttributes(contentKey),
+            targetDuration: Math.ceil(Math.max(...[
+              ...this.requested,
+              ...this.pending,
+            ].map(({ seconds }) => seconds))),
+          })),
+          contentType: CONTENT_TYPES.playlist,
+          path: MEDIA_PLAYLIST,
+        }
+
+      case 'initialization':
+        return {
+          body: object.read.run.initialization,
+          contentType: CONTENT_TYPES.initialization,
+          path: initializationPath(this.initializations + 1),
+        }
+
+      case 'segment':
+        return {
+          body: seal(contentKey, object.read.fragment.bytes),
+          contentType: CONTENT_TYPES.segment,
+          headers: {
+            [EXTINF_DURATION_HEADER]: extinfDuration(object.read.seconds),
+          },
+          path: segmentPath(FIRST_SEGMENT + this.segments.length),
+        }
+
+      case 'closing':
+        return {
+          body: new TextEncoder().encode(closingMediaPlaylist({
+            keyAttributes: keyAttributes(contentKey),
+            segments: this.segments,
+          })),
+          contentType: CONTENT_TYPES.playlist,
+          path: MEDIA_PLAYLIST,
+        }
+    }
+  }
+
+  // Takes what a 2xx answer settles: each segment reported sent to its reader, and the closing playlist's answer finalizing the clip.
+  private answered(object: ClipObject): void {
+    switch (object.kind) {
+      case 'multivariant':
+        this.multivariantSent = true
+        break
+
+      case 'opening':
+        this.openingSent = true
+        break
+
+      case 'initialization':
+        this.sentRun = object.read.run
+        this.initializations++
+        break
+
+      case 'segment':
+        this.requested.shift()
+        this.segments.push({ initialization: this.initializations, seconds: object.read.seconds })
+        object.read.reader.sent(object.read.fragment.index)
+        break
+
+      case 'closing':
+        // The clip's length is the durations its media playlist states for the segments it uploaded, summed.
+        this.context.debug('clip-finalized', () => {
+          const { length } = this.segments
+          const seconds = this.segments.reduce((sum, segment) => sum + segment.seconds, 0)
+
+          return {
+            clipID: String(this.clipID),
+            seconds,
+            segments: length,
+            sentence: `Clip ${this.clipID} finalized with ${counted(length, 'segment')}, ${seconds.toFixed(3)} seconds long.`,
+          }
+        })
+        this.end()
+        break
+    }
+  }
+
+  // Moves the folder to the next clip number from the mark, saved before the resend so an overlapping clip's number is never taken. A save that fails
+  // ends the clip with CMAF Error Unknown, because no CMAF error names a failed save more closely.
+  private advance(): boolean {
+    try {
+      this.folder = this.context.allocate()
+    } catch (error) {
+      this.context.debug('clip-number-unsaved', () => ({
+        clipID: String(this.clipID),
+        message: errorMessage(error),
+        sentence: `Clip ${this.clipID} could not save the next clip number: ${errorMessage(error)}`,
+      }))
+      this.end(CMAFError.UNKNOWN, `The next clip number could not be saved: ${errorMessage(error)}`)
+
+      return false
+    }
+
+    this.context.debug('clip-folder-moved', () => ({
+      clipID: String(this.clipID),
+      folder: String(this.folder),
+      sentence: `Clip ${this.clipID} finds its folder used and sends under folder ${this.folder}.`,
+    }))
+
+    return true
+  }
+
+  // Ends the clip with CMAF Error Unknown at a throw its upload or a reading does not answer. No promise the clip starts can reject.
+  private failed(error: unknown): void {
+    const message = error instanceof Error
+      ? error.message
+      : String(error)
+
+    this.context.debug('clip-failed', () => ({
+      clipID: String(this.clipID),
+      message,
+      sentence: `Clip ${this.clipID} ends on a failure of its own: ${message}`,
+    }))
+    this.end(CMAFError.UNKNOWN, `The library met a failure of its own: ${message}`)
+  }
+
+  // Pauses at the stop: the reader ends, the playlists stay open, and the clip waits for a resume or a Finalize.
+  private pause(): void {
+    this.clipState = 'paused'
+    this.pending.length = 0
+    this.reader?.end()
+    this.reader = undefined
+    this.context.debug('clip-paused', () => ({
+      clipID: String(this.clipID),
+      sentence: `Clip ${this.clipID} paused.`,
+    }))
+  }
+
+  private async discardSession(): Promise<void> {
+    const session = this.session
+
+    this.session = undefined
+    await session?.[Symbol.asyncDispose]()
+  }
+
+  private async change(): Promise<void> {
+    await new Promise<void>((resolve) => {
+      this.wakeup = resolve
+    })
+  }
+
+  private wake(): void {
+    const wakeup = this.wakeup
+
+    this.wakeup = undefined
+    wakeup?.()
+  }
+}
+
+/* The HKSV3 recording management of a camera with the capabilities block: the Camera Buffer Management, Camera Key Management and Camera Client
+ * Certificate Management services, and the recording provisioning package a hub writes through them, kept in the record under the camera's publishing
+ * username and accessory UUID. HKSV3 is Apple's own name for the iOS 27 camera features, of which this is the recording part, and its public guide does
+ * not use the name: the Home app's log calls a clip uploaded this way an HKSV3 recording, and each upload's User-Agent opens with `HKSV/3.0`.
+ *
+ * A hub provisions a camera by writing Camera Client CSR, Camera Client Certificate, Camera Key and Camera Recording Publishing Point, and it decides
+ * whether to do so from Camera Client Certificate Status alone: Needs Update reads true while the package is not whole, and from the start of the renewal
+ * window before the held certificate's end. A renewal is that whole provisioning again, each write replacing what it names, and no write ever touches the
+ * package's marks, because the service keeps a camera's session folders across provisionings. A write of no bytes to the certificate or the publishing point is the hub's
+ * clear. Each write saves the whole entry the management holds: a write the record cannot save is answered with a failure the hub repeats, and the
+ * entry in memory stays as the record has it.
+ *
+ * A hub's verdicts reach the served recordings through Buffer Activity Command, a Should Not Record verdict holding each clip on its recording at the
+ * fragment before the one it names until that clip's Stop, and its Buffer Upload Command opens, stops, pauses and resumes clip sessions keyed by its
+ * Session ID, never by its connection, each uploading the span of a served recording the hub names. A Start is answered a Clip ID saved as the clip mark
+ * before the answer. The clips' gate reads the user's switches and the accessory being published and nothing of the camera's source: while recording is
+ * disallowed or the accessory is unpublished no clip runs, and a camera whose source the plugin states away leaves each clip in flight to finish with what
+ * its recording served, a hub's Start for a recording already served opening a clip meanwhile.
+ *
+ * A clip's video and audio are always encrypted: each media segment uploads sealed under the content key of the Camera Key the clip opened with, while its
+ * initialization segment and its playlists upload readable, each playlist naming that key. A camera holding no Camera Key, or one no content key derives
+ * from, refuses every Start that would open a clip, with an upload-refused problem saying why at the first such refusal and again at most once per
+ * interval while they go on. A clip already open keeps the key it opened with.
+ */
+export class CMAFRecordingManagement {
+  /**
+   * The key of each service in a camera's service map.
+   * @private
+   */
+  static readonly SERVICE_KEYS = Object.freeze({
+    buffer: `${CAPABILITY_KEY_PREFIX}cameraBufferManagement`,
+    certificate: `${CAPABILITY_KEY_PREFIX}cameraClientCertificateManagement`,
+    key: `${CAPABILITY_KEY_PREFIX}cameraKeyManagement`,
+  })
+
+  /**
+   * Each service's key in the order the services are built and a camera's service map holds them.
+   * @private
+   */
+  static readonly SERVICE_KEY_ORDER: readonly string[] = Object.freeze(SERVICE_PARTS.map(part => CMAFRecordingManagement.SERVICE_KEYS[part]))
+
+  /**
+   * The management's services.
+   * @private
+   */
+  readonly services: CMAFRecordingServices
+
+  private readonly feed: ServedRecordings
+
+  private readonly policy: OperatingModePolicy
+
+  private readonly reporter: CameraReporter
+
+  // The camera's reporter's debug events on the management's debug name, which each clip and every control point write through as well.
+  private readonly debug: DebugWriter
+
+  private readonly queue = new CommandQueue()
+
+  private readonly stack = new DisposableStack()
+
+  // Each clip by the hub's Session ID, an ended one kept for its tail, and the timer that forgets each ended one.
+  private readonly clips = new Map<bigint, ClipSession>()
+
+  private readonly tails = new Map<bigint, ReturnType<typeof setTimeout>>()
+
+  private readonly clipContext: ClipContext
+
+  private identity?: Identity
+
+  // The camera's Accessory Information, which a clip's User-Agent names.
+  private accessoryInformation?: AccessoryInformation
+
+  private entry: RecordingProvisioningEntry = {}
+
+  // The camera event queue of the identity held, built at its context from the record's sequence mark.
+  private events?: CameraEventQueue
+
+  // The key a signing request asked a hub to certify, kept until its certificate arrives, another request replaces it or the identity changes.
+  private pendingKey?: KeyObject
+
+  // The held certificate's end, read once as the credential is set.
+  private certificateEnd?: number
+
+  // Whether the held entry lets the camera upload, read once as the entry is set.
+  private readiness: UploadReadiness = { kind: 'unprovisioned' }
+
+  // When the camera last warned of a Start it refused for want of a usable Camera Key, and how many such Starts it has refused since, each cleared when
+  // the reason it cannot upload turns.
+  private refusalWarnedAt?: number
+
+  private refusalsSinceWarning = 0
+
+  // The last Camera Key ID and status the characteristics carry, which means each is updated, and notified, only when it changes.
+  private servedKeyID?: string
+
+  private servedNeedsUpdate?: boolean
+
+  private destroyed = false
+
+  /**
+   * Adopts the saved services or builds them, binds their characteristics, and ends every clip once recording is disallowed or its accessory is
+   * unpublished.
+   * @param options - The camera's served recordings, its operating-mode policy and its reporter.
+   * @param services - The saved services to adopt, each built new when absent.
+   */
+  constructor(options: CMAFRecordingManagementOptions, services: Partial<CMAFRecordingServices> = {}) {
+    this.feed = options.feed
+    this.policy = options.policy
+    this.reporter = options.reporter
+    this.debug = options.reporter.writer(CMAF_RECORDING_DEBUG)
+    this.clipContext = {
+      allocate: () => this.allocate(),
+      debug: this.debug,
+      enqueue: event => this.enqueue(event),
+      ended: clip => this.clipEnded(clip),
+      fail: failure => this.reporter.problem({ kind: 'upload-failed', level: 'warning', sentence: `A clip's upload failed. ${failure}` }),
+      reporter: options.reporter,
+    }
+    this.services = {
+      buffer: services.buffer ?? new Service.CameraBufferManagement('', ''),
+      certificate: services.certificate ?? new Service.CameraClientCertificateManagement('', ''),
+      key: services.key ?? new Service.CameraKeyManagement('', ''),
+    }
+
+    this.bind()
+
+    // The status turns at the start of the renewal window before the certificate's end with no write to mark it: a daily check notifies it while the
+    // camera runs.
+    const check = setInterval(() => this.publish(), DAILY)
+
+    check.unref()
+    this.stack.defer(() => clearInterval(check))
+    this.publish()
+
+    this.policy.subscribeDerivation('recordingPublished', (allowed) => {
+      if (!allowed) {
+        this.cancelClips()
+      }
+    })
+  }
+
+  /**
+   * Reconciles each service in a restored service map: each saved service under its key is adopted, and a missing one is built and inserted.
+   * @param serviceMap - The camera's service map, changed in place.
+   * @param create - Builds the management over the saved services.
+   * @returns Whether the map changed.
+   * @private
+   */
+  static reconcile(serviceMap: ControllerServiceMap, create: (services: Partial<CMAFRecordingServices>) => CMAFRecordingManagement): boolean {
+    const keys = CMAFRecordingManagement.SERVICE_KEYS
+    const saved: Partial<CMAFRecordingServices> = {
+      buffer: serviceMap[keys.buffer] as CameraBufferManagement | undefined,
+      certificate: serviceMap[keys.certificate] as CameraClientCertificateManagement | undefined,
+      key: serviceMap[keys.key] as CameraKeyManagement | undefined,
+    }
+    const { services } = create(saved)
+    let changed = false
+
+    for (const part of SERVICE_PARTS) {
+      if (saved[part] === undefined) {
+        serviceMap[keys[part]] = services[part]
+        changed = true
+      }
+    }
+
+    return changed
+  }
+
+  /**
+   * Takes the camera's accessory context. A context naming the identity held changes nothing; one with no username drops the package in memory, the event
+   * queue, every clip session and the pending key; one naming another identity drops them, loads that identity's package from the record, its clip mark
+   * passed by a margin, and builds its event queue.
+   * @param context - The camera's accessory context.
+   * @private
+   */
+  handleAccessoryContext(context: ControllerAccessoryContext): void {
+    const { accessoryInformation, accessoryUUID, username } = context
+
+    if (this.identity?.username === username && this.identity?.accessoryUUID === accessoryUUID) {
+      return
+    }
+
+    if (username === undefined && this.identity === undefined) {
+      return
+    }
+
+    // The queue goes before the clips end: their events, which no hub of the identity held will read, save no mark under it, and a context with no
+    // username, which an accessory's destroy hands once its data is removed, writes nothing to the record.
+    this.events = undefined
+    this.cancelClips()
+    this.forgetClips()
+    this.identity = username === undefined
+      ? undefined
+      : { accessoryUUID, username }
+    this.accessoryInformation = accessoryInformation
+    this.pendingKey = undefined
+
+    const loaded = this.loadEntry()
+
+    // The raised clip mark is saved with the sequence mark the event queue's build saves, before any Clip ID is answered.
+    this.setEntry(loaded.clipMark === undefined
+      ? loaded
+      : { ...loaded, clipMark: loaded.clipMark + CLIP_MARK_MARGIN })
+
+    if (this.identity !== undefined) {
+      this.buildEvents()
+    }
+  }
+
+  /**
+   * Drops the pending key, reads the package again from the record, ends every clip, each queuing its CMAF error, and empties the event queue keeping its
+   * counter. A second run in the same removal finds nothing changed and changes nothing.
+   */
+  handleFactoryReset(): void {
+    this.pendingKey = undefined
+
+    // The record is read before any clip ends: the entry held while the clips end, and their events save the sequence mark, is the one the accessory
+    // left, an unpairing's clear among them.
+    this.setEntry(this.loadEntry())
+    this.cancelClips()
+    this.events?.acknowledge(this.events.sequenceNumber)
+  }
+
+  /**
+   * Queues a Motion event at each edge of the camera's motion sensor's Motion Detected, which carries no motion while Motion Enabled reads off.
+   * @param detected - Whether motion is detected.
+   * @private
+   */
+  motionChanged(detected: boolean): void {
+    this.enqueue({ active: detected, type: CameraBufferEventType.MOTION })
+  }
+
+  // The identity's stored entry, empty without an identity, each part the record leaves out written as a debug event under the record's debug name.
+  private loadEntry(): RecordingProvisioningEntry {
+    if (this.identity === undefined) {
+      return {}
+    }
+
+    return RecordingProvisioning.load(this.identity.username, this.identity.accessoryUUID, part => this.reporter.debug(PROVISIONING_DEBUG, 'part-unreadable', () => ({
+      part,
+      sentence: `A stored recording provisioning entry holds an unreadable ${part}, which is left out.`,
+    }))) ?? {}
+  }
+
+  /* Builds the identity's event queue from the record's sequence mark, sets Buffer Event Sequence Number to it at once and saves the queue's counter as the
+   * mark at once, which is why no number is used twice across a crash. A restored mark within two skip-aheads of 2^64 reads as absent, and the counter cannot wrap.
+   */
+  private buildEvents(): void {
+    let restoredMark = this.entry.sequenceMark
+
+    if (restoredMark !== undefined && restoredMark >= MARK_LIMIT) {
+      this.debug('sequence-mark-dropped', () => ({
+        sentence: 'A restored event sequence mark lies within two skip-aheads of 2^64. The event queue starts as if none was stored.',
+      }))
+      restoredMark = undefined
+    }
+
+    this.events = new CameraEventQueue({ reporter: this.reporter, restoredMark })
+    this.services.buffer.updateCharacteristic(Characteristic.BufferEventSequenceNumber, this.events.characteristicValue)
+    this.saveMark()
+  }
+
+  // Queues an event, sets Buffer Event Sequence Number to the queue's counter, and saves the counter as the mark once it passes the saved one by half a
+  // skip-ahead.
+  private enqueue(event: CameraBufferEventInput): void {
+    const events = this.events
+
+    if (events === undefined || this.destroyed) {
+      return
+    }
+
+    events.enqueue(event)
+    this.services.buffer.updateCharacteristic(Characteristic.BufferEventSequenceNumber, events.characteristicValue)
+
+    if (events.sequenceNumber - (this.entry.sequenceMark ?? 0n) >= SKIP_AHEAD / 2n) {
+      this.saveMark()
+    }
+  }
+
+  // Saves the queue's counter as the sequence mark, beside the held clip mark, into the record as it stands, and the save writes back no part of the
+  // package the record does not hold. The mark moves outside any write a hub makes: a save that fails is a storage-failed problem naming the failure,
+  // the camera serving from memory, and every later event saves again until one succeeds.
+  private saveMark(): void {
+    const identity = this.identity
+
+    if (this.events === undefined || identity === undefined || this.destroyed) {
+      return
+    }
+
+    const sequenceMark = this.events.sequenceNumber
+
+    try {
+      RecordingProvisioning.saveMarks(identity.username, identity.accessoryUUID, { clipMark: this.entry.clipMark, sequenceMark })
+      this.entry = { ...this.entry, sequenceMark }
+    } catch (error) {
+      this.storageFailed(`The camera's recording provisioning record could not be written: ${errorMessage(error)}`, error)
+    }
+  }
+
+  // Takes the next clip number, the held clip mark plus one, saved as the mark beside the held sequence mark into the record as it stands before it is
+  // used, which is why no number is used again, across a crash or by another clip, and no part of the package the record does not hold is written back. It
+  // throws when the record cannot save it, and after the management's destroy has started. No unsaved number is used.
+  private allocate(): bigint {
+    const { accessoryUUID, username } = this.served()
+    const clipMark = (this.entry.clipMark ?? 0n) + 1n
+
+    RecordingProvisioning.saveMarks(username, accessoryUUID, { clipMark, sequenceMark: this.entry.sequenceMark })
+    this.entry = { ...this.entry, clipMark }
+
+    return clipMark
+  }
+
+  private async eventCommand({ command, limit, sequenceNumber }: BufferEventCommandRequest): Promise<BufferEventCommandResponse> {
+    this.served()
+
+    const events = this.events!
+
+    if (command === BufferEventCommandType.QUERY) {
+      return {
+        events: events.query(sequenceNumber, limit),
+      }
+    }
+
+    events.acknowledge(sequenceNumber)
+
+    return { events: [] }
+  }
+
+  // Hands the feed a hub's verdict on the fragment its Start names, holds each clip at a Should Not Record verdict on the fragment the feed found, and lets
+  // each clip read its window again.
+  private async activityCommand({ activity, start }: BufferActivityCommandRequest): Promise<object> {
+    const record = activity === BufferActivity.SHOULD_RECORD
+
+    this.debug('fragment-judged', () => {
+      const verdict = record
+        ? 'Should Record'
+        : 'Should Not Record'
+
+      return {
+        sentence: `Buffer Activity Command judges the fragment at ${start} ${verdict}.`,
+        start: String(start),
+        verdict,
+      }
+    })
+
+    const judged = this.feed.judged(start, record)
+
+    for (const clip of this.clips.values()) {
+      if (!record && judged !== undefined) {
+        clip.holdBefore(judged.recording, judged.index)
+      }
+
+      clip.reconsider()
+    }
+
+    return {}
+  }
+
+  /* Buffer Upload Command, keyed by the hub's Session ID. A Start with a new Session ID opens a clip, with a paused one's resumes it, and with any other
+   * known one answers its Clip ID; a Stop stops the clip it names, and StartAndStop opens a clip and stops it. An ended clip's Session ID answers its Clip
+   * ID for the tail.
+   */
+  private async uploadCommand(request: BufferUploadCommandRequest): Promise<BufferUploadCommandResponse> {
+    this.served()
+
+    const { command, sessionID, start } = request
+    const clip = this.clips.get(sessionID)
+
+    if (command === BufferUploadCommandType.STOP) {
+      const { action, place } = stopOf(request, this.debug)
+
+      if (clip === undefined) {
+        this.debug('stop-refused-no-session', () => ({ sentence: 'Buffer Upload Command refuses a Stop naming no session.' }))
+        throw new HapStatusError(HAPStatus.RESOURCE_DOES_NOT_EXIST)
+      }
+
+      clip.stopAt(place, action)
+
+      return { clipID: clip.clipID }
+    }
+
+    // The codec requires none of the optional fields, which is why a Start without its place, or a StartAndStop without its Stop, is refused before it changes anything.
+    if (start === undefined) {
+      this.debug('start-refused-no-place', () => ({ sentence: 'Buffer Upload Command refuses a Start without its place.' }))
+      throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    }
+
+    const bound = command === BufferUploadCommandType.START_AND_STOP
+      ? stopOf(request, this.debug)
+      : undefined
+
+    if (clip?.state === 'paused') {
+      this.resume(clip, start)
+    }
+
+    const opened = clip ?? this.open(sessionID, start)
+
+    if (bound !== undefined) {
+      opened.stopAt(bound.place, bound.action)
+    }
+
+    return { clipID: opened.clipID }
+  }
+
+  /* Opens a clip at the fragment a Start names. It is refused while the camera holds no credential or no publishing point, while recording is disallowed
+   * or the accessory is unpublished, whatever the plugin states of the camera's source, while the camera holds no Camera Key a content key derives from, a
+   * refusal that also raises the problem refusalWarning states, and with no recording to draw on: a place that matches no fragment start within half a
+   * fragment across every recording the feed keeps, or one whose bytes are released. Its Clip ID is saved before the answer, and a save that fails opens
+   * and queues nothing. The clip's reader opens in this same turn as the check that found the fragment's bytes.
+   */
+  private open(sessionID: bigint, start: bigint): ClipSession {
+    const { readiness } = this
+
+    if (readiness.kind === 'unprovisioned' || !this.policy.recordingPublished()) {
+      this.debug('start-refused-not-ready', () => ({
+        sentence: 'Buffer Upload Command refuses a Start while the camera holds no credential or no publishing point, recording is disallowed or the '
+          + 'accessory is unpublished.',
+      }))
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    // A camera that cannot encrypt a clip's video and audio refuses before any fragment is read, any clip number spent or any event queued.
+    if (readiness.kind !== 'ready') {
+      this.debug('start-refused-keyless', () => ({
+        sentence: 'Buffer Upload Command refuses a Start while the camera holds no Camera Key it can encrypt a clip\'s video and audio with.',
+      }))
+      this.refusalWarning(readiness)
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    const found = this.feed.fragmentAt(start, 'start')
+
+    if (found?.fragment.bytes === undefined) {
+      this.debug('start-refused-no-recording', () => ({ sentence: 'Buffer Upload Command refuses a Start with no recording to draw on.' }))
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    let clipID: bigint
+
+    try {
+      clipID = this.allocate()
+    } catch (error) {
+      this.storageFailed(`Buffer Upload Command could not save the clip number: ${errorMessage(error)}`, error)
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    }
+
+    this.enqueue({ cmafSessionID: clipID, type: CameraBufferEventType.CMAF_SESSION_START })
+
+    const { contentKey, credential, point } = readiness
+    const clip = new ClipSession({
+      clipID,
+      context: this.clipContext,
+      from: found.fragment.index,
+      identity: {
+        contentKey,
+        credential,
+        point,
+        userAgent: this.userAgent(),
+      },
+      recording: found.recording,
+      sessionID,
+    })
+
+    this.clips.set(sessionID, clip)
+    this.debug('clip-opened', () => ({
+      clipID: String(clipID),
+      fragment: found.fragment.index,
+      sentence: `Clip ${clipID} opens at fragment ${found.fragment.index}.`,
+    }))
+
+    return clip
+  }
+
+  /* Raises an upload-refused problem for a Start refused for want of a Camera Key the camera can encrypt a clip with: at the first such refusal since the
+   * reason it cannot upload last turned, and after it only once the interval has passed on the clock since the last such problem, then naming how many
+   * Starts the camera has refused since that problem, this one among them. A hub that repeats a refused Start cannot flood the camera's channel or the
+   * console, and a camera that goes on refusing is never quiet for longer than the interval, a clock set back reading as the interval passed. Each refusal
+   * reads the clock itself, and no timer is armed.
+   */
+  private refusalWarning(readiness: Extract<UploadReadiness, { kind: 'keyless' | 'unusable' }>): void {
+    const now = Date.now()
+
+    this.refusalsSinceWarning++
+
+    if (this.refusalWarnedAt !== undefined && now >= this.refusalWarnedAt && now - this.refusalWarnedAt < REFUSAL_WARNING_INTERVAL) {
+      return
+    }
+
+    const reason = readiness.kind === 'keyless'
+      ? 'the camera holds no Camera Key to encrypt its video and audio with.'
+      : `the camera cannot encrypt its video and audio with the Camera Key it holds: ${readiness.reason}`
+    const since = this.refusalWarnedAt === undefined
+      ? ''
+      : ` The camera has refused ${counted(this.refusalsSinceWarning, 'request')} for a clip since the last warning.`
+
+    this.reporter.problem({ kind: 'upload-refused', level: 'warning', sentence: `No clip is uploaded, because ${reason}${since}` })
+    this.refusalWarnedAt = now
+    this.refusalsSinceWarning = 0
+  }
+
+  // Resumes a paused clip at the fragment a Start names, refusing while that fragment's bytes are gone, the clip staying paused with its stop.
+  private resume(clip: ClipSession, start: bigint): void {
+    const found = this.feed.fragmentAt(start, 'start')
+
+    if (found?.fragment.bytes === undefined) {
+      this.debug('resume-refused-no-recording', () => ({ sentence: 'Buffer Upload Command refuses a resume with no recording to draw on.' }))
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    clip.resume(found.recording, found.fragment.index)
+  }
+
+  // Ends every open or paused clip with CMAF Error CANCELED, each queuing its event as any ended clip does.
+  private cancelClips(): void {
+    for (const clip of this.clips.values()) {
+      clip.end(CMAFError.CANCELED)
+    }
+  }
+
+  // Keeps an ended clip's Session ID answering its Clip ID for the tail, on an unreferenced timer.
+  private clipEnded({ sessionID }: ClipSession): void {
+    const tail = setTimeout(() => {
+      this.tails.delete(sessionID)
+      this.clips.delete(sessionID)
+    }, ENDED_TAIL)
+
+    tail.unref()
+    this.tails.set(sessionID, tail)
+  }
+
+  // Forgets every clip and releases each tail's timer.
+  private forgetClips(): void {
+    for (const tail of this.tails.values()) {
+      clearTimeout(tail)
+    }
+
+    this.tails.clear()
+    this.clips.clear()
+  }
+
+  // The User-Agent of a clip's requests, from the camera's Accessory Information as it reads when the clip opens.
+  private userAgent(): string {
+    const information = this.accessoryInformation
+    const field = (type: typeof Characteristic.Manufacturer): string => userAgentField(information?.getCharacteristic(type).value)
+
+    return `HKSV/3.0 HAP-NodeJS/${libraryVersion()} (${field(Characteristic.Manufacturer)}; ${field(Characteristic.Model)}; ${field(Characteristic.FirmwareRevision)})`
+  }
+
+  // Reports a write of the camera's recording provisioning record that failed as the camera's storage-failed problem, at the level `warning`, the sentence
+  // naming the failure and the thrown value carried as thrown.
+  private storageFailed(sentence: string, error: unknown): void {
+    this.reporter.problem({
+      error,
+      kind: 'storage-failed',
+      level: 'warning',
+      sentence,
+    })
+  }
+
+  /**
+   * Releases everything the management holds, each clip ended and its upload closed; from the moment it starts the management writes nothing to the record.
+   */
+  async destroy(): Promise<void> {
+    this.destroyed = true
+    this.pendingKey = undefined
+
+    const clips = [
+      ...this.clips.values(),
+    ]
+
+    this.cancelClips()
+    this.forgetClips()
+    this.events = undefined
+    this.stack.dispose()
+    await Promise.all(clips.map(async clip => clip.settled()))
+  }
+
+  private bind(): void {
+    const point = this.services.buffer.getCharacteristic(Characteristic.CameraRecordingPublishingPoint)
+    const certificate = this.services.certificate.getCharacteristic(Characteristic.CameraClientCertificate)
+    const cameraKey = this.services.key.getCharacteristic(Characteristic.CameraKey)
+
+    // The publishing point carries a hub's token in its URL, which is why it is kept out of the characteristic's value and the accessory cache, and with the Camera
+    // Key and the client certificate it is written, and read, by an admin alone.
+    point.setProps({
+      adminOnlyAccess: [Access.READ, Access.WRITE],
+      sensitive: true,
+      transient: true,
+    })
+    certificate.setProps({
+      adminOnlyAccess: [Access.READ, Access.WRITE],
+    })
+    cameraKey.setProps({
+      adminOnlyAccess: [Access.WRITE],
+    })
+    this.services.buffer.getCharacteristic(Characteristic.BufferActivityCommand).setProps({ transient: true })
+
+    point.onGet(() => this.entry.publishingPoint === undefined
+      ? ''
+      : encodeCameraRecordingPublishingPoint(this.entry.publishingPoint))
+    certificate.onGet(() => this.entry.credential === undefined
+      ? ''
+      : encodeCameraClientCertificateRequest({ ca: this.entry.credential.ca, clientCertificate: this.entry.credential.certificate }))
+    this.services.key.getCharacteristic(Characteristic.CameraKeyID).onGet(() => this.publish().keyID)
+    this.services.certificate.getCharacteristic(Characteristic.CameraClientCertificateStatus).onGet(() => this.publish().status)
+
+    wireControlPoint(
+      this.services.certificate.getCharacteristic(Characteristic.CameraClientCSR),
+      this.queue,
+      this.debug,
+      decodeCameraClientCSRRequest,
+      this.signingRequest.bind(this),
+      encodeCameraClientCSRResponse,
+    )
+    wireControlPoint(
+      this.services.buffer.getCharacteristic(Characteristic.BufferEventCommand),
+      this.queue,
+      this.debug,
+      decodeBufferEventCommandRequest,
+      this.eventCommand.bind(this),
+      encodeBufferEventCommandResponse,
+    )
+    wireControlPoint(
+      this.services.buffer.getCharacteristic(Characteristic.BufferUploadCommand),
+      this.queue,
+      this.debug,
+      decodeBufferUploadCommandRequest,
+      this.uploadCommand.bind(this),
+      encodeBufferUploadCommandResponse,
+    )
+    wireControlPoint(
+      this.services.buffer.getCharacteristic(Characteristic.BufferActivityCommand),
+      this.queue,
+      this.debug,
+      decodeBufferActivityCommandRequest,
+      this.activityCommand.bind(this),
+      () => undefined,
+    )
+    wireControlPoint(certificate, this.queue, this.debug, clearable(decodeCameraClientCertificateRequest), this.clientCertificate.bind(this), () => undefined)
+    wireControlPoint(cameraKey, this.queue, this.debug, decodeCameraKey, this.cameraKey.bind(this), () => undefined)
+    wireControlPoint(point, this.queue, this.debug, clearable(decodeCameraRecordingPublishingPoint), this.publishingPoint.bind(this), () => undefined)
+  }
+
+  // A provisioning write is served while the management stands and knows the identity it provisions; any other is refused before it changes anything.
+  private served(): Identity {
+    if (this.destroyed || this.identity === undefined) {
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    return this.identity
+  }
+
+  private async signingRequest({ nonce }: CameraClientCSRRequest): Promise<CameraClientCSRResponse> {
+    const { username } = this.served()
+    let request: Awaited<ReturnType<typeof createSigningRequest>>
+
+    try {
+      request = await createSigningRequest(nonce, username)
+    } catch (error) {
+      this.debug('nonce-refused', () => ({
+        message: errorMessage(error),
+        sentence: `Camera Client CSR refuses a nonce it cannot sign: ${errorMessage(error)}`,
+      }))
+      throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    }
+
+    this.pendingKey = request.privateKey
+
+    return { csr: request.csr, nonceSignature: request.nonceSignature }
+  }
+
+  private async clientCertificate(request: CameraClientCertificateRequest | typeof CLEAR): Promise<object> {
+    this.served()
+
+    if (request === CLEAR) {
+      this.save({ ...this.entry, cameraKey: undefined, credential: undefined })
+
+      return {}
+    }
+
+    const privateKey = this.pendingKey
+
+    try {
+      const certificate = new X509Certificate(request.clientCertificate)
+      const ca = new X509Certificate(request.ca)
+
+      if (privateKey === undefined || !certificate.checkPrivateKey(privateKey) || !certificate.verify(ca.publicKey)) {
+        throw new Error('The certificate does not certify the pending key under its CA.')
+      }
+    } catch (error) {
+      this.debug('certificate-refused', () => ({
+        message: errorMessage(error),
+        sentence: `Camera Client Certificate refuses a certificate: ${errorMessage(error)}`,
+      }))
+      throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    }
+
+    this.save({
+      ...this.entry,
+      credential: { ca: request.ca, certificate: request.clientCertificate, privateKey },
+    })
+    this.pendingKey = undefined
+
+    return {}
+  }
+
+  private async cameraKey(cameraKey: CameraKeyPayload): Promise<object> {
+    this.served()
+    this.save({ ...this.entry, cameraKey })
+
+    return {}
+  }
+
+  private async publishingPoint(point: CameraRecordingPublishingPointPayload | typeof CLEAR): Promise<object> {
+    this.served()
+
+    if (point === CLEAR) {
+      this.save({ ...this.entry, publishingPoint: undefined })
+
+      return {}
+    }
+
+    try {
+      parsePublishingPointURL(point.url)
+    } catch (error) {
+      this.debug('point-refused', () => ({
+        message: errorMessage(error),
+        sentence: `Camera Recording Publishing Point refuses a point: ${errorMessage(error)}`,
+      }))
+      throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    }
+
+    if (point.serverCACertificates.length === 0) {
+      this.debug('point-refused-no-server-ca', () => ({ sentence: 'Camera Recording Publishing Point refuses a point with no server CA.' }))
+      throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    }
+
+    this.save({ ...this.entry, publishingPoint: point })
+
+    return {}
+  }
+
+  // Saves the whole entry, its marks with it, and takes it as the one held once the record has it. A save that fails leaves the entry held as it was and
+  // answers the write with a failure the hub repeats; a save that would leave the record as it is writes nothing.
+  private save(entry: RecordingProvisioningEntry): void {
+    const { accessoryUUID, username } = this.served()
+
+    try {
+      RecordingProvisioning.save(username, accessoryUUID, entry)
+    } catch (error) {
+      this.storageFailed(`The recording provisioning record could not be saved: ${errorMessage(error)}`, error)
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    }
+
+    this.setEntry(entry)
+  }
+
+  // Takes an entry as the one held: the certificate's end read, whether the camera can upload read, the feed holding while it can, which is what
+  // provisioned for uploads means, and the characteristics published. The refusal warning's state is cleared only when the reason the camera cannot upload
+  // turns: a write that leaves it refusing for the same reason, a hub writing the same key again among them, brings no warning sooner than the interval.
+  private setEntry(entry: RecordingProvisioningEntry): void {
+    const previous = this.readiness
+
+    this.entry = entry
+    this.certificateEnd = undefined
+    this.readiness = readinessOf(entry)
+
+    if (previous.kind !== this.readiness.kind || (previous.kind === 'unusable' && this.readiness.kind === 'unusable' && previous.reason !== this.readiness.reason)) {
+      this.refusalWarnedAt = undefined
+      this.refusalsSinceWarning = 0
+    }
+
+    this.feed.holding = this.readiness.kind === 'ready'
+
+    if (entry.credential !== undefined) {
+      try {
+        this.certificateEnd = new X509Certificate(entry.credential.certificate).validToDate.getTime()
+      } catch {
+        // A stored certificate that does not parse has no end, and the status reads Needs Update until a hub writes another.
+        this.certificateEnd = Number.NEGATIVE_INFINITY
+      }
+    }
+
+    this.publish()
+  }
+
+  // Computes Camera Key ID and the status from the entry and the clock, and updates each characteristic only when its value turns, which notifies it.
+  private publish(): { keyID: string, status: string } {
+    const keyID = this.entry.cameraKey === undefined
+      ? ''
+      : encodeCameraKeyID({ keyID: this.entry.cameraKey.keyNumber })
+    const needsUpdate = !isWhole(this.entry) || (this.certificateEnd ?? 0) - RENEWAL_WINDOW <= Date.now()
+    const status = encodeCameraClientCertificateStatus({ needsUpdate })
+
+    if (this.destroyed) {
+      return { keyID, status }
+    }
+
+    if (keyID !== this.servedKeyID) {
+      this.servedKeyID = keyID
+      this.services.key.updateCharacteristic(Characteristic.CameraKeyID, keyID)
+    }
+
+    if (needsUpdate !== this.servedNeedsUpdate) {
+      this.servedNeedsUpdate = needsUpdate
+      this.services.certificate.updateCharacteristic(Characteristic.CameraClientCertificateStatus, status)
+    }
+
+    return { keyID, status }
+  }
+}
+
+// A command's Stop and what it does there, refusing a command that lacks its place or its action as malformed, its debug event through the writer given.
+function stopOf({ stop, stopAction }: BufferUploadCommandRequest, debug: DebugWriter): { action: BufferUploadStopAction, place: bigint } {
+  if (stop === undefined || stopAction === undefined) {
+    debug('stop-refused-no-place', () => ({ sentence: 'Buffer Upload Command refuses a Stop without its place and its action.' }))
+    throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+  }
+
+  return { action: stopAction, place: stop }
+}
+
+// A decoder that reads a write of no bytes as the hub's clear, and every other write through the codec.
+function clearable<Request>(decode: (value: string) => Request): (value: string) => Request | typeof CLEAR {
+  return value => value === ''
+    ? CLEAR
+    : decode(value)
+}

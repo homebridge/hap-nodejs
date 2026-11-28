@@ -1,0 +1,433 @@
+import type { TrackFixture } from '../../../test-utils/mp4Fixtures.js'
+
+import { Buffer } from 'node:buffer'
+
+import { describe, expect, it } from 'vitest'
+
+import {
+  box,
+  initializationSegment,
+  mediaFragment,
+  mp4aSampleEntry,
+  opusSampleEntry,
+  prft,
+  skeletonPackets,
+  STYP,
+  visualSampleEntry,
+} from '../../../test-utils/mp4Fixtures.js'
+import { walkBoxes } from '../mp4/mp4Boxes.js'
+import { ProducerReferenceTimeWriter } from './ProducerReferenceTimeWriter.js'
+
+const WALL_CLOCK = Date.parse('2026-11-12T00:00:00.000Z')
+const VIDEO: TrackFixture = { handler: 'vide', id: 1, timescale: 90000 }
+
+const BEFORE_INITIALIZATION = 'The recording yielded a media fragment before any initialization segment.'
+const NO_VIDEO_TRACK = 'The recording yielded an initialization segment with no video track.'
+const UNREADABLE = 'The recording yielded a packet whose boxes cannot be read.'
+const UNTIMEABLE = 'The recording yielded a media fragment with no decode time for its video track.'
+
+// A writer that has read an initialization segment of the tracks given.
+function initialized(...tracks: TrackFixture[]): ProducerReferenceTimeWriter {
+  const writer = new ProducerReferenceTimeWriter()
+
+  writer.write(initializationSegment(...tracks), WALL_CLOCK)
+
+  return writer
+}
+
+// The fields of the box written at an offset of a packet.
+function written(packet: Buffer, offset = 0): { media: bigint, ntp: bigint, track: number, type: string, versionAndFlags: number } {
+  return {
+    media: packet.readBigUInt64BE(offset + 24),
+    ntp: packet.readBigUInt64BE(offset + 16),
+    track: packet.readUInt32BE(offset + 12),
+    type: packet.toString('latin1', offset + 4, offset + 8),
+    versionAndFlags: packet.readUInt32BE(offset + 8),
+  }
+}
+
+describe('producerReferenceTimeWriter', () => {
+  describe('packets it passes as they came', () => {
+    it('passes a packet holding no boxes, the one-byte end marker among them', () => {
+      const writer = initialized(VIDEO)
+
+      for (const packet of [
+        Buffer.alloc(1),
+        Buffer.alloc(0),
+        Buffer.from('00000004', 'hex'),
+      ]) {
+        expect(writer.write(packet, WALL_CLOCK)).toBe(packet)
+      }
+    })
+
+    it('passes boxes holding neither an initialization segment nor a fragment, a producer reference time box among them kept', () => {
+      const writer = initialized(VIDEO)
+
+      for (const packet of [
+        Buffer.concat([
+          box('free'),
+          prft(),
+        ]),
+        prft(),
+        STYP,
+      ]) {
+        expect(writer.write(packet, WALL_CLOCK)).toBe(packet)
+      }
+    })
+  })
+
+  describe('initialization segments', () => {
+    it('reads a fresh initialization segment\'s track and timescale, keeping the stream\'s anchor', () => {
+      const writer = initialized(VIDEO)
+      const first = writer.write(mediaFragment({ decodeTime: 0n, trackId: 1 }), WALL_CLOCK)
+
+      writer.write(initializationSegment({ handler: 'vide', id: 2, timescale: 15360 }), WALL_CLOCK + 60000)
+
+      const later = writer.write(mediaFragment({ decodeTime: 15360n, trackId: 2 }), WALL_CLOCK + 60000)
+
+      expect(written(later)).toMatchObject({ media: 15360n, ntp: written(first).ntp + 2n ** 32n, track: 2 })
+    })
+
+    it('times the video track when audio is track 1', () => {
+      const writer = initialized({ handler: 'soun', id: 1, timescale: 16000 }, { handler: 'vide', id: 2, timescale: 90000 })
+      const packet = writer.write(mediaFragment({ decodeTime: 32000n, trackId: 1 }, { decodeTime: 180000n, trackId: 2 }), WALL_CLOCK)
+
+      expect(written(packet)).toMatchObject({ media: 180000n, ntp: 0xEE9F800000000000n, track: 2 })
+    })
+
+    it('times the first of two video tracks, and refuses a video track of timescale 0 or a movie of audio alone as no video track', () => {
+      const writer = initialized(VIDEO, { handler: 'vide', id: 2, timescale: 15360 })
+
+      expect(written(writer.write(mediaFragment({ decodeTime: 0n, trackId: 1 }, { decodeTime: 0n, trackId: 2 }), WALL_CLOCK)).track).toBe(1)
+
+      for (const track of [
+        { ...VIDEO, timescale: 0 },
+        { handler: 'soun', id: 1, timescale: 16000 },
+      ]) {
+        expect(() => new ProducerReferenceTimeWriter().write(initializationSegment(track), WALL_CLOCK)).toThrow(NO_VIDEO_TRACK)
+      }
+    })
+  })
+
+  describe('fragments', () => {
+    it('writes a version 1 box with flags 24 immediately before a fragment, carrying the video track, the clock and the decode time', () => {
+      const fragment = mediaFragment({ decodeTime: 0n, trackId: 1 })
+      const packet = initialized(VIDEO).write(fragment, WALL_CLOCK)
+
+      expect(packet).toHaveLength(32 + fragment.length)
+      expect(packet.readUInt32BE(0)).toBe(32)
+      expect(written(packet)).toEqual({
+        media: 0n,
+        ntp: 0xEE9F800000000000n,
+        track: 1,
+        type: 'prft',
+        versionAndFlags: 0x01000018,
+      })
+      expect(packet.subarray(32)).toEqual(fragment)
+    })
+
+    it('reads a decode time of version 0', () => {
+      const packet = initialized(VIDEO).write(mediaFragment({ decodeTime: 360000n, trackId: 1, version: 0 }), WALL_CLOCK)
+
+      expect(written(packet).media).toBe(360000n)
+    })
+
+    it('writes a box before each of two fragments in one packet', () => {
+      const first = mediaFragment({ decodeTime: 0n, trackId: 1 })
+      const second = mediaFragment({ decodeTime: 90000n, trackId: 1 })
+      const packet = initialized(VIDEO).write(Buffer.concat([first, second]), WALL_CLOCK)
+
+      expect(packet.subarray(32, 32 + first.length)).toEqual(first)
+      expect(packet.subarray(64 + first.length)).toEqual(second)
+      expect(written(packet, 32 + first.length)).toMatchObject({ media: 90000n, ntp: written(packet).ntp + 2n ** 32n })
+    })
+
+    it('reads an initialization segment and stamps the fragment that follows it in one packet', () => {
+      const initialization = initializationSegment(VIDEO)
+      const fragment = mediaFragment({ decodeTime: 0n, trackId: 1 })
+      const packet = new ProducerReferenceTimeWriter().write(Buffer.concat([initialization, fragment]), WALL_CLOCK)
+
+      expect(packet.subarray(0, initialization.length)).toEqual(initialization)
+      expect(written(packet, initialization.length).track).toBe(1)
+      expect(packet.subarray(initialization.length + 32)).toEqual(fragment)
+    })
+
+    it('writes the box after a segment type box, immediately before the fragment', () => {
+      const fragment = mediaFragment({ decodeTime: 0n, trackId: 1 })
+      const packet = initialized(VIDEO).write(Buffer.concat([STYP, fragment]), WALL_CLOCK)
+
+      expect(packet.subarray(0, STYP.length)).toEqual(STYP)
+      expect(written(packet, STYP.length).type).toBe('prft')
+      expect(packet.subarray(STYP.length + 32)).toEqual(fragment)
+    })
+  })
+
+  describe('contract errors', () => {
+    it('refuses a fragment before any initialization segment, first or after the end marker', () => {
+      const fragment = mediaFragment({ decodeTime: 0n, trackId: 1 })
+      const afterMarker = new ProducerReferenceTimeWriter()
+
+      afterMarker.write(Buffer.alloc(1), WALL_CLOCK)
+
+      expect(() => new ProducerReferenceTimeWriter().write(fragment, WALL_CLOCK)).toThrow(BEFORE_INITIALIZATION)
+      expect(() => afterMarker.write(fragment, WALL_CLOCK)).toThrow(BEFORE_INITIALIZATION)
+    })
+
+    it('refuses a fragment with no run of the video track, or a video run with no decode time', () => {
+      const writer = initialized(VIDEO)
+
+      expect(() => writer.write(mediaFragment({ decodeTime: 0n, trackId: 2 }), WALL_CLOCK)).toThrow(UNTIMEABLE)
+      expect(() => writer.write(mediaFragment({ trackId: 1 }), WALL_CLOCK)).toThrow(UNTIMEABLE)
+    })
+
+    it('refuses a fragment followed by a box running past the packet', () => {
+      const packet = Buffer.concat([
+        mediaFragment({ decodeTime: 0n, trackId: 1 }),
+        Buffer.from('0000004066726565', 'hex'),
+      ])
+
+      expect(() => initialized(VIDEO).write(packet, WALL_CLOCK)).toThrow(UNREADABLE)
+    })
+
+    it('refuses an initialization segment followed by a box running past the packet', () => {
+      const packet = Buffer.concat([
+        initializationSegment(VIDEO),
+        Buffer.from('0000004066726565', 'hex'),
+      ])
+
+      expect(() => new ProducerReferenceTimeWriter().write(packet, WALL_CLOCK)).toThrow(UNREADABLE)
+    })
+
+    it('refuses a malformed box inside an initialization segment and inside a fragment', () => {
+      const movie = box('moov', Buffer.from('0000004074726166', 'hex'))
+      const fragment = box('moof', box('traf', Buffer.from('0000000474666864', 'hex')))
+
+      expect(() => new ProducerReferenceTimeWriter().write(movie, WALL_CLOCK)).toThrow(UNREADABLE)
+      expect(() => initialized(VIDEO).write(fragment, WALL_CLOCK)).toThrow(UNREADABLE)
+    })
+  })
+
+  describe('the clock', () => {
+    it.each([
+      [
+        'at whole seconds',
+        '2026-11-12T00:00:00.000Z',
+        VIDEO,
+        [0n, 360000n],
+        ['00000020707266740100001800000001ee9f8000000000000000000000000000', '00000020707266740100001800000001ee9f8004000000000000000000057e40'],
+      ],
+      [
+        'from a first fragment past its track\'s start',
+        '2026-11-12T00:00:00.250Z',
+        { handler: 'vide', id: 2, timescale: 15360 },
+        [61440n, 122880n],
+        ['00000020707266740100001800000002ee9f800040000000000000000000f000', '00000020707266740100001800000002ee9f800440000000000000000001e000'],
+      ],
+      [
+        'across the NTP era\'s wrap',
+        '2036-02-07T06:28:16.000Z',
+        VIDEO,
+        [0n, 360000n],
+        ['0000002070726674010000180000000100000000000000000000000000000000', '0000002070726674010000180000000100000004000000000000000000057e40'],
+      ],
+      [
+        'with a 64-bit decode time',
+        '2026-11-12T00:00:00.000Z',
+        VIDEO,
+        [4295057296n],
+        ['00000020707266740100001800000001ee9f8000000000000000000100015f90'],
+      ],
+      [
+        'flooring each fraction, as one anchor plus each decode time',
+        '2026-11-12T00:00:00.003Z',
+        VIDEO,
+        [1n, 3001n],
+        ['00000020707266740100001800000001ee9f800000c49ba50000000000000001', '00000020707266740100001800000001ee9f8000094d242e0000000000000bb9'],
+      ],
+    ] as const)('writes the clock %s', (_name, wallClock, track, decodeTimes, boxes) => {
+      const writer = initialized(track)
+      const start = Date.parse(wallClock)
+
+      // Every later fragment is written at a later wall clock, which the box never reads.
+      const written = decodeTimes.map((decodeTime, index) => writer.write(mediaFragment({ decodeTime, trackId: track.id }), start + index * 7000))
+
+      expect(written.map(packet => packet.subarray(0, 32).toString('hex'))).toEqual(boxes)
+    })
+  })
+
+  describe('readings', () => {
+    it('reads the skeleton in the bytes it writes: each fragment from its box to its mdat\'s end at its box\'s time with its runs\' durations', () => {
+      const [muxed, first, muxedSecond] = skeletonPackets()
+      // The skeleton's packets without the muxer's own producer reference time boxes, as the library's recorder writes none.
+      const initialization = muxed.subarray(0, muxed.length - 32)
+      const second = muxedSecond.subarray(32)
+      const writer = new ProducerReferenceTimeWriter()
+      const written = writer.writePacket(initialization, WALL_CLOCK)
+
+      expect(written.fragments).toEqual([])
+      expect(written.initialization?.bytes).toEqual(initialization)
+      expect(written.initialization?.video).toEqual({ handler: 'vide', id: 1, timescale: 15360 })
+      expect([
+        ...written.initialization!.sampleEntries.values(),
+      ].map(entry => entry?.codec)).toEqual(['avc1.4d400a', 'mp4a.40.2'])
+
+      for (const [packet, duration] of [
+        [first, 62424n],
+        [second, 61440n],
+      ] as const) {
+        const { bytes, fragments } = writer.writePacket(packet, WALL_CLOCK)
+
+        expect(fragments).toHaveLength(1)
+        expect(fragments[0].bytes).toEqual(bytes)
+        expect(walkBoxes(fragments[0].bytes).boxes.map(({ type }) => type)).toEqual(['prft', 'moof', 'mdat'])
+        expect(fragments[0].ntpTime).toBe(bytes.readBigUInt64BE(16))
+        expect(fragments[0].runs.find(({ trackId }) => trackId === 1)?.duration).toBe(duration)
+      }
+    })
+
+    it('reads each fragment of a packet from its own box, leaving out the segment type before it, and no reading from the end marker', () => {
+      const writer = initialized(VIDEO)
+      const packet = Buffer.concat([
+        STYP,
+        mediaFragment({
+          decodeTime: 0n,
+          samples: [3000],
+          trackId: 1,
+        }),
+        STYP,
+        mediaFragment({
+          decodeTime: 3000n,
+          samples: [3000],
+          trackId: 1,
+        }),
+      ])
+      const { bytes, fragments } = writer.writePacket(packet, WALL_CLOCK)
+      const fragmentLength = (bytes.length - 2 * STYP.length) / 2
+
+      expect(fragments.map(fragment => fragment.bytes)).toEqual([
+        bytes.subarray(STYP.length, STYP.length + fragmentLength),
+        bytes.subarray(2 * STYP.length + fragmentLength),
+      ])
+      expect(fragments.map(({ ntpTime }) => ntpTime)).toEqual([0xEE9F800000000000n, 0xEE9F800000000000n + (3000n << 32n) / 90000n])
+      expect(writer.writePacket(Buffer.alloc(1), WALL_CLOCK)).toEqual({
+        bytes: Buffer.alloc(1),
+        fragments: [],
+      })
+    })
+
+    it('keys every track of an initialization segment, a video track whose avcC is too short holding no entry beside its audio track\'s entry', () => {
+      const shortVideo = visualSampleEntry('avc1', 64, 36, box('avcC', Buffer.from([1, 0x4D])))
+      const audio: TrackFixture = {
+        handler: 'soun',
+        id: 2,
+        sampleEntry: mp4aSampleEntry(2),
+        timescale: 16000,
+      }
+      const { initialization } = new ProducerReferenceTimeWriter().writePacket(initializationSegment({ ...VIDEO, sampleEntry: shortVideo }, audio), WALL_CLOCK)
+
+      expect(initialization?.sampleEntries).toEqual(new Map([
+        [1, undefined],
+        [
+          2,
+          { codec: 'mp4a.40.2', type: 'mp4a' },
+        ],
+      ]))
+    })
+
+    it('keys every track of an initialization segment of many tracks, a video track first, reading each track once', () => {
+      const tracks: TrackFixture[] = [
+        VIDEO,
+        ...Array.from({ length: 6000 }, (_, index) => ({
+          handler: 'soun',
+          id: index + 2,
+          sampleEntry: mp4aSampleEntry(2),
+          timescale: 16000,
+        })),
+      ]
+      const { initialization } = new ProducerReferenceTimeWriter().writePacket(initializationSegment(...tracks), WALL_CLOCK)
+
+      expect(initialization?.sampleEntries.size).toBe(6001)
+      expect(Array.from(initialization!.sampleEntries.keys())).toEqual(tracks.map(({ id }) => id))
+      expect(initialization?.sampleEntries.get(6001)).toEqual({ codec: 'mp4a.40.2', type: 'mp4a' })
+    }, 2000)
+
+    it('keys an identifier an mp4a track and a later Opus track share with the mp4a track\'s entry', () => {
+      const tracks: TrackFixture[] = [
+        VIDEO,
+        {
+          handler: 'soun',
+          id: 2,
+          sampleEntry: mp4aSampleEntry(2),
+          timescale: 16000,
+        },
+        {
+          handler: 'soun',
+          id: 2,
+          sampleEntry: opusSampleEntry(),
+          timescale: 48000,
+        },
+      ]
+      const { initialization } = new ProducerReferenceTimeWriter().writePacket(initializationSegment(...tracks), WALL_CLOCK)
+
+      expect(initialization?.sampleEntries).toEqual(new Map([
+        [1, undefined],
+        [
+          2,
+          { codec: 'mp4a.40.2', type: 'mp4a' },
+        ],
+      ]))
+    })
+
+    it('writes with write exactly the bytes writePacket answers, for every packet of the clock\'s vectors and the skeleton', () => {
+      const vectors: { decodeTimes: bigint[], track: TrackFixture, wallClock: string }[] = [
+        {
+          decodeTimes: [0n, 360000n],
+          track: VIDEO,
+          wallClock: '2026-11-12T00:00:00.000Z',
+        },
+        {
+          decodeTimes: [61440n, 122880n],
+          track: { handler: 'vide', id: 2, timescale: 15360 },
+          wallClock: '2026-11-12T00:00:00.250Z',
+        },
+        {
+          decodeTimes: [0n, 360000n],
+          track: VIDEO,
+          wallClock: '2036-02-07T06:28:16.000Z',
+        },
+        {
+          decodeTimes: [4295057296n],
+          track: VIDEO,
+          wallClock: '2026-11-12T00:00:00.000Z',
+        },
+        {
+          decodeTimes: [1n, 3001n],
+          track: VIDEO,
+          wallClock: '2026-11-12T00:00:00.003Z',
+        },
+      ]
+      const sequences = [
+        ...vectors.map(({ decodeTimes, track, wallClock }) => ({
+          packets: [
+            initializationSegment(track),
+            ...decodeTimes.map(decodeTime => mediaFragment({ decodeTime, trackId: track.id })),
+          ],
+          wallClock: Date.parse(wallClock),
+        })),
+        {
+          packets: skeletonPackets(),
+          wallClock: WALL_CLOCK,
+        },
+      ]
+
+      for (const { packets, wallClock } of sequences) {
+        const writer = new ProducerReferenceTimeWriter()
+        const reader = new ProducerReferenceTimeWriter()
+
+        for (const [index, packet] of packets.entries()) {
+          expect(writer.write(packet, wallClock + index * 7000)).toEqual(reader.writePacket(packet, wallClock + index * 7000).bytes)
+        }
+      }
+    })
+  })
+})
