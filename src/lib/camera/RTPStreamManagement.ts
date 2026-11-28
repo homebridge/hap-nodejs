@@ -1,9 +1,11 @@
 import type { CharacteristicValue } from '../../types.js'
 import type { CharacteristicSetCallback } from '../Characteristic.js'
-import type { CameraStreamingDelegate, ResourceRequestReason } from '../controller/CameraController.js'
-import type { StateChangeDelegate } from '../controller/Controller.js'
+import type { CameraStreamingDelegate } from '../controller/CameraController.js'
+import type { ControllerServiceMap, StateChangeDelegate } from '../controller/Controller.js'
 import type { CameraRTPStreamManagement } from '../definitions/index.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
+import type { SetupEndpointsRequest } from './capabilities/setupEndpoints.js'
+import type { ResourceRequestReason } from './StreamingOptions.js'
 
 import assert from 'node:assert'
 import { Buffer } from 'node:buffer'
@@ -20,11 +22,23 @@ import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { once } from '../util/once.js'
+import { callDelegate, logDelegateRejection } from '../util/promise-utils.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
+import {
+  decodeSetupEndpointsRequest,
+  encodeSetupEndpointsResponse,
+  SETUP_ENDPOINTS_ERROR,
+  SetupEndpointsStatus,
+  SRTPCryptoSuites,
+} from './capabilities/setupEndpoints.js'
+import { encodeSupportedRTPConfiguration } from './capabilities/supportedRtpConfiguration.js'
 import RTPProxy from './RTPProxy.js'
 
 const debug = createDebug('HAP-NodeJS:Camera:RTPStreamManagement')
+
+// The start of every stream's key in the camera's service map, which the stream's index ends.
+const SERVICE_KEY_PREFIX = 'streamManagement'
 // ---------------------------------- TLV DEFINITIONS START ----------------------------------
 
 enum StreamingStatusTypes {
@@ -152,61 +166,7 @@ export enum AudioSamplerate {
 
 // ----------
 
-enum SupportedRTPConfigurationTypes {
-  SRTP_CRYPTO_SUITE = 0x02,
-}
-
-/**
- * @group Camera
- */
-export enum SRTPCryptoSuites { // public API
-  AES_CM_128_HMAC_SHA1_80 = 0x00,
-  AES_CM_256_HMAC_SHA1_80 = 0x01,
-  NONE = 0x02,
-}
-
-// ----------
-
-enum SetupEndpointsTypes {
-  SESSION_ID = 0x01,
-  CONTROLLER_ADDRESS = 0x03,
-  VIDEO_SRTP_PARAMETERS = 0x04,
-  AUDIO_SRTP_PARAMETERS = 0x05,
-}
-
-enum AddressTypes {
-  ADDRESS_VERSION = 0x01,
-  ADDRESS = 0x02,
-  VIDEO_RTP_PORT = 0x03,
-  AUDIO_RTP_PORT = 0x04,
-}
-
-enum IPAddressVersion {
-  IPV4 = 0x00,
-  IPV6 = 0x01,
-}
-
-enum SRTPParametersTypes {
-  SRTP_CRYPTO_SUITE = 0x01,
-  MASTER_KEY = 0x02, // 16 bytes for AES_CM_128_HMAC_SHA1_80; 32 bytes for AES_256_CM_HMAC_SHA1_80
-  MASTER_SALT = 0x03, // 14 bytes
-}
-
-enum SetupEndpointsResponseTypes {
-  SESSION_ID = 0x01,
-  STATUS = 0x02,
-  ACCESSORY_ADDRESS = 0x03,
-  VIDEO_SRTP_PARAMETERS = 0x04,
-  AUDIO_SRTP_PARAMETERS = 0x05,
-  VIDEO_SSRC = 0x06,
-  AUDIO_SSRC = 0x07,
-}
-
-enum SetupEndpointsStatus {
-  SUCCESS = 0x00,
-  BUSY = 0x01,
-  ERROR = 0x02,
-}
+export { SRTPCryptoSuites } from './capabilities/setupEndpoints.js'
 
 // ----------
 
@@ -575,12 +535,6 @@ export class RTPStreamManagement {
   private ipVersion?: 'ipv4' | 'ipv6' // ip version for the current session
 
   selectedConfiguration = '' // base64 representation of the currently selected configuration
-  setupEndpointsResponse = '' // response of the SetupEndpoints Characteristic
-  /**
-   * The BUSY answers for the connections which asked for a stream while another session held it.
-   * They are kept apart from {@link setupEndpointsResponse}, which belongs to the session which holds the stream.
-   */
-  private busySetupEndpointsResponses = new WeakMap<HAPConnection, string>()
 
   /**
    * @private
@@ -592,18 +546,16 @@ export class RTPStreamManagement {
   videoProxy?: RTPProxy
 
   /**
-   * A RTPStreamManagement is considered disabled if `HomeKitCameraActive` is set to false.
-   * We use a closure based approach to retrieve the value of this characteristic.
-   * The characteristic is managed by the RecordingManagement.
+   * Answers whether streaming is disabled, when the owner of the operating mode supplies it. Without it, the management reads its own `Active`.
    */
-  private readonly disabledThroughOperatingMode?: () => boolean
+  private readonly streamingDisabled?: () => boolean
 
   constructor(
     id: number,
     options: CameraStreamingOptions,
     delegate: CameraStreamingDelegate,
     service?: CameraRTPStreamManagement,
-    disabledThroughOperatingMode?: () => boolean,
+    streamingDisabled?: () => boolean,
   ) {
     this.id = id
     this.delegate = delegate
@@ -626,7 +578,11 @@ export class RTPStreamManagement {
       throw new Error('Video parameters cannot be undefined in options')
     }
 
-    this.supportedRTPConfiguration = RTPStreamManagement._supportedRTPConfiguration(this.supportedCryptoSuites)
+    if (this.supportedCryptoSuites.length === 1 && this.supportedCryptoSuites[0] === SRTPCryptoSuites.NONE) {
+      debug('Client claims it doesn\'t support SRTP. The stream may stop working with future iOS releases.')
+    }
+
+    this.supportedRTPConfiguration = encodeSupportedRTPConfiguration(this.supportedCryptoSuites)
     this.supportedVideoStreamConfiguration = RTPStreamManagement._supportedVideoStreamConfiguration(options.video)
     this.supportedAudioStreamConfiguration = this._supportedAudioStreamConfiguration(options.audio)
 
@@ -635,14 +591,68 @@ export class RTPStreamManagement {
     this.service = service || this.constructService(id)
     this.setupServiceHandlers()
 
-    this.resetSetupEndpointsResponse()
     this.resetSelectedStreamConfiguration()
 
-    this.disabledThroughOperatingMode = disabledThroughOperatingMode
+    this.streamingDisabled = streamingDisabled
   }
 
+  /**
+   * The key a stream's service carries in the camera's service map.
+   * @param index - The stream's index.
+   * @returns `streamManagement` followed by the index.
+   * @private
+   */
+  static serviceKey(index: number): string {
+    return `${SERVICE_KEY_PREFIX}${index}`
+  }
+
+  /**
+   * Reconciles the stream services of a restored service map: a stream below the count is adopted from its saved service or created and inserted, and
+   * every saved stream whose index is at or past the count is deleted, whatever gaps the saved indexes leave. The map keeps no stream the camera does
+   * not run, none at all for a count of 0.
+   * @param serviceMap - The camera's service map, changed in place.
+   * @param count - The number of streams the camera runs.
+   * @param create - Builds a stream's management over its saved service, or over a new one when it is given none.
+   * @returns Whether the map changed.
+   * @private
+   */
+  static reconcile(serviceMap: ControllerServiceMap, count: number, create: (index: number, service?: CameraRTPStreamManagement) => RTPStreamManagement): boolean {
+    let modified = false
+
+    for (let i = 0; i < count; i++) {
+      const key = RTPStreamManagement.serviceKey(i)
+      const saved = serviceMap[key]
+
+      if (saved) {
+        create(i, saved)
+      } else {
+        serviceMap[key] = create(i).getService()
+        modified = true
+      }
+    }
+
+    // A saved key is a stream's when it is the key of its own index, which is why the walk reads every key the map holds rather than stopping at a gap.
+    for (const key of Object.keys(serviceMap)) {
+      const index = Number(key.slice(SERVICE_KEY_PREFIX.length))
+
+      if (key.startsWith(SERVICE_KEY_PREFIX) && (index >= count) && (key === RTPStreamManagement.serviceKey(index))) {
+        delete serviceMap[key]
+        modified = true
+      }
+    }
+
+    return modified
+  }
+
+  /**
+   * Ends the stream's session: a live session's delegate is told STOP for the stream it prepared, and a stream without one releases what it holds.
+   */
   public forceStop(): void {
-    this.handleSessionClosed()
+    if (this.activeConnection) {
+      this._handleStopStream()
+    } else {
+      this.handleSessionClosed()
+    }
   }
 
   getService(): CameraRTPStreamManagement {
@@ -650,17 +660,23 @@ export class RTPStreamManagement {
   }
 
   handleFactoryReset(): void {
+    // A reset ends a live session first and tells its delegate STOP for the stream it prepared, and no session outlives the reset in use.
+    if (this.activeConnection) {
+      this._handleStopStream()
+    }
+
     this.resetSelectedStreamConfiguration()
-    this.resetSetupEndpointsResponse()
+    this.releaseSetupEndpointsAnswers()
 
     this.service.updateCharacteristic(Characteristic.Active, true)
-    // on a factory reset the assumption is that all connections were already terminated and thus "_handleStopStream" was already called
   }
 
   public destroy(): void {
     if (this.activeConnection) {
       this._handleStopStream()
     }
+
+    this.releaseSetupEndpointsAnswers()
   }
 
   private constructService(id: number): CameraRTPStreamManagement {
@@ -678,8 +694,15 @@ export class RTPStreamManagement {
       // the active characteristic might not be present on some older configurations.
       this.service.setCharacteristic(Characteristic.Active, true)
     }
+    // The release comes before the state-change delegate, whose throw would otherwise leave a disabled stream's answers held.
     this.service.getCharacteristic(Characteristic.Active)
-      .on(CharacteristicEventTypes.CHANGE, () => this.stateChangeDelegate?.())
+      .on(CharacteristicEventTypes.CHANGE, () => {
+        if (this.streamingIsDisabled()) {
+          this.releaseSetupEndpointsAnswers()
+        }
+
+        this.stateChangeDelegate?.()
+      })
       .setProps({
         adminOnlyAccess: [Access.WRITE],
       })
@@ -690,7 +713,6 @@ export class RTPStreamManagement {
     this.service.setCharacteristic(Characteristic.SupportedAudioStreamConfiguration, this.supportedAudioStreamConfiguration)
 
     this._updateStreamStatus(StreamingStatus.AVAILABLE) // reset streaming status to available
-    this.service.setCharacteristic(Characteristic.SetupEndpoints, this.setupEndpointsResponse) // reset SetupEndpoints to default
 
     this.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
       .on(CharacteristicEventTypes.GET, (callback) => {
@@ -707,17 +729,11 @@ export class RTPStreamManagement {
       })
       .on(CharacteristicEventTypes.SET, this._handleSelectedStreamConfigurationWrite.bind(this))
 
+    // Setup Endpoints is transient and sensitive by its definition: a writer's answer is held for it and served ahead of this listener, which every
+    // other read reaches.
     this.service.getCharacteristic(Characteristic.SetupEndpoints)
-      .on(CharacteristicEventTypes.GET, (callback, _context, connection) => {
-        if (this.streamingIsDisabled()) {
-          callback(null, tlv.encode(
-            SetupEndpointsResponseTypes.STATUS, SetupEndpointsStatus.ERROR,
-          ).toString('base64'))
-          return
-        }
-
-        // a connection which was told that the stream is busy reads that answer, everybody else the one of the session
-        callback(null, (connection && this.busySetupEndpointsResponses.get(connection)) ?? this.setupEndpointsResponse)
+      .on(CharacteristicEventTypes.GET, (callback) => {
+        callback(null, SETUP_ENDPOINTS_ERROR)
       })
       .on(CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
         if (!connection) {
@@ -731,7 +747,8 @@ export class RTPStreamManagement {
 
   private handleSessionClosed(): void { // called when the streaming was ended or aborted and needs to be cleaned up
     this.resetSelectedStreamConfiguration()
-    this.resetSetupEndpointsResponse()
+    // The class runs one session at a time. Every answer it holds names this session or a Busy this session caused, and none outlives it.
+    this.releaseSetupEndpointsAnswers()
 
     if (this.activeConnection) {
       this.activeConnection.removeListener(HAPConnectionEvent.CLOSED, this.activeConnectionClosedListener)
@@ -754,21 +771,15 @@ export class RTPStreamManagement {
   }
 
   private streamingIsDisabled(callback?: CharacteristicSetCallback): boolean {
-    if (!this.service.getCharacteristic(Characteristic.Active).value) {
-      if (callback) {
-        callback(new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE))
-      }
-      return true
+    const disabled = this.streamingDisabled
+      ? this.streamingDisabled()
+      : !this.service.getCharacteristic(Characteristic.Active).value
+
+    if (disabled && callback) {
+      callback(new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE))
     }
 
-    if (this.disabledThroughOperatingMode?.()) {
-      if (callback) {
-        callback(new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE))
-      }
-      return true
-    }
-
-    return false
+    return disabled
   }
 
   private _handleSelectedStreamConfigurationWrite(value: CharacteristicValue, callback: CharacteristicSetCallback): void {
@@ -1003,7 +1014,7 @@ export class RTPStreamManagement {
       audio: audioInfo,
     }
 
-    this.delegate.handleStreamRequest(request, error => callback(error))
+    this.forwardStreamRequest(request, callback)
   }
 
   private handleReconfigureStream(videoConfiguration: Record<number, Buffer>, callback: CharacteristicSetCallback): void {
@@ -1038,7 +1049,7 @@ export class RTPStreamManagement {
       video: reconfiguredVideoInfo,
     }
 
-    this.delegate.handleStreamRequest(request, error => callback(error))
+    this.forwardStreamRequest(request, callback)
   }
 
   private _handleStopStream(callback?: CharacteristicSetCallback): void {
@@ -1049,9 +1060,18 @@ export class RTPStreamManagement {
 
     this.handleSessionClosed()
 
-    this.delegate.handleStreamRequest(request, error => callback
-      ? callback(error)
-      : undefined)
+    this.forwardStreamRequest(request, callback)
+  }
+
+  // A stream request that answers a write leaves a synchronous throw to the write's handler, which answers HomeKit with the failure, and logs a rejection,
+  // which nothing awaits. A stop at a closed connection or a teardown answers no write, and callDelegate takes its throw as well.
+  private forwardStreamRequest(request: StreamingRequest, callback?: CharacteristicSetCallback): void {
+    const failure = `CameraStreamingDelegate failed to handle a ${request.type} stream request`
+    if (callback) {
+      logDelegateRejection(this.delegate.handleStreamRequest(request, error => callback(error)), failure)
+    } else {
+      callDelegate(() => this.delegate.handleStreamRequest(request, () => undefined), failure)
+    }
   }
 
   private handleSetupEndpoints(value: CharacteristicValue, callback: CharacteristicSetCallback, connection: HAPConnection): void {
@@ -1059,37 +1079,20 @@ export class RTPStreamManagement {
       return
     }
 
-    let request: ReturnType<RTPStreamManagement['parseSetupEndpointsRequest']>
+    let request: SetupEndpointsRequest
     try {
       // parse and check every field before changing any state, so a malformed request can't leave the stream stuck as busy
-      request = this.parseSetupEndpointsRequest(value)
+      request = decodeSetupEndpointsRequest(value as string)
     } catch (error) {
       debug('Failed to parse SetupEndpoints request: %s', errorMessage(error))
       callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
       return
     }
 
-    const {
-      sessionIdentifier,
-      addressVersion,
-      controllerAddress,
-      targetVideoPort,
-      targetAudioPort,
-      videoCryptoSuite,
-      videoMasterKey,
-      videoMasterSalt,
-      audioCryptoSuite,
-      audioMasterKey,
-      audioMasterSalt,
-    } = request
+    const { sessionIdentifier, controllerAddress, videoSRTPParameters, audioSRTPParameters } = request
 
     if (this.streamStatus !== StreamingStatus.AVAILABLE) {
-      // only the connection which asked reads this answer: the response of the session which holds the stream stays
-      this.busySetupEndpointsResponses.set(connection, tlv.encode(
-        SetupEndpointsResponseTypes.SESSION_ID, uuid.write(sessionIdentifier),
-        SetupEndpointsResponseTypes.STATUS, SetupEndpointsStatus.BUSY,
-      ).toString('base64'))
-      callback()
+      callback(undefined, encodeSetupEndpointsResponse({ status: SetupEndpointsStatus.BUSY, sessionIdentifier }))
       return
     }
 
@@ -1103,37 +1106,39 @@ export class RTPStreamManagement {
     this.sessionIdentifier = sessionIdentifier
     this._updateStreamStatus(StreamingStatus.IN_USE)
 
+    // The keys and salts are secrets and a debug log is often shared in public, which is why the line names each one's length and never its bytes.
     debug(
       'Session: ', sessionIdentifier,
-      '\nControllerAddress: ', controllerAddress,
-      '\nVideoPort: ', targetVideoPort,
-      '\nAudioPort: ', targetAudioPort,
-      '\nVideo Crypto: ', videoCryptoSuite,
-      '\nAudio Crypto: ', audioCryptoSuite,
-      // the SRTP master keys and salts are left out on purpose: debug logs get posted in public
+      '\nControllerAddress: ', controllerAddress.address,
+      '\nVideoPort: ', controllerAddress.videoRTPPort,
+      '\nAudioPort: ', controllerAddress.audioRTPPort,
+      '\nVideo Crypto: ', videoSRTPParameters.cryptoSuite,
+      '\nVideo Master Key Length: ', videoSRTPParameters.masterKey.length,
+      '\nVideo Master Salt Length: ', videoSRTPParameters.masterSalt.length,
+      '\nAudio Crypto: ', audioSRTPParameters.cryptoSuite,
+      '\nAudio Master Key Length: ', audioSRTPParameters.masterKey.length,
+      '\nAudio Master Salt Length: ', audioSRTPParameters.masterSalt.length,
     )
 
     const prepareRequest: PrepareStreamRequest = {
       sessionID: sessionIdentifier,
       sourceAddress: connection.localAddress,
-      targetAddress: controllerAddress,
-      addressVersion: addressVersion === IPAddressVersion.IPV6
-        ? 'ipv6'
-        : 'ipv4',
+      targetAddress: controllerAddress.address,
+      addressVersion: controllerAddress.addressVersion,
 
       video: { // if suite is NONE, keys and salts are zero-length
-        port: targetVideoPort,
+        port: controllerAddress.videoRTPPort,
 
-        srtpCryptoSuite: videoCryptoSuite,
-        srtp_key: videoMasterKey,
-        srtp_salt: videoMasterSalt,
+        srtpCryptoSuite: videoSRTPParameters.cryptoSuite,
+        srtp_key: videoSRTPParameters.masterKey,
+        srtp_salt: videoSRTPParameters.masterSalt,
       },
       audio: {
-        port: targetAudioPort,
+        port: controllerAddress.audioRTPPort,
 
-        srtpCryptoSuite: audioCryptoSuite,
-        srtp_key: audioMasterKey,
-        srtp_salt: audioMasterSalt,
+        srtpCryptoSuite: audioSRTPParameters.cryptoSuite,
+        srtp_key: audioSRTPParameters.masterKey,
+        srtp_salt: audioSRTPParameters.masterSalt,
       },
     }
 
@@ -1144,9 +1149,7 @@ export class RTPStreamManagement {
 
     if (this.requireProxy) {
       try {
-        prepareRequest.targetAddress = connection.getLocalAddress(addressVersion === IPAddressVersion.IPV6
-          ? 'ipv6'
-          : 'ipv4') // ip versions must be the same
+        prepareRequest.targetAddress = connection.getLocalAddress(controllerAddress.addressVersion) // ip versions must be the same
       } catch (error) {
         // the stream is marked as in use by now: free it and answer, or it stays blocked until the connection closes
         debug(`Could not find the local address for the RTP proxy: ${errorMessage(error)}`)
@@ -1158,8 +1161,8 @@ export class RTPStreamManagement {
       }
 
       this.videoProxy = videoProxy = new RTPProxy({
-        outgoingAddress: controllerAddress,
-        outgoingPort: targetVideoPort,
+        outgoingAddress: controllerAddress.address,
+        outgoingPort: controllerAddress.videoRTPPort,
         outgoingSSRC: crypto.randomBytes(4).readUInt32LE(0), // videoSSRC
         disabled: false,
       })
@@ -1168,8 +1171,8 @@ export class RTPStreamManagement {
 
       if (!this.disableAudioProxy) {
         this.audioProxy = audioProxy = new RTPProxy({
-          outgoingAddress: controllerAddress,
-          outgoingPort: targetAudioPort,
+          outgoingAddress: controllerAddress.address,
+          outgoingPort: controllerAddress.audioRTPPort,
           outgoingSSRC: crypto.randomBytes(4).readUInt32LE(0), // audioSSRC
           disabled: this.videoOnly,
         })
@@ -1196,7 +1199,9 @@ export class RTPStreamManagement {
         prepareRequest.audio.proxy_rtcp = audioProxy.incomingRTCPPort()
       }
 
-      this.delegate.prepareStream(prepareRequest, once((error?: Error, response?: PrepareStreamResponse) => {
+      // A throw from the delegate reaches the catch below, which answers the write, and the rejection of the promise an async delegate returns, which nothing
+      // awaits, is logged.
+      logDelegateRejection(this.delegate.prepareStream(prepareRequest, once((error?: Error, response?: PrepareStreamResponse) => {
         if (this.sessionIdentifier !== sessionIdentifier) {
           // The session ended while the delegate was preparing it (e.g. the connection closed), and another one
           // may have started since. This answer must not touch that one.
@@ -1207,7 +1212,8 @@ export class RTPStreamManagement {
 
         if (error || !response) {
           debug(`PrepareStream request encountered an error: ${error ? error.message : undefined}`)
-          this.handleSessionClosed() // resets the SetupEndpoints answer to a plain error
+
+          this.handleSessionClosed()
           // an answer with neither an error nor a response must not tell the controller that the setup worked
           callback(error ?? HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         } else {
@@ -1216,73 +1222,26 @@ export class RTPStreamManagement {
           } catch (error) {
             // the delegate usually calls back asynchronously, so nothing up the stack would catch this
             debug(`Failed to build the SetupEndpoints response from the PrepareStreamResponse: ${errorMessage(error)}`)
-            this.handleSessionClosed() // resets the SetupEndpoints answer to a plain error
+
+            this.handleSessionClosed()
             callback(error instanceof Error
               ? error
               : new Error(String(error)))
           }
         }
-      }))
-    }).catch((error: Error) => {
-      debug(`RTP proxy setup failed: ${error.message}`)
+      })), 'CameraStreamingDelegate failed to prepare a stream')
+    }).catch((error: Error | undefined) => {
+      debug(`RTP proxy setup failed: ${errorMessage(error)}`)
+
+      // As above: the answer for a session that is no longer current leaves the current session alone.
       if (this.sessionIdentifier !== sessionIdentifier) {
-        callback(HAPStatus.SERVICE_COMMUNICATION_FAILURE) // as above: not the current session anymore
+        callback(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         return
       }
-      this.handleSessionClosed() // resets the SetupEndpoints answer to a plain error
+
+      this.handleSessionClosed()
       callback(error)
     })
-  }
-
-  private parseSetupEndpointsRequest(value: CharacteristicValue) {
-    const data = Buffer.from(value as string, 'base64')
-    const objects = tlv.decode(data)
-
-    const sessionIdentifier = uuid.unparse(objects[SetupEndpointsTypes.SESSION_ID])
-
-    // Address
-    const targetAddressPayload = objects[SetupEndpointsTypes.CONTROLLER_ADDRESS]
-    const processedAddressInfo = tlv.decode(targetAddressPayload)
-    const addressVersion = processedAddressInfo[AddressTypes.ADDRESS_VERSION].readUInt8(0)
-    const controllerAddress = processedAddressInfo[AddressTypes.ADDRESS].toString('utf8')
-    const targetVideoPort = processedAddressInfo[AddressTypes.VIDEO_RTP_PORT].readUInt16LE(0)
-    const targetAudioPort = processedAddressInfo[AddressTypes.AUDIO_RTP_PORT].readUInt16LE(0)
-
-    // Video SRTP Params
-    const videoSRTPPayload = objects[SetupEndpointsTypes.VIDEO_SRTP_PARAMETERS]
-    const processedVideoInfo = tlv.decode(videoSRTPPayload)
-    const videoCryptoSuite: SRTPCryptoSuites = processedVideoInfo[SRTPParametersTypes.SRTP_CRYPTO_SUITE].readUInt8(0)
-    const videoMasterKey = processedVideoInfo[SRTPParametersTypes.MASTER_KEY]
-    const videoMasterSalt = processedVideoInfo[SRTPParametersTypes.MASTER_SALT]
-
-    // Audio SRTP Params
-    const audioSRTPPayload = objects[SetupEndpointsTypes.AUDIO_SRTP_PARAMETERS]
-    const processedAudioInfo = tlv.decode(audioSRTPPayload)
-    const audioCryptoSuite: SRTPCryptoSuites = processedAudioInfo[SRTPParametersTypes.SRTP_CRYPTO_SUITE].readUInt8(0)
-    const audioMasterKey = processedAudioInfo[SRTPParametersTypes.MASTER_KEY]
-    const audioMasterSalt = processedAudioInfo[SRTPParametersTypes.MASTER_SALT]
-
-    // if the suite is NONE, keys and salts are zero-length
-    if (videoCryptoSuite !== SRTPCryptoSuites.NONE && (!videoMasterKey || !videoMasterSalt)) {
-      throw new Error('Video SRTP master key or salt is missing')
-    }
-    if (audioCryptoSuite !== SRTPCryptoSuites.NONE && (!audioMasterKey || !audioMasterSalt)) {
-      throw new Error('Audio SRTP master key or salt is missing')
-    }
-
-    return {
-      sessionIdentifier,
-      addressVersion,
-      controllerAddress,
-      targetVideoPort,
-      targetAudioPort,
-      videoCryptoSuite,
-      videoMasterKey,
-      videoMasterSalt,
-      audioCryptoSuite,
-      audioMasterKey,
-      audioMasterSalt,
-    }
   }
 
   private generateSetupEndpointResponse(
@@ -1402,38 +1361,37 @@ export class RTPStreamManagement {
     }
     this.ipVersion = addressVersion // we need to save this in order to calculate some default mtu values later
 
-    const accessoryAddress = tlv.encode(
-      AddressTypes.ADDRESS_VERSION, addressVersion === 'ipv4'
-        ? IPAddressVersion.IPV4
-        : IPAddressVersion.IPV6,
-      AddressTypes.ADDRESS, address,
-      AddressTypes.VIDEO_RTP_PORT, tlv.writeUInt16(videoPort),
-      AddressTypes.AUDIO_RTP_PORT, tlv.writeUInt16(audioPort),
-    )
+    // A prepare that settles while streaming is disabled holds no answer: its writer's read answers the Error TLV as every read while disabled does, and no
+    // answer carrying the accessory's keys outlives the release the disable ran. The force-stop it queues ends the session, whose slot would otherwise stay in
+    // use until its connection closes, and runs a microtask later so the delegate's prepare callback returns before its STOP arrives.
+    if (this.streamingIsDisabled()) {
+      callback()
+      queueMicrotask(() => this.forceStop())
+      return
+    }
 
-    const videoSRTPParameters = tlv.encode(
-      SRTPParametersTypes.SRTP_CRYPTO_SUITE, videoCryptoSuite,
-      SRTPParametersTypes.MASTER_KEY, videoSRTPKey,
-      SRTPParametersTypes.MASTER_SALT, videoSRTPSalt,
-    )
-
-    const audioSRTPParameters = tlv.encode(
-      SRTPParametersTypes.SRTP_CRYPTO_SUITE, audioCryptoSuite,
-      SRTPParametersTypes.MASTER_KEY, audioSRTPKey,
-      SRTPParametersTypes.MASTER_SALT, audioSRTPSalt,
-    )
-
-    this.busySetupEndpointsResponses.delete(connection) // it reads the response of its session from now on
-    this.setupEndpointsResponse = tlv.encode(
-      SetupEndpointsResponseTypes.SESSION_ID, uuid.write(identifier),
-      SetupEndpointsResponseTypes.STATUS, SetupEndpointsStatus.SUCCESS,
-      SetupEndpointsResponseTypes.ACCESSORY_ADDRESS, accessoryAddress,
-      SetupEndpointsResponseTypes.VIDEO_SRTP_PARAMETERS, videoSRTPParameters,
-      SetupEndpointsResponseTypes.AUDIO_SRTP_PARAMETERS, audioSRTPParameters,
-      SetupEndpointsResponseTypes.VIDEO_SSRC, tlv.writeUInt32(videoSSRC),
-      SetupEndpointsResponseTypes.AUDIO_SSRC, tlv.writeUInt32(audioSSRC),
-    ).toString('base64')
-    callback()
+    callback(undefined, encodeSetupEndpointsResponse({
+      status: SetupEndpointsStatus.SUCCESS,
+      sessionIdentifier: identifier,
+      accessoryAddress: {
+        addressVersion,
+        address,
+        videoRTPPort: videoPort,
+        audioRTPPort: audioPort,
+      },
+      videoSRTPParameters: {
+        cryptoSuite: videoCryptoSuite,
+        masterKey: videoSRTPKey,
+        masterSalt: videoSRTPSalt,
+      },
+      audioSRTPParameters: {
+        cryptoSuite: audioCryptoSuite,
+        masterKey: audioSRTPKey,
+        masterSalt: audioSRTPSalt,
+      },
+      videoSSRC,
+      audioSSRC,
+    }))
   }
 
   private _updateStreamStatus(status: StreamingStatus): void {
@@ -1442,14 +1400,6 @@ export class RTPStreamManagement {
     this.service.updateCharacteristic(Characteristic.StreamingStatus, tlv.encode(
       StreamingStatusTypes.STATUS, this.streamStatus,
     ).toString('base64'))
-  }
-
-  private static _supportedRTPConfiguration(supportedCryptoSuites: SRTPCryptoSuites[]): string {
-    if (supportedCryptoSuites.length === 1 && supportedCryptoSuites[0] === SRTPCryptoSuites.NONE) {
-      debug('Client claims it doesn\'t support SRTP. The stream may stop working with future iOS releases.')
-    }
-
-    return tlv.encode(SupportedRTPConfigurationTypes.SRTP_CRYPTO_SUITE, supportedCryptoSuites).toString('base64')
   }
 
   private static _supportedVideoStreamConfiguration(videoOptions: VideoStreamingOptions): string {
@@ -1620,12 +1570,9 @@ export class RTPStreamManagement {
     ).toString('base64')
   }
 
-  private resetSetupEndpointsResponse(): void {
-    this.busySetupEndpointsResponses = new WeakMap() // every connection reads the default response again
-    this.setupEndpointsResponse = tlv.encode(
-      SetupEndpointsResponseTypes.STATUS, SetupEndpointsStatus.ERROR,
-    ).toString('base64')
-    this.service.updateCharacteristic(Characteristic.SetupEndpoints, this.setupEndpointsResponse)
+  // Releases the Setup Endpoints answer every connection holds, at each boundary that ends or bounds the answers a session made.
+  private releaseSetupEndpointsAnswers(): void {
+    this.service.getCharacteristic(Characteristic.SetupEndpoints).releaseTransientAnswers()
   }
 
   private resetSelectedStreamConfiguration(): void {

@@ -288,7 +288,7 @@ export declare interface HAPServer {
     event: 'set-characteristics',
     listener: (connection: HAPConnection, request: CharacteristicsWriteRequest, callback: WriteCharacteristicsCallback) => void
   ): this
-  on(event: 'request-resource', listener: (resource: ResourceRequest, callback: ResourceRequestCallback) => void): this
+  on(event: 'request-resource', listener: (resource: ResourceRequest, callback: ResourceRequestCallback, connection: HAPConnection) => void): this
 
   on(event: 'connection-closed', listener: (connection: HAPConnection) => void): this
 
@@ -310,7 +310,7 @@ export declare interface HAPServer {
   emit(event: 'accessories', connection: HAPConnection, callback: AccessoriesCallback): boolean
   emit(event: 'get-characteristics', connection: HAPConnection, request: CharacteristicsReadRequest, callback: ReadCharacteristicsCallback): boolean
   emit(event: 'set-characteristics', connection: HAPConnection, request: CharacteristicsWriteRequest, callback: WriteCharacteristicsCallback): boolean
-  emit(event: 'request-resource', resource: ResourceRequest, callback: ResourceRequestCallback): boolean
+  emit(event: 'request-resource', resource: ResourceRequest, callback: ResourceRequestCallback, connection: HAPConnection): boolean
 
   emit(event: 'connection-closed', connection: HAPConnection): boolean
 }
@@ -1272,7 +1272,7 @@ export class HAPServer extends EventEmitter {
           response.writeHead(HAPHTTPCode.OK, { 'Content-Type': HAPMimeTypes.IMAGE_JPEG })
           response.end(resource)
         }
-      }))
+      }), connection)
     } else {
       response.writeHead(HAPHTTPCode.BAD_REQUEST, { 'Content-Type': HAPMimeTypes.HAP_JSON }) // method not allowed
       response.end(JSON.stringify({ status: HAPStatus.INVALID_VALUE_IN_REQUEST }))

@@ -642,6 +642,24 @@ export interface MultiTierStreamingOptions {
 }
 
 /**
+ * The reason a hub gives for a resource request, which a plugin reads through `api.hap`, as in `hap.ResourceRequestReason.EVENT`.
+ *
+ * @group Camera
+ */
+export enum ResourceRequestReason {
+  /**
+   * The reason describes periodic resource requests.
+   * In the example of camera image snapshots those are the typical preview images every 10 seconds.
+   */
+  PERIODIC = 0,
+  /**
+   * The resource request is the result of some event.
+   * In the example of camera image snapshots, requests are made due to e.g. a motion event or similar.
+   */
+  EVENT = 1,
+}
+
+/**
  * The newest keyframe of a video sensor's best running tier, as a movie of that one picture. The library keeps the movie and hands the same one again
  * while that keyframe is the newest, which is why a plugin reads its bytes and never changes them.
  *
@@ -664,6 +682,59 @@ export interface CameraKeyframe {
    * The picture's age in milliseconds since it arrived.
    */
   readonly age: number
+}
+
+/**
+ * One snapshot a hub asks of a camera with the camera capabilities block, as the block's snapshot function is handed it, over the data stream or a
+ * resource request alike.
+ *
+ * @group Camera
+ */
+export interface CameraSnapshotRequest {
+  /**
+   * The picture's width in pixels, a positive whole number.
+   */
+  readonly width: number
+  /**
+   * The picture's height in pixels, a positive whole number.
+   */
+  readonly height: number
+  /**
+   * The reason the hub gives for the snapshot, where it gives one.
+   */
+  readonly reason?: ResourceRequestReason
+  /**
+   * The UUID of the video sensor the snapshot shows, the camera's first, in lowercase.
+   */
+  readonly sensorUUID: string
+  /**
+   * The newest keyframe of that sensor's best running tier, as the camera controller's `latestKeyframe` answers it, where the library holds one.
+   */
+  readonly keyframe?: CameraKeyframe
+}
+
+/**
+ * The part of a snapshot's request that each of the library's fetches of a picture carries, the asked size and the hub's reason, a type of the library's
+ * own that the camera barrel does not name.
+ */
+export type SnapshotFetchRequest = Pick<CameraSnapshotRequest, 'height' | 'reason' | 'width'>
+
+/**
+ * Why the snapshot gate of a camera with the camera capabilities block refuses a snapshot, a cause each path answers with a status of its own:
+ * `not allowed` while streaming is not allowed or the user switched off the kind the request names, and `out of service` while the camera is out of
+ * service. A type of the library's own that the camera barrel does not name.
+ */
+export type SnapshotRefusal = 'not allowed' | 'out of service'
+
+/**
+ * Whether a snapshot's asked size is one a picture can have, a width and a height that are each a positive whole number of pixels. A camera with the camera
+ * capabilities block refuses a snapshot of any other size before its snapshot function is called, over the data stream and a resource request alike.
+ * @param width - The asked width.
+ * @param height - The asked height.
+ * @returns Whether the width and the height are each a positive whole number.
+ */
+export function isPictureSize(width: number, height: number): boolean {
+  return [width, height].every(size => Number.isInteger(size) && (size > 0))
 }
 
 /**

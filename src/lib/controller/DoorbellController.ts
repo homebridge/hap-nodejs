@@ -104,9 +104,10 @@ export class DoorbellController extends CameraController {
   private doorbellService?: Doorbell
   private doorbellServiceExternallySupplied = false
   /**
-   * Temporary storage. Erased after init.
+   * The doorbell's options, kept for the controller's life, which serve every configure: each builds the Doorbell service under its given name or takes
+   * the external service again, a configure after the controller's removal among them.
    */
-  private doorbellOptions?: DoorbellOptions
+  private readonly doorbellOptions: DoorbellOptions
 
   /**
    * Initializes a new `DoorbellController`.
@@ -164,11 +165,12 @@ export class DoorbellController extends CameraController {
   }
 
   override constructServices(): CameraControllerServiceMap {
-    if (this.doorbellOptions?.externalDoorbellService) {
+    if (this.doorbellOptions.externalDoorbellService) {
       this.doorbellService = this.doorbellOptions.externalDoorbellService
       this.doorbellServiceExternallySupplied = true
     } else {
-      this.doorbellService = new Service.Doorbell(this.doorbellOptions?.name ?? '', '')
+      this.doorbellService = new Service.Doorbell(this.doorbellOptions.name ?? '', '')
+      this.doorbellServiceExternallySupplied = false
     }
     this.doorbellService.setPrimaryService()
 
@@ -182,7 +184,7 @@ export class DoorbellController extends CameraController {
   override initWithServices(serviceMap: CameraControllerServiceMap): void | CameraControllerServiceMap {
     const result = super._initWithServices(serviceMap)
 
-    if (this.doorbellOptions?.externalDoorbellService) {
+    if (this.doorbellOptions.externalDoorbellService) {
       this.doorbellService = this.doorbellOptions.externalDoorbellService
       this.doorbellServiceExternallySupplied = true
 
@@ -192,9 +194,10 @@ export class DoorbellController extends CameraController {
       }
     } else {
       this.doorbellService = result.serviceMap.doorbell
+      this.doorbellServiceExternallySupplied = false
 
       if (!this.doorbellService) { // see NOTICE above
-        this.doorbellService = new Service.Doorbell(this.doorbellOptions?.name ?? '', '')
+        this.doorbellService = new Service.Doorbell(this.doorbellOptions.name ?? '', '')
 
         result.serviceMap.doorbell = this.doorbellService
         result.updated = true
@@ -210,6 +213,12 @@ export class DoorbellController extends CameraController {
 
   // eslint-disable-next-line unused-imports/no-unused-vars
   protected override migrateFromDoorbell(_serviceMap: ControllerServiceMap): boolean {
+    return false
+  }
+
+  // A doorbell with the camera capabilities block needs no motion sensor, since the hubs open and keep a recording at a press alone. The base's constructor
+  // reads this before any field of the doorbell is set, and it reads none.
+  protected override motionSensorRequired(): boolean {
     return false
   }
 
@@ -230,7 +239,5 @@ export class DoorbellController extends CameraController {
 
     this.doorbellService!.getCharacteristic(Characteristic.ProgrammableSwitchEvent)
       .onGet(() => null) // a value of null represents nothing is pressed
-
-    this.doorbellOptions = undefined
   }
 }

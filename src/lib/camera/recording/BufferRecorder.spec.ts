@@ -1,0 +1,2114 @@
+import type { FrameOptions, ScriptedTierDelegate } from '../../../test-utils/cameraFixtures.js'
+import type { SampleFixture } from '../../../test-utils/mp4Fixtures.js'
+import type { CameraBufferRecordingOptions, CameraControllerServiceMap, CameraRecordingEnd, CameraRecordingStart } from '../../controller/index.js'
+import type { AccessoryInformation } from '../../definitions/index.js'
+import type { TierBuffer } from '../buffer/CameraBuffer.js'
+import type { CameraProblem } from '../diagnostics/problems.js'
+import type { Mp4Sample } from '../mp4/mp4Boxes.js'
+import type { RecordingPacket } from '../RecordingManagement.js'
+import type { CameraAudioTier, TierStream } from '../StreamingOptions.js'
+import type { TierTable } from '../TierTable.js'
+import type { BufferRecorder } from './BufferRecorder.js'
+
+import { Buffer } from 'node:buffer'
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  bufferCamera,
+  endsOf,
+  FIRST_VIDEO_SENSOR,
+  FRAME_TICKS,
+  frames,
+  handPublishedContext,
+  SOUND_TICKS,
+  streamsOf,
+  UNREAD_SOUND,
+} from '../../../test-utils/cameraFixtures.js'
+import { DataStreamClient } from '../../../test-utils/dataStreamClient.js'
+import { captureDebugEvents } from '../../../test-utils/engineDebug.js'
+import {
+  sampleFragment,
+  soundSample,
+  TIER_STREAM_PARAMETER_SETS,
+  TIER_STREAM_PICTURE,
+  TIER_STREAM_SOUND,
+  tierPicture,
+  tierStreamFragment,
+  tierStreamInitialization,
+} from '../../../test-utils/mp4Fixtures.js'
+import { problemsOf } from '../../../test-utils/reporterFixtures.js'
+import { settle } from '../../../test-utils/settle.js'
+import { Characteristic } from '../../Characteristic.js'
+import { CameraController } from '../../controller/index.js'
+import { HDSProtocolError, HDSProtocolSpecificErrorReason, HDSStatus, Protocols, Topics } from '../../datastream/index.js'
+import { Service } from '../../Service.js'
+import * as uuid from '../../util/uuid.js'
+import { readTrackBoxEntryBytes, readTrackBoxes, readTrackBoxParameterSets, readTrackSamples, walkBoxes } from '../mp4/mp4Boxes.js'
+
+// The recorded sensor as the camera names it.
+const SENSOR_UUID = FIRST_VIDEO_SENSOR.uuid.toLowerCase()
+
+interface Rig {
+  readonly camera: CameraController
+  readonly delegate: ScriptedTierDelegate
+  readonly recorder: BufferRecorder
+  // The camera's services, as its construction answered them.
+  readonly services: CameraControllerServiceMap
+  // The camera's accessory, its own among the row's cameras, and the problems heard on its channel.
+  readonly accessoryUUID: string
+  readonly alerts: CameraProblem[]
+  readonly starts: CameraRecordingStart[]
+  readonly ends: CameraRecordingEnd[]
+  // Writes Recording Active, which with HomeKit Camera Active on decides whether recording is allowed.
+  allow: (allowed: boolean) => void
+  // The stream the latest demand handed out, and the recorded tier's buffer, read through the sensor's tier table while the camera has one.
+  stream: () => TierStream
+  buffer: () => TierBuffer | undefined
+}
+
+interface Reading {
+  readonly packets: RecordingPacket[]
+  done: boolean
+}
+
+// One segment as the box readers read it back: each track's samples with their decode times.
+interface ReadSegment {
+  readonly video: Mp4Sample[]
+  readonly audio: Mp4Sample[]
+}
+
+// Every camera a row made, removed after it. No hold, clock or recording outlives its row.
+const cameras: CameraController[] = []
+
+afterEach(() => {
+  for (const camera of cameras.splice(0)) {
+    camera.handleControllerRemoved()
+  }
+
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
+// The fixture's two-sensor camera with the camera capabilities block, recording its first video sensor's best tier from its camera buffer with the
+// prebuffer and the shouldRecord given, that sensor's audio stating the source given or none, its streaming delegate a script, configured, handed a
+// published context of an accessory of its own, whose problems it reads, and its recording allowed unless the row says otherwise.
+function rig({ allowed = true, audio = true, prebuffer = 0, shouldRecord, source }: {
+  allowed?: boolean
+  audio?: boolean
+  prebuffer?: number
+  shouldRecord?: CameraBufferRecordingOptions['shouldRecord']
+  source?: CameraAudioTier['source']
+} = {}): Rig {
+  const { delegate, options, stream } = bufferCamera({ prebuffer, shouldRecord })
+  const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+  recordedSensor.audio = { ...recordedSensor.audio, source }
+
+  const camera = new CameraController(options)
+  const accessoryUUID = uuid.generate(`buffer recorder spec camera ${cameras.length}`)
+  const { problems: alerts } = problemsOf(accessoryUUID)
+  const starts: CameraRecordingStart[] = []
+  const ends: CameraRecordingEnd[] = []
+
+  cameras.push(camera)
+
+  const services = camera.constructServices()
+
+  camera.configureServices()
+  handPublishedContext(camera, undefined, accessoryUUID)
+  camera.on('recording-started', start => starts.push(start))
+  camera.on('recording-ended', end => ends.push(end))
+
+  const management = camera.recordingManagement!
+  // A plugin's update of Active, which the policy reads at once.
+  const allow = (value: boolean): void => {
+    management.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(value
+      ? Characteristic.Active.ACTIVE
+      : Characteristic.Active.INACTIVE)
+  }
+
+  management.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).updateValue(audio)
+
+  if (allowed) {
+    allow(true)
+  }
+
+  return {
+    accessoryUUID,
+    alerts,
+    allow,
+    // @ts-expect-error: private access
+    buffer: () => (management.delegate as BufferRecorder).options.tierTable(SENSOR_UUID)?.videoTiers.get(1)?.buffer,
+    camera,
+    delegate,
+    ends,
+    recorder: management.delegate as BufferRecorder,
+    services,
+    starts,
+    stream,
+  }
+}
+
+// Starts a stream with its initialization segment.
+function initialize(stream: TierStream, options: { parameterSets?: readonly Buffer[], sound?: boolean } = {}): void {
+  stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, ...options }))
+}
+
+// A rig as the options given make it, whose recorded tier's buffer is ready, its stream started and a second and a half of its frames written.
+function ready(options: Parameters<typeof rig>[0] = {}): Rig {
+  const made = rig(options)
+
+  initialize(made.stream())
+  frames(made.stream(), 0, 45)
+
+  return made
+}
+
+// A hub's recording open of the stream given, its request ID answered.
+function openRecording(client: DataStreamClient, streamId: number): number {
+  return client.request(Protocols.DATA_SEND, Topics.OPEN, {
+    reason: 'motion',
+    streamId,
+    target: 'controller',
+    type: 'ipcamera.recording',
+  })
+}
+
+// The initialization segment a stream starts with, one track's timescale restated: the field after the two times of its media header, which the fixture
+// writes at 32 bits each.
+function retimed(handler: 'soun' | 'vide', timescale: number): Buffer {
+  const data = tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS })
+  const moov = walkBoxes(data).boxes.find(({ type }) => type === 'moov')!
+  const { trak } = readTrackBoxes(data, moov).find(({ track }) => track.handler === handler)!
+  const mdia = walkBoxes(data, trak.payload, trak.end).boxes.find(({ type }) => type === 'mdia')!
+  const mdhd = walkBoxes(data, mdia.payload, mdia.end).boxes.find(({ type }) => type === 'mdhd')!
+
+  data.writeUInt32BE(timescale, mdhd.payload + 12)
+
+  return data
+}
+
+// The initialization segment a stream starts with, its picture's size restated and its hvcC kept: the width and height of its visual sample entry, which
+// stand 24 octets into the entry's fields, after its header.
+function resized(width: number, height: number): Buffer {
+  const data = tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS })
+  const moov = walkBoxes(data).boxes.find(({ type }) => type === 'moov')!
+  const entry = readTrackBoxEntryBytes(data, readTrackBoxes(data, moov).find(({ track }) => track.handler === 'vide')!)!
+
+  entry.writeUInt16BE(width, 8 + 24)
+  entry.writeUInt16BE(height, 8 + 26)
+
+  return data
+}
+
+// Reads a recording's packets as they come, in the background, until it ends.
+function read(recording: AsyncIterable<RecordingPacket>): Reading {
+  const reading: Reading = { done: false, packets: [] }
+
+  void (async () => {
+    for await (const packet of recording) {
+      reading.packets.push(packet)
+    }
+
+    reading.done = true
+  })()
+
+  return reading
+}
+
+// A segment's samples of each track, read back by the library's box readers.
+function segmentOf(data: Buffer): ReadSegment {
+  const moof = walkBoxes(data).boxes.find(({ type }) => type === 'moof')!
+
+  return {
+    audio: readTrackSamples(data, moof, { limit: 4096, trackId: 2 }).samples,
+    video: readTrackSamples(data, moof, { limit: 4096, trackId: 1 }).samples,
+  }
+}
+
+// The media segments of a recording's packets: each packet after the initialization segment that is not the end marker.
+function segmentsOf(reading: Reading): ReadSegment[] {
+  return reading.packets.slice(1).filter(({ data }) => data.length > 1).map(({ data }) => segmentOf(data))
+}
+
+// The end marker: one zero octet marked last.
+const MARKER: RecordingPacket = {
+  data: Buffer.alloc(1),
+  isLast: true,
+}
+
+// The recorder's refusal of an open, the one it gives whatever it declined the open for.
+const REFUSED = {
+  admitted: false,
+  reason: HDSProtocolSpecificErrorReason.BUSY,
+}
+
+// The error a call throws, or undefined for a call that returns.
+function thrownBy(call: () => unknown): unknown {
+  try {
+    call()
+  } catch (error) {
+    return error
+  }
+
+  return undefined
+}
+
+describe('bufferRecorder', () => {
+  describe('an open', () => {
+    it('refuses as busy an open on an empty buffer, a part-filled one and a tier that carries its parameter sets nowhere, each with one alert, the last '
+      + 'after its tier\'s stream fault, and serves one on a ready buffer', async () => {
+      const filling = rig({ prebuffer: 2000 })
+      const empty = filling.recorder.admit(1)
+
+      initialize(filling.stream())
+      frames(filling.stream(), 0, 45)
+
+      const partFilled = filling.recorder.admit(2)
+      const bare = rig()
+
+      initialize(bare.stream(), { parameterSets: [] })
+      frames(bare.stream(), 0, 45)
+
+      const nowhere = bare.recorder.admit(3)
+
+      await settle()
+
+      expect([empty, partFilled, nowhere]).toEqual([REFUSED, REFUSED, REFUSED])
+
+      // An acknowledgement or a close naming a refused open's stream tells of nothing.
+      for (const [{ recorder }, streamId] of [
+        [filling, 1],
+        [filling, 2],
+        [bare, 3],
+      ] as const) {
+        recorder.acknowledgeStream(streamId)
+        recorder.closeRecordingStream(streamId, HDSProtocolSpecificErrorReason.NORMAL)
+        recorder.closeRecordingStream(streamId, HDSProtocolSpecificErrorReason.CANCELLED)
+      }
+
+      const tierName = `the video tier 1 of the video sensor "${FIRST_VIDEO_SENSOR.uuid.toLowerCase()}"`
+
+      expect([
+        ...filling.alerts,
+        ...bare.alerts,
+      ].map(({ kind, sentence, tierId }: Partial<Record<string, unknown>>) => ({ kind, sentence, tierId }))).toEqual([
+        {
+          kind: 'recording-declined',
+          sentence: `The library declined a hub's recording of ${tierName}, because its camera buffer does not yet hold the prebuffer of 2000 milliseconds.`,
+          tierId: 1,
+        },
+        {
+          kind: 'recording-declined',
+          sentence: `The library declined a hub's recording of ${tierName}, because its camera buffer does not yet hold the prebuffer of 2000 milliseconds.`,
+          tierId: 1,
+        },
+        {
+          kind: 'stream-fault',
+          sentence: `The stream of ${tierName} carries a keyframe without its video, sequence and picture parameter sets, in its sample or its `
+            + 'initialization segment, which a viewer needs to decode it, and the keyframe is sent as it stands.',
+          tierId: 1,
+        },
+        {
+          kind: 'recording-declined',
+          sentence: `The library declined a hub's recording of ${tierName}, because its stream carries a keyframe without its video, sequence and picture `
+            + 'parameter sets, in its sample or its initialization segment.',
+          tierId: 1,
+        },
+      ])
+      expect([
+        filling.starts,
+        filling.ends,
+        bare.starts,
+        bare.ends,
+      ]).toEqual([[], [], [], []])
+
+      // The part-filled buffer holds its prebuffer once its newest picture stands two seconds past its first keyframe.
+      frames(filling.stream(), 45, 61)
+
+      const served = read(filling.recorder.handleRecordingStreamRequest(4))
+
+      await settle()
+
+      expect(served.packets.length).toBeGreaterThan(0)
+      expect(served.packets[0].isLast).toBe(false)
+      expect(filling.starts).toEqual([
+        {
+          sensorUUID: FIRST_VIDEO_SENSOR.uuid.toLowerCase(),
+          streamId: 4,
+          tierId: 1,
+        },
+      ])
+    })
+
+    it('names a prebuffer of one millisecond in the singular in the alert of an open it refuses on an empty buffer', async () => {
+      const filling = rig({ prebuffer: 1 })
+
+      expect(filling.recorder.admit(1)).toEqual(REFUSED)
+
+      await settle()
+
+      expect(filling.alerts.map(({ kind, sentence }: Partial<Record<string, unknown>>) => ({ kind, sentence }))).toEqual([
+        {
+          kind: 'recording-declined',
+          sentence: `The library declined a hub's recording of the video tier 1 of the video sensor "${FIRST_VIDEO_SENSOR.uuid.toLowerCase()}", because its `
+            + 'camera buffer does not yet hold the prebuffer of 1 millisecond.',
+        },
+      ])
+    })
+
+    it('refuses as busy an open on a tier whose description holds the sequence and picture parameter sets alone and whose keyframes carry none, with one '
+      + 'alert naming a keyframe without its parameter sets, after its tier\'s stream fault', async () => {
+      const partial = rig()
+      const [, ...described] = TIER_STREAM_PARAMETER_SETS
+
+      initialize(partial.stream(), { parameterSets: described })
+      frames(partial.stream(), 0, 45)
+
+      const refused = partial.recorder.admit(1)
+
+      await settle()
+
+      expect(refused).toEqual(REFUSED)
+      expect(partial.alerts.map(({ kind, sentence, tierId }: Partial<Record<string, unknown>>) => ({ kind, sentence, tierId }))).toEqual([
+        {
+          kind: 'stream-fault',
+          sentence: `The stream of the video tier 1 of the video sensor "${SENSOR_UUID}" carries a keyframe without its video, sequence and picture `
+            + 'parameter sets, in its sample or its initialization segment, which a viewer needs to decode it, and the keyframe is sent as it stands.',
+          tierId: 1,
+        },
+        {
+          kind: 'recording-declined',
+          sentence: `The library declined a hub's recording of the video tier 1 of the video sensor "${SENSOR_UUID}", because its stream carries a keyframe `
+            + 'without its video, sequence and picture parameter sets, in its sample or its initialization segment.',
+          tierId: 1,
+        },
+      ])
+      expect([partial.starts, partial.ends]).toEqual([[], []])
+    })
+
+    it('refuses as busy an open of a camera out of service, raising no alert and telling of no recording, though its buffer filled while it was in '
+      + 'service', async () => {
+      const out = rig()
+
+      initialize(out.stream())
+      frames(out.stream(), 0, 45)
+
+      // The camera's accessory is unpublished, and its context reads not published.
+      out.camera.handleAccessoryContext({
+        accessoryInformation: new Service.AccessoryInformation() as AccessoryInformation,
+        accessoryUUID: out.accessoryUUID,
+        published: false,
+        username: undefined,
+      })
+
+      const refused = out.recorder.admit(1)
+
+      await settle()
+
+      expect(refused).toEqual(REFUSED)
+      expect([
+        out.alerts,
+        out.starts,
+        out.ends,
+      ]).toEqual([[], [], []])
+    })
+
+    describe('its shouldRecord', () => {
+      // The recorded tier as the recorder's sentences name it.
+      const TIER = `the video tier 1 of the video sensor "${SENSOR_UUID}"`
+
+      // A camera whose shouldRecord is the one given, its recorded tier's buffer ready.
+      function asking(shouldRecord: CameraBufferRecordingOptions['shouldRecord']): Rig {
+        return ready({ shouldRecord })
+      }
+
+      // Opens a recording of each stream given and closes it at once. The next open finds none open.
+      function openEach(asked: Rig, streamIds: readonly number[]): void {
+        for (const streamId of streamIds) {
+          read(asked.recorder.handleRecordingStreamRequest(streamId))
+          asked.recorder.closeRecordingStream(streamId, HDSProtocolSpecificErrorReason.NORMAL)
+        }
+      }
+
+      // The first line of each error logged, a failure's stack left out.
+      function errorLines(error: { mock: { calls: unknown[][] } }): string[] {
+        return error.mock.calls.map(([line]) => String(line).split('\n')[0])
+      }
+
+      // Each problem the camera reported, its sentence's first line alone, a failure's stack left out.
+      function firstLines(problems: readonly CameraProblem[]): CameraProblem[] {
+        return problems.map(problem => ({ ...problem, sentence: problem.sentence.split('\n')[0] }))
+      }
+
+      it('refuses as busy an open it answers false, raising no alert and telling of no recording, and serves one it answers true, handed what '
+        + 'recording-started then carries', async () => {
+        const answers = [false, true]
+        const shouldRecord = vi.fn<(start: CameraRecordingStart) => boolean>(() => answers.shift()!)
+        const asked = asking(shouldRecord)
+        const refused = asked.recorder.admit(1)
+        const served = read(asked.recorder.handleRecordingStreamRequest(2))
+
+        await settle()
+
+        expect(refused).toEqual(REFUSED)
+        expect(served.packets[0].isLast).toBe(false)
+        expect(asked.alerts).toEqual([])
+        expect(asked.starts).toEqual([
+          {
+            sensorUUID: SENSOR_UUID,
+            streamId: 2,
+            tierId: 1,
+          },
+        ])
+        expect(asked.ends).toEqual([])
+        expect(shouldRecord.mock.calls).toEqual([
+          [
+            {
+              sensorUUID: SENSOR_UUID,
+              streamId: 1,
+              tierId: 1,
+            },
+          ],
+          [asked.starts[0]],
+        ])
+      })
+
+      it('records an open it answers with neither true nor false, undefined, a string and a promise resolved or rejected alike, reporting that answer '
+        + 'once and a rejection once it settles', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const failure = new Error('The plugin\'s answer failed.')
+        const answers: (() => unknown)[] = [
+          () => undefined,
+          () => 'no',
+          async () => false,
+          async () => {
+            throw failure
+          },
+        ]
+        const asked = asking(() => answers.shift()!() as boolean)
+
+        openEach(asked, [1, 2, 3, 4])
+        await settle()
+
+        expect(asked.starts.map(({ streamId }) => streamId)).toEqual([1, 2, 3, 4])
+        expect(errorLines(error)).toEqual([])
+        expect(firstLines(asked.alerts)).toEqual([
+          {
+            accessoryUUID: asked.accessoryUUID,
+            kind: 'plugin-failure',
+            level: 'error',
+            sensorUUID: SENSOR_UUID,
+            sentence: `The shouldRecord function answered a recording of ${TIER} with neither true nor false, and the library records it.`,
+            tierId: 1,
+          },
+          {
+            accessoryUUID: asked.accessoryUUID,
+            error: failure,
+            kind: 'plugin-failure',
+            level: 'error',
+            sensorUUID: SENSOR_UUID,
+            sentence: `The shouldRecord function failed for a recording of ${TIER}, and the library records it: Error: The plugin's answer failed.`,
+            tierId: 1,
+          },
+        ])
+      })
+
+      it('records an open whose answer throws, reporting the throw at each open', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const failure = new Error('The plugin\'s shouldRecord failed.')
+        const asked = asking(() => {
+          throw failure
+        })
+        const reported = {
+          accessoryUUID: asked.accessoryUUID,
+          error: failure,
+          kind: 'plugin-failure',
+          level: 'error',
+          sensorUUID: SENSOR_UUID,
+          sentence: `The shouldRecord function failed for a recording of ${TIER}, and the library records it: Error: The plugin's shouldRecord failed.`,
+          tierId: 1,
+        }
+
+        openEach(asked, [1, 2])
+        await settle()
+
+        expect(asked.starts.map(({ streamId }) => streamId)).toEqual([1, 2])
+        expect(firstLines(asked.alerts)).toEqual([reported, reported])
+        expect(error).not.toHaveBeenCalled()
+      })
+
+      // The recordings' places the recorded tier's buffer holds, each carrying its stream ID, read before an open and as its admission returns, since a
+      // recording takes its place in its serving turn, and the camera leaving service gives up places of its own. A row reads only a place that stands
+      // after the open and not before it. A camera removed holds no buffer, which means it holds no place.
+      function placesOf(asked: Rig): () => readonly unknown[] {
+        // @ts-expect-error: private access
+        return () => (asked.buffer()?.places as object[] | undefined ?? []).filter(place => 'streamId' in place)
+      }
+
+      // An open of stream 1 asked of a camera whose shouldRecord runs the call given and answers true, read as its admission, the places it took and how
+      // many times the plugin was asked.
+      function askedThrough(call: (asked: Rig) => void): { asked: Rig, admission: unknown, called: number, taken: readonly unknown[] } {
+        const shouldRecord = vi.fn<(start: CameraRecordingStart) => boolean>()
+        const asked = asking(shouldRecord)
+        const places = placesOf(asked)
+        const before = places()
+
+        shouldRecord.mockImplementation(() => {
+          call(asked)
+
+          return true
+        })
+
+        const admission = asked.recorder.admit(1)
+        const taken = places().filter(place => !before.includes(place))
+
+        return {
+          admission,
+          asked,
+          called: shouldRecord.mock.calls.length,
+          taken,
+        }
+      }
+
+      it.each([
+        {
+          leave: (asked: Rig): void => asked.camera.updateSourceState('away'),
+          leaving: 'states the camera\'s source away',
+        },
+        {
+          leave: (asked: Rig): void => asked.camera.handleAccessoryContext({
+            accessoryInformation: new Service.AccessoryInformation() as AccessoryInformation,
+            accessoryUUID: asked.accessoryUUID,
+            published: false,
+            username: undefined,
+          }),
+          leaving: 'unpublishes the camera\'s accessory',
+        },
+      ])('refuses as busy an open whose shouldRecord $leaving and answers true, raising no alert, telling of no recording and taking no place on its tier',
+        async ({ leave }) => {
+          const { admission, asked, called, taken } = askedThrough(leave)
+
+          await settle()
+
+          expect(called).toBe(1)
+          expect(taken).toEqual([])
+          expect(admission).toEqual(REFUSED)
+          expect([
+            asked.alerts,
+            asked.starts,
+            asked.ends,
+          ]).toEqual([[], [], []])
+        })
+
+      it('refuses as busy an open whose shouldRecord states the camera\'s source away and then available and answers true, telling of no recording, taking '
+        + 'no place on its tier and raising the recorded tier again', async () => {
+        // How many demands of the recorded tier the call's leave and return raised.
+        const raisedAgain: number[] = []
+        const { admission, asked, taken } = askedThrough(({ camera, delegate }) => {
+          const raised = streamsOf(delegate, 1).length
+
+          camera.updateSourceState('away')
+          camera.updateSourceState('available')
+          raisedAgain.push(streamsOf(delegate, 1).length - raised)
+        })
+
+        await settle()
+
+        expect(admission).toEqual(REFUSED)
+        expect(taken).toEqual([])
+        expect([asked.starts, asked.ends]).toEqual([[], []])
+        expect(raisedAgain).toEqual([1])
+      })
+
+      it('refuses as busy an open whose shouldRecord turns recording off and answers true, telling of no recording and taking no place on its tier',
+        async () => {
+          const { admission, asked, taken } = askedThrough(turned => turned.allow(false))
+
+          await settle()
+
+          expect(admission).toEqual(REFUSED)
+          expect(taken).toEqual([])
+          expect([asked.starts, asked.ends]).toEqual([[], []])
+        })
+
+      it.each([
+        { call: 'handleFactoryReset' as const },
+        { call: 'handleControllerRemoved' as const },
+      ])('refuses as busy an open whose shouldRecord calls the camera\'s $call and answers true, telling of no recording', async ({ call }) => {
+        const { admission, asked } = askedThrough(reset => reset.camera[call]())
+
+        await settle()
+
+        expect(admission).toEqual(REFUSED)
+        expect([asked.starts, asked.ends]).toEqual([[], []])
+      })
+
+      it('admits and serves an open after the recorder stopped outside any call, its source stated away and then available', async () => {
+        const asked = asking(() => true)
+
+        asked.camera.updateSourceState('away')
+        asked.camera.updateSourceState('available')
+        initialize(asked.stream())
+        frames(asked.stream(), 0, 45)
+
+        const admission = asked.recorder.admit(1)
+
+        expect(admission).toEqual({
+          admitted: true,
+          serve: expect.any(Function),
+        })
+
+        const served = read((admission as { serve: () => AsyncIterable<RecordingPacket> }).serve())
+
+        await settle()
+
+        expect(served.packets[0].isLast).toBe(false)
+        expect(asked.starts).toEqual([
+          {
+            sensorUUID: SENSOR_UUID,
+            streamId: 1,
+            tierId: 1,
+          },
+        ])
+      })
+
+      it('publishes one debug event naming its stream and its cause for each open it refuses, out of service, on a buffer not ready, answered false and '
+        + 'stopped during its shouldRecord, and none for an open it admits', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+        const away = rig()
+        const filling = rig({ prebuffer: 2000 })
+        const declining = asking(() => false)
+        const { asked: stopped } = askedThrough(leaving => leaving.camera.updateSourceState('away'))
+        const admitting = asking(() => true)
+
+        away.camera.updateSourceState('away')
+        away.recorder.admit(2)
+        filling.recorder.admit(3)
+        declining.recorder.admit(4)
+        admitting.recorder.admit(5)
+
+        expect(events).toEqual([
+          {
+            accessoryUUID: stopped.accessoryUUID,
+            cause: 'the recorder stopped during the plugin\'s shouldRecord',
+            kind: 'recording-refused',
+            sentence: 'Refusing the recording of stream 1 as busy: the recorder stopped during the plugin\'s shouldRecord.',
+            streamId: 1,
+          },
+          {
+            accessoryUUID: away.accessoryUUID,
+            cause: 'the camera is out of service',
+            kind: 'recording-refused',
+            sentence: 'Refusing the recording of stream 2 as busy: the camera is out of service.',
+            streamId: 2,
+          },
+          {
+            accessoryUUID: filling.accessoryUUID,
+            cause: 'the camera buffer is not ready',
+            kind: 'recording-refused',
+            sentence: 'Refusing the recording of stream 3 as busy: the camera buffer is not ready.',
+            streamId: 3,
+          },
+          {
+            accessoryUUID: declining.accessoryUUID,
+            cause: 'the plugin\'s shouldRecord declined it',
+            kind: 'recording-refused',
+            sentence: 'Refusing the recording of stream 4 as busy: the plugin\'s shouldRecord declined it.',
+            streamId: 4,
+          },
+        ])
+      })
+
+      it('is asked nothing for an open of a camera out of service or on a buffer not ready, and once for an open of one in service on a ready buffer',
+        async () => {
+          const shouldRecord = vi.fn(() => true)
+          const away = asking(shouldRecord)
+          const filling = rig({ prebuffer: 2000, shouldRecord })
+          const ready = asking(shouldRecord)
+
+          away.camera.updateSourceState('away')
+
+          const refusals = [
+            away.recorder.admit(1),
+            filling.recorder.admit(2),
+          ]
+
+          await settle()
+
+          expect(refusals).toEqual([REFUSED, REFUSED])
+          expect(shouldRecord).not.toHaveBeenCalled()
+          expect([away.starts, filling.starts]).toEqual([[], []])
+
+          ready.recorder.handleRecordingStreamRequest(3)
+
+          expect(shouldRecord.mock.calls).toEqual([
+            [ready.starts[0]],
+          ])
+        })
+    })
+
+    it.each([
+      {
+        declined: 'its source stated away',
+        made: (): Rig => {
+          const away = ready()
+
+          away.camera.updateSourceState('away')
+
+          return away
+        },
+        problems: [],
+      },
+      {
+        declined: 'its buffer short of the prebuffer',
+        made: (): Rig => rig({ prebuffer: 2000 }),
+        problems: ['recording-declined'],
+      },
+      {
+        declined: 'its shouldRecord answering false',
+        made: (): Rig => ready({
+          shouldRecord: () => false,
+        }),
+        problems: [],
+      },
+    ])('refuses a recording it declines, $declined, in the answer to the hub\'s open as busy, sending no data, holding no stream and telling of no '
+      + 'recording', async ({ made, problems }) => {
+      const { alerts, camera, ends, starts } = made()
+      const client = await DataStreamClient.connect(camera.recordingManagement!.dataStreamManagement)
+      const id = openRecording(client, 1)
+
+      await settle()
+
+      expect(client.answerTo(id)).toEqual({
+        header: {
+          id,
+          protocol: Protocols.DATA_SEND,
+          response: Topics.OPEN,
+          status: HDSStatus.PROTOCOL_SPECIFIC_ERROR,
+        },
+        message: { status: HDSProtocolSpecificErrorReason.BUSY },
+      })
+      // @ts-expect-error: private access
+      expect(camera.recordingManagement!.recordingStream).toBeUndefined()
+      expect(client.events(Protocols.DATA_SEND, Topics.DATA)).toEqual([])
+      expect(alerts.map(({ kind }) => kind)).toEqual(problems)
+      expect([starts, ends]).toEqual([[], []])
+    })
+
+    it('throws a busy refusal from handleRecordingStreamRequest for an open it refuses, telling of no recording, and answers the packets of an open it '
+      + 'admits, its initialization segment first', async () => {
+      const away = ready()
+      const admitted = ready()
+
+      away.camera.updateSourceState('away')
+
+      const thrown = thrownBy(() => away.recorder.handleRecordingStreamRequest(1))
+      const served = read(admitted.recorder.handleRecordingStreamRequest(2))
+
+      await settle()
+
+      expect(thrown).toBeInstanceOf(HDSProtocolError)
+      expect((thrown as HDSProtocolError).reason).toBe(HDSProtocolSpecificErrorReason.BUSY)
+      expect([away.starts, away.ends]).toEqual([[], []])
+      expect(served.packets[0].isLast).toBe(false)
+      expect(walkBoxes(served.packets[0].data).boxes.map(({ type }) => type)).toContain('moov')
+      expect(admitted.starts).toEqual([
+        {
+          sensorUUID: SENSOR_UUID,
+          streamId: 2,
+          tierId: 1,
+        },
+      ])
+    })
+
+    it('tells of no recording and takes no place for an open it admits whose answer finds its connection closing, and admits and serves the next open',
+      async () => {
+        const admitted = ready()
+        // @ts-expect-error: private access
+        const places = (): readonly unknown[] => admitted.buffer()!.places
+        const before = places()
+        const { dataStreamManagement } = admitted.camera.recordingManagement!
+        const client = await DataStreamClient.connect(dataStreamManagement)
+        const other = await DataStreamClient.connect(dataStreamManagement)
+
+        dataStreamManagement.onEventMessage('test', 'shut', connection => connection.close())
+        client.send(client.eventFrame('test', 'shut'), client.requestFrame(Protocols.DATA_SEND, Topics.OPEN, {
+          reason: 'motion',
+          streamId: 1,
+          target: 'controller',
+          type: 'ipcamera.recording',
+        }))
+        await settle()
+
+        expect(admitted.starts).toEqual([])
+        expect(places().filter(place => !before.includes(place))).toEqual([])
+
+        const id = openRecording(other, 2)
+
+        await settle()
+
+        expect(other.answerTo(id)?.header.status).toBe(HDSStatus.SUCCESS)
+        expect(admitted.starts.map(({ streamId }) => streamId)).toEqual([2])
+
+        other.closeSocket()
+        await settle()
+      })
+
+    it('writes the parameter sets of the recording\'s first keyframe into its initialization segment for a stream whose header holds none', async () => {
+      const opened = rig()
+      const { recorder } = opened
+      const stream = opened.stream()
+
+      initialize(stream, { parameterSets: [] })
+      frames(stream, 0, 10, { inBand: true })
+
+      const reading = read(recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+
+      const [initialization] = reading.packets
+      const moov = walkBoxes(initialization.data).boxes.find(({ type }) => type === 'moov')!
+      const [video] = readTrackBoxes(initialization.data, moov)
+
+      expect(readTrackBoxParameterSets(initialization.data, video, { lengthSize: 4, limit: 16384 })?.units).toEqual(TIER_STREAM_PARAMETER_SETS)
+    })
+  })
+
+  describe('its segments', () => {
+    it('cuts at the first keyframe 4 seconds from each opening, the segments held whole leaving at the open and each later one at the end of the fragment '
+      + 'holding its closing keyframe, with the sound timed inside it that arrives after that keyframe', async () => {
+      const opened = rig({ prebuffer: 5000 })
+      const { recorder } = opened
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 166, { lag: true })
+
+      const reading = read(recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(1)
+
+      frames(stream, 166, 240, { lag: true })
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(1)
+
+      frames(stream, 240, 241, { lag: true })
+      await settle()
+
+      const segments = segmentsOf(reading)
+
+      expect(segments.map(({ audio, video }) => ({
+        sounds: audio.length,
+        soundTime: audio[0].decodeTime,
+        syncs: video.flatMap(({ sync }, index) => sync
+          ? [index]
+          : []),
+        times: [video[0].decodeTime, video.at(-1)!.decodeTime],
+      }))).toEqual([
+        {
+          sounds: 200,
+          soundTime: 0n,
+          syncs: [0, 30, 60, 90],
+          times: [0n, 119n * 3000n],
+        },
+        {
+          sounds: 200,
+          soundTime: 4n * 48000n,
+          syncs: [0, 30, 60, 90],
+          times: [120n * 3000n, 239n * 3000n],
+        },
+      ])
+    })
+
+    it('records the sound a stream delivers ahead of a keyframe and times at or after it in the segment that keyframe opens, as the buffer\'s walk reads it',
+      async () => {
+        const opened = rig()
+        const { recorder } = opened
+        const stream = opened.stream()
+
+        // Each fragment carries its picture beside the sound timed inside the next picture's span: the sound at a keyframe's own time arrives a fragment
+        // ahead of that keyframe.
+        const leading = (from: number, to: number): void => {
+          for (let index = from; index < to; index++) {
+            const first = Math.ceil((index + 1) * 5 / 3)
+            const last = Math.ceil((index + 2) * 5 / 3)
+
+            stream.write(tierStreamFragment({
+              picture: [
+                tierPicture({ keyframe: index % 30 === 0 }),
+              ],
+              pictureTime: BigInt(index * FRAME_TICKS),
+              sound: Array.from({ length: last - first }, () => soundSample(UNREAD_SOUND)),
+              soundTime: BigInt(first * SOUND_TICKS),
+            }))
+          }
+        }
+
+        initialize(stream)
+        leading(0, 1)
+
+        const reading = read(recorder.handleRecordingStreamRequest(1))
+
+        await settle()
+        leading(1, 241)
+        await settle()
+
+        // The second segment opens on its keyframe's own sound, which arrived in the fragment before that keyframe.
+        expect(segmentsOf(reading).map(({ audio, video }) => ({
+          sounds: audio.length,
+          soundTime: audio[0].decodeTime,
+          videoTime: video[0].decodeTime,
+        }))).toEqual([
+          {
+            sounds: 198,
+            soundTime: 2n * BigInt(SOUND_TICKS),
+            videoTime: 0n,
+          },
+          {
+            sounds: 200,
+            soundTime: 4n * 48000n,
+            videoTime: 120n * BigInt(FRAME_TICKS),
+          },
+        ])
+      })
+
+    it('closes a segment early at its last keyframe once it would reach the cap, and sends a stretch that alone reaches it as it stands with one alert', async () => {
+      const early = rig()
+
+      initialize(early.stream())
+      frames(early.stream(), 0, 1, { octets: 120000 })
+
+      const earlyReading = read(early.recorder.handleRecordingStreamRequest(1))
+
+      frames(early.stream(), 1, 83, { octets: 120000 })
+      await settle()
+
+      expect(segmentsOf(earlyReading).length).toBe(0)
+
+      frames(early.stream(), 83, 84, { octets: 120000 })
+      await settle()
+
+      expect(segmentsOf(earlyReading).map(({ video }) => video.length)).toEqual([60])
+      expect(early.alerts).toEqual([])
+
+      const stretch = rig()
+
+      initialize(stretch.stream())
+      frames(stretch.stream(), 0, 1, { gop: 90, octets: 120000 })
+
+      const stretchReading = read(stretch.recorder.handleRecordingStreamRequest(1))
+
+      frames(stretch.stream(), 1, 91, { gop: 90, octets: 120000 })
+      await settle()
+
+      expect(segmentsOf(stretchReading).map(({ video }) => video.length)).toEqual([90])
+      expect(stretch.alerts.map(({ kind, sentence }) => ({ kind, sentence }))).toEqual([
+        {
+          kind: 'segment-over-cap',
+          sentence: `The recording of the video tier 1 of the video sensor "${SENSOR_UUID}" sent a segment whose stretch from one keyframe to the next `
+            + 'reached the cap of 10000000 octets on an uploaded segment: it left as it stood.',
+        },
+      ])
+    })
+
+    it('leaves out the sound track and every sound run when Recording Audio Active reads off at the open', async () => {
+      const opened = rig({ audio: false, prebuffer: 8000 })
+      const { recorder } = opened
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 241)
+
+      const reading = read(recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+
+      const [initialization] = reading.packets
+      const moov = walkBoxes(initialization.data).boxes.find(({ type }) => type === 'moov')!
+
+      expect(readTrackBoxes(initialization.data, moov).map(({ track }) => track.handler)).toEqual(['vide'])
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 0],
+        [120, 0],
+      ])
+    })
+
+    it('keeps its sound while Recording Audio Active reads on and the camera\'s Microphone is muted, which holds back the live views\' sound alone', async () => {
+      const [unmuted, muted] = [false, true].map((mute) => {
+        const opened = rig({ prebuffer: 8000 })
+        const stream = opened.stream()
+
+        if (mute) {
+          opened.camera.setMicrophoneMuted(true)
+        }
+
+        initialize(stream)
+        frames(stream, 0, 241)
+
+        return {
+          reading: read(opened.recorder.handleRecordingStreamRequest(1)),
+          // @ts-expect-error: private access
+          table: opened.camera.tierTables.get(SENSOR_UUID) as TierTable,
+        }
+      })
+
+      await settle()
+
+      // The muted camera's table holds its live sound back, and its recording carries every sound the unmuted camera's does.
+      expect([unmuted, muted].map(({ table }) => table.audioTier.context.microphoneMuted)).toEqual([false, true])
+      expect(segmentsOf(muted.reading).map(({ audio }) => audio.length > 0)).toEqual([true, true])
+      expect(segmentsOf(muted.reading)).toEqual(segmentsOf(unmuted.reading))
+    })
+
+    it('records the recorded tier\'s own sound while Recording Audio Active reads on where the recorded sensor\'s audio states its source shared', async () => {
+      const [own, shared] = (['tier', 'shared'] as const).map((source) => {
+        const opened = rig({ prebuffer: 8000, source })
+        const stream = opened.stream()
+
+        initialize(stream)
+        frames(stream, 0, 241)
+
+        return read(opened.recorder.handleRecordingStreamRequest(1))
+      })
+
+      await settle()
+
+      // The shared sensor's sound tier is the recorded tier, and its recording carries every sound the camera whose tiers each carry their own does.
+      expect(segmentsOf(shared).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 200],
+        [120, 200],
+      ])
+      expect(segmentsOf(shared)).toEqual(segmentsOf(own))
+    })
+
+    it('runs the picture\'s decode times on from zero without a break across a discontinuity in mid-segment and a short gap, which reads as the duration '
+      + 'of the picture before it, each segment\'s producer reference time box carrying its decode time, and places its sound against its opening keyframe', async () => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const opened = rig({ prebuffer: 2000 })
+      const { camera } = opened
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 61)
+
+      const client = await DataStreamClient.connect(camera.recordingManagement!.dataStreamManagement)
+
+      client.request(Protocols.DATA_SEND, Topics.OPEN, {
+        reason: 'motion',
+        streamId: 1,
+        target: 'controller',
+        type: 'ipcamera.recording',
+      })
+      await settle()
+      frames(stream, 61, 75)
+      stream.discontinuity()
+      frames(stream, 0, 61)
+      // A short gap of a second and a half, the stream's times and its arrival moving on together, inside the segment from the restart's keyframe.
+      vi.advanceTimersByTime(1500)
+      frames(stream, 105, 241)
+      await settle()
+
+      const sent = client.events(Protocols.DATA_SEND, Topics.DATA).map(({ packets: [{ data }] }) => data as Buffer).slice(1)
+
+      expect(sent.map((data) => {
+        const prft = walkBoxes(data).boxes.find(({ type }) => type === 'prft')!
+        const moof = data.subarray(prft.end)
+        const { audio, video } = segmentOf(moof)
+
+        return {
+          durations: [
+            ...new Set(video.map(({ duration }) => duration)),
+          ],
+          pictures: video.length,
+          prftTime: data.readBigUInt64BE(prft.start + 24),
+          soundTime: audio[0].decodeTime,
+          videoTime: video[0].decodeTime,
+        }
+      })).toEqual([
+        {
+          durations: [3000],
+          pictures: 75,
+          prftTime: 0n,
+          soundTime: 0n,
+          videoTime: 0n,
+        },
+        {
+          // The picture before the gap, the restart's 61st, runs on to the next decode time 45 frames later.
+          durations: [3000, 45 * 3000],
+          pictures: 76,
+          prftTime: 75n * 3000n,
+          soundTime: 75n * 3000n * 48000n / 90000n,
+          videoTime: 75n * 3000n,
+        },
+        {
+          durations: [3000],
+          pictures: 120,
+          prftTime: (75n + 120n) * 3000n,
+          soundTime: (75n + 120n) * 3000n * 48000n / 90000n,
+          videoTime: (75n + 120n) * 3000n,
+        },
+      ])
+    })
+
+    it('records each sample of a stream stating 0 or half a step at the step to its track\'s next decode time, picture and sound, a run\'s newest sample '
+      + 'keeping its stated duration and one stating 0 the duration of the sample before it, a run\'s last sound ending no later than its last picture', async () => {
+      const opened = rig()
+      const { recorder } = opened
+      const stream = opened.stream()
+      // Each picture, and each fragment's last sound, states 0 at an even index and half its step at an odd one.
+      const options: FrameOptions = {
+        stated: (step, index) => index % 2 === 0
+          ? 0
+          : step / 2,
+      }
+
+      initialize(stream)
+      frames(stream, 0, 1, options)
+
+      const reading = read(recorder.handleRecordingStreamRequest(1))
+
+      // Each discontinuity closes the segment in progress as it stands: the first after a picture and a sound that state 0, the second after a picture and
+      // a sound that state half a step, a sound the voice reader reads no duration of, which runs past the half step of its picture.
+      frames(stream, 1, 135, options)
+      stream.discontinuity()
+      frames(stream, 0, 18, options)
+      stream.discontinuity()
+      frames(stream, 0, 1, options)
+      await settle()
+
+      // A run of samples at a step, its last at a step of its own.
+      const steps = (count: number, step: number, last = step): number[] => [
+        ...Array.from<number>({ length: count - 1 }).fill(step),
+        last,
+      ]
+
+      expect(segmentsOf(reading).map(({ audio, video }) => ({
+        pictures: video.map(({ duration }) => duration),
+        sounds: audio.map(({ duration }) => duration),
+      }))).toEqual([
+        {
+          pictures: steps(120, FRAME_TICKS),
+          sounds: steps(200, SOUND_TICKS),
+        },
+        {
+          pictures: steps(15, FRAME_TICKS),
+          sounds: steps(25, SOUND_TICKS),
+        },
+        {
+          // The last sound, the 30th, ends where the last picture, the 18th and stating half a step, ends.
+          pictures: steps(18, FRAME_TICKS, FRAME_TICKS / 2),
+          sounds: steps(30, SOUND_TICKS, (17 * FRAME_TICKS + FRAME_TICKS / 2) * 48000 / 90000 - 29 * SOUND_TICKS),
+        },
+      ])
+    })
+
+    it('joins each segment\'s sound to the next segment\'s at zero ticks, every sound at its stream\'s own time against its picture, over streams whose sound '
+      + 'is in step or a fragment behind, falls on the keyframes or straddles each that closes a segment, and states half or twice its step at each '
+      + 'fragment\'s last', async () => {
+      // Half a sound later than the frames' own times, a sound straddles each keyframe, every one standing on a whole second.
+      const straddle = (_index: number, time: number): number => time + SOUND_TICKS / 2
+
+      for (const lag of [false, true]) {
+        for (const retimeSound of [undefined, straddle]) {
+          for (const stated of [
+            (step: number) => step / 2,
+            (step: number) => step * 2,
+          ]) {
+            const options: FrameOptions = {
+              lag,
+              readable: true,
+              retimeSound,
+              stated,
+            }
+            const opened = rig()
+            const stream = opened.stream()
+
+            initialize(stream)
+            frames(stream, 0, 1, options)
+
+            const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+            // Segments each closed at the keyframe 4 seconds after its opening one, the last at 20 seconds.
+            frames(stream, 1, 601, options)
+            await settle()
+
+            const segments = segmentsOf(reading)
+            // The stream's own sounds, each 20 ms on from the one before, those timed before 20 seconds, and its pictures before then.
+            const first = retimeSound?.(0, 0) ?? 0
+            const sounds = Array.from({ length: 1000 }, (_, index) => BigInt(first + index * SOUND_TICKS))
+            const pictures = Array.from({ length: 600 }, (_, index) => BigInt(index * FRAME_TICKS))
+
+            expect(segments).toHaveLength(5)
+            expect(segments.flatMap(({ audio }) => audio.map(({ decodeTime }) => decodeTime))).toEqual(sounds)
+            expect(segments.flatMap(({ audio }) => audio.map(({ duration }) => duration))).toEqual(sounds.map(() => SOUND_TICKS))
+            expect(segments.flatMap(({ video }) => video.map(({ decodeTime }) => decodeTime))).toEqual(pictures)
+          }
+        }
+      }
+    })
+
+    it.each([
+      [
+        'a discontinuity',
+        async ({ stream }: Rig): Promise<void> => stream().discontinuity(),
+      ],
+      [
+        'a failure',
+        async ({ stream }: Rig): Promise<void> => {
+          stream().fail('The camera went away.')
+          // The failed demand leaves its tier once the keeper's join is released, the keeper asks for the tier again after its first wait, and the plugin
+          // starts the new stream with its initialization segment.
+          await settle()
+          vi.advanceTimersByTime(1000)
+          initialize(stream())
+        },
+      ],
+    ] as const)('closes the segment in progress at %s in mid-segment with the sound timed before its last picture\'s end alone, its last sound ending no '
+      + 'later, each sample at the stream\'s own composition offset and each track\'s decode times rising across the cut', async (_cut, cut) => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      // The sound runs two and a half sounds ahead of the frames' own times: a run's sound reaches past its last picture.
+      const options: FrameOptions = {
+        readable: true,
+        retimeSound: (_index, time) => time + SOUND_TICKS * 5 / 2,
+      }
+      const opened = rig()
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 1, options)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      frames(opened.stream(), 1, 75, options)
+      await cut(opened)
+      frames(opened.stream(), 0, 121, options)
+      await settle()
+
+      const segments = segmentsOf(reading)
+      const [closed, after] = segments
+      // The end of the closed segment's last picture, its 75th, on the sound's timescale.
+      const end = 75n * BigInt(FRAME_TICKS) * 48000n / 90000n
+      const last = closed.audio.at(-1)!
+
+      expect(segments).toHaveLength(2)
+      expect(closed.video).toHaveLength(75)
+      expect(closed.audio.filter(({ decodeTime }) => decodeTime >= end)).toEqual([])
+      expect(last.decodeTime + BigInt(last.duration!)).toBeLessThanOrEqual(end)
+      expect(segments.flatMap(({ audio, video }) => [
+        ...video,
+        ...audio,
+      ]).filter(({ compositionOffset }) => compositionOffset !== 0)).toEqual([])
+      expect(after.video[0].decodeTime).toBeGreaterThan(closed.video.at(-1)!.decodeTime)
+      expect(after.audio[0].decodeTime).toBeGreaterThanOrEqual(last.decodeTime + BigInt(last.duration!))
+    })
+
+    it('ends a run\'s sound at the least decode time the next run\'s first sound can take on the recording, on a stream of 3003 ticks a frame whose '
+      + 'recording opens past its start, and the next run, opening with a sound, repeats no decode time', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+      // A frame's ticks, which do not divide into the sound's, the decode time the recording opens at, and a 20 ms sound whose packet states its length.
+      const step = 3003
+      const opening = 9001
+      const voiced = Buffer.concat([
+        Buffer.from([0x08]),
+        Buffer.alloc(39, 0x5A),
+      ])
+      const picture = (keyframe: boolean): SampleFixture => ({
+        ...tierPicture({ keyframe }),
+        duration: step,
+      })
+      const sounds = (count: number): SampleFixture[] => Array.from({ length: count }, () => soundSample(voiced))
+      // Pictures from a time, one a fragment, the first a keyframe unless the run carries on, each fragment carrying the count of sounds given, those whose
+      // 20 ms start inside its picture, timed on from a first sound's time.
+      const run = (pictureTime: number, soundTime: number, counts: readonly number[], opens = true): void => {
+        for (const [index, count] of counts.entries()) {
+          stream.write(tierStreamFragment({
+            picture: [
+              picture(opens && (index === 0)),
+            ],
+            pictureTime: BigInt(pictureTime + index * step),
+            sound: sounds(count),
+            soundTime: BigInt(soundTime + counts.slice(0, index).reduce((total, before) => total + before, 0) * SOUND_TICKS),
+          }))
+        }
+      }
+
+      initialize(stream)
+      run(opening, Math.ceil(opening * 48000 / 90000), [2, 2, 2])
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      // The next run opens with a sound at the stream's start, written ahead of its keyframe, and runs on for two more pictures.
+      stream.discontinuity()
+      stream.write(sampleFragment(
+        {
+          decodeTime: 0n,
+          samples: sounds(2),
+          trackId: TIER_STREAM_SOUND,
+        },
+        {
+          decodeTime: 0n,
+          samples: [
+            picture(true),
+          ],
+          trackId: TIER_STREAM_PICTURE,
+        },
+      ))
+      run(step, 2 * SOUND_TICKS, [2, 1], false)
+      // The buffer reads a mark at the stream's next sample, which means a third run's keyframe closes the second run's segment.
+      stream.discontinuity()
+      run(0, 0, [0])
+      await settle()
+
+      const segments = segmentsOf(reading)
+      const [closed, next] = segments
+      const last = closed.audio.at(-1)!
+      // The recording's picture time after the closed segment's three pictures, on the sound's timescale, where the next run's first sound is anchored.
+      const pictureEnd = 3n * BigInt(step) * 48000n / 90000n
+
+      expect(segments).toHaveLength(2)
+      expect(closed.audio).toHaveLength(6)
+      expect(last.decodeTime + BigInt(last.duration!)).toBe(pictureEnd)
+      expect(next.video[0].decodeTime).toBe(3n * BigInt(step))
+      expect(next.audio[0].decodeTime).toBe(pictureEnd)
+
+      for (const medium of ['video', 'audio'] as const) {
+        const times = segments.flatMap(segment => segment[medium].map(({ decodeTime }) => decodeTime))
+
+        expect(times.filter((time, index) => (index > 0) && (time <= times[index - 1]))).toEqual([])
+      }
+    })
+
+    it('closes the segment in progress as it stands at a restart that opens with a fragment of sound alone where the buffer holds no run of sound, that '
+      + 'sound in no segment, and runs the recording on from the restart\'s keyframe, each track\'s decode times rising across the end', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 1, { sound: false })
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      // Three seconds of pictures alone. The restart opens with a fragment of sound alone, timed inside the segment in progress and before the restart's
+      // keyframe at its first second, and runs on to the keyframe of its fifth second, which closes the recording's next segment.
+      frames(stream, 1, 90, { sound: false })
+      stream.discontinuity()
+      stream.write(tierStreamFragment({
+        sound: [
+          soundSample(UNREAD_SOUND),
+        ],
+        soundTime: 49n * BigInt(SOUND_TICKS),
+      }))
+      frames(stream, 30, 151, { readable: true })
+      await settle()
+
+      const segments = segmentsOf(reading)
+      const [closed, next] = segments
+
+      expect(segments).toHaveLength(2)
+      expect(closed.video.map(({ decodeTime }) => decodeTime)).toEqual(Array.from({ length: 90 }, (_, index) => BigInt(index * FRAME_TICKS)))
+      expect(closed.audio).toEqual([])
+      expect(next.video.map(({ decodeTime }) => decodeTime)).toEqual(Array.from({ length: 120 }, (_, index) => BigInt((90 + index) * FRAME_TICKS)))
+      // The restart's sounds from its keyframe's second up to its fifth, those its frames wrote, the lone sound before them in none.
+      expect(next.audio).toHaveLength(200)
+
+      for (const medium of ['video', 'audio'] as const) {
+        const times = segments.flatMap(segment => segment[medium].map(({ decodeTime }) => decodeTime))
+
+        expect(times.filter((time, index) => (index > 0) && (time <= times[index - 1]))).toEqual([])
+      }
+    })
+
+    it('sends no segment for a run whose lone picture states no duration before any picture\'s is known, ended by a mark, the next run\'s first picture '
+      + 'opening the recording at its first decode time', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+
+      initialize(stream)
+      // A run of one keyframe that states no duration, with its sound.
+      frames(stream, 0, 1, {
+        readable: true,
+        stated: () => 0,
+      })
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      stream.discontinuity()
+      frames(stream, 0, 121, { readable: true })
+      await settle()
+
+      const segments = segmentsOf(reading)
+
+      expect(segments).toHaveLength(1)
+      expect(segments[0].video.map(({ decodeTime }) => decodeTime)).toEqual(Array.from({ length: 120 }, (_, index) => BigInt(index * FRAME_TICKS)))
+    })
+
+    it('writes no sound for a run\'s lone sound of no stated length on a packet the voice reader reads no length of, with no sound sent before it', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 1, { sound: false })
+      // The run's lone sound, stating no duration, on a packet whose length the voice reader cannot read.
+      stream.write(tierStreamFragment({
+        sound: [
+          {
+            ...soundSample(UNREAD_SOUND),
+            duration: 0,
+          },
+        ],
+        soundTime: 0n,
+      }))
+      frames(stream, 1, 3, { sound: false })
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      // The buffer reads a mark at the stream's next sample, which means the next run's keyframe closes the segment.
+      stream.discontinuity()
+      frames(stream, 0, 1, { sound: false })
+      await settle()
+
+      const segments = segmentsOf(reading)
+
+      expect(segments).toHaveLength(1)
+      expect(segments[0].video.map(({ duration }) => duration)).toEqual([FRAME_TICKS, FRAME_TICKS, FRAME_TICKS])
+      expect(segments[0].audio).toEqual([])
+    })
+
+    it('cuts the sound of a segment closed at a run\'s end at its last picture\'s end by decode time, on a stream whose composition offsets present that '
+      + 'picture past it', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+      // A picture of a frame's ticks in decode order, presented two frames after its decode time, and the 20 ms sounds whose start falls inside its frame,
+      // each two and a half sounds later than the frame's own times: a run's sound reaches past its last picture's presentation end.
+      const write = (index: number): void => {
+        const first = Math.ceil(index * 5 / 3)
+
+        stream.write(tierStreamFragment({
+          picture: [
+            {
+              ...tierPicture({ keyframe: index % 30 === 0 }),
+              compositionOffset: 2 * FRAME_TICKS,
+            },
+          ],
+          pictureTime: BigInt(index * FRAME_TICKS),
+          sound: Array.from({ length: Math.ceil((index + 1) * 5 / 3) - first }, () => soundSample(UNREAD_SOUND)),
+          soundTime: BigInt(first * SOUND_TICKS + SOUND_TICKS * 5 / 2),
+        }))
+      }
+
+      initialize(stream)
+      write(0)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      for (let index = 1; index < 75; index++) {
+        write(index)
+      }
+
+      // The buffer reads a mark at the stream's next sample, which means the next run's keyframe closes the segment.
+      stream.discontinuity()
+      write(0)
+      await settle()
+
+      const [closed] = segmentsOf(reading)
+      const last = closed.audio.at(-1)!
+      // The decode-time end of the 75th picture on the sound's timescale, two frames before its presentation ends.
+      const end = 75n * BigInt(FRAME_TICKS) * 48000n / 90000n
+
+      expect(closed.video).toHaveLength(75)
+      expect(closed.audio.filter(({ decodeTime }) => decodeTime >= end)).toEqual([])
+      expect(last.decodeTime + BigInt(last.duration!)).toBe(end)
+    })
+  })
+
+  describe('its end', () => {
+    // A ready recording of one whole segment, its segment in progress opening at the keyframe of 4 seconds and holding later keyframes: its place holds
+    // the buffer past its span.
+    async function recording(options: FrameOptions = {}): Promise<Rig & { reading: Reading }> {
+      const opened = rig()
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 1, options)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      frames(opened.stream(), 1, 200, options)
+      await settle()
+
+      return { ...opened, reading }
+    }
+
+    // The times in seconds of the keyframes the buffer holds.
+    function keyframeTimes(buffer: TierBuffer | undefined): number[] | undefined {
+      return buffer?.samples.filter(({ sync, track }) => sync && (track.medium === 'video')).map(({ time }) => time / 1000000)
+    }
+
+    it.each([
+      [
+        'the hub\'s acknowledgement',
+        'ended',
+        ({ recorder }: Rig) => recorder.acknowledgeStream(1),
+      ],
+      [
+        'the hub\'s normal close',
+        'ended',
+        ({ recorder }: Rig) => recorder.closeRecordingStream(1, HDSProtocolSpecificErrorReason.NORMAL),
+      ],
+      [
+        'the hub\'s close as not allowed',
+        'cancelled',
+        ({ recorder }: Rig) => recorder.closeRecordingStream(1, HDSProtocolSpecificErrorReason.NOT_ALLOWED),
+      ],
+      [
+        'the hub\'s close for another reason',
+        'failed',
+        ({ recorder }: Rig) => recorder.closeRecordingStream(1, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE),
+      ],
+      [
+        'its connection\'s close',
+        'failed',
+        ({ recorder }: Rig) => recorder.closeRecordingStream(1, undefined),
+      ],
+    ] as const)('ends once at %s, %s, its place given up so the buffer falls back to its span', async (_route, outcome, end) => {
+      const opened = await recording()
+
+      expect(keyframeTimes(opened.buffer())).toEqual([4, 5, 6])
+
+      end(opened)
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome,
+          segments: 1,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(keyframeTimes(opened.buffer())).toEqual([6])
+      expect(opened.reading.done).toBe(true)
+      expect(opened.reading.packets.at(-1)!.isLast).toBe(false)
+    })
+
+    it.each([
+      [
+        'recording no longer allowed',
+        'cancelled',
+        ({ allow }: Rig) => allow(false),
+      ],
+      [
+        'the accessory\'s unpublish',
+        'cancelled',
+        ({ accessoryUUID, camera }: Rig) => camera.handleAccessoryContext({
+          accessoryInformation: new Service.AccessoryInformation('Camera') as AccessoryInformation,
+          accessoryUUID,
+          published: false,
+          username: undefined,
+        }),
+      ],
+      [
+        'a factory reset',
+        'cancelled',
+        ({ camera }: Rig) => camera.handleFactoryReset(),
+      ],
+      [
+        'the controller\'s removal',
+        'cancelled',
+        ({ camera }: Rig) => camera.handleControllerRemoved(),
+      ],
+    ] as const)('ends once at %s, %s, with the end marker after its last whole segment, the hold released and the buffer emptied', async (_route, outcome, end) => {
+      const opened = await recording()
+      // The tier's buffer as the recording found it, which the camera's tier tables do not reach once it is removed.
+      const buffer = opened.buffer()!
+
+      end(opened)
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome,
+          segments: 1,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(buffer.samples).toEqual([])
+      expect(endsOf(opened.delegate)).toBe(1)
+      expect(segmentsOf(opened.reading).length).toBe(1)
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+    })
+
+    it('ends once as the camera\'s source is stated away, cancelled, with the end marker after its segment in progress closed as it stands, the hold '
+      + 'released and its tier\'s demand ended', async () => {
+      const opened = await recording()
+      const buffer = opened.buffer()!
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      // The pictures the buffer keeps from the segment in progress's keyframe, 4 seconds in, to its newest.
+      const kept = buffer.samples.filter(({ time, track }) => (track.medium === 'video') && (time >= 4000000)).length
+
+      opened.camera.updateSourceState('away')
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'cancelled',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      // The recording's length as the hub reads it: the durations of the pictures in its segments, over the picture track's timescale its initialization
+      // segment states.
+      const initialization = opened.reading.packets[0].data
+      const moov = walkBoxes(initialization).boxes.find(({ type }) => type === 'moov')!
+      const { timescale } = readTrackBoxes(initialization, moov).find(({ track }) => track.handler === 'vide')!.track
+      const seconds = segmentsOf(opened.reading).flatMap(({ video }) => video).reduce((total, { duration }) => total + duration!, 0) / timescale
+
+      expect(events.filter(({ kind }) => kind === 'recording-ended')).toEqual([
+        {
+          accessoryUUID: opened.accessoryUUID,
+          dropped: 0,
+          kind: 'recording-ended',
+          outcome: 'cancelled',
+          seconds,
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          sentence: `The recording of stream 1 ended cancelled after 2 segments, ${seconds.toFixed(3)} seconds long, 0 of its samples dropped.`,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(kept).toBe(80)
+      expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, kept])
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+      expect(buffer.samples).toEqual([])
+      expect(endsOf(opened.delegate)).toBe(1)
+    })
+
+    it('closes no segment as the camera\'s source is stated away while its place waits for a keyframe after a run\'s end, the next run\'s sound kept '
+      + 'ahead of its first keyframe, and ends with the end marker, raising no problem', async () => {
+      const opened = await recording()
+      const stream = opened.stream()
+      // A fragment of the next run, a picture that is no keyframe and the sound timed with it.
+      const next = tierStreamFragment({
+        picture: [
+          tierPicture(),
+        ],
+        pictureTime: 200n * BigInt(FRAME_TICKS),
+        sound: [
+          soundSample(UNREAD_SOUND),
+          soundSample(UNREAD_SOUND),
+        ],
+        soundTime: 334n * BigInt(SOUND_TICKS),
+      })
+      const mdat = walkBoxes(next).boxes.find(({ type }) => type === 'mdat')!
+
+      // A matching initialization segment ends the run, closing the segment in progress, and the next fragment is written up to its first sound's last
+      // octet, which is why the buffer keeps that sound while the place holds no keyframe.
+      initialize(stream)
+      stream.write(next.subarray(0, mdat.payload + tierPicture().data.length + UNREAD_SOUND.length))
+      await settle()
+
+      expect(opened.buffer()!.samples.map(({ track }) => track.medium)).toEqual(['audio'])
+
+      opened.camera.updateSourceState('away')
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
+      expect(opened.alerts).toEqual([])
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'cancelled',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+    })
+
+    it('raises one library-failure problem for a close of its segment in progress that throws as the camera\'s source is stated away, and still ends '
+      + 'once, cancelled, with the end marker after its last whole segment and its tier\'s demand ended', async () => {
+      const opened = await recording()
+
+      // The close's walk of the buffer throws, and no view walks the buffer in this rig.
+      vi.spyOn(opened.buffer()!, 'walk').mockImplementation(() => {
+        throw new Error('The walk failed.')
+      })
+
+      expect(() => opened.camera.updateSourceState('away')).not.toThrow()
+
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.alerts).toEqual([
+        expect.objectContaining({
+          kind: 'library-failure',
+          level: 'error',
+          sensorUUID: SENSOR_UUID,
+          sentence: expect.stringContaining(`The recording of the video tier 1 of the video sensor "${SENSOR_UUID}" failed to close its segment in progress `
+            + 'and ends without that segment: Error: The walk failed.'),
+          tierId: 1,
+        }),
+      ])
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'cancelled',
+          segments: 1,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(segmentsOf(opened.reading).length).toBe(1)
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+      expect(endsOf(opened.delegate)).toBe(1)
+    })
+
+    it.each([
+      {
+        restore: (opened: Rig) => opened.camera.updateSourceState('available'),
+        stop: (opened: Rig) => opened.camera.updateSourceState('away'),
+        told: 'states the camera\'s source available again, the recording having ended as the source was stated away',
+      },
+      {
+        restore: ({ allow }: Rig) => allow(true),
+        stop: ({ allow }: Rig) => allow(false),
+        told: 'turns recording on again, the recording having ended as recording was turned off',
+      },
+    ])('keeps its recorded tier raised and admits the hub\'s next open where a listener of its recording\'s end $told inside its call', async ({
+      restore,
+      stop,
+    }) => {
+      const opened = await recording()
+
+      opened.camera.once('recording-ended', () => restore(opened))
+      stop(opened)
+      await settle()
+
+      expect(opened.ends).toHaveLength(1)
+      expect(endsOf(opened.delegate)).toBe(0)
+
+      frames(opened.stream(), 200, 245)
+
+      expect(opened.recorder.admit(2)).toMatchObject({ admitted: true })
+      expect(opened.alerts.filter(({ kind }) => kind === 'recording-declined')).toEqual([])
+    })
+
+    it('ends once as the camera is manually disabled, cancelled, with the end marker after its last whole segment and its tier\'s demand ended, and refuses a '
+      + 'hub\'s open as not allowed without asking the recorder until the camera is enabled again, which admits the next', async () => {
+      const opened = await recording()
+      // Manually Disabled as the Camera Capabilities service projects it.
+      const disabled = opened.services['cameraCapabilities:cameraCapabilities']!.getCharacteristic(Characteristic.ManuallyDisabled)
+
+      disabled.updateValue(1)
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'cancelled',
+          segments: 1,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(endsOf(opened.delegate)).toBe(1)
+      expect(segmentsOf(opened.reading).length).toBe(1)
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+      expect(opened.camera.recordingAllowed).toBe(false)
+
+      const admit = vi.spyOn(opened.recorder, 'admit')
+      const client = await DataStreamClient.connect(opened.camera.recordingManagement!.dataStreamManagement)
+      const refused = openRecording(client, 2)
+
+      await settle()
+
+      expect(client.answerTo(refused)?.message).toEqual({ status: HDSProtocolSpecificErrorReason.NOT_ALLOWED })
+      expect(admit).not.toHaveBeenCalled()
+
+      disabled.updateValue(0)
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 45)
+
+      const admitted = openRecording(client, 3)
+
+      await settle()
+
+      expect(client.answerTo(admitted)?.header.status).toBe(HDSStatus.SUCCESS)
+      expect(admit.mock.calls).toEqual([
+        [3],
+      ])
+      expect(opened.starts.map(({ streamId }) => streamId)).toEqual([1, 3])
+
+      client.closeSocket()
+      await settle()
+    })
+
+    it('ends once at a long gap, as a gap, with the end marker after its segment in progress closed as it stands', async () => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const opened = await recording()
+
+      vi.advanceTimersByTime(10000)
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'gap',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+      expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
+    })
+
+    it.each([
+      { first: 'each keeper' },
+      { first: 'each tier table' },
+    ])('ends once as a gap 30 seconds after a reconnect told to $first first, with the end marker after the segment in progress the long gap closes',
+      async ({ first }) => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        })
+
+        const opened = await recording()
+
+        // The camera controller tells each keeper first, and a tier table told first makes the demand's clock the earlier of the two due at 30 seconds.
+        if (first === 'each keeper') {
+          opened.camera.updateSourceState('recovering')
+        } else {
+          // @ts-expect-error: private access
+          const { keeper, tierTable } = opened.recorder.options
+
+          tierTable(SENSOR_UUID)!.sourceRecovering()
+          keeper.sourceRecovering()
+        }
+
+        await vi.advanceTimersByTimeAsync(30000)
+        opened.recorder.acknowledgeStream(1)
+        await settle()
+
+        expect(opened.ends).toEqual([
+          {
+            outcome: 'gap',
+            segments: 2,
+            sensorUUID: SENSOR_UUID,
+            streamId: 1,
+            tierId: 1,
+          },
+        ])
+        expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+        expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
+      },
+    )
+
+    it('ends once at a new initialization segment whose picture description differs, as failed, and runs on at one whose descriptions match, closing '
+      + 'its segment in progress as it stands', async () => {
+      const changed = await recording()
+
+      changed.stream().write(tierStreamInitialization({
+        parameterSets: TIER_STREAM_PARAMETER_SETS.slice(1),
+      }))
+      changed.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(changed.ends).toEqual([
+        {
+          outcome: 'failed',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(changed.reading.packets.at(-1)).toEqual(MARKER)
+
+      const matching = await recording()
+
+      initialize(matching.stream())
+      await settle()
+
+      expect(matching.ends).toEqual([])
+      expect(segmentsOf(matching.reading).map(({ video }) => video.length)).toEqual([120, 80])
+    })
+
+    it('ends once at a new initialization segment whose picture keeps its hvcC and changes its size, as failed, with the end marker', async () => {
+      const opened = await recording()
+
+      opened.stream().write(resized(128, 72))
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'failed',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+    })
+
+    it('sends a segment whose closing keyframe arrived before an open only once that keyframe\'s fragment ends, with the sound the fragment carries after '
+      + 'its keyframe', async () => {
+      const opened = rig({ prebuffer: 4000 })
+      const stream = opened.stream()
+      // The fragment of the keyframe 4 seconds in, which closes the first segment, carrying the sound of the frame before it, as a fragment behind.
+      const closing = tierStreamFragment({
+        picture: [
+          tierPicture({ keyframe: true }),
+        ],
+        pictureTime: 120n * BigInt(FRAME_TICKS),
+        sound: [
+          soundSample(UNREAD_SOUND),
+        ],
+        soundTime: 199n * BigInt(SOUND_TICKS),
+      })
+      const mdat = walkBoxes(closing).boxes.find(({ type }) => type === 'mdat')!
+      // The fragment written up to its keyframe's last octet, and the rest, its sound, in a write of its own.
+      const split = mdat.payload + tierPicture({ keyframe: true }).data.length
+
+      initialize(stream)
+      frames(stream, 0, 120, { lag: true })
+      stream.write(closing.subarray(0, split))
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+
+      expect(segmentsOf(reading)).toEqual([])
+
+      stream.write(closing.subarray(split))
+      await settle()
+
+      expect(segmentsOf(reading).map(({ audio, video }) => ({
+        lastSound: audio.at(-1)!.decodeTime,
+        pictures: video.length,
+        sounds: audio.length,
+      }))).toEqual([
+        {
+          lastSound: 199n * BigInt(SOUND_TICKS),
+          pictures: 120,
+          sounds: 200,
+        },
+      ])
+    })
+
+    it.each([
+      [
+        'picture',
+        'vide',
+        45000,
+      ],
+      [
+        'sound',
+        'soun',
+        24000,
+      ],
+    ] as const)('ends once at a new initialization segment that changes its %s\'s timescale alone, as failed, with the end marker', async (
+      _medium,
+      handler,
+      timescale,
+    ) => {
+      const opened = await recording()
+
+      opened.stream().write(retimed(handler, timescale))
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'failed',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+    })
+
+    it('ends once at a ceiling\'s trim past its place, as failed, with the end marker', async () => {
+      const opened = rig()
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 1, { gop: 1000 })
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      frames(opened.stream(), 1, 302, { gop: 1000 })
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'failed',
+          segments: 0,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(opened.alerts.map(({ kind }) => kind)).toEqual(['buffer-trimmed'])
+      expect(reading.packets.at(-1)).toEqual(MARKER)
+    })
+
+    it('counts no silence on a demand a recording-ended listener ended inside the trim that ended its recording, the tier\'s next silence still told', async () => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      const opened = rig()
+
+      // A plugin's listener that states the source away as the recording ends, which here runs inside the buffer's take of the picture that trimmed
+      // past the recording's place, and ends the tier's demand there.
+      opened.camera.on('recording-ended', () => opened.camera.updateSourceState('away'))
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 1, { gop: 1000 })
+      void read(opened.recorder.handleRecordingStreamRequest(1))
+      frames(opened.stream(), 1, 302, { gop: 1000 })
+
+      // Past the long-gap time of the picture the ended demand took last, then the source back and a fresh demand that hands over nothing.
+      await vi.advanceTimersByTimeAsync(10000)
+      opened.camera.updateSourceState('available')
+      await vi.advanceTimersByTimeAsync(31000)
+
+      expect(opened.alerts.map(({ kind }) => kind)).toEqual([
+        'buffer-trimmed',
+        'stream-failed',
+        'tier-failed',
+      ])
+    })
+  })
+})

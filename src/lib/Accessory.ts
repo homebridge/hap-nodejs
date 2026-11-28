@@ -84,6 +84,7 @@ import { Service, ServiceEventTypes } from './Service.js'
 import { checkName } from './util/checkName.js'
 import { clone } from './util/clone.js'
 import { errorMessage, errorStack } from './util/errors.js'
+import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { once } from './util/once.js'
 import { callDelegate } from './util/promise-utils.js'
@@ -1494,7 +1495,8 @@ export class Accessory extends EventEmitter {
 
     // get our accessory information in HAP format and determine if our configuration (that is, our
     // Accessories/Services/Characteristics) has changed since the last time we were published. make
-    // sure to omit actual values since these are not part of the "configuration".
+    // sure to omit actual values since these are not part of the "configuration", but for the types
+    // whose value states a camera's configuration, which a characteristic's representation keeps.
     const config = this.internalHAPRepresentation(false)
     // TODO queue this check until about 5 seconds after startup, allowing some last changes after the publish call
     //   without constantly incrementing the current config number
@@ -1662,7 +1664,8 @@ export class Accessory extends EventEmitter {
       if (this._advertiser && this._identifierCache) {
         // get our accessory information in HAP format and determine if our configuration (that is, our
         // Accessories/Services/Characteristics) has changed since the last time we were published. make
-        // sure to omit actual values since these are not part of the "configuration".
+        // sure to omit actual values since these are not part of the "configuration", but for the types
+        // whose value states a camera's configuration, which a characteristic's representation keeps.
         try {
           const config = this.internalHAPRepresentation()
           this.dropStaleEventRegistrations()
@@ -2179,7 +2182,7 @@ export class Accessory extends EventEmitter {
     return { status: HAPStatus.SUCCESS }
   }
 
-  private handleResource(data: ResourceRequest, callback: ResourceRequestCallback): void {
+  private handleResource(data: ResourceRequest, callback: ResourceRequestCallback, connection: HAPConnection): void {
     if (data['resource-type'] === ResourceRequestType.IMAGE) {
       const aid = data.aid // aid is optionally supplied by HomeKit (for example when camera is bridged, multiple cams, etc)
 
@@ -2197,15 +2200,31 @@ export class Accessory extends EventEmitter {
       }
 
       if (!controller) {
-        debug('[%s] received snapshot request though no camera controller was associated!')
+        debug('[%s] received snapshot request though no camera controller was associated!', this.displayName)
         callback({ httpCode: HAPHTTPCode.NOT_FOUND, status: HAPStatus.RESOURCE_DOES_NOT_EXIST })
         return
       }
 
-      controller.handleSnapshotRequest(data['image-height'], data['image-width'], accessory?.displayName, data.reason)
+      /* The accessory makes the snapshot's signal because the protocol layer is where a request's asker is known to be gone, and the controller runs the
+       * call: the request's connection closing aborts it, through one close listener and one more max-listener slot, each taken back as the snapshot
+       * settles, whichever way. A connection that stays open holds nothing of a settled snapshot. A legacy camera's handler is handed no signal.
+       */
+      const asker = new AbortController()
+      const listener = (): void => asker.abort()
+      const release = (): void => {
+        connection.removeListener(HAPConnectionEvent.CLOSED, listener)
+        connection.setMaxListeners(connection.getMaxListeners() - 1)
+      }
+
+      connection.setMaxListeners(connection.getMaxListeners() + 1)
+      connection.on(HAPConnectionEvent.CLOSED, listener)
+
+      controller.handleSnapshotRequest(data['image-height'], data['image-width'], accessory?.displayName, data.reason, asker.signal)
         .then((buffer) => {
+          release()
           callback(undefined, buffer)
         }, (status: HAPStatus) => {
+          release()
           callback({ httpCode: HAPHTTPCode.MULTI_STATUS, status })
         })
 
