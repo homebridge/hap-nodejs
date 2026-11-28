@@ -31,7 +31,8 @@
   "files": [
     "LICENSE",
     "README.md",
-    "dist"
+    "dist",
+    "!dist/accessories/ModernCamera_example.*"
   ],
   "engines": {
     "node": "^22.20.0 || ^24 || ^26"

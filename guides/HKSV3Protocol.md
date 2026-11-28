@@ -1,0 +1,1036 @@
+# HomeKit Cameras in iOS 27: HKSV3 Recording and the New Live Views
+
+By [HJD](https://github.com/hjdhjd)
+
+## Part 1: The Story
+
+### What This Document Is, And Who It's For
+
+With iOS 27, Apple changed how HomeKit cameras stream and record. Apple also did something unusual and welcome: it published the _HomeKit Secure Video Open Source Compatibility Guide_, which describes the new camera services and the layout of every field in them.
+
+What the guide doesn't tell you is how the pieces behave once a real home hub is on the other end. Which request comes first? What does a hub do when it sees motion? What makes it keep a recording, and what makes it quietly walk away? Those answers decide whether a camera works or doesn't, and this document is my attempt to write them down.
+
+There are two parts:
+
+- **Part 1** is the story. If you want to understand what's going on between your camera, your home hub and iCloud, and you'd rather not read a field table to get there, this part is for you.
+- **Part 2** is the specification. It's written for people building a camera, a plugin or a library: every exchange, field, size and status code, each with a short note on how I know it.
+
+Everything here is implemented in [HAP-NodeJS](https://github.com/homebridge/HAP-NodeJS), the library behind [Homebridge](https://homebridge.io). This is not an Apple document, and nothing in it speaks for Apple.
+
+### What Changed With iOS 27
+
+Three things changed, and each one moves work from the home hub to the camera.
+
+- **Live video now comes in tiers.** A camera describes the streams it can offer, from a small one to a large one, in HEVC with Opus audio. Whoever is watching asks for the tier that suits its screen and its connection, instead of the camera guessing.
+- **Watching from away now uses WebRTC.** When you open a camera from outside your home, the camera makes its own connection out to a relay Apple runs, and your phone picks up the video there. The camera sends every tier at once and the viewer chooses among them...which is why a view from away can change quality without stopping.
+- **The camera uploads its own recordings.** This is the big one. The home hub still watches the video and decides what's worth keeping, but it no longer carries the recording to iCloud. The camera does that itself, encrypted, with credentials the hub hands it.
+
+Apple's guide doesn't give these features a name. Apple's own name for them is **HKSV3**, and it shows on the wire: the keys that protect a recording are addressed with the prefix `hksv3:`.
+
+There's more in the guide than those three things. A camera can describe more than one lens, for instance. In my testing the Home app shows such a camera as one camera with one live view, taken from whichever lens the camera listed first when it was paired. I'll leave the rest of that for Part 2.
+
+### The Big Picture
+
+Here's who talks to whom.
+
+```mermaid
+flowchart LR
+  subgraph Home["Your home network"]
+    Camera["Camera"]
+    Hub["Home hub<br>(Apple TV or HomePod)"]
+    Near["iPhone, iPad or Mac<br>at home"]
+  end
+  Relay["Apple's relay"]
+  Far["iPhone, iPad or Mac<br>away from home"]
+  Cloud["iCloud<br>(your recordings)"]
+
+  Hub -- "settings, credentials,<br>recording commands" --> Camera
+  Camera -- "video for analysis" --> Hub
+  Camera -- "live view (SRTP)" --> Near
+  Camera -- "live view (WebRTC),<br>every frame sealed" --> Relay
+  Relay --> Far
+  Camera -- "encrypted clips (HTTPS)" --> Cloud
+```
+
+The home hub is still the brain. It holds the long-lived connection to the camera, it writes the camera's settings, and it decides what gets recorded. What's new is how much the camera now does for itself: it sends live video straight to a viewer at home, it reaches out to Apple's relay for a viewer who's away, and it delivers its own recordings to iCloud.
+
+### How A Recording Gets From A Camera To iCloud
+
+It starts long before anything moves in front of the camera.
+
+**First, the hub gives the camera what it needs to upload.** Within seconds of you turning on recording, a home hub asks the camera to create a key pair and a certificate request. The hub answers with three things: a certificate that proves who the camera is, good for 60 days; a 32-byte secret called the Camera Key; and a web address in iCloud called the publishing point, which is where this camera's recordings go. When the certificate is close to running out, the camera raises its hand and the hub hands it a fresh set of all three.
+
+**Then, something moves.** The camera reports motion, and a hub connects within about 150 milliseconds and asks for video. The camera sends it in short pieces called fragments...four seconds each in my testing...beginning a few seconds _before_ the motion. That way the hub sees what led up to it. Think of it as a DVR that's always holding the last few seconds, just in case.
+
+**The hub watches, and gives a verdict on every fragment.** For each one it tells the camera either "should record" or "should not record". This is the hub doing what Apple's home hubs have always done for HomeKit Secure Video: deciding, by what you've asked it to record, whether there's a person, an animal, a vehicle or a package worth your attention. If every fragment comes back "should not record", that's the end of it, and nothing is kept.
+
+**When the hub sees something worth keeping, it tells the camera to start uploading.** The command names a moment in time, usually the start of the fragment just before the interesting one. From there the camera sends the recording to its publishing point as an ordinary HTTP Live Streaming clip: a playlist, then the video and audio in pieces, then a closing playlist. Every piece of video and audio is encrypted before it leaves, under a key derived from the Camera Key. iCloud stores it without being able to read it.
+
+**When the hub loses interest, it tells the camera to stop and finish the clip.** The camera sends the closing playlist, and a moment later the clip is in your Home app's timeline. If the action just keeps going, the hub cuts the recording into clips of five minutes each and carries on.
+
+Two things about this surprised me, and both are worth knowing.
+
+- **A recording only exists if the camera uploads it.** The hub watching the video is not enough. In every test where the upload failed, no clip ever appeared in the Home app, no matter what the hub had decided.
+- **Once a clip is uploaded, it doesn't need the camera anymore.** A recorded clip plays while the camera is switched off. It keeps playing after the hub has replaced the camera's key, too, because each clip says which key it was sealed under.
+
+### How A Live View Works
+
+A live view takes one of two paths, depending on where you are.
+
+**At home, your device talks straight to the camera.** It reads what the camera offers, tells the camera where to send the video and which keys to protect it with, and asks for a tier. The video and audio then flow directly between the two over encrypted RTP, with nothing in between. If the camera has a speaker, the Home app shows a talk button, and your voice travels back to the camera the same way.
+
+**Away from home, a hub sets things up and then gets out of the way.** The hub asks the camera for an offer. The camera answers with a description of everything it will send, one video stream for each tier plus audio, along with a key. The other end of that connection turns out to be a relay Apple runs, not the hub and not your phone. Once the connection is up, the camera sends all of its tiers at once, and every frame is sealed with that key before it's sent. Your phone picks a tier and can change its mind at any moment. Talking back works here as well: your voice arrives at the camera sealed the same way.
+
+In both cases the viewer will occasionally ask the camera for a keyframe, which is a complete picture it can start decoding from. It asks when a view begins, and again whenever it loses part of the picture. How quickly a camera answers that request is most of what makes a live view feel instant or sluggish, and Part 2 spends real time on it.
+
+### How I Figured This Out
+
+Apple's guide is the foundation for everything here, and I'm grateful for it. Where the guide states something, I take it as given and say so.
+
+Everything else comes from testing against real home hubs running iOS 27, in my own home. I built a test camera whose every behavior could be changed one piece at a time, and then changed one piece at a time...a lot of times. When a hub accepted something, I wrote down what it accepted. When it refused something, I wrote down exactly how, because a refusal often teaches more than a success does. One malformed offer for a view from away was turned down 185 times out of 185, which settles the question rather nicely.
+
+I leaned on three kinds of evidence: what the hubs wrote to the camera and when, what iCloud answered to each upload, and what the Home app actually showed at the end. That last one matters more than it sounds. A clip that uploads perfectly and then plays as a black picture is not a working clip.
+
+It also helped to recognize what Apple built on. Very little of this is exotic. The recordings are HTTP Live Streaming over CMAF, the same family of formats that carries most video on the internet. The encryption is AES-GCM with keys derived through HKDF. Views from away are WebRTC, with each frame sealed using SFrame, which is a published standard. Where a piece of the protocol follows a standard, Part 2 names it, because knowing what something is based on is usually the fastest way to get it right.
+
+A word on how sure I am. **Unless Part 2 says otherwise, every statement in it is something I observed.** Where I'm reading between the lines of what I observed, the statement is marked _inferred_. Where something that matters hasn't been tried, it's marked _untested_, and those are gathered at the end so nobody has to hunt for them.
+
+I'm sure there's more to learn here, and that someone will find a corner I missed. When you do, I'd love to hear about it.
+
+## Part 2: The Specification
+
+### 1. Conventions
+
+A few words and habits hold for everything below.
+
+**Who's who.**
+
+- The **camera** is the accessory. Everything in this document is written from its side of the wire.
+- A **hub** is a home hub: an Apple TV or a HomePod. A home can have several, and any of them may be the one talking to the camera at a given moment.
+- A **viewer** is the device showing a live view or playing a clip.
+- A view is **at home** when the viewing device holds its own connection to the camera, and **from away** when a hub sets the view up for it. Being on your home Wi-Fi is not quite the same thing as being at home: a device with no connection of its own to the camera views through a hub, exactly as it would from a cellular network.
+- The **relay** is the server of Apple's that sits at the far end of a view from away.
+- The **publishing point** is the iCloud address a camera uploads its recordings to.
+
+**Words for video.**
+
+- A **tier** is one encoding of a sensor's picture, at one size, frame rate and bitrate. A camera offers several.
+- A **keyframe** is a picture that decodes without any other picture.
+- A **recording** is the video a hub pulls from the camera to analyze. It arrives in **fragments**.
+- A **clip** is what the camera uploads, and what you later see in the Home app's timeline. It's uploaded in **segments**. A fragment and a segment can hold the very same bytes...the two words just say which path they're on.
+
+**How sure I am.** Unless a statement is marked, I observed it. _Inferred_ means I'm reading between the lines of something I observed. _Untested_ means nobody tried it, and it matters enough to say so. Three more words appear where a test settled a question: something is **required** when I watched things fail without it, **accepted** when the far end took it, and **not required** when things worked without it.
+
+When I describe the form of something...an offer, a playlist, a box in a file...that's the form I tested. I haven't tried every variation of every form that works, and I don't list the ones I skipped. The open points in section 12 are the questions whose answers would change what you build.
+
+Where two tests disagreed, I give you both, with what was different about them.
+
+**Numbers.** Timings are what I measured in my home, on my network, against my hubs. They're there to give you a feel for the pace of things, and none of them is a promise. Sizes are in bytes. A **64-bit NTP timestamp** is the number of seconds since 1900 in its upper 32 bits and the fraction of a second in its lower 32.
+
+**Names.** Services, characteristics and fields carry the names Apple's guide gives them. Requests on the data stream carry the names the HomeKit Accessory Protocol specification gives them, and I'll call that specification HAP from here on. I don't repeat the guide's field tables. Where a field's meaning isn't in the guide, appendix A has it.
+
+**Examples** use made-up addresses, keys and identifiers. The tier sizes and bitrates in them are the guide's own.
+
+**Notes that begin "In HAP-NodeJS"** describe a choice this library made. They're one way that works, and not a requirement of the protocol.
+
+### 2. What A Camera Publishes
+
+#### The Services
+
+A camera that wants the iOS 27 features publishes the services below. Apple's guide defines the first ten, and HAP defines the rest.
+
+| Service                                 | What It's For                                                                                             |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Camera Capabilities                     | Announces an iOS 27 camera, and lists each video sensor with its tiers. Its Version reads `17.99`.        |
+| Camera Global Operating Mode            | The switches for the camera as a whole: HomeKit Camera Active, Streaming Enabled and the indicator light. |
+| Motion Sensor                           | Motion Detected, with the new Motion Enabled and Contributing Sensors beside it.                          |
+| Camera Motion Zones                     | The zones a user draws for motion.                                                                        |
+| Camera Multi-Tier RTP Stream Management | A live view at home. One for each sensor.                                                                 |
+| Camera WebRTC Stream Management         | A live view from away. One for each sensor.                                                               |
+| Camera Recording Management             | Two switches: Active and Recording Audio Active.                                                          |
+| Camera Buffer Management                | The hub's verdicts and upload commands, and the publishing point.                                         |
+| Camera Key Management                   | The Camera Key.                                                                                           |
+| Camera Client Certificate Management    | The certificate request, the certificate and its status.                                                  |
+| Data Stream Transport Management        | The HomeKit Data Stream that recordings and snapshots travel over.                                        |
+| Microphone                              | The camera's sound.                                                                                       |
+| Speaker                                 | Optional. Publishing one is what makes the Home app show a talk button.                                   |
+| Doorbell                                | Optional. See section 10.                                                                                 |
+
+Two things about this list are easy to miss.
+
+- **No legacy stream is needed.** A camera can leave out HAP's older Camera RTP Stream Management entirely. I ran cameras with none, on a fresh pairing and as a new accessory behind an already paired bridge, and between them they got everything: provisioning, views at home and from away, talkback both ways, snapshots, recordings and notifications.
+- **Camera Recording Management is slimmer than HAP's.** It carries Active and Recording Audio Active and nothing else. A hub arms recording by writing Active alone. It never writes a recording configuration, which leaves the choice of recording format to the camera.
+
+#### Which Stream A Viewer Takes
+
+A viewer chooses its stream service from the accessory database. It reads the whole database, and then writes Setup Endpoints on the one stream service it has chosen.
+
+If a camera publishes HAP's legacy stream services beside the new ones, **the instance IDs decide**. A viewer takes the multi-tier stream only when the new stream services carry lower instance IDs than the legacy ones. This is required, and it holds on a fresh pairing and a standing one alike. The same camera, published twice on fresh pairings, was given four legacy views and no multi-tier view with its new services numbered above the legacy streams, and three multi-tier sessions and no legacy view with them numbered below.
+
+- The order the services are listed in doesn't matter. Only the numbers do.
+- The new services don't have to sit below the camera's other, older services. The Motion Sensor and the Microphone can keep their low numbers.
+- A camera numbered for the legacy streams is served the legacy stream from away too, by a hub, and is never asked for a WebRTC offer.
+- A viewer chooses again after a configuration number change, and a pairing survives the renumbering.
+
+This has a consequence for anyone upgrading a camera in place. Instance IDs are handed out once and only ever climb. A camera that was paired with legacy streams and later gains the new services holds them at higher numbers...and goes right on being shown through its legacy stream. Renumbering the legacy streams above the new services does move the view. One camera I did that to drew no recording at five motions later that day, though, and I can't say the renumbering wasn't why. I wouldn't renumber a paired camera.
+
+**In HAP-NodeJS** a camera is one form or the other, never both. A camera stated in the new form publishes no legacy stream service at all, and the question doesn't come up.
+
+#### Linked Services
+
+Each sensor's multi-tier stream service and WebRTC stream service must each be linked to the other, as HAP's linked services. This is required for a view from away. With the links in place a hub wrote WebRTC Solicit Offer for a viewer on cellular. Four minutes earlier, without them and with nothing else different, the same hub read the camera's tiers and stopped, and the viewer got no picture. Links to Data Stream Transport Management are not required.
+
+#### Tiers
+
+- **Three tiers are not required by the far end.** The guide asks for at least three concurrent encodings of each sensor. Cameras offering one tier, and two, were viewed at home, viewed from away and recorded just the same.
+- **A size the guide doesn't list is accepted.** A tier at a size outside the guide's table was shown at home, asked for through a hub, and recorded.
+- **HEVC is required.** A viewer at home accepts an H.264 tier, starts its stream, asks for a keyframe about four times a second and never shows a picture. None of the H.264 encodings I tried played, from two different encoders. From away, the viewer showed a spinner.
+- **The audio tier is Opus**, one channel, in 20 millisecond packets, reported at 48 kHz.
+- **A bitrate a little over the advertised peak plays.** A tier sent about 15 percent over its advertised peak played smoothly at home. A stream sent at about three times its advertised peak lost packets at home, though it played from away. The guide says its maximums should not be exceeded, and I'd take it at its word.
+- **Raise the configuration number when the tiers change.** Once it rises, every device fetches the database again within about six seconds. I never tested whether a device notices a change without it.
+
+#### More Than One Sensor
+
+The guide lets Camera Capabilities list several sensors, each with a type, an intent, and stream services of its own. Here's what the Home app does with a second one today: nothing.
+
+- A camera of two sensors is shown as one camera with one live view, and that view is the sensor whose stream services carry the lowest instance IDs. On a fresh pairing that's the sensor listed first.
+- A sensor's type and intent decide nothing. A Generic sensor listed first was shown ahead of a Primary one listed second. A second sensor with the Package intent was treated no differently, on a plain camera and on a video doorbell.
+- The second sensor's stream services are written to for one thing only: a hub's Streaming Enabled.
+- On a paired camera the view follows the instance IDs. Reordering Camera Capabilities, or raising the configuration number, moves nothing.
+- The camera is provisioned once, with one certificate, one Camera Key and one publishing point. Nothing in provisioning names a sensor.
+
+So list your main view first, and give it the lowest numbers. A camera that lists a package view ahead of its main view shows the package view alone.
+
+A clip may say which sensor it came from, with one line in its multivariant playlist (appendix A). Clips with the line and without it were accepted and looked the same in the Home app.
+
+#### Behind A Bridge
+
+A camera behind a bridge is provisioned, viewed, commanded and recorded as a camera published by itself is. The one visible difference is in provisioning: the certificate request such a camera answers with names its bridge as the subject, and a hub issues the certificate all the same.
+
+#### Things That Turned Out Not To Matter
+
+- A control point doesn't need a Status in its value before anything has been written to it. Cameras whose RTP Streaming Control and WebRTC control points read empty were viewed normally.
+- Manually Disabled on Camera Global Operating Mode is optional. Where a camera has it, a hub subscribes to it.
+- A camera doesn't need a new Firmware Revision for a hub to take up its new services. Hubs provisioned, commanded and recorded cameras whose revision never changed.
+
+### 3. The Settings A Hub Writes
+
+A hub writes a camera's settings far more often than you'd guess, and almost always with the values the camera already holds.
+
+#### When A Camera Is First Paired
+
+On the fresh pairing I read this on, a hub wrote one round of settings within two seconds of pairing, three times over:
+
+- Camera Operating Mode Indicator, on.
+- Streaming Enabled, true, on Camera Global Operating Mode, on the multi-tier stream service and on the WebRTC stream service.
+- HomeKit Camera Active, on.
+- Camera Recording Management's Active, off.
+
+Most fresh pairings also open with Camera Client Certificate and Camera Recording Publishing Point each written with an empty value, one to four seconds after pairing, and sometimes again about ten seconds in. An empty value means "you have none".
+
+#### When Recording Is Allowed
+
+When the user picks a recording option in the Home app, a hub writes Camera Recording Management's Active on. Provisioning, in section 6, comes with it.
+
+#### The Round A Hub Repeats
+
+A hub repeats a routine on the connection it holds open. It renews its subscriptions, and writes HomeKit Camera Active and every Streaming Enabled on.
+
+- On a camera whose recording is off, the round comes about every half minute, and it also writes Camera Recording Management's Active off and clears the certificate and the publishing point.
+- On a camera whose recording is on, the round comes every 35 to 50 seconds and clears nothing.
+
+The values don't change, which leaves the camera with no notification to send. The practical lesson: a write of the value you already hold should cost nothing and restart nothing.
+
+#### After A Restart
+
+At its first connection after a camera restarts, a hub writes the camera's settings again within about a second, each at the value it already reads: HomeKit Camera Active, Streaming Enabled, Motion Enabled and Camera Recording Management's Active. These are the values the camera reports, handed back to it.
+
+#### When A Camera Is Turned Off
+
+Turning a camera off in the Home app makes a hub write HomeKit Camera Active off and every Streaming Enabled off, and clear the certificate and the publishing point. The Home app then asks the camera for no stream at all.
+
+The guide adds a rule of its own here: a stream service's Status Active must read false whenever streaming is switched off on that service or on the camera, HomeKit Camera Active is off, or the camera is manually disabled, and a camera must reject a request to start a stream while it does.
+
+### 4. A Live View At Home
+
+At home the viewer and the camera talk to each other directly, over the Camera Multi-Tier RTP Stream Management service.
+
+#### The Exchange
+
+```mermaid
+sequenceDiagram
+  participant V as Viewer
+  participant C as Camera
+  V->>C: Read the accessory database
+  V->>C: Write Setup Endpoints
+  C-->>V: Where to send, and the SRTP keys
+  V->>C: Write RTP Streaming Control, Start
+  C->>V: Video and audio (SRTP)
+  V->>C: RTCP, keyframe requests, talkback
+  V->>C: Write RTP Streaming Control, End
+```
+
+- The viewer writes Setup Endpoints within 50 to 70 milliseconds of reading the database.
+- Start names a video tier and the audio tier by their identifiers, with an SSRC for each.
+- The media is SRTP under `AES_CM_128_HMAC_SHA1_80`, which the guide requires.
+- The guide requires at least five sessions at once, and says outright that several viewers can share one encoding. There's no one-to-one tie between an encoder and a session.
+- A full camera view takes the top tier with the audio tier. Right after pairing I also saw three short sessions, of a few seconds each, on the smallest tier. _Inferred_: the Home app's own setup opens them.
+- The viewer sends RTCP to both of the ports the camera answered with.
+
+#### The Packets
+
+What a viewer at home plays:
+
+- **HEVC** as RFC 7798 lays it out. A keyframe's video, sequence and picture parameter sets travel together in one aggregation packet. A NAL unit too large for a packet is sent as fragmentation units. A unit that fits is sent as a single NAL unit packet. The marker bit is set on the last packet of each frame.
+- **Opus**, one 20 millisecond frame to a packet, timestamps 960 apart on a 48 kHz clock.
+- The payload types are the ones the camera advertises.
+
+A viewer at home does not smooth out uneven delivery. Frames handed over three at a time, every 100 milliseconds or so, all arrived and all played, and the picture moved visibly less smoothly than the same frames sent one at a time. Send each frame when it's due.
+
+#### How A View Starts
+
+A viewer can show nothing until it has a keyframe, and it says so: it asks for one 50 to 80 milliseconds after its Start, and again every second until one arrives. On a stream whose keyframes come five seconds apart, that was four to six requests and a spinner for a couple of seconds.
+
+There are two ways to do better.
+
+- **Make a keyframe when asked.** With a keyframe produced on request, views on a five-second stream started within a second or two and played smoothly.
+- **Keep the recent video, and start the viewer from the latest keyframe you hold.** A view handed a keyframe as its very first picture usually asks for nothing at all, though now and then one asks in its first tenth of a second anyway.
+
+The second way has a catch, and it cost me a few days: **the timestamps have to be right.**
+
+- Pictures sent with the timestamps they were first given, which by then are a few seconds old, play jumpily...and the view stays jumpy for its whole length, long after the camera has caught up to live. _Inferred_: the viewer ends up playing behind what it receives.
+- The same pictures stamped with the live clock as each one is sent play properly.
+- A keyframe must carry a timestamp above every timestamp that viewer has already been sent. A keyframe stamped with the same timestamp as the last live picture was not taken, and the viewer went on asking. Stamped one millisecond later, 90 ticks of the video clock, it was taken every time.
+
+How fast you hand the buffered stretch over is yours to choose. At twice the stream's speed the viewer sees a fast-forward. At fifty times it sees nothing but a view that starts at once.
+
+**In HAP-NodeJS** every running tier keeps its video back to the latest keyframe. A view opens from that keyframe, stamped past everything already sent, at up to fifty times the stream's speed, and a plugin is never asked to make a keyframe.
+
+#### When A Packet Is Lost
+
+A viewer at home that loses a video packet freezes on its last good picture until it can decode a keyframe.
+
+- It usually asks for one within a tenth of a second of the loss. I measured 15 to 341 milliseconds across most views. Twice, on a stream far heavier than it advertised, a request came a full four seconds later.
+- It keeps asking, anywhere from a few times a second to once a second, until a keyframe arrives.
+- If nothing answers, the freeze lasts until the stream's next keyframe.
+
+A keyframe made on request ends the freeze as soon as the encoder delivers it. A keyframe from a buffer ends it immediately, at the price of the viewer seeing the stretch since that keyframe again, briefly.
+
+#### Talkback At Home
+
+A camera that publishes a Speaker gets a talk button in the Home app. A camera with a Microphone and no Speaker doesn't.
+
+- The viewer's voice arrives as RTP on the session's own audio port, the one the camera answered with in Setup Endpoints. No second session opens for it.
+- It's SRTP under the **viewer's** keys, the audio key and salt the viewer supplied in Setup Endpoints, and not under the camera's own.
+- It's the camera's own advertised audio tier coming back: Opus, one channel, 20 millisecond frames on a 48 kHz clock, on the camera's audio payload type, from the one SSRC the viewer named for its audio. A camera needs no second audio format for talkback.
+- **Mask the marker bit before you test the payload type.** The marker is set on the packet that opens each stretch of talk, not only the first packet of the session. A camera that compares the whole second byte of the RTP header drops exactly the packets that begin a sentence.
+- A viewer that isn't holding the talk button sends nothing.
+
+### 5. A Live View From Away
+
+From away, a hub arranges the view and then steps aside. The camera's connection goes to a relay of Apple's, over WebRTC, through the Camera WebRTC Stream Management service.
+
+Apple's guide defines the characteristics and their fields. It never mentions DTLS, an ICE role, RTCP, a single SDP attribute, the SFrame cipher suite or talkback. Everything in this section beyond the field layouts comes from testing.
+
+One piece of background first, and it's the one thing in this section that comes from my own analysis rather than from a test. _Inferred_: a view from away appears to reuse the machinery behind Apple's group calls. That would explain three things that otherwise look odd: the relay in the middle, the 16-bit stream IDs, and a viewer's voice arriving on two streams that no SDP announces. You don't need to know this to build a camera. It did help me stop being surprised.
+
+#### The Exchange
+
+```mermaid
+sequenceDiagram
+  participant H as Hub
+  participant C as Camera
+  participant R as Apple's relay
+  H->>C: Write WebRTC Solicit Offer (empty)
+  C-->>H: SDP offer, SFrame key and key ID
+  H->>C: Write WebRTC Provide Answer (the relay's SDP)
+  C->>R: ICE, then DTLS
+  C->>R: Every tier and the sound, each frame sealed
+  H->>C: Write WebRTC Update Session (a viewer's key)
+  R->>C: Keyframe requests, the viewer's voice
+  H->>C: Write WebRTC Reoffer (a viewer's audio section)
+  H->>C: Write WebRTC Update Session (keys removed)
+  H->>C: Write WebRTC Streaming Control, End
+```
+
+- A hub writes Solicit Offer only for a view through a hub. The value it writes is empty: no Options field, and so no request for SFrame. Every solicit I've seen was like this.
+- The far end of the connection is neither the hub nor the viewer's device. It's a relay of Apple's that speaks ICE-lite and offers one public address in Apple's 17.0.0.0/8 block, on a UDP port and on TCP port 80. The relay, its port and its DTLS fingerprint change from view to view.
+- The answer usually comes back within a quarter of a second of the solicit. Once it took most of a second.
+- The hub ends the session with Streaming Control. A session that's being watched lasts as long as the view does. I've watched for more than seven minutes.
+
+#### The Offer
+
+The camera is the offerer. Here's the form that plays, and for each part, what the far end did when I got it wrong.
+
+| Part               | The Form That Plays                                                                                                                                           | What Else I Tried                                                                                                                                                                                                                                          |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sections           | One bundle: a video section for each tier, largest first, then one audio section.                                                                             | One video section stating every tier as a layer is answered and plays, but the viewer is given one stream and can never change tier.                                                                                                                       |
+| Session lines      | `a=group:BUNDLE` naming every section, `a=setup:actpass`, `a=rtcp-mux`.                                                                                       |                                                                                                                                                                                                                                                            |
+| Each video section | `m=video 9 UDP/TLS/RTP/SAVPF <type>`, send-only, `a=rtpmap:<type> H265/90000`, the feedback lines `nack`, `nack pli` and `ccm fir`, and no format parameters. | H.265 format parameters were echoed back in the answer and changed nothing.                                                                                                                                                                                |
+| Its SSRC           | Exactly one `a=ssrc` line, naming an SSRC that belongs to that section alone.                                                                                 | A video section that names no SSRC was ended unanswered, 185 times out of 185.                                                                                                                                                                             |
+| Its tier           | `a=rid:<n> send max-width=<w>;max-height=<h>;max-fps=<f>;max-br=<bits per second>`, with `a=simulcast:send <n>`.                                              | A rid line with no restrictions is answered, and the hub then ends the session within eight seconds. A single-stream video section, with no rid line and no header extensions, is ended unanswered within a second. _Inferred_: it's the missing rid line. |
+| Header extensions  | Every section lists `sdes:mid` and `sdes:rtp-stream-id`.                                                                                                      |                                                                                                                                                                                                                                                            |
+| The audio section  | `m=audio 9 UDP/TLS/RTP/SAVPF <type>`, send-only, one `a=ssrc` line, `a=rtpmap:<type> opus/48000`, and `a=fmtp:<type> minptime=20;useinbandfec=0`.             | `opus/48000/2` with no format parameters was answered and then ended inside about a second, 59 times out of 59. AAC in place of Opus was ended unanswered, 142 times out of 142. AAC listed after Opus was answered with Opus alone.                       |
+| Candidates         | Host candidates, written in the SDP. The Additional Candidates list is empty.                                                                                 |                                                                                                                                                                                                                                                            |
+
+A few things the table can't hold:
+
+- **The payload types and the tiers are the ones the camera advertises** in WebRTC Supported Video Stream Tiers and WebRTC Supported Audio Stream Tiers. My camera used 99 and 110. Those aren't fixed numbers.
+- **The rid restrictions follow RFC 8851**, and `max-br` matters more than it looks. It's the bitrate a viewer budgets against when it picks a tier.
+- **A camera can offer fewer tiers.** Offers of one video section and of two were answered, section for section, and played.
+- **Every candidate goes in the offer.** The protocol has no way to send one later. Finish gathering before you answer the solicit. I never needed a STUN or TURN server: the camera reaches out to a public address.
+- **Make the SSRCs of one offer differ in their low sixteen bits.** _Inferred_: a viewer knows each stream by a 16-bit stream ID, which is the low sixteen bits of its SSRC. I've never let two collide.
+- **Answer quickly.** Gather your candidates before a solicit arrives, and the offer can go back in a millisecond or two.
+
+#### The Key That Goes Back With The Offer
+
+The response to Solicit Offer carries an SFrame Configuration: a key of 32 random bytes and a 64-bit key ID, both fresh for every session. Everything the camera sends is sealed under that key.
+
+- **Return a key with every offer, whatever the solicit says.** No solicit has ever asked for SFrame, and no video sent without it was ever shown, in any form I tried. The response is the viewer's only way to learn the camera's key.
+- A hub keeps a session whose response carries no key. The viewer just never shows a picture.
+- My key IDs carry `0x8000` in their low sixteen bits, as the hub's own do. Nothing I found requires it.
+
+#### The Answer, And Connecting
+
+The answer arrives as a Provide Answer write. It keeps every section in one bundle, adds a lip-sync group and `a=rtcp-rsize`, returns each video section receive-only with `a=rid:<n> recv` and `a=simulcast:recv <n>`, keeps the `sdes:rtp-stream-id` extension, drops `sdes:mid`, and carries two candidates for the relay, one UDP and one TCP.
+
+- **The camera is the ICE controlling agent and the DTLS server.** The relay sets `a=setup:active`.
+- **Be listening for DTLS before ICE finishes.** The relay's ClientHello arrives within a millisecond of ICE connecting. A camera that isn't ready yet loses it and waits a full second for the retry. Hold on to that first record and hand it to your DTLS server the moment you have one.
+- The transport is DTLS 1.2 with `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, and the SRTP profile is `AEAD_AES_128_GCM`.
+- **A viewing remembers its first offer.** The far end forms its answer from the first offer a viewing makes, and gives that same answer to every later session of the viewing...even when a later offer is different. A viewing that opened on a bad offer stays broken for good offers too. A gap of 95 seconds without a solicit began a new viewing, and a gap of 24 seconds did not. If you're experimenting with offers, wait a couple of minutes between tries, or you'll be testing your first one again.
+
+#### The Keys A Hub Writes
+
+After the answer, a hub writes WebRTC Update Session with the keys the camera needs to open what a viewer sends: 32-byte keys under 64-bit key IDs, each with `0x8000` in its low sixteen bits.
+
+- Each viewer has a key ID of its own. A viewer's packets name their key by that ID.
+- The first key usually arrives 0.2 to 0.5 seconds after the answer. It has also arrived 10, 17 and 40 seconds into a session.
+- A viewer's first packets can reach the camera before the key they name has been written. That's not a fault. Drop them, or hold them within a small bound, and open what follows.
+- The camera's own key is never among the keys a hub writes.
+- A hub removes a session's keys shortly before it ends the session, typically a fifth of a second before. Once the gap was two seconds, and once it was forty. **A session is over when the hub ends it, and never when its keys are removed.**
+- Hold every key by its ID, wipe it when the hub removes it and when the session ends, and keep its bytes out of your logs.
+
+#### Sending The Picture
+
+- **Send every tier you offered, all the time.** Each tier goes out on the SSRC its section names. The viewer chooses among them, and the camera is never told which one is on screen.
+- **One frame is one SFrame ciphertext.** The plaintext is the frame's NAL units, each preceded by its length as four bytes, big-endian, with the parameter sets ahead of a keyframe's picture. Video uses the cipher suite with the ten-byte tag. Video sealed with the four-byte tag showed nothing.
+- **The ciphertext is cut across RTP packets**, and each piece gets one byte in front of it: `0x80` on the first packet of a frame, `0x00` in the middle, `0x40` on the last, and `0xC0` when one packet holds the whole thing. The marker bit goes on the last packet. Every packet of a frame carries the frame's timestamp, on the codec's 90 kHz clock.
+- **No packet carries a stream ID.** The offer lists the `sdes:rtp-stream-id` extension, and the camera must not actually put it on a packet. With it there, a viewer refused every video packet and the session died at about a minute. Without it, nothing was refused.
+- **Every tier shares one RTP clock.** One moment in time carries one timestamp on every tier. When I stamped each tier from its own source's start, a viewer played the first tier it took and threw away every frame of the next one as too old. With the tiers on one clock it moved among them freely.
+- **Never reuse a counter.** Each stream counts its ciphertexts from zero and keeps counting for the life of the session's key, through a source that restarts, a keyframe request and a Reoffer. A counter used twice under one key breaks the encryption.
+- Each stream sends RTCP sender reports for the clock its packets carry.
+
+#### Sending The Sound
+
+The camera's sound is Opus, one channel, 20 milliseconds to a packet, 960 ticks apart on a 48 kHz clock. Each packet's payload is one whole SFrame ciphertext with `0xC0` in front of it, sealed with the four-byte tag. The sound plays beside the picture and goes on playing if the picture freezes. A viewer that isn't taking the video plays no sound either.
+
+#### How SFrame Is Built
+
+The construction is RFC 9605's, with three differences. One construction serves every stream in both directions.
+
+- **Each stream has its own secret**, derived from the session key and the stream's SSRC. It stands where the RFC has its base key.
+- **The two cipher suites are outside the RFC's registry.** Both are AES-256 in counter mode with an HMAC-SHA-512 tag, a 32-byte encryption key and a 64-byte authentication key. Suite 6 has a ten-byte tag and is for video. Suite 8 has a four-byte tag and is for audio. The suite's number is part of the key derivation, which means changing suites changes the keys.
+- **The byte in front of each RTP payload** is the SFrame RTP header of `draft-ietf-avtcore-rtp-sframe-01`: its first bit marks the first packet of a ciphertext, and its second bit the last.
+
+Here it is exactly. `BE32`, `BE64` and `BE16` write a number big-endian in that many bits, and `||` joins bytes. Every derivation is HKDF in full, extract and then expand. The two `Secret` labels end in a space, and the stream label doesn't.
+
+```text
+stream secret = HKDF-SHA-512(key: session key, salt: BE32(SSRC), info: "SFrame 1.0 RTP Stream", 64 bytes)
+D             = HKDF-SHA-512(key: stream secret, salt: empty, info: "SFrame 1.0 Secret key " || BE64(key ID) || BE16(suite), 96 bytes)
+Kenc, Kmac    = D[0..32], D[32..96]
+S             = HKDF-SHA-512(key: stream secret, salt: empty, info: "SFrame 1.0 Secret salt " || BE64(key ID) || BE16(suite), 12 bytes)
+N             = S XOR (00 00 00 00 || BE64(counter))
+C             = AES-256-CTR(Kenc, counter block: N || 00 00 00 00, plaintext)
+tag           = HMAC-SHA-512(Kmac, BE64(len(H)) || BE64(len(C)) || BE64(tag length) || N || H || C), cut to the tag length
+ciphertext    = H || C || tag
+```
+
+`H` is the SFrame header, exactly as RFC 9605 defines it. The far end writes an eight-byte key ID, and carries its counter inside the first byte for as long as it fits. No SFrame metadata is sent. The tag covers the lengths, the nonce, the header and the encrypted frame, in the order of RFC 9605 section 4.5.1. It doesn't cover the RTP header or the byte in front of the payload.
+
+The **session key** is the camera's own key for what it sends, and a viewer's key from Update Session for what that viewer sends. The **SSRC** is the one the stream was set up with: the SSRC the offer names for a section the camera sends, and the SSRC a viewer's voice arrives on.
+
+An implementation of this passes RFC 9605's own test vectors for the RFC's suites, opened everything the far end sent, and sealed everything a viewer played.
+
+#### How A Viewer Picks A Tier
+
+The viewer chooses, by its own estimate of its connection. The camera sends everything and is told almost nothing.
+
+- **A viewer budgets by the bitrate you state**, not by what arrives. It takes a tier when that tier's `max-br` plus the sound's 35,200 bits a second fits its budget.
+- The budget moves in fixed steps. A tier stating 1,700,000 was passed over at a budget of 1,681,000 and taken at the next step, 1,949,000. A tier stating 768,000 was passed over at 802,000 and taken at 930,000.
+- **A view climbs.** It starts on the smallest tier and reaches the largest about six seconds in. It steps down when its connection sags, and back up when it recovers.
+- **Low Data Mode caps the budget at 1,078,000.** Beyond its smallest tier, such a viewer takes nothing that states more than about a megabit, however good its connection really is.
+- Viewers on cellular took a tier stating 1,700,000 and, on another camera, never asked for a larger one. A viewer on the home network, viewing through a hub, did ask for that larger tier.
+- _Inferred_: where the Home app plays a view smaller than full size, it holds that view to the smaller tiers, and the full camera view may take any. An iPhone's tile isn't such a view. Watched from away, it asked the camera for nothing until it was tapped.
+
+So state each tier's bitrate honestly. Understating one to coax a viewer onto it just hands that viewer a stream its connection can't carry.
+
+#### Keyframe Requests
+
+A keyframe request from away is an RTCP Full Intra Request. The stream it wants is named by the SSRC in its one entry. Its media source field reads zero, and the SSRC it's sent from routes nothing.
+
+- **A request names a tier to refresh. It doesn't tell you what's on screen.** A viewer asks a tier for a keyframe before it switches to it, and that request is the only sign of a move a camera ever gets. Answer a request for any tier you send.
+- A viewer asks each tier in turn as a view opens: the smallest within about a second of its key arriving, the middle one a second or two in, and the largest five to six seconds in.
+- After a lost packet a viewer asks 0.3 to 1.2 seconds later, slower than at home. It asks again, a few times a second, until that tier's next keyframe.
+- Requests come in bursts, and a request can be lost on the way. A viewer that asked once, and whose request never reached the camera, did not ask again for four seconds.
+- No request to resend a lost packet has ever reached the camera. A lost packet costs the viewer its whole frame, since a frame is one ciphertext.
+
+Everything in section 4 about timestamps holds here too. A keyframe answered from a buffer must be stamped past everything already sent.
+
+#### A Second Viewer, And The Reoffer
+
+After the first seconds of a view a hub writes WebRTC Reoffer. The controller is the offerer this time, and the camera answers inside the write's response.
+
+- Every Reoffer I've seen left the camera's sections alone and added or switched an audio section belonging to a viewer: send-only at first, later inactive, and sometimes back again.
+- A Reoffer changes neither the camera's key nor how it seals.
+- **Two devices watching the same camera share one session.** The second joins the first's session through a Reoffer that adds an audio section of its own, and the hub writes a second key ID for it. There's no second solicit.
+- A device that closes the camera and opens it again comes back as a new viewer, under a new key ID.
+- In every view I watched, a Reoffer arrived when a picture was showing and none arrived when it wasn't. It's the best sign of success the camera has.
+
+Answer every Reoffer, whenever it comes, and apply what it negotiates.
+
+#### Talkback From Away
+
+A viewer's voice simply starts arriving. No SDP names it.
+
+- It comes as **two Opus streams**, each on an SSRC of its own, both counting time on one 48 kHz clock. Payload type 119 is the dependable one: wideband, one 20 millisecond frame to a packet, about 24 kbit/s. Payload type 97 is the better one: super-wideband, two 20 millisecond frames to a packet, about 48 kbit/s. They're the same voice, encoded twice.
+- Each packet is one SFrame ciphertext with `0xC0` in front, sealed with the four-byte tag under that viewer's key from Update Session.
+- **Find the voice by its payload type and by whether it opens**, never by looking for its SSRC in an SDP. Neither SSRC is named anywhere, and a Reoffer can assign payload type 97 to retransmission on some other section.
+- **Viewers send voice packets with nobody talking.** An iPhone and an iPad send about a third of a second of both streams as a view opens: 15 or 16 packets on 119 and 8 on 97. A Mac sent them on 119 for half a minute, and in one session on both streams for a full minute. A stream's first packet is not the start of its talk.
+- **Read talk from the Opus voice flag**, not from packet sizes. A silent packet on 119 can be as large as a spoken one. The flag drops out for a packet or three in the middle of speech. Don't end a sentence on one unvoiced packet.
+- A viewer keeps sending through a pause in talk, and stops sending when talk is switched off. The first packet after a stop carries the marker bit, and its timestamp has moved ahead by the time that wasn't sent.
+- For a second or more after talk is switched on, packets say voice and hold no speech.
+- The better stream trails the dependable one by about 25 milliseconds. A second device joining a view sent its talk on the dependable stream alone.
+- Voice packets arrive in clumps, and a few in a hundred arrive more than a tenth of a second late. A camera that plays them needs a little buffering.
+
+You may also see RTCP feedback of format 9. It's RFC 7728's PAUSED indication for the viewer's own voice stream, and it asks nothing of the camera. I only saw it on offers that had no audio section.
+
+**In HAP-NodeJS** a plugin is handed each viewer's voice as one continuous Opus stream. The library starts on whichever stream speaks first, moves to the better one when it carries the talk, and falls back when it stops. A plugin that would rather have the dependable stream alone can say so.
+
+#### Reading The Signs
+
+A camera is never told whether a picture is on screen. These are the signs that went with each outcome in my testing. None of them is a viewer's own word for what it shows.
+
+| What The Camera Sees                                          | What It Meant                                                                                            |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| A Reoffer in the first few seconds, and few keyframe requests | A picture is showing.                                                                                    |
+| A handful of keyframe requests naming another tier            | The viewer wants that tier refreshed, most often because it's about to move to it.                       |
+| A keyframe request every five seconds                         | Nothing is showing. Nothing arrives, or what arrives can't be opened.                                    |
+| Two to four keyframe requests a second                        | Frames arrive and can't be shown whole. Packets are being lost, or the codec isn't one the viewer plays. |
+| No Reoffer and no keyframe request                            | The viewer isn't taking the video at all.                                                                |
+| The session's keys removed                                    | The end is coming, usually in a fifth of a second.                                                       |
+
+#### How A Session Ends
+
+- A hub ends a session that shows no picture after about a minute.
+- A stream that stopped for 5, 15 and 25 seconds came back each time, and the picture with it. About 36 seconds after a stream stopped, the hub removed the session's keys, and a stream that came back after that was not shown.
+- A view with three packets in a hundred lost stayed open, and choppy. Views whose loss climbed to ten and then thirty in a hundred were ended about half a minute after it first rose.
+- While a view stays open, the hub solicits again after a session ends, usually within a second.
+
+#### When A Camera Refuses
+
+A camera that can't serve a view answers Solicit Offer with a Status of Error. What the hub does next varied more than anything else I measured. After one refusal a hub wrote no second solicit for 70 seconds. In other views it asked again about once a second. In one it asked 9,885 times in under nine minutes, a median of 35 milliseconds apart. Plan for the fast one: a refusal has to be cheap, and has to release everything it took. The viewer sees a still picture, or the camera crossed out.
+
+### 6. Recording: Provisioning
+
+Before a camera can upload anything, a hub hands it three things: a client certificate, the Camera Key and the publishing point.
+
+#### The Exchange
+
+```mermaid
+sequenceDiagram
+  participant H as Hub
+  participant C as Camera
+  H->>C: Write Camera Client CSR (a 32-byte nonce)
+  C-->>H: Certificate request, and the nonce's signature
+  H->>C: Write Camera Client Certificate
+  H->>C: Write Camera Key
+  H->>C: Write Camera Recording Publishing Point
+  H->>C: Write Camera Recording Management, Active on
+```
+
+The four provisioning writes land inside two seconds, one write each. Active follows six or seven seconds later.
+
+- **The certificate request** is on an EC P-256 key, signed with ECDSA and SHA-256. A subject of one common name is enough, and what it says isn't checked.
+- **The nonce's signature** is the raw `r` and `s` values, 64 bytes, and not a DER-encoded signature. The request and the signature go back in the response to the write.
+- **The certificate** arrives with its issuing authority, and is valid for 60 days.
+- **The Camera Key** is 32 bytes, with a key number beside it. The guide types the number as 64 bits. Every one I've been handed fits in 48, and they follow no order. Don't treat the number as a counter.
+- **The publishing point** is an HTTPS address that ends in a slash, with a list of server authority certificates.
+
+#### When It Happens
+
+- A camera paired with recording already allowed is provisioned within seconds of pairing.
+- A camera whose user allows recording later is provisioned when they do. One camera paired with recording not allowed was left unprovisioned until recording was allowed.
+- One observation may differ. A camera in the new form alone was provisioned about 35 seconds after pairing, and its recording switch was written on seven seconds after that. Seven seconds is the usual gap between provisioning and the switch. That may simply have been the moment recording was allowed...or a hub may provision such a camera before anyone allows anything. I can't tell the two apart from what I recorded.
+- Either way, the provisioning arrives ahead of the switch. A camera sees its four writes first, and Active six or seven seconds later.
+- A camera that was already recording the older way, and gains the new services on its standing pairing, is provisioned by itself within three seconds of advertising again. Nobody has to touch the Home app.
+
+#### Renewal
+
+**Camera Client Certificate Status is how a camera asks for new credentials.** When its Needs Update reads true, a hub provisions the camera again, and it does so whole: a new certificate, a new Camera Key and a new publishing point, in the same four writes.
+
+- A hub acts on Needs Update when it finds it set as it connects, and when it's notified of it on a connection it already holds.
+- An empty value doesn't bring one. A camera that answered an empty certificate, an empty key ID or an empty publishing point, with its status reading clear, was left exactly as it was for the minutes I watched. A camera that has lost any of the three gets them back by raising Needs Update.
+- The new publishing point is on the same host as the old one, with a different path.
+- Removing the pairing clears the key ID, the certificate and the publishing point.
+
+**In HAP-NodeJS** a camera raises Needs Update a week before its certificate runs out, and whenever it holds less than the full set.
+
+#### A New Key, Unasked
+
+A hub also replaces a camera's Camera Key by itself, outside any renewal. It writes Camera Key alone, with a new key and a new key number, and leaves the certificate and the publishing point as they are. I've seen it twice on one camera: about 25 hours after the camera was provisioned, and again about 37 hours after that. It keeps no fixed schedule.
+
+Use the newest key for the next clip. **Clips sealed under a replaced key go on playing**, after one replacement and after two, because each clip names the key it was sealed under.
+
+#### When The Service Says No
+
+Once, a camera that had kept its credentials through a short spell in the legacy form had its next upload refused with status 401. A hub provisioned it again within three seconds, in the middle of the event, and the following clip was accepted. The start of that event, its first two fragments, reached no clip. I don't know how the hub learned of the refusal, and I don't know whether the refusal came from the spell or from the credentials' age. Both are in section 12.
+
+### 7. Recording: What A Hub Does At Motion
+
+```mermaid
+sequenceDiagram
+  participant C as Camera
+  participant H as Hub
+  participant P as Publishing point
+  C->>H: Motion Detected
+  H->>C: Open a data stream, ask for a recording
+  C->>H: Initialization segment, then fragments
+  H->>C: Buffer Activity Command, once for each fragment
+  H->>C: Buffer Upload Command, Start
+  C->>P: Playlists, initialization segment, segments
+  H->>C: Close the recording
+  H->>C: Buffer Upload Command, Stop
+  C->>P: Closing playlist
+```
+
+#### The Request
+
+A hub connects within about 150 milliseconds of Motion Detected rising. It reads Camera Recording Management's Active, subscribes to Motion Detected, Contributing Sensors, Active and Manually Disabled, writes Setup Data Stream Transport, and opens a HomeKit Data Stream. Over that stream it sends the request HAP already defines for recordings: `dataSend.open` with the type `ipcamera.recording`, the target `controller` and the reason `record`. From motion to that request is usually 50 to 250 milliseconds.
+
+- **Motion only brings the hub. It doesn't decide anything.** With Motion Detected raised and nothing moving in the picture, a hub pulled five fragments, judged every one not worth recording, and kept nothing. The verdict turned at the very fragment in which a person walked into view.
+- A hub asks even when the Motion Sensor's Status Active reads false.
+- A camera with no Data Stream Transport Management is connected to at motion, subscribed to, and left alone about five seconds later.
+
+#### The Recording A Hub Pulls
+
+The recording is fragmented MP4, sent as HAP's data stream recordings always have been: an initialization segment, then fragments, in chunks, until the hub closes the stream itself with the reason NORMAL.
+
+- The initialization segment is an `ftyp` box and a `moov` box.
+- Each fragment is a `prft` box, a `moof` box and an `mdat` box.
+- A fragment opens on a keyframe. Four-second fragments are what HAP asks for, and five-second fragments from a camera whose keyframes come five seconds apart were taken as well.
+- The recording starts before the motion does. The first fragment is the camera's prebuffer, and the first two fragments usually leave together.
+- H.264 under the `avc1` sample entry and HEVC under `hvc1` are both judged, with AAC-LC or Opus sound.
+
+**The `prft` box is required**, and it's the single most important thing in this section that isn't written down anywhere. It's the producer reference time box of the ISO base media file format, and it tells the hub what time on the clock a fragment began. With it in front of every fragment, a hub analyzes each fragment and tells the camera what it thinks. Without it, a hub pulls the same recording to the same normal close, says nothing, and nothing is kept. Appendix A has its layout.
+
+A hub takes the clock time of the **first** fragment from its box, and counts forward from there by each fragment's duration. It doesn't use the times in the later boxes.
+
+One recording was refused outright. Its samples had been nudged by a tick to keep their decode times apart, which left some composition offsets below zero, and more than one hub closed it at once with the reason UNEXPECTED_FAILURE. The same picture and sound, cut cleanly by duration, was taken. I didn't work out which detail the hubs objected to. Give every sample its true time.
+
+#### The Verdicts
+
+For every fragment it analyzes, a hub writes Buffer Activity Command:
+
+- **Start**, a 64-bit NTP timestamp. The first one equals the first fragment's `prft` time to the millisecond, and each later one adds the previous fragment's duration exactly.
+- **Duration**, the fragment's own, in milliseconds.
+- **Activity**: 1 for Should Record, 2 for Should Not Record.
+
+A verdict follows its fragment by 0.26 to 0.92 seconds, most often about 0.3, and always arrives before the next fragment is sent.
+
+#### The Upload Commands
+
+At the first fragment it judges Should Record, a hub writes **Buffer Upload Command** with Command 1, Start: a Session ID, and a Start timestamp.
+
+- The Start timestamp names the beginning of the fragment **before** the one that earned the verdict, which is how the clip comes to include the lead-up. When the very first fragment of a recording is the one judged Should Record, it names that fragment.
+- Start and Stop are the same 64-bit NTP timestamps the verdicts carry. The guide doesn't state their unit.
+- The camera answers with a Clip ID. Nothing I tried depends on its value. The hub's own Session ID, handed back, works fine.
+- The Start arrives 5 to 11 milliseconds after its verdict, typically two to four seconds after the motion.
+
+When the hub is done it writes Command 3, Stop, for the same Session ID, with a Stop timestamp and the Stop Action Finalize. The Stop timestamp names the end of the last fragment judged Should Record.
+
+So a clip is always a run of whole fragments of the recording the hub just pulled, and a camera finds them by counting fragment durations from its first fragment's `prft` time.
+
+- **Keep your fragments until the commands settle.** A hub closes the recording a few milliseconds _before_ it writes its last verdict, and the Stop comes 5 to 38 milliseconds after the close. A verdict, and any Start it draws, can arrive after the recording it's about has ended.
+- **One recording can hold several clips.** Verdicts of record, record, record, don't, record, record, record drew a Stop when the fourth fragment was judged, and a new Start under a new Session ID when the fifth was.
+- **A long recording is cut into clips of 300 seconds.** At exactly 300 seconds a hub writes Stop for the running clip, and 12 milliseconds later a Start under a new Session ID whose timestamp is that same instant.
+- A recording judged Should Not Record from end to end draws no upload command at all.
+- If the camera ends the recording stream itself, the hub writes its upload command at once and the clip can still be finalized.
+- After Stop, a hub asks nothing more about the clip.
+
+I've never seen a hub write the StartAndStop command or the Pause stop action, and no hub has ever read the event queue: none subscribed to Buffer Event Sequence Number or wrote Buffer Event Command.
+
+**A recording a hub pulled, judged and commanded leaves no clip unless the camera uploads one.** The pulled recording is the hub's analysis feed, and it supplies the picture you see in a notification and beside an event in the timeline. The clip itself is the upload.
+
+#### Declining A Recording
+
+A camera that won't serve a recording should say so in its answer to the `dataSend.open`, with one of HAP's protocol errors.
+
+- **Not Allowed**: every hub in the home asks once for that motion, one after another, and none asks twice.
+- **Busy**: one hub asks once, and no other hub asks.
+- Either way no stream is left open, and the hubs ask again at the next motion. Four refusals in a row changed nothing about the fifth.
+- Don't answer the open with success and then send an empty end of stream. A hub neither acknowledges that nor closes it, and the stream hangs until the camera gives up on it.
+
+The Home app showed nothing in its timeline for a declined motion. I checked that on the form I've just told you not to use, and not on the two refusals.
+
+### 8. Recording: The Clip Upload
+
+A clip goes to the publishing point as HTTP Live Streaming over CMAF: playlists and media, each object its own request.
+
+#### The Connection
+
+- **HTTP/2 only.** A request over HTTP/1.1 is answered 426.
+- **Mutual TLS**, with the client certificate the hub issued and the key the camera made for its certificate request.
+- The ordinary public root certificates verify the service. The server authority list the hub hands over completes a handshake too.
+- **The method is `PUT`.** The same object sent by `POST` is answered 404 and never reaches the service.
+- **The `User-Agent` must read `HKSV/3.0 <software> (<vendor>; <model>; <firmware>)`**, as in `HKSV/3.0 ExampleCam/1.2.0 (Example; Model One; 4.5.6)`. A plain one is answered 400. The service doesn't hold those fields to the camera it provisioned: a made-up vendor and a vendor of `Unknown` were both accepted.
+
+#### The Objects
+
+Every clip lives in a folder of its own beneath the publishing point, `session_<N>/`. Here's a whole clip, in the order it's sent.
+
+| Order | Path Under `session_<N>/`      | What It Is                                                                   | Content Type                    |
+| ----- | ------------------------------ | ---------------------------------------------------------------------------- | ------------------------------- |
+| 1     | `index.m3u8`                   | The multivariant playlist.                                                   | `application/vnd.apple.mpegurl` |
+| 2     | `high/index.m3u8`              | The media playlist, listing no segments yet.                                 | `application/vnd.apple.mpegurl` |
+| 3     | `high/high.init`               | The initialization segment.                                                  | `video/mp4`                     |
+| 4     | `high/segment_1001.m4s` and on | The media segments, in order.                                                | `video/iso.segment`             |
+| 5     | `high/index.m3u8`              | The media playlist again, listing every segment and ending `#EXT-X-ENDLIST`. | `application/vnd.apple.mpegurl` |
+
+Each of these is answered 201.
+
+- **The picture and the sound can share one track file**, as above, or go as a video track and an audio track with a playlist each. Both play.
+- The names aren't fixed. Tracks called `video` and `audio`, and segments numbered from 1, were accepted. So were segments without the `x-extinf-duration` header my uploads carry, and playlists without `#EXT-X-PLAYLIST-TYPE:EVENT`.
+- A segment may be the very bytes the camera served the hub: a `prft`, a `moof` and an `mdat`. Segments that open with `styp` and `sidx` boxes are accepted as well.
+- **A camera can upload while the hub is still pulling.** Send the playlists and the initialization segment at the Start, each segment as it's produced, and the closing playlist after the Stop. There's no need to hold a clip until it's whole.
+
+The playlists are in appendix A.
+
+#### Encryption
+
+Every media segment is sealed, whole, before it's sent. The initialization segment is not.
+
+- **A sealed segment** is a 16-byte IV, then the AES-256-GCM ciphertext of the entire segment, then the 16-byte tag. There's no additional authenticated data. Each segment gets a fresh random IV.
+- **The key is not the Camera Key itself.** It's a content key derived from it: HKDF-SHA-256 with the Camera Key as the input, an empty salt, the info `HomeKit 1.0 CMAF Content`, and 32 bytes out.
+- **The playlists say which key.** Each media playlist carries `#EXT-X-KEY:METHOD=AES-256-GCM,URI="hksv3:<identifier>.key"` straight after its `#EXT-X-MAP` line, in the opening playlist and the closing one. The multivariant playlist carries the same attributes on an `#EXT-X-SESSION-KEY` line.
+- **The identifier** is the Camera Key's key number shifted left 16 bits, with `0x4000` set in the low bits, written in hexadecimal with no prefix.
+- No key is ever uploaded. The Home app supplies the key itself, by the identifier the playlist names.
+
+This is the part of the protocol that took longest to find, because the service is no help: it answers 201 to media it can't possibly parse. A clip sealed under the wrong key, or naming its key with the wrong address, uploads perfectly and then refuses to play. Three things told me this form is right. The Home app's own player asks for a key at exactly the address a playlist names. A clip built this way plays, picture and sound, where every other form I tried showed a struck-through play button, a black picture or nothing at all. And it plays in every shape I've sent since: one track file or two, H.264 or HEVC, AAC or Opus, commanded by a hub or not, and from more than one camera's key.
+
+The service also accepts a clip with no encryption at all, and the Home app plays it. Please don't. HomeKit Secure Video promises recordings only your own devices can read, and the hub hands you a key for a reason. **In HAP-NodeJS** there is no unencrypted upload: a camera without a usable key declines the hub's Start and uploads nothing.
+
+#### What The Service Answers
+
+| Status | What It Means                                                                                                          |
+| ------ | ---------------------------------------------------------------------------------------------------------------------- |
+| 201    | Taken.                                                                                                                 |
+| 208    | The folder already holds this object. Harmless while the folder is open.                                               |
+| 400    | Refused: a plain `User-Agent`, an empty playlist, or media sent into a folder that's already closed.                   |
+| 401    | The credentials were refused. A `GET` is answered this way too.                                                        |
+| 404    | The request never reached the service: the wrong method, or the publishing point's own address with no session folder. |
+| 413    | The segment is too large.                                                                                              |
+| 426    | The request came over HTTP/1.1.                                                                                        |
+| 503    | A fault on the service's side. Try the object again.                                                                   |
+
+#### Folders
+
+- **A folder's number belongs to the camera, and it must keep climbing**, through a renewal and a new publishing point too. A camera that started again at `session_1/` with fresh credentials had its clip refused: 208 for the multivariant playlist it had sent days before, and 400 for the first media playlist.
+- **The closing playlist closes the folder.** After it, the folder takes no more media.
+- While a folder is open, an object sent twice is answered 201 and then 208. The opening media playlist is the exception: it's replaced, and answered 201 both times.
+- **A folder can be picked up again.** After a 503 on one object, the rest of the clip was accepted in the same folder half an hour later.
+- **An object cut off mid-flight leaves nothing behind.** A segment whose connection dropped halfway was sent again on a new connection a second later, sealed afresh under a new IV, and answered 201. The clip plays.
+
+#### Sizes
+
+- **A media segment larger than about 10 MB is refused with 413.** I measured the limit between 9.10 MB, accepted, and 11.92 MB, refused. For scale, four seconds at the guide's highest 4K bitrate is about 2.5 MB.
+- HEVC clips at 1920 by 1080 and at 3840 by 2160 are accepted and play. So is a camera's own stream passed straight through, untouched, at a size the guide doesn't list.
+- Opus sound plays, and so does AAC-LC. A `CODECS` attribute naming Opus is taken.
+
+#### What The Home App Does With A Clip
+
+- **A clip is placed in the timeline at the moment its first object arrives.** Nothing moves it: not the times in its `prft` boxes, not an `#EXT-X-PROGRAM-DATE-TIME` line, not the timestamps of the hub's command. A clip sent ten minutes after its command stood ten minutes late.
+- The Home app ties a hub's event to an uploaded recording that starts within 5.0 seconds of where it expects one. Since a clip is dated by its arrival, it sits later than the hub's own reckoning of where the recording began, and one event whose expected start fell eight seconds before the upload arrived was dropped. Start uploading the moment the Start comes.
+- Clips that overlap in time show as one clip.
+- **A clip needs nothing from the camera to play.** It plays while the camera is switched off.
+- The timeline shows the clips of whichever recording path the camera's current services belong to. A camera that moves from HAP's older recording to HKSV3 seems to lose its old clips, and gets them back if it returns. They're hidden, not deleted.
+- **Before you doubt an upload, restart things.** More than once the Home app showed a fresh clip's event and played nothing until the app was restarted. Once a single phone showed a clip as a black picture, while another device played it, until that phone was restarted.
+
+**In HAP-NodeJS** a clip's upload is given 15 seconds after its recording ends to finish. A process that exits sooner loses the end of the clip.
+
+### 9. Snapshots
+
+A camera that publishes the new services is asked for its snapshots over the HomeKit Data Stream, and only there. HAP's older `/resource` request is never used for such a camera. Neither Apple's guide nor HAP describes this exchange.
+
+**The request** is `dataSend.open` with the type `ipcamera.snapshot`, the target `controller` and the reason `snapshot`. Its metadata carries `imageWidth` and `imageHeight`, and usually a `reason`.
+
+**The reply** is shaped like one chunk of a recording:
+
+- Answer the open with status 0.
+- Send one data event whose packet carries the picture, a JPEG, with `dataSequenceNumber` 1, `dataChunkSequenceNumber` 1, `isLastDataChunk` true and `dataTotalSize`, and with `endOfStream` true.
+- The asker acknowledges the stream, and the Home app shows the picture.
+
+What to expect:
+
+- Two sizes are asked for: 1280 by 720 while a viewer at home has the camera on screen, about every ten seconds, and 640 by 360 for a viewer who's away. A hub fetches snapshots on behalf of a viewer who is away.
+- On an iPhone, a camera's tile in the Home app is drawn from snapshots, not from a live stream.
+- The reply I tested carried no `dataType` field.
+- A doorbell press brings a burst: eleven snapshots inside five seconds.
+- **There's no fallback.** A request that goes unanswered is closed about five seconds later, and no snapshot shows. A camera that lists the new services and doesn't serve snapshots this way shows none at all.
+- The picture in a motion notification is not a snapshot. It's a frame of the recording the hub pulled.
+
+### 10. Doorbells
+
+A doorbell is a camera with HAP's Doorbell service on the same accessory. A press is a single press on Programmable Switch Event, which viewers subscribe to.
+
+- **A press brings a recording by itself.** With no motion raised, a hub opened a data stream and asked for a recording 50 milliseconds after a press, commanded an upload, and kept the clip. The new services carry no list of recording triggers, and none is needed.
+- A press brings the alert's snapshots at once, as section 9 describes.
+- A doorbell records on motion exactly as a camera does.
+- A doorbell with two sensors is shown as a plain camera with two sensors is: one view, the first sensor's.
+
+### 11. Refusals And Failures In One Place
+
+What the far end does when a camera says no, or gets something wrong.
+
+| What The Camera Does                                                                                                                  | What Comes Back                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Refuses Setup Endpoints with a Status of Error, its Status Active reading false                                                       | At home the Home app shows the camera as in use, and asks again about every three seconds while the camera is on screen.                                       |
+| Refuses WebRTC Solicit Offer with a Status of Error                                                                                   | From away the Home app shows the last picture, frozen, or the camera crossed out. The hub asks again, at anything from not at all to dozens of times a second. |
+| Answers its stream services' reads and writes with HAP status -70402                                                                  | The Home app shows No Response, at home and from away, and asks far less often.                                                                                |
+| Offers a video section with no SSRC, a single-stream video section with no rid line and no header extensions, or AAC in place of Opus | The session is ended unanswered, within a second.                                                                                                              |
+| Offers a rid line with no restrictions, or Opus written `opus/48000/2` with no format parameters                                      | The offer is answered, and the hub ends the session within seconds.                                                                                            |
+| Sends video without SFrame, or under the four-byte tag                                                                                | The session is kept, nothing is shown, and the hub ends it at about a minute.                                                                                  |
+| Puts a stream ID on its RTP packets                                                                                                   | The viewer refuses every video packet. The hub ends the session at about a minute.                                                                             |
+| Stamps each tier on a clock of its own                                                                                                | The viewer plays the first tier it takes, and discards every frame of the next.                                                                                |
+| Advertises an H.264 tier                                                                                                              | Sessions start, keyframe requests come several times a second, and no picture is ever shown.                                                                   |
+| Sends a keyframe stamped the same as the last picture it sent                                                                         | The viewer doesn't take it, and keeps asking until the stream's next keyframe.                                                                                 |
+| Serves a recording without `prft` boxes                                                                                               | The hub pulls it to a normal close, writes no verdict and no command, and nothing is kept.                                                                     |
+| Refuses a recording with Not Allowed                                                                                                  | Every hub in the home asks once for that motion.                                                                                                               |
+| Refuses a recording with Busy                                                                                                         | One hub asks once.                                                                                                                                             |
+| Answers a recording's open with success, then an empty end of stream                                                                  | The hub neither acknowledges nor closes it.                                                                                                                    |
+| Declines a snapshot, or doesn't answer one                                                                                            | The stream is closed, and no snapshot shows.                                                                                                                   |
+| Uploads nothing after a Start                                                                                                         | No clip appears, whatever the hub decided.                                                                                                                     |
+| Uploads over HTTP/1.1, by `POST`, or with a plain `User-Agent`                                                                        | 426, 404 and 400.                                                                                                                                              |
+| Reuses a session folder's number                                                                                                      | 208 for the multivariant playlist, and 400 for the media.                                                                                                      |
+| Uploads a segment larger than about 10 MB                                                                                             | 413 for that segment.                                                                                                                                          |
+| Uploads a clip sealed under the wrong key, or naming its key at the wrong address                                                     | 201 for every object, and a clip that stands in the timeline and won't play.                                                                                   |
+
+### 12. Open Points
+
+These are the questions whose answers would change what you build, or explain something your users will see. For every one of them, a working camera was confirmed without the answer.
+
+**Provisioning and credentials**
+
+- _Untested_: how long a publishing point stays good, and what else can spoil it. Uploads were accepted 34 and 99 hours after an address was written. Once, though, a camera's kept credentials were refused with a 401 after a short spell in the legacy form, and I don't know why, or how the hub knew to provision it again.
+- _Untested_: what happens to a clip that's still uploading when a hub provisions the camera again. The worst case is the end of one clip.
+- _Untested_: whether the session folder count starts over when a camera is unpaired and paired again. Keep counting through an unpairing if you can.
+- _Untested_: a pairing that has never held a certificate, given the new services without a change of Firmware Revision. Every camera I upgraded this way had been provisioned at least once before. _Inferred_: it's provisioned like any other.
+
+**Recording**
+
+- _Untested_: what a hub's analysis counts as worth keeping. A person walking into view turns the verdict, and so does a moving shape. One still, dark picture was also judged worth recording, and I can't say why.
+- _Untested_: the exact segment size limit, somewhere between 9.10 and 11.92 MB.
+- _Untested_: why some clips open late. Two clips of a camera's own stream, passed through at more than twice the guide's highest bitrate for its size, opened at their second segment, though they play whole when you seek back. One ordinary 60-second clip opened 24 seconds in. Clips at the guide's bitrates otherwise open at their start.
+- _Untested_: the StartAndStop command and the Pause stop action, which no hub has written.
+- _Untested_: whether a doorbell press over a perfectly still picture makes a hub keep a clip. Mine had something moving in view.
+
+**Live views**
+
+- _Untested_: a Solicit Offer that carries Options, asking for SFrame or refusing it. The guide defines the field and no hub has sent it. _Inferred_: seal, and return a key, regardless.
+- _Untested_: any network but mine. Every view from away left one home network, where host candidates were enough.
+- _Untested_: six WebRTC sessions at once, which the guide requires. Two devices watching together share one session, and I never had more than a few.
+- _Untested_: a request to resend a lost packet. None has ever arrived.
+- _Untested_: whether any Apple device shows a second sensor. None I tried does.
+- _Untested_: motion zones. I publish the service, and I haven't tested what a hub writes to it.
+- _Untested_: the Privacy Mode Active answer to a Solicit Offer, which the guide defines. I've only refused with Error.
+- _Untested_: how talkback from away sounds when a camera plays it as it arrives. Everything I listened to had been laid end to end first.
+
+## Appendices
+
+### A. Field Layouts
+
+#### The `prft` Box
+
+The producer reference time box that goes in front of every fragment of a recording. All numbers are big-endian.
+
+| Bytes    | Field              | Value                                                             |
+| -------- | ------------------ | ----------------------------------------------------------------- |
+| 0 to 3   | Size               | 32                                                                |
+| 4 to 7   | Type               | `prft`                                                            |
+| 8        | Version            | 1                                                                 |
+| 9 to 11  | Flags              | 24                                                                |
+| 12 to 15 | Reference track ID | The video track's ID.                                             |
+| 16 to 23 | NTP timestamp      | The clock time the fragment begins, as a 64-bit NTP timestamp.    |
+| 24 to 31 | Media time         | The fragment's first decode time, in the video track's timescale. |
+
+#### Timestamps In The Hub's Commands
+
+Start in Buffer Activity Command, and Start and Stop in Buffer Upload Command, are 64-bit NTP timestamps: seconds since 1900 in the upper 32 bits, and the fraction of a second in the lower 32. Duration in Buffer Activity Command is in milliseconds.
+
+#### A Sealed Media Segment
+
+| Bytes             | Field                                                                               |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| 0 to 15           | IV, random, fresh for each segment.                                                 |
+| 16 to the last 17 | AES-256-GCM ciphertext of the whole segment, with no additional authenticated data. |
+| The last 16       | Authentication tag.                                                                 |
+
+```text
+content key    = HKDF-SHA-256(key: Camera Key, salt: empty, info: "HomeKit 1.0 CMAF Content", 32 bytes)
+key identifier = (key number << 16) | 0x4000, written in hexadecimal
+key address    = "hksv3:" || key identifier || ".key"
+```
+
+#### The Playlists
+
+A multivariant playlist, for one track file that holds picture and sound:
+
+```text
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-SESSION-KEY:METHOD=AES-256-GCM,URI="hksv3:3a94c1f07be24000.key"
+
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.b0,Opus"
+high/index.m3u8
+```
+
+Its media playlist, as it reads when the clip closes. The opening one is the same down to the `#EXT-X-KEY` line, and stops there.
+
+```text
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:1001
+#EXT-X-PLAYLIST-TYPE:EVENT
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MAP:URI="high.init"
+#EXT-X-KEY:METHOD=AES-256-GCM,URI="hksv3:3a94c1f07be24000.key"
+#EXTINF:4.000000,
+segment_1001.m4s
+#EXTINF:4.000000,
+segment_1002.m4s
+#EXT-X-ENDLIST
+```
+
+A clip may name the sensor it came from with one more line in the multivariant playlist, after `#EXT-X-INDEPENDENT-SEGMENTS`:
+
+```text
+#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="<the sensor's UUID>"
+```
+
+#### The Byte In Front Of An SFrame Payload
+
+| Value  | Meaning                                        |
+| ------ | ---------------------------------------------- |
+| `0x80` | The first packet of a ciphertext.              |
+| `0x00` | A middle packet.                               |
+| `0x40` | The last packet.                               |
+| `0xC0` | The only packet: the whole ciphertext is here. |
+
+#### Key IDs
+
+| Key                                      | Form                                                                                 |
+| ---------------------------------------- | ------------------------------------------------------------------------------------ |
+| A clip's content key                     | The Camera Key's key number, shifted left 16 bits, with `0x4000` in the low sixteen. |
+| A viewer's receive key, written by a hub | 64 bits, with `0x8000` in the low sixteen.                                           |
+| The camera's own SFrame key              | 64 bits of the camera's choosing. Mine carry `0x8000` in the low sixteen.            |
+
+### B. A Worked Offer
+
+An offer for a camera of three tiers, with made-up addresses, credentials and SSRCs. Lines every WebRTC stack writes for itself are left as they'd ordinarily appear.
+
+```text
+v=0
+o=- 4611731400430051336 2 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1 2 3
+m=video 9 UDP/TLS/RTP/SAVPF 99
+c=IN IP4 0.0.0.0
+a=mid:0
+a=sendonly
+a=rtcp-mux
+a=setup:actpass
+a=ice-ufrag:Zq3x
+a=ice-pwd:u1Hc9mWq0fTn2RkV7yLbXe4d
+a=fingerprint:sha-256 4A:1F:...:9C
+a=rtpmap:99 H265/90000
+a=rtcp-fb:99 nack
+a=rtcp-fb:99 nack pli
+a=rtcp-fb:99 ccm fir
+a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid
+a=extmap:2 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id
+a=rid:1 send max-width=1920;max-height=1080;max-fps=30;max-br=1700000
+a=simulcast:send 1
+a=ssrc:2890137601 cname:camera
+a=candidate:1 1 udp 2130706431 192.0.2.10 50112 typ host
+m=video 9 UDP/TLS/RTP/SAVPF 99
+a=mid:1
+a=sendonly
+a=rtpmap:99 H265/90000
+a=rid:2 send max-width=1280;max-height=720;max-fps=30;max-br=768000
+a=simulcast:send 2
+a=ssrc:1177460482 cname:camera
+m=video 9 UDP/TLS/RTP/SAVPF 99
+a=mid:2
+a=sendonly
+a=rtpmap:99 H265/90000
+a=rid:3 send max-width=640;max-height=360;max-fps=15;max-br=180000
+a=simulcast:send 3
+a=ssrc:3406022915 cname:camera
+m=audio 9 UDP/TLS/RTP/SAVPF 110
+a=mid:3
+a=sendonly
+a=rtpmap:110 opus/48000
+a=fmtp:110 minptime=20;useinbandfec=0
+a=ssrc:902114308 cname:camera
+```
+
+The second and third video sections and the audio section repeat the transport, feedback and extension lines of the first. They're left out here to keep the example readable. Notice that the four SSRCs differ in their low sixteen bits.
+
+The answer that comes back keeps the four sections. What's worth recognizing in it:
+
+```text
+a=group:BUNDLE 0 1 2 3
+a=ice-lite
+m=video 9 UDP/TLS/RTP/SAVPF 99
+a=recvonly
+a=setup:active
+a=rtcp-mux
+a=rtcp-rsize
+a=rtpmap:99 H265/90000
+a=fmtp:99
+a=rid:1 recv
+a=simulcast:recv 1
+a=end-of-candidates
+```
+
+Ahead of `a=end-of-candidates` come two host candidates for the relay, on one address in Apple's 17.0.0.0/8 block: one on a UDP port that changes from view to view, and one on TCP port 80.
+
+### C. Timings I Observed
+
+All from my home, my network and my hubs. They show the pace of things and promise nothing.
+
+| From                                  | To                                                                | Time                                                      |
+| ------------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------- |
+| Pairing                               | The hub's first round of settings                                 | Within 2 seconds                                          |
+| The first provisioning write          | The fourth                                                        | Within 2 seconds                                          |
+| Provisioning                          | Recording switched on                                             | 6 to 7 seconds                                            |
+| Motion Detected                       | The hub's connection                                              | About 150 milliseconds                                    |
+| Motion Detected                       | The hub's request for a recording                                 | Usually 50 to 250 milliseconds                            |
+| A fragment sent                       | Its verdict                                                       | 0.26 to 0.92 seconds, most often about 0.3                |
+| A Should Record verdict               | The Start command                                                 | 5 to 11 milliseconds                                      |
+| Motion Detected                       | The Start command                                                 | Typically 2 to 4 seconds                                  |
+| The hub closing a recording           | The Stop command                                                  | 5 to 38 milliseconds                                      |
+| A clip's Start                        | A forced cut to a new clip                                        | 300 seconds                                               |
+| A viewer at home reading the database | Its Setup Endpoints write                                         | 50 to 70 milliseconds                                     |
+| A view's Start at home                | Its first keyframe request, when it isn't handed a keyframe first | 50 to 80 milliseconds                                     |
+| A lost packet at home                 | A keyframe request                                                | Usually within 0.1 seconds                                |
+| Solicit Offer                         | The answer                                                        | Usually 0.12 to 0.25 seconds                              |
+| The answer                            | The viewer's first key                                            | Usually 0.2 to 0.5 seconds. As long as 40                 |
+| A viewer's key                        | Keyframe requests on the smallest, middle and largest tier        | Within about 1 second, 1 to 2 seconds, and 5 to 6 seconds |
+| A lost packet from away               | A keyframe request                                                | 0.3 to 1.2 seconds                                        |
+| A session's keys removed              | The session ended                                                 | Usually 0.2 seconds                                       |
+| A session with no picture             | The hub ending it                                                 | About a minute                                            |
+| An unanswered snapshot request        | Its stream closed                                                 | About 5 seconds                                           |
+| A certificate issued                  | Its expiry                                                        | 60 days                                                   |
