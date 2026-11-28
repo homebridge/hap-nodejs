@@ -37,7 +37,22 @@ export * from './lib/util/eventedhttp.js'
 export * from './lib/util/hapStatusError.js'
 export * from './lib/util/once.js'
 export * from './lib/util/time.js'
-export * from './lib/util/tlv.js'
+// The TLV module's helpers are named one by one: the 64-bit helpers the camera's fields read stay the library's own.
+export type { TLVEncodable } from './lib/util/tlv.js'
+export {
+  decode,
+  decodeList,
+  decodeWithLists,
+  encode,
+  readUInt16,
+  readUInt32,
+  readUInt64LE,
+  readVariableUIntLE,
+  writeFloat32LE,
+  writeUInt16,
+  writeUInt32,
+  writeVariableUIntLE,
+} from './lib/util/tlv.js'
 
 /**
  * @group Utils
