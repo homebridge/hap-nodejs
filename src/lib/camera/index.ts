@@ -20,3 +20,4 @@ export type {
   TierStreamStatistics,
 } from './StreamingOptions.js'
 export { TALKBACK_PAYLOAD_TYPE } from './StreamingOptions.js'
+export type { WebRTCStreamingOptions, WebRTCStreamManagementState } from './WebRTCStreamManagement.js'

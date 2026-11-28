@@ -1,0 +1,437 @@
+import type { RTCPeerConnection, RTCRtpSender } from 'werift'
+
+import type { HAPConnection } from '../../util/eventedhttp.js'
+import type { CameraReporter } from '../diagnostics/CameraReporter.js'
+import type { StreamTierMedium, TierFrame } from '../StreamingOptions.js'
+import type { FrameConsumer, Tier, TierHolder, TierTable } from '../TierTable.js'
+import type { WebRTCOfferRequest } from '../WebRTCStreamManagement.js'
+import type { SFrameSealer } from './sframe.js'
+import type { ReceiveKeys } from './voice/ReceiveKeys.js'
+import type { ViewerVoice } from './voice/ViewerVoice.js'
+import type { Werift } from './werift.js'
+
+import { AsyncDisposableStack } from '../../util/asyncDisposableStack.js'
+import { debugChannel } from '../diagnostics/debugChannels.js'
+import { firstSequence, marksPacket, nextSequence, RTP_HEADER_LENGTH, wireTimestamp } from '../rtp/packetRules.js'
+import { settleWithin } from '../session/settleWithin.js'
+import { sframePayloads } from './sframe.js'
+
+/**
+ * The channel of the engine's debug events, under one name for every module of the engine.
+ */
+export const ENGINE_DEBUG = debugChannel('HAP-NodeJS:Camera:WebRTC:engine')
+
+// The most octets a picture's packet takes, the size of the packets a hub's viewer plays, and the most its RTP payload takes, its SFrame octet
+// among them: that size less the packet's fixed RTP header.
+const PICTURE_PACKET_SIZE = 1100
+const PICTURE_PAYLOAD_SIZE = PICTURE_PACKET_SIZE - RTP_HEADER_LENGTH
+
+/**
+ * The budget of every engine call but the offer, its teardown among them. HAP answers a pending write with a timeout after about nine seconds, and the
+ * signaling class waits on an End's teardown before it answers. Every call settles well inside that window.
+ */
+export const CALL_TIMEOUT = 2 * 1000
+
+/**
+ * The most time from a session's accepted answer to its connection's first report of connected. The signaling class counts every session against its
+ * sensor's bound and an answered session never expires. A view whose ICE consents and whose DTLS never completes would otherwise hold a slot for good.
+ */
+export const CONNECT_TIMEOUT = 30 * 1000
+
+/**
+ * A werift operation's outcome within a signal: its value, its failure, or `undefined` for a wait the signal cut.
+ */
+export type WeriftOutcome<T> = { readonly value: T } | { readonly error: unknown } | undefined
+
+/**
+ * Awaits a werift operation until it settles or the signal aborts. The operation's handler is in place before the race, which means an operation werift rejects
+ * once its close overtakes it, after the wait has been cut, never rejects unhandled.
+ * @param pending - The operation's promise.
+ * @param signal - The signal that cuts the wait.
+ * @returns The operation's value or failure, or `undefined` when the signal cut the wait.
+ */
+export async function settleWerift<T>(pending: Promise<T>, signal: AbortSignal): Promise<WeriftOutcome<T>> {
+  const settled = pending.then(value => ({ value }), (error: unknown) => ({ error }))
+
+  return (await settleWithin(settled, signal))?.value
+}
+
+/**
+ * What a stream is made from: the medium it sends and the payload type its packets carry, the route that ends its session for a failed tier, its sealer,
+ * the werift sender of its section, the video tier whose stream it takes its medium from with that tier's table, and the werift exports its packets are
+ * built from.
+ */
+export interface EngineStreamOptions {
+  /**
+   * The medium the stream sends, the picture or the sound of its tier's stream.
+   */
+  readonly medium: StreamTierMedium
+  /**
+   * The payload type every packet of the stream carries, its section's own.
+   */
+  readonly payloadType: number
+  /**
+   * Ends the stream's session for a tier whose stream failed, or one whose hand-over the stream threw from.
+   */
+  readonly route: () => void
+  /**
+   * The stream's sealer, keyed by the SSRC the stream's section names.
+   */
+  readonly sealer: SFrameSealer
+  /**
+   * The werift sender of the stream's section.
+   */
+  readonly sender: RTCRtpSender
+  /**
+   * The table of the tier the stream takes its medium from.
+   */
+  readonly table: TierTable
+  /**
+   * The video tier whose stream the stream takes its medium from.
+   */
+  readonly tier: Tier
+  /**
+   * The werift exports the stream's packets are built from.
+   */
+  readonly werift: Pick<Werift, 'RtpHeader' | 'RtpPacket'>
+}
+
+/**
+ * What a stream has sent: the frames it sealed, the packets it handed werift and the sends werift rejected.
+ */
+export interface EngineStreamCounts {
+  readonly failedSends: number
+  readonly frames: number
+  readonly packets: number
+}
+
+/**
+ * One stream a session offers: the medium it sends and the video tier whose stream it takes that medium from, the werift sender of the stream's section,
+ * the SSRC that section names, and the stream's sealer, keyed by that SSRC. The stream is both the frame consumer of its tier's join and the holder of that
+ * join, which is how its tier's failure ends its session. Its medium and its payload type are its own, never read from the tier it joins: sound joined to a video
+ * tier is sealed and sent as sound.
+ *
+ * Each frame is sealed whole under the stream's sealer, whose count runs for the session whatever a keyframe request, a source's restart or a Reoffer
+ * does, and is sent through the stream's own sender: a picture cut into payloads of at most PICTURE_PAYLOAD_SIZE octets, the marker on the last alone,
+ * and a sound in one payload, marked when it opens a run. Every packet carries the stream's own sequence, from a random start, and the frame's
+ * timestamp modulo 2^32. werift keeps the payload buffer it is handed for retransmission, which is why each packet's payload is a buffer of its own that nothing
+ * writes after its send.
+ */
+export class EngineStream implements FrameConsumer, TierHolder {
+  /**
+   * The medium the stream sends.
+   */
+  readonly medium: StreamTierMedium
+  /**
+   * The payload type every packet of the stream carries.
+   */
+  readonly payloadType: number
+  /**
+   * The stream's sealer.
+   */
+  readonly sealer: SFrameSealer
+  /**
+   * The werift sender of the stream's section.
+   */
+  readonly sender: RTCRtpSender
+  /**
+   * The SSRC the stream's section names, which keys its sealer.
+   */
+  readonly ssrc: number
+  /**
+   * The table of the tier the stream takes its medium from.
+   */
+  readonly table: TierTable
+  /**
+   * The video tier whose stream the stream takes its medium from.
+   */
+  readonly tier: Tier
+  private readonly route: () => void
+  private readonly werift: Pick<Werift, 'RtpHeader' | 'RtpPacket'>
+  private sequenceNumber = firstSequence()
+  private frames = 0
+  private packets = 0
+  private failedSends = 0
+
+  /**
+   * Makes a stream of a session's offer.
+   * @param options - The stream's options.
+   */
+  constructor(options: EngineStreamOptions) {
+    this.medium = options.medium
+    this.payloadType = options.payloadType
+    this.route = options.route
+    this.sealer = options.sealer
+    this.sender = options.sender
+    this.ssrc = options.sender.ssrc
+    this.table = options.table
+    this.tier = options.tier
+    this.werift = options.werift
+  }
+
+  /**
+   * What the stream has sent so far.
+   */
+  get counts(): EngineStreamCounts {
+    return {
+      failedSends: this.failedSends,
+      frames: this.frames,
+      packets: this.packets,
+    }
+  }
+
+  /**
+   * Seals a frame of the stream's medium whole and sends its packets through the stream's sender.
+   * @param frame - The frame, whose bytes are sealed before the call returns.
+   * @param timestamp - The frame's timestamp, whole, which the wire writes modulo 2^32.
+   * @param opensRun - Whether the frame opens a run of times.
+   */
+  take(frame: TierFrame, timestamp: number, opensRun: boolean): void {
+    const ciphertext = this.sealer.seal(frame.data)
+    const picture = this.medium === 'video'
+    const payloads = sframePayloads(ciphertext, picture
+      ? PICTURE_PAYLOAD_SIZE
+      : ciphertext.length + 1)
+    const rtpTimestamp = wireTimestamp(timestamp)
+
+    this.frames++
+
+    for (let index = 0; index < payloads.length; index++) {
+      const header = new this.werift.RtpHeader({
+        marker: marksPacket(picture, index === payloads.length - 1, opensRun),
+        payloadType: this.payloadType,
+        sequenceNumber: this.sequenceNumber,
+        timestamp: rtpTimestamp,
+      })
+
+      this.sequenceNumber = nextSequence(this.sequenceNumber)
+      this.packets++
+      void this.sender.sendRtp(new this.werift.RtpPacket(header, payloads[index])).catch(this.countFailedSend)
+    }
+  }
+
+  /**
+   * Ends the stream's session for its tier, whose stream failed.
+   */
+  tierFailed(): void {
+    this.route()
+  }
+
+  // werift resolves a send it drops as it resolves one it writes: a resolved send is never read as delivered, and a rejected one is counted.
+  private readonly countFailedSend = (): void => {
+    this.failedSends++
+  }
+}
+
+/**
+ * One session of the engine, from its offer to its teardown: the request's identifier, sensor, HAP connection, signal and reporter, the WebRTC connection,
+ * the store of the keys a hub writes, the reader of its viewers' voices and the streams its offer made, the mark that its end has begun, and the one stack
+ * every resource the session holds stands on.
+ *
+ * Every resource is registered on the stack where it is made and released in the reverse of the order it was made: the session's WebRTC connection,
+ * made first, closes last. The teardown is the stack's disposal and nothing beside it. The ending mark is what every route and every method of the engine
+ * reads after each of its awaits, which is why none of them registers anything once the end has begun.
+ */
+export class EngineSession {
+  /**
+   * The HAP connection that opened the session.
+   */
+  readonly connection: HAPConnection
+  /**
+   * The lowercase UUID of the video sensor the session streams from.
+   */
+  readonly sensorUUID: string
+  /**
+   * The session's identifier.
+   */
+  readonly sessionIdentifier: string
+  /**
+   * The request's signal, which aborts as the signaling class ends the session, whichever path ends it.
+   */
+  readonly signal: AbortSignal
+  /**
+   * The reporter of the camera whose management solicited the session, which every report of the session goes through: the engine, which serves every
+   * configuration of its camera, holds none of its own.
+   */
+  readonly reporter: CameraReporter
+  /**
+   * The session's WebRTC connection, once its offer has built it.
+   */
+  peerConnection?: RTCPeerConnection
+  /**
+   * The store of the receive keys a hub writes for the session, the one holder of each, once its offer has built the connection.
+   */
+  receiveKeys?: ReceiveKeys
+  /**
+   * The reader of its viewers' voices, each written to a talkback sink of that viewer's own, once the session's offer has made it, for a sensor whose
+   * delegate takes talkback.
+   */
+  voice?: ViewerVoice
+  /**
+   * The streams the session's offer made, each video tier's picture in the advertised order and then the sound tier's sound.
+   */
+  streams: readonly EngineStream[] = []
+  private readonly stack = new AsyncDisposableStack()
+  private endMark = false
+  // Whether the connection has reported connected, set at its first report and never cleared, which means neither a Reoffer nor a connection that drops later
+  // arms the connect bound again: consent ends a connection that drops.
+  private connectedMark = false
+  // Whether the session has written a debug event of a viewer's pause and resume feedback, set at the first such packet and never cleared, which means a viewer
+  // that sends it every half second writes one event a session.
+  private pauseMark = false
+  // The connect bound's timeout and its one listener, while the bound stands.
+  private connectBound?: { readonly expire: () => void, readonly signal: AbortSignal }
+
+  /**
+   * Makes a session from its offer request.
+   * @param request - The request's identifier, sensor, HAP connection, signal and reporter.
+   */
+  constructor(request: Pick<WebRTCOfferRequest, 'connection' | 'reporter' | 'sensorUUID' | 'sessionIdentifier' | 'signal'>) {
+    this.connection = request.connection
+    this.sensorUUID = request.sensorUUID
+    this.sessionIdentifier = request.sessionIdentifier
+    this.signal = request.signal
+    this.reporter = request.reporter
+  }
+
+  /**
+   * Whether the session's end has begun, through a route of the engine or the session's teardown.
+   */
+  get ending(): boolean {
+    return this.endMark
+  }
+
+  /**
+   * Marks the session's end as begun, as a route that ends the session does before it calls the signaling class.
+   * @returns Whether this call set the mark, which no earlier route or teardown had.
+   */
+  markEnding(): boolean {
+    if (this.endMark) {
+      return false
+    }
+
+    this.endMark = true
+
+    return true
+  }
+
+  /**
+   * Whether the connection has reported connected.
+   */
+  get connected(): boolean {
+    return this.connectedMark
+  }
+
+  /**
+   * Records a report of connected, lifting the connect bound at the first.
+   * @returns Whether this report is the connection's first.
+   */
+  reportConnected(): boolean {
+    if (this.connectedMark) {
+      return false
+    }
+
+    this.connectedMark = true
+    this.liftConnectBound()
+
+    return true
+  }
+
+  /**
+   * Records a transport layer feedback packet of RFC 7728's pause and resume from the session's viewer.
+   * @returns Whether this packet is the session's first.
+   */
+  reportPause(): boolean {
+    if (this.pauseMark) {
+      return false
+    }
+
+    this.pauseMark = true
+
+    return true
+  }
+
+  /**
+   * Arms the connect bound as the session's answer is applied, unless the connection has reported connected already. The bound is a timeout with one
+   * listener, on that timeout alone and composed with nothing, since nothing waits on it, and the listener comes off at the first report of connected
+   * and at the teardown.
+   * @param expire - Called once the bound passes with no report of connected.
+   */
+  armConnectBound(expire: () => void): void {
+    if (this.connectedMark) {
+      return
+    }
+
+    const signal = AbortSignal.timeout(CONNECT_TIMEOUT)
+
+    signal.addEventListener('abort', expire, { once: true })
+    this.connectBound = { expire, signal }
+    this.stack.defer(() => this.liftConnectBound())
+  }
+
+  /**
+   * Registers a disposable resource, released at the session's teardown.
+   * @param value - The resource.
+   * @returns The resource.
+   */
+  use<T extends Disposable>(value: T): T {
+    return this.stack.use(value)
+  }
+
+  /**
+   * Registers a callback, run at the session's teardown.
+   * @param release - The callback.
+   */
+  defer(release: () => void): void {
+    this.stack.defer(release)
+  }
+
+  /**
+   * Takes the WebRTC connection the session's offer built, the first resource on the stack, which means it closes after everything the session made from it.
+   * @param peerConnection - The connection.
+   */
+  holdPeerConnection(peerConnection: RTCPeerConnection): void {
+    this.peerConnection = peerConnection
+    this.stack.adopt(peerConnection, async (held) => {
+      await held.close().catch(() => this.reporter.debug(ENGINE_DEBUG, 'connection-close-failed', () => ({
+        sentence: `WebRTC session ${this.sessionIdentifier} failed to close its connection.`,
+        sessionIdentifier: this.sessionIdentifier,
+      })))
+    })
+  }
+
+  /* The session's teardown: the stack's disposal, within the call budget counted from this call. The connection's close, which comes last, is awaited
+   * in what remains of it, since werift bounds only its own close_notify. Its synchronous part only marks the end and then yields, its first await one
+   * microtask: no release runs inside the caller's turn, which can be a frame's hand-over, a failed tier's walk or the signaling class's own exit.
+   */
+  async end(): Promise<void> {
+    this.endMark = true
+
+    const bound = AbortSignal.timeout(CALL_TIMEOUT)
+
+    await Promise.resolve()
+
+    const outcome = await settleWerift(this.stack.disposeAsync(), bound)
+
+    if (!outcome) {
+      this.reporter.debug(ENGINE_DEBUG, 'teardown-overran', () => {
+        const seconds = CALL_TIMEOUT / 1000
+
+        return {
+          seconds,
+          sentence: `WebRTC session ${this.sessionIdentifier} did not finish its teardown within ${seconds} seconds.`,
+          sessionIdentifier: this.sessionIdentifier,
+        }
+      })
+    } else if ('error' in outcome) {
+      throw outcome.error
+    }
+  }
+
+  private liftConnectBound(): void {
+    const bound = this.connectBound
+
+    this.connectBound = undefined
+    bound?.signal.removeEventListener('abort', bound.expire)
+  }
+}
