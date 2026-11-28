@@ -114,15 +114,87 @@ describe('CharacteristicDefinitions', () => {
     })
   })
 
+  describe('BufferActivityCommand', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.BufferActivityCommand()).not.toThrow()
+    })
+  })
+
+  describe('BufferEventCommand', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.BufferEventCommand()).not.toThrow()
+    })
+  })
+
+  describe('BufferEventSequenceNumber', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.BufferEventSequenceNumber()).not.toThrow()
+    })
+  })
+
+  describe('BufferUploadCommand', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.BufferUploadCommand()).not.toThrow()
+    })
+  })
+
   describe('ButtonEvent', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.ButtonEvent()).not.toThrow()
     })
   })
 
+  describe('CameraCapabilitiesData', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraCapabilitiesData()).not.toThrow()
+    })
+  })
+
+  describe('CameraClientCertificate', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraClientCertificate()).not.toThrow()
+    })
+  })
+
+  describe('CameraClientCertificateStatus', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraClientCertificateStatus()).not.toThrow()
+    })
+  })
+
+  describe('CameraClientCSR', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraClientCSR()).not.toThrow()
+    })
+  })
+
+  describe('CameraKey', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraKey()).not.toThrow()
+    })
+  })
+
+  describe('CameraKeyID', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraKeyID()).not.toThrow()
+    })
+  })
+
   describe('CameraOperatingModeIndicator', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.CameraOperatingModeIndicator()).not.toThrow()
+    })
+  })
+
+  describe('CameraRecordingPublishingPoint', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraRecordingPublishingPoint()).not.toThrow()
+    })
+  })
+
+  describe('CameraZones', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraZones()).not.toThrow()
     })
   })
 
@@ -225,6 +297,12 @@ describe('CharacteristicDefinitions', () => {
   describe('ContactSensorState', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.ContactSensorState()).not.toThrow()
+    })
+  })
+
+  describe('ContributingSensors', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.ContributingSensors()).not.toThrow()
     })
   })
 
@@ -654,6 +732,12 @@ describe('CharacteristicDefinitions', () => {
     })
   })
 
+  describe('MotionEnabled', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.MotionEnabled()).not.toThrow()
+    })
+  })
+
   describe('MultifunctionButton', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.MultifunctionButton()).not.toThrow()
@@ -942,6 +1026,12 @@ describe('CharacteristicDefinitions', () => {
     })
   })
 
+  describe('RTPStreamingControl', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.RTPStreamingControl()).not.toThrow()
+    })
+  })
+
   describe('Saturation', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.Saturation()).not.toThrow()
@@ -999,6 +1089,12 @@ describe('CharacteristicDefinitions', () => {
   describe('SelectedSleepConfiguration', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.SelectedSleepConfiguration()).not.toThrow()
+    })
+  })
+
+  describe('SensorUUID', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.SensorUUID()).not.toThrow()
     })
   })
 
@@ -1164,6 +1260,12 @@ describe('CharacteristicDefinitions', () => {
     })
   })
 
+  describe('StreamingEnabled', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.StreamingEnabled()).not.toThrow()
+    })
+  })
+
   describe('StreamingStatus', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.StreamingStatus()).not.toThrow()
@@ -1191,6 +1293,12 @@ describe('CharacteristicDefinitions', () => {
   describe('SupportedAudioStreamConfiguration', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.SupportedAudioStreamConfiguration()).not.toThrow()
+    })
+  })
+
+  describe('SupportedAudioStreamTiers', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.SupportedAudioStreamTiers()).not.toThrow()
     })
   })
 
@@ -1275,6 +1383,12 @@ describe('CharacteristicDefinitions', () => {
   describe('SupportedVideoStreamConfiguration', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.SupportedVideoStreamConfiguration()).not.toThrow()
+    })
+  })
+
+  describe('SupportedVideoStreamTiers', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.SupportedVideoStreamTiers()).not.toThrow()
     })
   })
 
@@ -1533,6 +1647,54 @@ describe('CharacteristicDefinitions', () => {
   describe('WaterLevel', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.WaterLevel()).not.toThrow()
+    })
+  })
+
+  describe('WebRTCNumberOfActiveSessions', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.WebRTCNumberOfActiveSessions()).not.toThrow()
+    })
+  })
+
+  describe('WebRTCProvideAnswer', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.WebRTCProvideAnswer()).not.toThrow()
+    })
+  })
+
+  describe('WebRTCReoffer', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.WebRTCReoffer()).not.toThrow()
+    })
+  })
+
+  describe('WebRTCSolicitOffer', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.WebRTCSolicitOffer()).not.toThrow()
+    })
+  })
+
+  describe('WebRTCStreamingControl', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.WebRTCStreamingControl()).not.toThrow()
+    })
+  })
+
+  describe('WebRTCSupportedAudioStreamTiers', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.WebRTCSupportedAudioStreamTiers()).not.toThrow()
+    })
+  })
+
+  describe('WebRTCSupportedVideoStreamTiers', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.WebRTCSupportedVideoStreamTiers()).not.toThrow()
+    })
+  })
+
+  describe('WebRTCUpdateSession', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.WebRTCUpdateSession()).not.toThrow()
     })
   })
 
