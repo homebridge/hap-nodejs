@@ -96,6 +96,16 @@ export default antfu(
     },
   })
   .append({
+    // A code sample in a guide shows a few lines of a plugin: the names around them are the reader's own, and its lines are laid out to be read.
+    files: ['guides/**/*.md/**'],
+    rules: {
+      'antfu/reasonable-newline': 'off',
+      'no-undef': 'off',
+      'node/prefer-global/buffer': 'off',
+      'unused-imports/no-unused-vars': 'off',
+    },
+  })
+  .append({
     files: ['src/**/*.spec.ts'],
     rules: {
       // testRequestResponse() makes its own assertions on the HAP response
@@ -204,5 +214,27 @@ export default antfu(
     files: ['src/lib/camera/capabilities/**/*.ts'],
     rules: {
       'ts/no-redeclare': 'off',
+    },
+  })
+  .append({
+    files: ['package.json'],
+    rules: {
+      // npm reads `files` in order and a negated entry keeps a file out only when it comes after the entry it narrows, which is why negated entries come last.
+      'jsonc/sort-array-values': [
+        'error',
+        {
+          order: [
+            {
+              order: { type: 'asc' },
+              valuePattern: '^[^!]',
+            },
+            {
+              order: { type: 'asc' },
+              valuePattern: '^!',
+            },
+          ],
+          pathPattern: '^files$',
+        },
+      ],
     },
   })

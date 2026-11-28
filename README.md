@@ -46,6 +46,12 @@ There is also a pretty detailed guide on [how to start developing with HAP-NodeJ
 Or you may just have a look at our [examples][examples-repo] repository
 (or some of the old [accessory examples][example-accessories]).
 
+The example camera in `src/accessories/ModernCamera_example.ts` streams and records ffmpeg's test pattern with the camera features Apple introduced with iOS 27.
+It needs ffmpeg with `libx265` and `libopus`: run `npm run build`, then `node dist/accessories/ModernCamera_example.js`, and add it with the setup code it prints.
+
+Two guides cover those camera features. [Upgrading a Camera Plugin to HAP-NodeJS 2.4](guides/UpgradingCameraPlugins.md) is for plugin authors: what changed in the library and how a camera takes the new features.
+[HomeKit Cameras in iOS 27](guides/HKSV3Protocol.md) describes the features themselves and how a home hub behaves around them.
+
 The API documentation can be found [here](https://developers.homebridge.io/hap-nodejs/).
 
 See the FAQ on how to enable [debug output][faq-debug] for HAP-NodeJS.
