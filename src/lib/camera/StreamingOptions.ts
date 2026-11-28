@@ -642,6 +642,31 @@ export interface MultiTierStreamingOptions {
 }
 
 /**
+ * The newest keyframe of a video sensor's best running tier, as a movie of that one picture. The library keeps the movie and hands the same one again
+ * while that keyframe is the newest, which is why a plugin reads its bytes and never changes them.
+ *
+ * @group Camera
+ */
+export interface CameraKeyframe {
+  /**
+   * An MP4 of the one HEVC picture: an initialization segment and one fragment holding the keyframe.
+   */
+  readonly movie: Buffer
+  /**
+   * The picture's width in pixels, from the stream's description.
+   */
+  readonly width: number
+  /**
+   * The picture's height in pixels, from the stream's description.
+   */
+  readonly height: number
+  /**
+   * The picture's age in milliseconds since it arrived.
+   */
+  readonly age: number
+}
+
+/**
  * What the options boundary answers for a camera's video sensors, each sensor in the plugin's order.
  */
 export interface ValidatedVideoSensors {
