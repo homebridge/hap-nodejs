@@ -25,9 +25,12 @@ import type { PairingInformation } from './model/AccessoryInfo.js'
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
+import { format } from 'node:util'
 
+import createDebug from 'debug'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -2230,6 +2233,243 @@ describe('Accessory', () => {
           aid,
           iid: iids.on,
           status: HAPStatus.SUCCESS,
+        })
+      })
+
+      it('answers a transient write response to its write and to a read on the writing connection, and the default value to another connection', async () => {
+        onCharacteristic.setProps({
+          format: Formats.TLV8,
+          perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+          transient: true,
+        })
+        onCharacteristic.onSet(() => 'AQEB')
+
+        // The write and the reads run on emitter connections, because the hold reads the writer's connection and the shared one carries none of its methods.
+        connection = buildEmitterConnection()
+        const other = buildEmitterConnection()
+
+        await testRequestResponse({
+          characteristics: [
+            {
+              aid,
+              iid: iids.on,
+              value: 'AQEC',
+              r: true,
+            },
+          ],
+        }, {
+          aid,
+          iid: iids.on,
+          status: HAPStatus.SUCCESS,
+          value: 'AQEB',
+        })
+
+        const readRequest = {
+          ids: [
+            { aid, iid: iids.on },
+          ],
+          includeMeta: false,
+          includeEvent: false,
+          includeType: false,
+          includePerms: false,
+        }
+
+        // @ts-expect-error: private access
+        accessory.handleGetCharacteristics(connection, readRequest, callback)
+
+        await callbackPromise
+
+        const writerResponse: CharacteristicsReadResponse = {
+          characteristics: [
+            { aid, iid: iids.on, value: 'AQEB' },
+          ],
+        }
+
+        expect(callback).toHaveBeenCalledTimes(1)
+        expect(callback).toHaveBeenCalledWith(undefined, writerResponse)
+
+        callback.mockReset()
+
+        // @ts-expect-error: private access
+        accessory.handleGetCharacteristics(other, readRequest, callback)
+
+        await callbackPromise
+
+        const otherResponse: CharacteristicsReadResponse = {
+          characteristics: [
+            { aid, iid: iids.on, value: '' },
+          ],
+        }
+
+        expect(callback).toHaveBeenCalledTimes(1)
+        expect(callback).toHaveBeenCalledWith(undefined, otherResponse)
+      })
+
+      /* Captures each debug line the accessory prints during a row of the describe that calls it, rendered as it would reach the log, which lets a row read the
+       * value each line carries. The hooks it registers put the debug module back after each row.
+       */
+      function captureAccessoryDebugLines(): (needle: string) => string[] {
+        let originalEnable: string
+        let originalLog: (...args: unknown[]) => unknown
+        let captured: string[]
+
+        beforeEach(() => {
+          captured = []
+          originalEnable = createDebug.disable()
+          originalLog = createDebug.log
+          createDebug.log = (...args: unknown[]) => {
+            captured.push(format(...args))
+          }
+          createDebug.enable('HAP-NodeJS:Accessory')
+        })
+
+        afterEach(() => {
+          createDebug.log = originalLog
+          createDebug.disable()
+          if (originalEnable) {
+            createDebug.enable(originalEnable)
+          }
+        })
+
+        return needle => captured.filter(line => line.includes(needle))
+      }
+
+      describe('write debug lines', () => {
+        const SECRET = 'U0VDUkVU'
+
+        // Each debug line the accessory prints during a row, which lets a row read the value each line carries.
+        const linesWith = captureAccessoryDebugLines()
+
+        // One successful write and one the handler refuses: the processing, setting and error lines each print the written value once or twice.
+        const writeSuccessThenRefusal = async (): Promise<void> => {
+          onCharacteristic.onSet(() => {})
+
+          await testRequestResponse({
+            characteristics: [
+              { aid, iid: iids.on, value: SECRET },
+            ],
+          }, {
+            aid,
+            iid: iids.on,
+            status: HAPStatus.SUCCESS,
+          })
+
+          onCharacteristic.onSet(() => {
+            throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
+          })
+
+          await testRequestResponse({
+            characteristics: [
+              { aid, iid: iids.on, value: SECRET },
+            ],
+          }, {
+            aid,
+            iid: iids.on,
+            status: HAPStatus.RESOURCE_BUSY,
+          })
+        }
+
+        it('print a marker in place of a value written to a sensitive characteristic', async () => {
+          onCharacteristic.setProps({
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+            transient: true,
+            sensitive: true,
+          })
+
+          await writeSuccessThenRefusal()
+
+          expect(linesWith('Processing characteristic set')).toEqual([
+            expect.stringContaining('"value":"<value>"'),
+            expect.stringContaining('"value":"<value>"'),
+          ])
+          expect(linesWith('Setting Characteristic')).toEqual([
+            expect.stringContaining('to value <redacted>'),
+          ])
+          expect(linesWith('Error setting Characteristic')).toEqual([
+            expect.stringContaining('to value <redacted>'),
+          ])
+          expect(linesWith(SECRET)).toEqual([])
+        })
+
+        it('print a TLV8 value written to a characteristic without the flag as its size, and the request with each value hidden', async () => {
+          onCharacteristic.setProps({
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+            transient: true,
+          })
+
+          await writeSuccessThenRefusal()
+
+          expect(linesWith('Processing characteristic set')).toEqual([
+            expect.stringContaining('"value":"<value>"'),
+            expect.stringContaining('"value":"<value>"'),
+          ])
+          expect(linesWith('Setting Characteristic')).toEqual([
+            expect.stringContaining('to value <TLV8 value of 6 bytes>'),
+          ])
+          expect(linesWith('Error setting Characteristic')).toEqual([
+            expect.stringContaining('to value <TLV8 value of 6 bytes>'),
+          ])
+          expect(linesWith('<redacted>')).toEqual([])
+          expect(linesWith(SECRET)).toEqual([])
+        })
+      })
+
+      describe('read debug lines', () => {
+        const SECRET = 'U0VDUkVU'
+
+        // Each debug line the accessory prints during a row, which lets a row read the value each line carries.
+        const linesWith = captureAccessoryDebugLines()
+
+        // One read the read handler answers with the secret.
+        const readSecret = async (): Promise<void> => {
+          onCharacteristic.onGet(() => SECRET)
+
+          // @ts-expect-error: private access
+          accessory.handleGetCharacteristics(connection, {
+            ids: [
+              { aid, iid: iids.on },
+            ],
+            includeMeta: false,
+            includeEvent: false,
+            includeType: false,
+            includePerms: false,
+          }, callback)
+
+          await callbackPromise
+        }
+
+        it('print a marker in place of a value read from a sensitive characteristic', async () => {
+          onCharacteristic.setProps({
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+            transient: true,
+            sensitive: true,
+          })
+
+          await readSecret()
+
+          expect(linesWith('Got Characteristic')).toEqual([
+            expect.stringContaining('value: "<redacted>"'),
+          ])
+          expect(linesWith(SECRET)).toEqual([])
+        })
+
+        it('print a TLV8 value read from a characteristic without the flag as its size', async () => {
+          onCharacteristic.setProps({
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+            transient: true,
+          })
+
+          await readSecret()
+
+          expect(linesWith('Got Characteristic')).toEqual([
+            expect.stringContaining('value: "<TLV8 value of 6 bytes>"'),
+          ])
+          expect(linesWith('<redacted>')).toEqual([])
+          expect(linesWith(SECRET)).toEqual([])
         })
       })
 

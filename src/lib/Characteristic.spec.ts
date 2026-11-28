@@ -11,6 +11,7 @@ import { Buffer } from 'node:buffer'
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
 import { CharacteristicWarningType } from './Accessory.js'
 import {
   Access,
@@ -24,6 +25,7 @@ import {
 } from './Characteristic.js'
 import { SelectedRTPStreamConfiguration } from './definitions/index.js'
 import { HAPStatus } from './HAPServer.js'
+import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import * as uuid from './util/uuid.js'
 
@@ -2911,5 +2913,407 @@ describe('Characteristic', () => {
       expect(errorWarnings[0].message).toBe('Unknown error')
       expect(errorWarnings[0].message).not.toBe('undefined')
     })
+  })
+})
+
+describe('transient characteristics', () => {
+  const WRITE_RESPONSE_PERMS = [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE]
+  let connection: HAPConnection
+
+  beforeEach(() => {
+    connection = buildEmitterConnection()
+  })
+
+  function createTransientCharacteristic(): Characteristic {
+    return createCharacteristicWithProps({
+      format: Formats.TLV8,
+      perms: WRITE_RESPONSE_PERMS,
+      transient: true,
+    })
+  }
+
+  it('keeps the flag through construction and clears it with null', () => {
+    const characteristic = createTransientCharacteristic()
+
+    expect(characteristic.props.transient).toBe(true)
+    expect(characteristic.value).toBeNull()
+
+    characteristic.setProps({ transient: null })
+
+    expect(characteristic.props.transient).toBeUndefined()
+  })
+
+  it('resolves an onSet write response without storing it or emitting a change', async () => {
+    const characteristic = createTransientCharacteristic()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    characteristic.onSet(() => 'AQEB')
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('resolves an on(\'set\') write response without storing it or emitting a change', async () => {
+    const characteristic = createTransientCharacteristic()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    characteristic.on('set', (_value, callback) => {
+      callback(undefined, 'AQEB')
+    })
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('stores no value and emits no change for an onSet write without a response', async () => {
+    const characteristic = createTransientCharacteristic()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    characteristic.onSet(vi.fn())
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('stores no value and emits no change for a write without a handler', async () => {
+    const characteristic = createTransientCharacteristic()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('stores no value and emits no change for an on(\'set\') write without a response', async () => {
+    const characteristic = createTransientCharacteristic()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    characteristic.on('set', (_value, callback) => {
+      callback()
+    })
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('reads the format\'s default value rather than a stored value when it has no read handler', async () => {
+    const characteristic = createTransientCharacteristic()
+    characteristic.value = 'AQEB'
+
+    await expect(characteristic.handleGetRequest()).resolves.toBe('')
+  })
+
+  it('resolves an onGet value without storing it or emitting a change', async () => {
+    const characteristic = createTransientCharacteristic()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    characteristic.onGet(() => 'AgEA')
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AgEA')
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('resolves an on(\'get\') value without storing it or emitting a change', async () => {
+    const characteristic = createTransientCharacteristic()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    characteristic.on(CharacteristicEventTypes.GET, (callback) => {
+      callback(undefined, 'AgEA')
+    })
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AgEA')
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('serves the format\'s default value from the cached representation', async () => {
+    const characteristic = createTransientCharacteristic()
+    characteristic.iid = 1
+    characteristic.value = 'AQEB'
+
+    const json = await characteristic.toHAP(connection, false)
+
+    expect(json.value).toBe('')
+  })
+
+  it('serves the format\'s default value when the read handler throws', async () => {
+    const characteristic = createTransientCharacteristic()
+    characteristic.iid = 1
+    characteristic.onGet(() => {
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    })
+
+    const json = await characteristic.toHAP(connection)
+
+    expect(json.value).toBe('')
+  })
+
+  it('serializes no value and keeps the flag', () => {
+    const characteristic = createTransientCharacteristic()
+    characteristic.value = 'AQEB'
+
+    const json = Characteristic.serialize(characteristic)
+
+    expect(json.value).toBeNull()
+    expect(json.props.transient).toBe(true)
+  })
+
+  it('keeps the flag through deserialize with and without a known constructor', () => {
+    const json = Characteristic.serialize(createTransientCharacteristic())
+
+    expect(Characteristic.deserialize(json).props.transient).toBe(true)
+    expect(Characteristic.deserialize({ ...json, constructorName: 'CryptoHash', UUID: Characteristic.CryptoHash.UUID }).props.transient).toBe(true)
+  })
+
+  it('stores and serves an onSet write response without the flag', async () => {
+    const characteristic = createCharacteristicWithProps({ format: Formats.TLV8, perms: WRITE_RESPONSE_PERMS })
+    characteristic.onSet(() => 'AQEB')
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+    expect(characteristic.value).toBe('AQEB')
+    await expect(characteristic.handleGetRequest()).resolves.toBe('AQEB')
+  })
+
+  it('stores and serves an on(\'set\') write response without the flag', async () => {
+    const characteristic = createCharacteristicWithProps({ format: Formats.TLV8, perms: WRITE_RESPONSE_PERMS })
+    characteristic.on('set', (_value, callback) => {
+      callback(undefined, 'AQEB')
+    })
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+    expect(characteristic.value).toBe('AQEB')
+    await expect(characteristic.handleGetRequest()).resolves.toBe('AQEB')
+  })
+
+  it('restores no value from a cache that carries one, with and without a known constructor', () => {
+    const json: SerializedCharacteristic = {
+      displayName: 'Test',
+      UUID: uuid.generate('Foo'),
+      eventOnlyCharacteristic: false,
+      value: 'AQEB',
+      props: {
+        format: Formats.TLV8,
+        perms: WRITE_RESPONSE_PERMS,
+        transient: true,
+      },
+    }
+
+    expect(Characteristic.deserialize(json).value).toBeNull()
+    expect(Characteristic.deserialize({ ...json, constructorName: 'CryptoHash', UUID: Characteristic.CryptoHash.UUID }).value).toBe('')
+  })
+
+  it('holds an onSet answer for its writer, whose read answers it, while another connection and a read without one answer the default', async () => {
+    const characteristic = createTransientCharacteristic()
+    const other = buildEmitterConnection()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    characteristic.onSet(() => 'AQEB')
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQEB')
+    await expect(characteristic.handleGetRequest(other)).resolves.toBe('')
+    await expect(characteristic.handleGetRequest()).resolves.toBe('')
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('holds an on(\'set\') answer for its writer, whose read answers it, while another connection and a read without one answer the default', async () => {
+    const characteristic = createTransientCharacteristic()
+    const other = buildEmitterConnection()
+    const change = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    characteristic.on('set', (_value, callback) => {
+      callback(undefined, 'AQEB')
+    })
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQEB')
+    await expect(characteristic.handleGetRequest(other)).resolves.toBe('')
+    await expect(characteristic.handleGetRequest()).resolves.toBe('')
+    expect(characteristic.value).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it('holds the answer of a transient characteristic without write response, resolving the write empty and warning of nothing', async () => {
+    const characteristic = createCharacteristicWithProps({
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+      transient: true,
+    })
+    const warning = vi.fn()
+    characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+    characteristic.onSet(() => 'AQEB')
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQEB')
+    expect(warning).not.toHaveBeenCalled()
+  })
+
+  it('replaces a held answer at the next answered write and releases it at an answerless, a refused, an invalid and a handlerless write', async () => {
+    const characteristic = createTransientCharacteristic()
+    const handler = { answer: 'AQEB' as string | undefined, refuses: false }
+    characteristic.onSet(() => {
+      if (handler.refuses) {
+        throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
+      }
+
+      return handler.answer
+    })
+
+    await characteristic.handleSetRequest('AQEC', connection)
+    handler.answer = 'AQED'
+    await characteristic.handleSetRequest('AQEC', connection)
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQED')
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
+
+    handler.answer = undefined
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+
+    handler.answer = 'AQEB'
+    await characteristic.handleSetRequest('AQEC', connection)
+    handler.refuses = true
+    await expect(characteristic.handleSetRequest('AQEC', connection)).rejects.toBe(HAPStatus.RESOURCE_BUSY)
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+
+    handler.refuses = false
+    await characteristic.handleSetRequest('AQEC', connection)
+    await expect(characteristic.handleSetRequest(1, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+
+    await characteristic.handleSetRequest('AQEC', connection)
+    characteristic.removeOnSet()
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+  })
+
+  it('releases a held answer, its close listener and its extra max-listener slot at its writer\'s close', async () => {
+    const characteristic = createTransientCharacteristic()
+    const limit = connection.getMaxListeners()
+    characteristic.onSet(() => 'AQEB')
+
+    await characteristic.handleSetRequest('AQEC', connection)
+
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
+    expect(connection.getMaxListeners()).toBe(limit + 1)
+
+    connection.emit(HAPConnectionEvent.CLOSED)
+
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+    expect(connection.getMaxListeners()).toBe(limit)
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+  })
+
+  it('holds nothing and adds no listener for a write answered after its connection closed', async () => {
+    const characteristic = createTransientCharacteristic()
+    characteristic.onSet(() => 'AQEB')
+
+    connection.emit(HAPConnectionEvent.CLOSED)
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+  })
+
+  it('serves a held answer ahead of an onGet handler, which the writer\'s read does not call and another connection\'s read does', async () => {
+    const characteristic = createTransientCharacteristic()
+    const other = buildEmitterConnection()
+    const getHandler = vi.fn(() => 'AgEA')
+    characteristic.onGet(getHandler)
+    characteristic.onSet(() => 'AQEB')
+
+    await characteristic.handleSetRequest('AQEC', connection)
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQEB')
+    expect(getHandler).not.toHaveBeenCalled()
+    await expect(characteristic.handleGetRequest(other)).resolves.toBe('AgEA')
+    expect(getHandler).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers the default to a read after a refused write when it has no read handler, never the status the write left', async () => {
+    const characteristic = createTransientCharacteristic()
+    characteristic.onSet(() => {
+      throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
+    })
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).rejects.toBe(HAPStatus.RESOURCE_BUSY)
+
+    expect(characteristic.statusCode).toBe(HAPStatus.RESOURCE_BUSY)
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    await expect(characteristic.handleGetRequest()).resolves.toBe('')
+  })
+
+  it('releases one connection\'s answer or every connection\'s at its release entry point, and leaves a connection holding none as it was', async () => {
+    const characteristic = createTransientCharacteristic()
+    const second = buildEmitterConnection()
+    const idle = buildEmitterConnection()
+    const limit = connection.getMaxListeners()
+    const unrelated = vi.fn()
+    idle.on(HAPConnectionEvent.CLOSED, unrelated)
+    characteristic.onSet(() => 'AQEB')
+
+    createTransientCharacteristic().releaseTransientAnswers(idle)
+
+    await characteristic.handleSetRequest('AQEC', connection)
+    await characteristic.handleSetRequest('AQEC', second)
+    characteristic.releaseTransientAnswers(connection)
+
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+    expect(connection.getMaxListeners()).toBe(limit)
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    expect(second.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
+    expect(second.getMaxListeners()).toBe(limit + 1)
+    await expect(characteristic.handleGetRequest(second)).resolves.toBe('AQEB')
+
+    characteristic.releaseTransientAnswers(idle)
+
+    expect(idle.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
+    expect(idle.getMaxListeners()).toBe(limit)
+
+    characteristic.releaseTransientAnswers()
+
+    expect(second.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+    expect(second.getMaxListeners()).toBe(limit)
+    await expect(characteristic.handleGetRequest(second)).resolves.toBe('')
+  })
+})
+
+describe('sensitive characteristics', () => {
+  function createSensitiveCharacteristic(): Characteristic {
+    return createCharacteristicWithProps({
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      sensitive: true,
+    })
+  }
+
+  it('keeps the flag through construction and clears it with null', () => {
+    const characteristic = createSensitiveCharacteristic()
+
+    expect(characteristic.props.sensitive).toBe(true)
+
+    characteristic.setProps({ sensitive: null })
+
+    expect(characteristic.props.sensitive).toBeUndefined()
+  })
+
+  it('keeps the flag through serialize and deserialize with and without a known constructor', () => {
+    const json = Characteristic.serialize(createSensitiveCharacteristic())
+
+    expect(json.props.sensitive).toBe(true)
+    expect(Characteristic.deserialize(json).props.sensitive).toBe(true)
+    expect(Characteristic.deserialize({ ...json, constructorName: 'CryptoHash' }).props.sensitive).toBe(true)
   })
 })
