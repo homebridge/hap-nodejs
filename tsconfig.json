@@ -11,7 +11,10 @@
     "noUnusedParameters": true,
     "declaration": true,
     "outDir": "./dist",
-    "sourceMap": true
+    "sourceMap": true,
+    // The setting leaves every declaration file unchecked, a dependency's and the library's own hand-written src/types/simple-plist.d.ts alike, because
+    // werift's published declaration files do not compile on their own.
+    "skipLibCheck": true
   },
   "include": [
     "src/"

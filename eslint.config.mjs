@@ -150,6 +150,56 @@ export default antfu(
     },
   })
   .append({
+    // The number-based 64-bit helpers lose precision above 2^53, which is why none of these modules reaches them: the Camera Capabilities codecs carry every uint64 wire
+    // value as a bigint, the MP4 box readers carry decode times as bigints, the recording modules carry sequence numbers, key numbers and session identifiers
+    // as bigints, the camera session helpers hold the sessions that carry those values, the SRTP context keeps its packet index exact as Numbers and reaches
+    // none of these helpers, the multi-tier stream management carries every session value as a Number or a Buffer and reaches no number-based 64-bit helper,
+    // the WebRTC stream management hands SFrame key IDs to its delegate as the bigints the codecs decode, the DER writer takes every INTEGER as a bigint, the
+    // NTP conversion answers its 64-bit fixed-point time as a bigint, and the recording provisioning record keeps the Camera Key's number and its high-water
+    // marks as bigints.
+    files: [
+      'src/lib/camera/capabilities/**/*.ts',
+      'src/lib/camera/mp4/**/*.ts',
+      'src/lib/camera/recording/**/*.ts',
+      'src/lib/camera/session/**/*.ts',
+      'src/lib/camera/srtp/**/*.ts',
+      'src/lib/camera/MultiTierStreamManagement.ts',
+      'src/lib/camera/WebRTCStreamManagement.ts',
+      'src/lib/util/der.ts',
+      'src/lib/util/ntp.ts',
+      'src/lib/model/RecordingProvisioning.ts',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              regex: '(?:^|/)util/tlv\\.js$',
+              importNames: ['readUInt64LE', 'readVariableUIntLE', 'writeVariableUIntLE'],
+              message: 'Read and write 64-bit integers as bigint through readBigUInt64LE and writeBigUInt64LE.',
+            },
+            {
+              regex: '(?:^|/)util/hapCrypto\\.js$',
+              importNames: ['writeUInt64LE'],
+              message: 'Write 64-bit integers as bigint through writeBigUInt64LE from tlv.js.',
+            },
+            {
+              regex: '(?:^|/)util/time\\.js$',
+              importNames: ['epochMillisFromMillisSince2001_01_01Buffer'],
+              message: 'Read 64-bit integers as bigint through readBigUInt64LE from tlv.js.',
+            },
+            {
+              regex: '(?:^|/)datastream/(?:index|DataStreamParser)\\.js$',
+              importNames: ['Int64'],
+              message: 'Carry 64-bit integers as bigint, which Int64 cannot hold exactly.',
+            },
+          ],
+        },
+      ],
+    },
+  })
+  .append({
     // A constant set and the type derived from it share one name in the capability codecs, which this rule reads as a redeclaration.
     files: ['src/lib/camera/capabilities/**/*.ts'],
     rules: {
