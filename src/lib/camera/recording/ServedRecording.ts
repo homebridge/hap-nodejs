@@ -1,0 +1,772 @@
+import type { Buffer } from 'node:buffer'
+
+import type { CameraReporter, DebugWriter } from '../diagnostics/CameraReporter.js'
+import type { Mp4SampleEntry, Mp4Track } from '../mp4/mp4Boxes.js'
+import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
+
+import { NTP_FRACTION_BITS } from '../../util/ntp.js'
+import { debugChannel } from '../diagnostics/debugChannels.js'
+
+const SERVED_RECORDING_DEBUG = debugChannel('HAP-NodeJS:Camera:ServedRecording')
+
+/**
+ * How long a recording is kept once its stream has ended and no reader reads it, in milliseconds. The hubs close a recording a few milliseconds before they
+ * write its last verdict: a Start that verdict draws arrives after the recording's end. A clip whose reader ends with no Stop finalizes the same span
+ * after that end.
+ */
+export const SERVED_RECORDING_GRACE = 15 * 1000
+
+/**
+ * The most octets a camera's served recordings hold across every recording, counted on each fragment's bytes: 100 MB, read as 100,000,000 octets.
+ */
+export const SERVED_RECORDINGS_CEILING = 100 * 1000 * 1000
+
+/**
+ * What a camera's served recordings raise their problem through: the camera's reporter, and the sensor the problem names.
+ */
+export interface ServedRecordingsOptions {
+  /**
+   * The camera's reporter, through which the recordings raise the `store-full` problem on the camera's channel, once for each episode past the ceiling.
+   */
+  readonly reporter: CameraReporter
+  /**
+   * The camera's recorded sensor, in lowercase: the sensor its camera buffer records.
+   */
+  readonly sensorUUID: string
+}
+
+/**
+ * The initialization segment of a served recording, which the fragments after it follow.
+ */
+export interface ServedRun {
+  /**
+   * The initialization segment's bytes as the stream sent them.
+   */
+  readonly initialization: Buffer
+  /**
+   * The video track the run's fragments are placed by.
+   */
+  readonly video: Mp4Track
+  /**
+   * Each track's first sample entry, by track identifier, every track of the segment keyed and one whose entry is absent or does not read holding none.
+   */
+  readonly sampleEntries: ReadonlyMap<number, Mp4SampleEntry | undefined>
+}
+
+/**
+ * One fragment of a served recording, placed on the hub's timeline.
+ */
+export interface ServedFragment {
+  /**
+   * The fragment's index in its recording, from 0.
+   */
+  readonly index: number
+  /**
+   * Where the fragment starts on the hub's timeline, an NTP time reduced modulo 2^64.
+   */
+  readonly place: bigint
+  /**
+   * The fragment's duration as an NTP time span.
+   */
+  readonly duration: bigint
+  /**
+   * The fragment's duration in its video track's timescale.
+   */
+  readonly timescaleDuration: bigint
+  /**
+   * The fragment's bytes as the stream sent them, from its `prft` box to the end of its `mdat`, absent once they are released.
+   */
+  readonly bytes?: Buffer
+}
+
+/**
+ * Serial arithmetic modulo 2^64: the signed distance from one place on the hub's timeline to another. A span across the NTP era's wrap reads as the
+ * short way round.
+ * @param from - The place the distance is read from.
+ * @param to - The place the distance is read to.
+ * @returns The distance, negative when `to` lies before `from`.
+ */
+export function distance(from: bigint, to: bigint): bigint {
+  return BigInt.asIntN(64, BigInt.asUintN(64, to) - from)
+}
+
+/**
+ * One reader of a served recording: an async iterable of its fragments from an index, as they arrive, which ends at the recording's end, at a fragment
+ * whose bytes are released, or at the reader's end. Until its clip ends it, the reader keeps every fragment from its start it has not reported sent.
+ */
+export class ServedReader implements AsyncIterable<ServedFragment & { readonly bytes: Buffer }>, Disposable {
+  private readonly recording: ServedRecording
+
+  private readonly from: number
+
+  private readonly signal?: AbortSignal
+
+  private readonly reported = new Set<number>()
+
+  private ended = false
+
+  constructor(recording: ServedRecording, from: number, signal?: AbortSignal) {
+    this.recording = recording
+    this.from = from
+    this.signal = signal
+    signal?.addEventListener('abort', this.end, { once: true })
+  }
+
+  /**
+   * Whether the reader has ended.
+   */
+  get done(): boolean {
+    return this.ended
+  }
+
+  /**
+   * Whether the reader still needs a fragment's bytes.
+   * @param index - The fragment's index.
+   * @returns Whether the fragment is at or past the reader's start and not yet reported sent, while the reader runs.
+   */
+  needs(index: number): boolean {
+    return !this.ended && index >= this.from && !this.reported.has(index)
+  }
+
+  /**
+   * Reports a fragment sent: its clip's object carrying it was answered, and the reader stops keeping it.
+   * @param index - The index the iterator yielded with the fragment.
+   */
+  sent(index: number): void {
+    if (this.ended || this.reported.has(index)) {
+      return
+    }
+
+    this.reported.add(index)
+    this.recording.reconcile()
+  }
+
+  /**
+   * Ends the reader: its iterator ends and it keeps no fragment. Safe to call more than once.
+   */
+  readonly end = (): void => {
+    if (this.ended) {
+      return
+    }
+
+    this.ended = true
+    this.signal?.removeEventListener('abort', this.end)
+    this.recording.readerEnded(this)
+  }
+
+  [Symbol.dispose](): void {
+    this.end()
+  }
+
+  async* [Symbol.asyncIterator](): AsyncGenerator<ServedFragment & { readonly bytes: Buffer }> {
+    let index = this.from
+
+    while (!this.ended) {
+      const fragment = this.recording.fragment(index)
+
+      if (fragment !== undefined) {
+        // A fragment whose bytes are gone ends the reader's run, as its recording's end does.
+        if (fragment.bytes === undefined) {
+          return
+        }
+
+        yield Object.freeze({ ...fragment, bytes: fragment.bytes })
+        index++
+
+        continue
+      }
+
+      if (this.recording.closed) {
+        return
+      }
+
+      await this.recording.changed(this.signal)
+    }
+  }
+}
+
+/* One recording as a camera's recording stream served it, kept for the clips a hub commands on it: the one initialization segment its stream sends
+ * first, and the fragments after it, placed on the hub's timeline, the first at the time its own prft box carries and each later one at the end of the
+ * one before, by the video track's sample durations.
+ *
+ * What it keeps follows the hub's own verdicts. Each fragment keeps its place and duration for the recording's life, and its bytes only while something
+ * can still ask for them: a reader that needs it, or the hub's next Start. Every Start a hub writes names the fragment a verdict just judged or
+ * the one before it: while the feed holds, a recording keeps every fragment until its first verdict and, after it, every fragment from the one before
+ * its latest judged fragment onward. No count of fragments or figure of bytes enters the rule, which is read again at each change that could move it. The
+ * feed's ceiling stands over it, releasing the oldest bytes of every recording past that ceiling whoever needs them.
+ */
+export class ServedRecording {
+  private readonly feed: ServedRecordings
+
+  private servedRun?: ServedRun
+
+  private readonly fragments: (ServedFragment & { bytes?: Buffer })[] = []
+
+  private readonly readers = new Set<ServedReader>()
+
+  private readonly waiters = new Set<() => void>()
+
+  // The octets of each fragment the feed's ceiling released, by index, while the release rule still keeps it.
+  private readonly cut = new Map<number, number>()
+
+  // Where the next fragment starts on the hub's timeline, once the first has set it.
+  private next?: bigint
+
+  // The lowest index whose bytes may still be held, every fragment below it released.
+  private lowestHeld = 0
+
+  private latestJudged?: number
+
+  private latestRecorded?: number
+
+  private ended = false
+
+  private unusable = false
+
+  private dropped = false
+
+  private grace?: ReturnType<typeof setTimeout>
+
+  constructor(feed: ServedRecordings) {
+    this.feed = feed
+  }
+
+  /**
+   * Whether the recording takes no more fragments: its stream ended, it turned unusable, or the feed dropped it.
+   */
+  get closed(): boolean {
+    return this.ended || this.unusable || this.dropped
+  }
+
+  /**
+   * The index of the latest fragment the hub has judged Should Record, which bounds what a clip on the recording may upload while no stop is set, a
+   * clip's own hold at a Should Not Record verdict bounding it further.
+   */
+  get latestShouldRecord(): number | undefined {
+    return this.latestRecorded
+  }
+
+  /**
+   * The number of fragments the recording has placed.
+   */
+  get length(): number {
+    return this.fragments.length
+  }
+
+  /**
+   * The recording's initialization segment, once its stream has sent it.
+   */
+  get run(): ServedRun | undefined {
+    return this.servedRun
+  }
+
+  /**
+   * A fragment of the recording.
+   * @param index - The fragment's index.
+   * @returns The fragment, its bytes absent once released.
+   */
+  fragment(index: number): ServedFragment | undefined {
+    return this.fragments[index]
+  }
+
+  /**
+   * Records what the writer read of one packet. A packet with no reading is skipped, the end marker among them. A fragment before any initialization
+   * segment, or one whose video run has no duration, marks the recording unusable, which takes no more fragments. Never throws.
+   * @param written - The packet as the writer wrote it.
+   */
+  add(written: WrittenPacket): void {
+    if (this.closed || (written.initialization === undefined && written.fragments.length === 0)) {
+      return
+    }
+
+    if (written.initialization !== undefined) {
+      const { bytes, sampleEntries, video } = written.initialization
+
+      this.servedRun = { initialization: bytes, sampleEntries, video }
+    }
+
+    for (const { bytes, ntpTime, runs } of written.fragments) {
+      const video = this.servedRun?.video
+      const timescaleDuration = runs.find(({ trackId }) => trackId === video?.id)?.duration
+
+      // A run whose samples sum to no time has no duration, as a run with no samples has none, and no fragment is placed lasting zero seconds.
+      if (video === undefined || timescaleDuration === undefined || timescaleDuration === 0n) {
+        const cause = (video === undefined)
+          ? 'no initialization segment before it'
+          : 'no duration for its video run'
+
+        this.unusable = true
+        this.feed.debug('recording-unusable', () => ({
+          cause,
+          sentence: `A served recording turned unusable at a fragment it cannot place: ${cause}.`,
+        }))
+
+        break
+      }
+
+      const place = this.next ?? ntpTime
+      const duration = (timescaleDuration << NTP_FRACTION_BITS) / BigInt(video.timescale)
+
+      this.fragments.push({
+        bytes,
+        duration,
+        index: this.fragments.length,
+        place,
+        timescaleDuration,
+      })
+      this.feed.tally(bytes.length)
+      this.next = BigInt.asUintN(64, place + duration)
+    }
+
+    this.reconcile()
+  }
+
+  /**
+   * Marks the recording's stream ended, and it takes no more fragments. Safe to call more than once.
+   */
+  end(): void {
+    if (this.ended) {
+      return
+    }
+
+    this.ended = true
+    this.reconcile()
+  }
+
+  /**
+   * Finds the fragment whose start or end lies within half that fragment's duration of a place, inclusive, the earlier answering when two do.
+   * @param place - An NTP time on the hub's timeline.
+   * @param edge - Whether the place names a fragment's start or its end.
+   * @returns The fragment, with no bytes when they are released, or `undefined` when no boundary lies within reach.
+   */
+  fragmentAt(place: bigint, edge: 'start' | 'end'): ServedFragment | undefined {
+    if (this.dropped) {
+      return undefined
+    }
+
+    return this.fragments.find((fragment) => {
+      const boundary = edge === 'start'
+        ? fragment.place
+        : BigInt.asUintN(64, fragment.place + fragment.duration)
+      const apart = distance(boundary, place)
+
+      return (apart < 0n
+        ? -apart
+        : apart) * 2n <= fragment.duration
+    })
+  }
+
+  /**
+   * Records the hub's verdict on the fragment a Start would name at a place, moving the latest judged fragment forward and never back, and the latest
+   * fragment judged Should Record with it when the verdict says so.
+   * @param place - The verdict's place on the hub's timeline.
+   * @param record - Whether the verdict reads Should Record.
+   * @returns Whether a fragment's start lay within reach of the place.
+   */
+  judged(place: bigint, record: boolean): boolean {
+    const fragment = this.fragmentAt(place, 'start')
+
+    if (fragment === undefined) {
+      this.feed.debug('verdict-unplaced', () => ({ sentence: 'A verdict names no fragment of a served recording.' }))
+
+      return false
+    }
+
+    if (this.latestJudged === undefined || fragment.index >= this.latestJudged) {
+      this.latestJudged = fragment.index
+
+      if (record) {
+        this.latestRecorded = fragment.index
+      }
+    }
+
+    this.reconcile()
+
+    return true
+  }
+
+  /**
+   * Opens a reader at a fragment. A reader opened on a dropped recording has already ended.
+   * @param from - The index of the reader's first fragment.
+   * @param signal - A signal that ends the reader.
+   * @returns The reader.
+   */
+  read(from: number, signal?: AbortSignal): ServedReader {
+    const reader = new ServedReader(this, from, signal)
+
+    if (this.dropped || signal?.aborted) {
+      reader.end()
+
+      return reader
+    }
+
+    this.readers.add(reader)
+    clearTimeout(this.grace)
+    this.grace = undefined
+
+    return reader
+  }
+
+  /**
+   * Waits for the recording to change: every wait wakes at each reading of its release rule and at its drop.
+   * @param signal - A signal that ends the wait.
+   * @returns A promise that resolves at the next change, or once the signal aborts.
+   */
+  async changed(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      return
+    }
+
+    await new Promise<void>((resolve) => {
+      const wake = (): void => {
+        this.waiters.delete(wake)
+        signal?.removeEventListener('abort', wake)
+        resolve()
+      }
+
+      this.waiters.add(wake)
+      signal?.addEventListener('abort', wake, { once: true })
+    })
+  }
+
+  /**
+   * Reads the release rule again, then the feed's ceiling, and wakes every wait. The feed calls it when its holding changes, and a reader when it reports a
+   * fragment sent.
+   */
+  reconcile(): void {
+    for (let index = this.lowestHeld; index < this.fragments.length; index++) {
+      const fragment = this.fragments[index]
+
+      if (fragment.bytes !== undefined && !this.keeps(index)) {
+        this.release(fragment)
+      }
+    }
+
+    this.feed.bound()
+    this.passReleased()
+    this.armGrace()
+
+    for (const wake of [...this.waiters]) {
+      wake()
+    }
+  }
+
+  /**
+   * Releases the bytes of the recording's lowest fragment that holds them, whoever needs them, for the feed's ceiling.
+   * @returns Whether a fragment's bytes were released, `false` for a recording that holds none.
+   */
+  releaseOldest(): boolean {
+    this.passReleased()
+
+    const fragment = this.fragments.at(this.lowestHeld)
+
+    if (fragment === undefined) {
+      return false
+    }
+
+    this.cut.set(fragment.index, this.release(fragment))
+    this.passReleased()
+
+    return true
+  }
+
+  /**
+   * The octets the ceiling released that the release rule would still keep, which the feed adds to the octets held to read whether its store stands at or
+   * under the ceiling by the rule alone. A fragment the rule no longer keeps is forgotten.
+   * @returns The octets.
+   */
+  owed(): number {
+    let octets = 0
+
+    for (const [index, length] of this.cut) {
+      if (this.keeps(index)) {
+        octets += length
+      } else {
+        this.cut.delete(index)
+      }
+    }
+
+    return octets
+  }
+
+  /**
+   * Leaves a reader that ended: it keeps no fragment and the grace may start.
+   * @param reader - The reader.
+   */
+  readerEnded(reader: ServedReader): void {
+    if (this.readers.delete(reader)) {
+      this.reconcile()
+    }
+  }
+
+  /**
+   * Drops the recording whole, verdicts and all: it ends every reader, takes no more fragments, releases its timer and arms none again. The feed calls it.
+   */
+  drop(): void {
+    if (this.dropped) {
+      return
+    }
+
+    this.dropped = true
+
+    for (const reader of [...this.readers]) {
+      reader.end()
+    }
+
+    clearTimeout(this.grace)
+    this.grace = undefined
+
+    for (let index = this.lowestHeld; index < this.fragments.length; index++) {
+      this.release(this.fragments[index])
+    }
+
+    this.cut.clear()
+    this.fragments.length = 0
+    this.servedRun = undefined
+    this.lowestHeld = 0
+    this.latestJudged = undefined
+    this.latestRecorded = undefined
+
+    for (const wake of [...this.waiters]) {
+      wake()
+    }
+  }
+
+  // Whether the release rule keeps a fragment's bytes: while the feed holds, every fragment from the one before the latest judged on, and every one a
+  // reader still needs.
+  private keeps(index: number): boolean {
+    const floor = this.latestJudged === undefined
+      ? 0
+      : this.latestJudged - 1
+
+    if (this.feed.holding && index >= floor) {
+      return true
+    }
+
+    for (const reader of this.readers) {
+      if (reader.needs(index)) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  // Releases a fragment's bytes, which the feed stops counting.
+  private release(fragment: ServedFragment & { bytes?: Buffer }): number {
+    const length = fragment.bytes?.length ?? 0
+
+    fragment.bytes = undefined
+    this.feed.tally(-length)
+
+    return length
+  }
+
+  // Moves the lowest index that may hold bytes past every fragment released.
+  private passReleased(): void {
+    while (this.lowestHeld < this.fragments.length && this.fragments[this.lowestHeld].bytes === undefined) {
+      this.lowestHeld++
+    }
+  }
+
+  // The grace starts once the stream has ended and no reader reads, on one unreferenced timer, and ends by dropping the recording if no reader opened.
+  private armGrace(): void {
+    if (!this.ended || this.dropped || this.readers.size > 0 || this.grace !== undefined) {
+      return
+    }
+
+    this.grace = setTimeout(() => {
+      this.grace = undefined
+      this.feed.dropRecording(this)
+    }, SERVED_RECORDING_GRACE)
+    this.grace.unref()
+  }
+}
+
+/**
+ * The recordings one camera's recording stream served, kept for its clips: one begun at each stream's start, each kept while its stream runs or a reader
+ * reads it and for {@link SERVED_RECORDING_GRACE} after its stream has ended and no reader reads it. A Start and a verdict find their fragment across
+ * every recording kept, newest first. While the feed does not hold, which it does not until the camera is provisioned for uploads, a recording keeps no
+ * fragment's bytes but those a reader needs.
+ *
+ * The bytes every recording holds stay at or under {@link SERVED_RECORDINGS_CEILING}, read again at each reading of a recording's release rule and at each
+ * drop. Past it the oldest bytes held go, the oldest recording's lowest fragment first, whoever needs them, and the episode raises one `store-full`
+ * problem. The episode ends at a reading that releases nothing once the bytes the release rules keep, those the ceiling released among them, stand at or
+ * under the ceiling again, which is why a store the rules keep full is told of once however many fragments it releases. Under the ceiling every release is the rule's.
+ */
+export class ServedRecordings implements Disposable {
+  // Every recording kept, oldest first.
+  private readonly recordings: ServedRecording[] = []
+
+  /**
+   * The camera's reporter's debug events on the served recordings' debug name, which each recording of the feed writes through as well.
+   */
+  readonly debug: DebugWriter
+
+  private readonly options: ServedRecordingsOptions
+
+  private held = false
+
+  // The octets of every fragment's bytes the recordings hold.
+  private octets = 0
+
+  // Whether an episode past the ceiling is open, its problem raised.
+  private full = false
+
+  /**
+   * Makes a camera's served recordings.
+   * @param options - The camera's reporter and the sensor the problem names.
+   */
+  constructor(options: ServedRecordingsOptions) {
+    this.options = options
+    this.debug = options.reporter.writer(SERVED_RECORDING_DEBUG)
+  }
+
+  /**
+   * Whether the camera is provisioned for uploads, which means its recordings keep fragments for the hub's next Start.
+   */
+  get holding(): boolean {
+    return this.held
+  }
+
+  set holding(holding: boolean) {
+    if (holding === this.held) {
+      return
+    }
+
+    this.held = holding
+
+    for (const recording of this.recordings) {
+      recording.reconcile()
+    }
+  }
+
+  /**
+   * Begins the recording of one recording stream.
+   * @returns The recording, which the stream adds each written packet to and ends at its close.
+   */
+  begin(): ServedRecording {
+    const recording = new ServedRecording(this)
+
+    this.recordings.push(recording)
+
+    return recording
+  }
+
+  /**
+   * Finds a fragment by a place across every recording kept, newest first.
+   * @param place - An NTP time on the hub's timeline.
+   * @param edge - Whether the place names a fragment's start or its end.
+   * @returns The fragment and its recording, or `undefined` when no recording holds a boundary within reach.
+   */
+  fragmentAt(place: bigint, edge: 'start' | 'end'): { fragment: ServedFragment, recording: ServedRecording } | undefined {
+    for (const recording of this.recordings.toReversed()) {
+      const fragment = recording.fragmentAt(place, edge)
+
+      if (fragment !== undefined) {
+        return { fragment, recording }
+      }
+    }
+
+    return undefined
+  }
+
+  /**
+   * Records a hub's verdict on the newest recording holding a fragment that starts within reach of its place.
+   * @param place - The verdict's place on the hub's timeline.
+   * @param record - Whether the verdict reads Should Record.
+   * @returns The recording and the index of the fragment the verdict names, or `undefined` when no recording holds a fragment start within reach.
+   */
+  judged(place: bigint, record: boolean): { index: number, recording: ServedRecording } | undefined {
+    const found = this.fragmentAt(place, 'start')
+
+    if (found === undefined) {
+      this.debug('verdict-unplaced-anywhere', () => ({ sentence: 'A verdict names no fragment of any served recording.' }))
+
+      return undefined
+    }
+
+    found.recording.judged(place, record)
+
+    return { index: found.fragment.index, recording: found.recording }
+  }
+
+  /**
+   * Ends and drops every recording, each drop ending its readers and releasing its timer. A stream still running adds nothing to its dropped recording.
+   */
+  clear(): void {
+    for (const recording of this.recordings.splice(0)) {
+      recording.end()
+      recording.drop()
+    }
+
+    this.bound()
+  }
+
+  /**
+   * Leaves a recording whose grace ended, dropping it.
+   * @param recording - The recording.
+   */
+  dropRecording(recording: ServedRecording): void {
+    const index = this.recordings.indexOf(recording)
+
+    if (index !== -1) {
+      this.recordings.splice(index, 1)
+    }
+
+    recording.drop()
+    this.bound()
+  }
+
+  /**
+   * Counts the octets a recording takes or releases.
+   * @param octets - The octets, negative for bytes released.
+   */
+  tally(octets: number): void {
+    this.octets += octets
+  }
+
+  /**
+   * Reads the ceiling again: past it the oldest bytes held go, oldest recording first, raising the episode's one problem, and an open episode ends at a
+   * reading that releases nothing once the bytes the release rules keep stand at or under the ceiling.
+   */
+  bound(): void {
+    let released = false
+
+    for (const recording of this.recordings) {
+      while (this.octets > SERVED_RECORDINGS_CEILING && recording.releaseOldest()) {
+        released = true
+      }
+    }
+
+    if (released) {
+      if (!this.full) {
+        this.full = true
+        this.raise()
+      }
+
+      return
+    }
+
+    if (this.full && this.octets + this.recordings.reduce((owed, recording) => owed + recording.owed(), 0) <= SERVED_RECORDINGS_CEILING) {
+      this.full = false
+    }
+  }
+
+  [Symbol.dispose](): void {
+    this.clear()
+  }
+
+  // Raises the problem of an episode past the ceiling, naming the camera's recorded sensor.
+  private raise(): void {
+    const { reporter, sensorUUID } = this.options
+
+    reporter.problem({
+      kind: 'store-full',
+      level: 'warning',
+      sensorUUID,
+      sentence: `The camera that records the video sensor "${sensorUUID}" held more than the ceiling of ${SERVED_RECORDINGS_CEILING} octets in the recordings `
+        + 'it served: the library released their oldest bytes, and an upload that reaches them ends at its last whole segment.',
+    })
+  }
+}

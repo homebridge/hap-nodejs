@@ -79,6 +79,7 @@ import {
 import { AccessoryInfo, PermissionTypes } from './model/AccessoryInfo.js'
 import { ControllerStorage } from './model/ControllerStorage.js'
 import { IdentifierCache } from './model/IdentifierCache.js'
+import { RecordingProvisioning } from './model/RecordingProvisioning.js'
 import { Service, ServiceEventTypes } from './Service.js'
 import { checkName } from './util/checkName.js'
 import { clone } from './util/clone.js'
@@ -467,6 +468,13 @@ export class Accessory extends EventEmitter {
   private activeCameraController?: CameraController
 
   /**
+   * The UUIDs of the bridged accessories removed while this accessory has no username. The first publish learns the username their recording provisioning
+   * entries are stored under and clears each entry to its marks. A removal after a destroy needs no clear, because the destroy removed that username's
+   * whole record.
+   */
+  private readonly unpublishedRemovals = new Set<string>()
+
+  /**
    * @private
    */
   _accessoryInfo?: Nullable<AccessoryInfo>
@@ -810,6 +818,17 @@ export class Accessory extends EventEmitter {
     this.controllerStorage.unlinkAccessory(accessory)
     accessory.handAccessoryContext()
 
+    // A camera that leaves its bridge has its recording provisioning cleared to its marks, as at an unpairing, because the service keeps its session folders
+    // and a plugin may add the same camera back. Homebridge removes the cached accessories a plugin no longer has before it publishes the bridge. A
+    // removal made before the username is known is carried out at the first publish.
+    const username = this._accessoryInfo?.username
+
+    if (username === undefined) {
+      this.unpublishedRemovals.add(accessory.UUID)
+    } else {
+      this.writeRecordingProvisioning(() => RecordingProvisioning.clearProvisioning(username, accessory.UUID))
+    }
+
     if (!deferUpdate) {
       this.enqueueConfigurationUpdate()
     }
@@ -1030,6 +1049,16 @@ export class Accessory extends EventEmitter {
       accessoryUUID: this.UUID,
       published,
       username,
+    }
+  }
+
+  // A write of the recording provisioning record that fails keeps what the store held and is logged. An unpairing, a bridged accessory's removal or a
+  // publish carries on whatever the disk does.
+  private writeRecordingProvisioning(write: () => void): void {
+    try {
+      write()
+    } catch (error) {
+      console.warn(`[${this.displayName}] The recording provisioning record could not be written: ${errorMessage(error)}`)
     }
   }
 
@@ -1444,6 +1473,14 @@ export class Accessory extends EventEmitter {
 
     if (!this.initialized) { // controller storage is only loaded from disk the first time we publish!
       this.controllerStorage.load(info.username) // initializing controller data
+
+      // Each bridged accessory removed before this first publish has its recording provisioning entry cleared to its marks here, the outcome its removal
+      // after the publish would have had.
+      for (const accessoryUUID of this.unpublishedRemovals) {
+        this.writeRecordingProvisioning(() => RecordingProvisioning.clearProvisioning(info.username, accessoryUUID))
+      }
+
+      this.unpublishedRemovals.clear()
     }
 
     // The accessory's controllers and every bridged accessory's learn the username they are published under, after the first publish's restore above.
@@ -1753,6 +1790,11 @@ export class Accessory extends EventEmitter {
         this._advertiser.updateAdvertisement()
       }
       this.emit(AccessoryEventTypes.UNPAIRED)
+
+      // What the hubs provisioned on every camera stored under this username is cleared before any controller resets: each reset reads the cleared
+      // record, and every number the cameras used is kept.
+      const { username: accessoryUsername } = this._accessoryInfo
+      this.writeRecordingProvisioning(() => RecordingProvisioning.clearProvisioning(accessoryUsername))
 
       this.handleAccessoryUnpairedForControllers()
       for (const accessory of this.bridgedAccessories) {
@@ -2426,6 +2468,7 @@ export class Accessory extends EventEmitter {
     IdentifierCache.remove(username)
     AccessoryInfo.remove(username)
     ControllerStorage.remove(username)
+    RecordingProvisioning.remove(username)
   }
 
   private static serializeServiceMap(serviceMap: ControllerServiceMap): SerializedServiceMap {

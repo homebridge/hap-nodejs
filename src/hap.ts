@@ -1,10 +1,9 @@
-import { readFileSync } from 'node:fs'
-
 import createDebug from 'debug'
 
 // only used as types, for the documentation namespace at the end of this file. The definitions themselves are loaded by the import of definitions/index.js below
 import * as Characteristics from './lib/definitions/CharacteristicDefinitions.js'
 import * as Services from './lib/definitions/ServiceDefinitions.js'
+import { libraryVersion } from './lib/util/libraryVersion.js'
 
 import 'source-map-support/register.js' // registering node-source-map-support for typescript stack traces
 import './lib/definitions/index.js'
@@ -62,8 +61,6 @@ export * from './types.js'
 
 const debug = createDebug('HAP-NodeJS:Init')
 
-let libraryVersion: string | undefined
-
 /**
  * This method can be used to retrieve the current running library version of the HAP-NodeJS framework.
  * @returns The SemVer version string.
@@ -71,9 +68,7 @@ let libraryVersion: string | undefined
  * @group Utils
  */
 export function HAPLibraryVersion(): string {
-  // the version cannot change while the process runs, so the file is read only once
-  libraryVersion ??= JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8')).version as string
-  return libraryVersion
+  return libraryVersion()
 }
 
 function printInit() {
