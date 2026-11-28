@@ -1,0 +1,720 @@
+import type { Buffer } from 'node:buffer'
+
+import type { CameraReporter, FailureFields } from '../diagnostics/CameraReporter.js'
+import type { Mp4StreamSample, Mp4StreamTrack, Mp4StreamTracks } from '../mp4/Mp4StreamReader.js'
+import type { StreamTierMedium } from '../StreamingOptions.js'
+
+import { decodable } from '../rtp/FrameCutter.js'
+
+/* The camera buffer: the recent samples of each running tier, kept as the stream reader hands them over and never copied, since a chunk a plugin writes
+ * belongs to the library. Every comparison of times is made on the stream's own times, each track's decode times converted from its timescale to
+ * microseconds: picture and sound are compared on one scale and the arrival of a sample decides nothing but a jump.
+ */
+
+// The keyframe allowance, which a buffer may reach back beyond its span for one late keyframe, and the rate a buffer's octets are bounded at over its
+// reach: a segment's cap over the segment target, 2.5 MB a second, read as 2,500,000 octets a second.
+const KEYFRAME_ALLOWANCE = 10 * 1000
+const OCTETS_PER_MILLISECOND = 2500
+
+// A sample timed more than a second ahead of where the sample before it and the time since that sample arrived put it marks a restart its source did not
+// mark, as the live path's run reads one. One timed at or before the sample before it never arrives, the stream reader refusing its stream.
+const JUMP_LIMIT = 1000000
+
+const MICROSECONDS = 1000000n
+
+/**
+ * One sample a tier's buffer keeps, with its times as the stream states them in its track's timescale.
+ */
+export interface BufferedSample {
+  /**
+   * The track the sample belongs to, as the initialization segment it follows describes it.
+   */
+  readonly track: Mp4StreamTrack
+  /**
+   * The sample's octets as the stream reader handed them over: a view of the plugin's chunk, or the reader's own joined copy for a sample that spanned
+   * chunks.
+   */
+  readonly data: Buffer
+  /**
+   * The sample's decode time.
+   */
+  readonly decodeTime: bigint
+  /**
+   * The sample's duration: the distance to its track's next decode time in its run once that sample has arrived, whatever the stream states, since a
+   * stream's stated durations need not follow its decode times. While the sample is unsettled, its run's newest, it is a stand-in: the stream's own, or
+   * for a sample that states 0 or none the duration of the sample before it, and absent for a run's first sample that states 0 or none. A recording
+   * writes a picture's stand-in, and for an unsettled sound the duration its own packet states wherever the packet says one.
+   */
+  readonly duration?: number
+  /**
+   * Whether the sample's duration is settled, its track's next decode time in its run having arrived.
+   */
+  readonly settled: boolean
+  /**
+   * The time from the sample's decode time to its presentation.
+   */
+  readonly compositionOffset: number
+  /**
+   * Whether the sample is a sync sample, a picture's keyframe.
+   */
+  readonly sync: boolean
+  /**
+   * The moment the sample arrived, in milliseconds of the steady clock.
+   */
+  readonly arrival: number
+  /**
+   * The sample's decode time in whole microseconds, which the buffer compares its tracks on.
+   */
+  readonly time: number
+  /**
+   * The fragment the sample arrived in, counted by the buffer's fragment ends. The sample's fragment has ended once the buffer's count passes it.
+   */
+  readonly fragment: number
+  /**
+   * The sample's place in the order the stream delivered its samples, counted over every sample the buffer read since its making, kept or passed over,
+   * and a sample delivered earlier than another has the lower.
+   */
+  readonly order: number
+}
+
+/**
+ * The samples a walk of a tier's buffer from a keyframe on reads: the pictures from the keyframe on in the order the stream delivered them, and every sound
+ * the buffer keeps timed at or after the keyframe, in that order too.
+ */
+export interface BufferWalk {
+  readonly pictures: readonly BufferedSample[]
+  readonly sounds: readonly BufferedSample[]
+}
+
+/**
+ * A reader's place in a tier's buffer: the keyframe it stands at, which the span rule never moves the head past, and what the reader is told of the
+ * buffer's steps, each call made inside the step, but for a displacement, told once the step has finished. A reader hears only the calls it implements.
+ */
+export interface BufferPlace {
+  /**
+   * The keyframe the place stands at, absent for a place that holds no keyframe, which holds no head and which no trim displaces.
+   */
+  readonly keyframe?: BufferedSample
+  /**
+   * Takes each sample the buffer read, once it kept or passed over it.
+   * @param sample - The sample.
+   */
+  taken(sample: BufferedSample): void
+  /**
+   * Marks the end of a fragment, once the buffer has every sample of it.
+   */
+  fragmentEnd?(): void
+  /**
+   * Takes the tracks of a new initialization segment, before the run they end empties the buffer.
+   * @param tracks - The tracks.
+   */
+  describing?(tracks: Mp4StreamTracks): void
+  /**
+   * Marks the end of a run, while the buffer still holds its samples, each track's newest sample unsettled with its stand-in duration.
+   */
+  ending?(): void
+  /**
+   * Takes the sentence of a ceiling's trim, told to each place once for each episode of trims.
+   * @param sentence - The trim's sentence, naming the tier and the ceiling it passed.
+   */
+  trimmed?(sentence: string): void
+  /**
+   * Marks the place taken off the buffer, by a ceiling's trim past its keyframe or by a throw from one of its own calls, told once the buffer's step has
+   * finished.
+   */
+  displaced(): void
+}
+
+/**
+ * What a tier's buffer is made with: the tier it keeps, which its sentences name, and the camera's reporter.
+ */
+export interface TierBufferOptions {
+  /**
+   * The camera's reporter, through which a reader's failure inside the buffer's step is the library's.
+   */
+  readonly reporter: CameraReporter
+  /**
+   * The video sensor whose tier the buffer keeps, in lowercase.
+   */
+  readonly sensorUUID: string
+  /**
+   * The video tier the buffer keeps.
+   */
+  readonly tierId: number
+}
+
+// A kept sample, whose duration the buffer settles as its track's next decode time arrives.
+type KeptSample = Omit<BufferedSample, 'duration' | 'settled'> & { duration?: number, settled: boolean }
+
+// What the buffer reads of one track since it last emptied: its newest sample, which a jump is read from and whose duration the next decode time settles.
+interface TrackRun {
+  newest: KeptSample
+}
+
+/**
+ * One tier's buffer: its samples in delivery order, picture and sound, beside the tier's latest track descriptions.
+ *
+ * The span rule: the buffer reaches back to the latest picture keyframe whose time is at or before its newest picture's less its span, and holds no sound
+ * timed before that keyframe, which means it always opens on a keyframe. It fills from a keyframe: a picture that arrives while it holds none is passed over,
+ * and sound that arrives then is kept only until its fragment ends, for the keyframe that fragment may still hold.
+ *
+ * Its span is nothing until the tier's keeper sets one, and a tier only viewers hold keeps the samples since its latest keyframe. Its ceilings bound a source
+ * that misbehaves: the buffer never reaches back further than its span and the keyframe allowance, and never holds more octets than that reach at the
+ * segment rate. Past a ceiling it drops from its head to its next keyframe, or drops everything when it holds no later one, and tells each place of the trim
+ * once for the episode, which ends once the buffer holds its span again inside its ceilings with nothing dropped, or as its tier's demand leaves.
+ *
+ * The buffer empties at a new initialization segment, at the end of a run, and as its tier's demand leaves the tier. A run ends at a restart its demand
+ * marks, read at the next sample the buffer takes, of whichever track, while it holds a run of some track, and at a leap ahead in a track's times on a
+ * track it holds a run of, the two read together on the runs as they stood before that sample, which is why one restart ends the run once. A run is held from a
+ * track's first sample until the run ends, whatever a fragment's end or a ceiling drops. It is ready while it holds its span, a keyframe at or before its
+ * newest picture's time less its span, and each of HEVC's video, sequence and picture parameter sets in the picture's description or in that keyframe.
+ *
+ * Each reader of its steps keeps a place in it, given up by the reader alone. An open recording's stands at its segment in progress: the span rule
+ * moves the head no further than the earliest keyframe a place stands at and the buffer reaches back past its span while the segment grows, and a place
+ * that holds no keyframe hears the buffer's steps and holds no head. The ceilings still trim past a place's keyframe, which takes the place off. A place
+ * whose call throws is taken off too, and reported once as a library-failure problem. No reader's fault reaches the plugin's write. A place taken off
+ * is told it is displaced once the buffer's step has finished, never inside it: a reader that acts on being told cannot re-enter the step. A place
+ * given up lets the buffer fall back to its span at once.
+ *
+ * The buffer offers one walk from a keyframe on, which a recording's segments read and a view's opening reads. A view's opening holds no place: it reads
+ * the walk from its keyframe while the buffer keeps that keyframe, and once the buffer lets it go reads the buffer's keyframes again.
+ */
+export class TierBuffer {
+  /**
+   * The video sensor whose tier the buffer keeps, in lowercase.
+   */
+  readonly sensorUUID: string
+  /**
+   * The video tier the buffer keeps.
+   */
+  readonly tierId: number
+  private readonly reporter: CameraReporter
+  // What a reader's failure concerns: the buffer's sensor and its tier.
+  private readonly fields: FailureFields
+  // How far back the buffer reaches from its newest picture, in milliseconds.
+  private spanTime = 0
+  // The places the buffer holds, in the order they were taken. Each change replaces the array, which is why a step's walk reads the places as the step found them.
+  private places: readonly BufferPlace[] = []
+  // The places a step took off, each told it is displaced once the step has finished.
+  private displacing: BufferPlace[] = []
+  private kept: KeptSample[] = []
+  // The picture keyframes kept, oldest first, the first the buffer's head.
+  private keyframes: KeptSample[] = []
+  private newest?: KeptSample
+  private octetCount = 0
+  private described?: Mp4StreamTracks
+  private runs: Partial<Record<StreamTierMedium, TrackRun>> = {}
+  // Whether the demand marked a restart the buffer has not yet read, which the next sample it takes reads.
+  private marked = false
+  // Whether a ceiling has dropped samples since the buffer last held its span inside its ceilings or emptied as its tier's demand left.
+  private trimming = false
+  private fragmentCount = 0
+  // The samples the buffer has read since its making, which gives each the next place in the delivery order.
+  private sampleCount = 0
+
+  /**
+   * Makes a tier's buffer, which holds nothing until its first keyframe and reaches back no further than that keyframe until its span is set.
+   * @param options - The buffer's options.
+   */
+  constructor(options: TierBufferOptions) {
+    this.sensorUUID = options.sensorUUID
+    this.tierId = options.tierId
+    this.reporter = options.reporter
+    this.fields = { sensorUUID: options.sensorUUID, tierId: options.tierId }
+  }
+
+  /**
+   * How far back the buffer reaches from its newest picture, in milliseconds: nothing until the tier's keeper sets its prebuffer. Setting it moves the
+   * head at once as far as the new span allows.
+   */
+  get span(): number {
+    return this.spanTime
+  }
+
+  set span(span: number) {
+    this.spanTime = span
+    this.advance()
+  }
+
+  /**
+   * The tier's latest track descriptions, absent until the buffer is handed its first.
+   */
+  get tracks(): Mp4StreamTracks | undefined {
+    return this.described
+  }
+
+  /**
+   * The samples the buffer keeps, in the order the stream delivered them.
+   */
+  get samples(): readonly BufferedSample[] {
+    return this.kept
+  }
+
+  /**
+   * The octets of every sample the buffer keeps.
+   */
+  get octets(): number {
+    return this.octetCount
+  }
+
+  /**
+   * The keyframe the buffer opens on, absent while it holds none.
+   */
+  get head(): BufferedSample | undefined {
+    return this.keyframes[0]
+  }
+
+  /**
+   * How many fragments have ended since the buffer was made. A sample's fragment has ended once this count passes the sample's.
+   */
+  get fragments(): number {
+    return this.fragmentCount
+  }
+
+  /**
+   * Whether the buffer holds its span, a keyframe at or before its newest picture's time less its span, and the parameter sets a decoder needs for that
+   * keyframe: the keyframe's own units and its track's description hold between them each of HEVC's video, sequence and picture parameter sets.
+   */
+  get ready(): boolean {
+    const video = this.described?.video
+
+    if (!this.holdsSpan || (video === undefined)) {
+      return false
+    }
+
+    return decodable(this.keyframes[0].data, video.parameterSets)
+  }
+
+  /**
+   * Takes the tracks of the stream's latest initialization segment, each place told of them first, which end the run before them and empty the buffer.
+   * @param tracks - The tracks.
+   */
+  describe(tracks: Mp4StreamTracks): void {
+    this.tell(place => place.describing?.(tracks))
+    this.described = tracks
+    this.endRun()
+    this.displace()
+  }
+
+  /**
+   * Takes one sample of the picture or the sound, in the stream's order, and tells each place of it. The sample first reads the runs as they stand: a
+   * restart marked since the buffer took its last sample ends the run while the buffer holds a run of some track, and a leap ahead in the sample's times
+   * ends it on a track it holds a run of, a sample that brings a mark and a leap ending it once. The mark is spent at this sample whatever it ends.
+   * @param sample - The sample, whose octets the buffer keeps as they are.
+   * @param moment - The moment the sample arrived, in milliseconds of the steady clock.
+   */
+  take(sample: Mp4StreamSample, moment: number): void {
+    const kept = keptOf(sample, moment, this.fragmentCount, this.sampleCount++)
+    const { medium } = sample.track
+    const run = this.runs[medium]
+    const restarted = this.marked && this.holdsRun
+
+    this.marked = false
+
+    if (restarted || ((run !== undefined) && jumped(run, kept))) {
+      this.endRun()
+    }
+
+    this.follow(medium, kept)
+
+    if (medium === 'video') {
+      this.keepPicture(kept)
+    } else {
+      this.keepSound(kept)
+    }
+
+    this.tell(place => place.taken(kept))
+    this.displace()
+  }
+
+  /**
+   * Marks the end of a fragment: sound kept while the buffer holds no keyframe is dropped, its fragment having brought none.
+   */
+  endFragment(): void {
+    if (this.keyframes.length === 0) {
+      this.clear()
+    }
+
+    this.fragmentCount++
+    this.tell(place => place.fragmentEnd?.())
+    this.displace()
+  }
+
+  /**
+   * Marks the stream's restart, as the tier's demand tells of it, which the buffer reads at the next sample it takes, of whichever track, and records
+   * nothing more: that sample ends the run where the buffer holds a run of some track, and ends nothing where it holds a run of none.
+   */
+  mark(): void {
+    this.marked = true
+  }
+
+  /**
+   * Ends the run and empties the buffer, which fills again from the next keyframe, as the tier's demand leaves the tier. Each place is told of the end while
+   * the buffer still holds the run, each track's newest sample unsettled with its stand-in duration. The descriptions stay, and a trim episode ends, which means the
+   * next demand's first trim is told.
+   */
+  empty(): void {
+    this.trimming = false
+    this.endRun()
+    this.displace()
+  }
+
+  /**
+   * Takes a reader's place, which holds the buffer's head at or before its keyframe and is told of the buffer's steps until its reader gives it up, a
+   * ceiling trims past its keyframe or one of its calls throws.
+   * @param place - The place.
+   */
+  takePlace(place: BufferPlace): void {
+    this.places = [...this.places, place]
+  }
+
+  /**
+   * Gives up a reader's place, and moves the buffer's head as far as its span and the places left allow at once.
+   * @param place - The place.
+   */
+  givePlaceUp(place: BufferPlace): void {
+    this.places = this.places.filter(other => other !== place)
+    this.advance()
+  }
+
+  /**
+   * Walks the buffer from a keyframe on, the one walk that a recording's segments read and a view's opening reads: the pictures from the keyframe on in the
+   * order the stream delivered them, and every sound the buffer keeps timed at or after the keyframe, wherever it stands, since the buffer keeps such a
+   * sound that arrived ahead of its keyframe.
+   * @param keyframe - The keyframe, one the buffer keeps.
+   * @returns The walk's pictures and sounds.
+   */
+  walk(keyframe: BufferedSample): BufferWalk {
+    const pictures: BufferedSample[] = []
+    const sounds: BufferedSample[] = []
+
+    for (const sample of this.kept) {
+      if (sample.track.medium === 'video') {
+        if ((pictures.length > 0) || (sample === keyframe)) {
+          pictures.push(sample)
+        }
+      } else if (sample.time >= keyframe.time) {
+        sounds.push(sample)
+      }
+    }
+
+    return { pictures, sounds }
+  }
+
+  /**
+   * The latest keyframe the buffer keeps that the stream delivered before a place in its delivery order.
+   * @param before - The place, a sample's order, which the keyframe stands before.
+   * @returns The keyframe, or `undefined` when the buffer keeps none before that place.
+   */
+  keyframeBefore(before: number): BufferedSample | undefined {
+    return this.keyframes.findLast(keyframe => keyframe.order < before)
+  }
+
+  /**
+   * Whether the buffer still keeps a keyframe it kept, and with it everything a walk from that keyframe reads, since the buffer lets samples go only from
+   * its head or all at once.
+   * @param keyframe - The keyframe.
+   * @returns Whether the buffer keeps it.
+   */
+  keeps(keyframe: BufferedSample): boolean {
+    const head = this.keyframes[0]
+
+    return (head !== undefined) && (head.order <= keyframe.order)
+  }
+
+  // The buffer's tier as its sentences name it.
+  private get tierName(): string {
+    return `the video tier ${this.tierId} of the video sensor "${this.sensorUUID}"`
+  }
+
+  // Whether the head keyframe stands at or before the newest picture's time less the span.
+  private get holdsSpan(): boolean {
+    const head = this.keyframes[0]
+
+    return (head !== undefined) && (this.newest !== undefined) && (head.time <= this.newest.time - this.spanTime * 1000)
+  }
+
+  // Whether the buffer holds a run of some track, from that track's first sample until the run ends.
+  private get holdsRun(): boolean {
+    return (this.runs.video !== undefined) || (this.runs.audio !== undefined)
+  }
+
+  // How far back the buffer reaches from its newest picture to its head keyframe, in microseconds.
+  private get reach(): number {
+    const head = this.keyframes[0]
+
+    return (head === undefined) || (this.newest === undefined)
+      ? 0
+      : this.newest.time - head.time
+  }
+
+  /* Reads a sample into its track's run. The sample before it takes the distance to this decode time as its duration, whatever the stream stated, since a
+   * muxer that cuts a fragment at every frame can state 0, or half a step, before a decode time that moves on by a whole one, and is settled. The sample
+   * stands unsettled until the next arrives, with the duration the stream states as its stand-in, or the duration of the sample before it when it states
+   * 0 or none, and a run's newest picture holds one too, which a segment closed as it stands at the end of a run reads.
+   */
+  private follow(medium: StreamTierMedium, kept: KeptSample): void {
+    const run = this.runs[medium]
+
+    if (run !== undefined) {
+      run.newest.duration = Number(kept.decodeTime - run.newest.decodeTime)
+      run.newest.settled = true
+    }
+
+    if ((kept.duration === undefined) || (kept.duration === 0)) {
+      kept.duration = run?.newest.duration
+    }
+
+    if (run === undefined) {
+      this.runs[medium] = { newest: kept }
+
+      return
+    }
+
+    run.newest = kept
+  }
+
+  /* Keeps a picture: one that arrives while the buffer holds no keyframe is passed over unless it is one, which opens the buffer and drops the sound kept
+   * before it timed before it. The head then moves to the latest keyframe the span rule allows, and the ceilings are read.
+   */
+  private keepPicture(kept: KeptSample): void {
+    if (this.keyframes.length === 0) {
+      if (!kept.sync) {
+        return
+      }
+
+      this.dropBefore(kept)
+    }
+
+    this.kept.push(kept)
+    this.octetCount += kept.data.length
+    this.newest = kept
+
+    if (kept.sync) {
+      this.keyframes.push(kept)
+    }
+
+    this.advance()
+    this.bound()
+  }
+
+  // Moves the head to the latest keyframe at or before the newest picture's time less the span, and no further than the earliest keyframe a place stands
+  // at, dropping what stands before it.
+  private advance(): void {
+    if (this.newest === undefined) {
+      return
+    }
+
+    const latest = this.newest.time - this.spanTime * 1000
+    let head = 0
+
+    while ((head + 1 < this.keyframes.length) && (this.keyframes[head + 1].time <= latest) && !this.standsAt(this.keyframes[head])) {
+      head++
+    }
+
+    if (head > 0) {
+      this.keyframes.splice(0, head)
+      this.dropBefore(this.keyframes[0])
+    }
+  }
+
+  // Whether a place stands at a keyframe.
+  private standsAt(keyframe: KeptSample): boolean {
+    for (const place of this.places) {
+      if (place.keyframe === keyframe) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  // Keeps a sound unless it is timed before the head keyframe, and reads the ceilings.
+  private keepSound(kept: KeptSample): void {
+    const head = this.keyframes[0]
+
+    if ((head !== undefined) && (kept.time < head.time)) {
+      return
+    }
+
+    this.kept.push(kept)
+    this.octetCount += kept.data.length
+    this.bound()
+  }
+
+  /* Drops from the head to the next keyframe while the buffer passes a ceiling, and everything once it holds no later keyframe, telling each place of the
+   * trim once for an episode, named by the first ceiling it passed. An episode ends at a sample that drops nothing while the buffer holds its span. A drop
+   * of a place's keyframe takes the place off before the places are told, and the place is told it is displaced once the step has finished. The sentence
+   * says the buffer holds less than its prebuffer only for a span that has one.
+   */
+  private bound(): void {
+    const reachLimit = (this.spanTime + KEYFRAME_ALLOWANCE) * 1000
+    const octetLimit = (this.spanTime + KEYFRAME_ALLOWANCE) * OCTETS_PER_MILLISECOND
+    let passed: 'octets' | 'reach' | undefined
+
+    for (;;) {
+      const over = this.reach > reachLimit
+        ? 'reach'
+        : this.octetCount > octetLimit
+          ? 'octets'
+          : undefined
+
+      if (over === undefined) {
+        break
+      }
+
+      passed ??= over
+
+      if (this.keyframes.length > 1) {
+        this.displaceAt(this.keyframes[0])
+        this.keyframes.shift()
+        this.dropBefore(this.keyframes[0])
+      } else {
+        this.displaceAt()
+        this.clear()
+      }
+    }
+
+    if (passed === undefined) {
+      if (this.trimming && this.holdsSpan) {
+        this.trimming = false
+      }
+
+      return
+    }
+
+    if (this.trimming) {
+      return
+    }
+
+    this.trimming = true
+
+    const prebuffer = this.spanTime > 0
+    const ceiling = passed === 'reach'
+      ? `reached back more than ${prebuffer ? 'its prebuffer and ' : ''}the ${KEYFRAME_ALLOWANCE / 1000}-second keyframe allowance between the stream's `
+      + 'keyframes'
+      : `held more than its ceiling of ${octetLimit} octets`
+    const sentence = `The camera buffer of ${this.tierName} ${ceiling}: it dropped its oldest samples up to a later keyframe, or every sample without `
+      + `one${prebuffer ? ', and holds less than its prebuffer' : ''}.`
+
+    this.tell(place => place.trimmed?.(sentence))
+  }
+
+  // Takes off each place a trim passes: the places standing at the keyframe the trim drops, or with none given, every place that stands at a keyframe.
+  private displaceAt(dropped?: KeptSample): void {
+    for (const place of this.places) {
+      if ((place.keyframe !== undefined) && ((dropped === undefined) || (place.keyframe === dropped))) {
+        this.takeOff(place)
+      }
+    }
+  }
+
+  /* Makes one call of each place in the order the places were taken, skipping a place given up or taken off since the walk began. No place is told
+   * anything once it is off the buffer, whatever a reader does inside its call. A call that throws takes its place off and is reported once as a
+   * library-failure problem: it never reaches the plugin's write, and the place is told it is displaced once the step has finished.
+   */
+  private tell(call: (place: BufferPlace) => void): void {
+    for (const place of this.places) {
+      if (!this.places.includes(place)) {
+        continue
+      }
+
+      try {
+        call(place)
+      } catch (error) {
+        this.takeOff(place)
+        this.reporter.failure('library-failure', `A reader of the camera buffer of ${this.tierName} failed to take the buffer's step, and its place is taken off`,
+          error, this.fields)
+      }
+    }
+  }
+
+  // Takes a place off the buffer, which then holds no head for it and tells it nothing more but its displacement once the step has finished.
+  private takeOff(place: BufferPlace): void {
+    this.places = this.places.filter(other => other !== place)
+    this.displacing.push(place)
+  }
+
+  // Tells each place a step took off that it is displaced, once the step has finished. A throw from that call is reported once as a library-failure
+  // problem and goes no further.
+  private displace(): void {
+    if (this.displacing.length === 0) {
+      return
+    }
+
+    const displaced = this.displacing
+
+    this.displacing = []
+
+    for (const place of displaced) {
+      try {
+        place.displaced()
+      } catch (error) {
+        this.reporter.failure('library-failure', `A reader of the camera buffer of ${this.tierName} failed to take the end of its place`, error, this.fields)
+      }
+    }
+  }
+
+  // Keeps the pictures from a keyframe on, in their order, and the sound timed at or after it, recounting the octets kept.
+  private dropBefore(head: KeptSample): void {
+    const kept: KeptSample[] = []
+    let reached = false
+    let octets = 0
+
+    for (const sample of this.kept) {
+      reached ||= sample === head
+
+      const keep = sample.track.medium === 'video'
+        ? reached
+        : sample.time >= head.time
+
+      if (keep) {
+        kept.push(sample)
+        octets += sample.data.length
+      }
+    }
+
+    this.kept = kept
+    this.octetCount = octets
+  }
+
+  // Ends the run and drops every sample, each place told of the end while the buffer still holds the run.
+  private endRun(): void {
+    this.runs = {}
+    this.tell(place => place.ending?.())
+    this.clear()
+  }
+
+  // Drops every sample, the run's reading of each track staying.
+  private clear(): void {
+    this.kept = []
+    this.keyframes = []
+    this.newest = undefined
+    this.octetCount = 0
+  }
+}
+
+// A sample as the buffer keeps it: its own octets and times, with its decode time in microseconds, the moment it arrived, the fragment it arrived in and its
+// place in the delivery order.
+function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order: number): KeptSample {
+  const { compositionOffset, data, decodeTime, duration, sync, track } = sample
+
+  return {
+    arrival: moment,
+    compositionOffset,
+    data,
+    decodeTime,
+    duration,
+    fragment,
+    order,
+    settled: false,
+    sync,
+    time: Number(decodeTime * MICROSECONDS / BigInt(track.timescale)),
+    track,
+  }
+}
+
+// Whether a sample jumps from its track's run: timed more than the limit ahead of the sample before it and the time since that one arrived.
+function jumped({ newest }: TrackRun, kept: KeptSample): boolean {
+  return kept.time > newest.time + (kept.arrival - newest.arrival) * 1000 + JUMP_LIMIT
+}

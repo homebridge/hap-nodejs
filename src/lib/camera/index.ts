@@ -7,6 +7,7 @@ export * from './RTPProxy.js'
 export * from './RTPStreamManagement.js'
 export type {
   CameraAudioTier,
+  CameraKeyframe,
   CameraVideoSensor,
   CameraVideoTier,
   MultiTierStreamingDelegate,
