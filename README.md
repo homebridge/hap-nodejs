@@ -32,7 +32,7 @@ HAP-NodeJS is not an Apple certified HAP implementation, as this is only availab
 npm install @homebridge/hap-nodejs
 ```
 
-HAP-NodeJS needs Node.js `^22.12.0 || ^24 || ^26`.
+HAP-NodeJS needs Node.js `^22.20.0 || ^24 || ^26`.
 
 The package is an ES module. Importing it works as usual, including `import hap from '@homebridge/hap-nodejs'`.
 CommonJS code can still `require('@homebridge/hap-nodejs')` on the Node.js versions above.
