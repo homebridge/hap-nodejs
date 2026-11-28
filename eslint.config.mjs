@@ -14,6 +14,16 @@ export default antfu(
       'new-cap': 'off',
       // HAP-NodeJS has no logger of its own; the console is where its warnings are meant to go
       'no-console': 'off',
+      // The disposal stack globals arrive with Node 24 and the library shares its process with every plugin, which is why every site imports the internal stacks by
+      // name. The preset's own restrictions stay beside them, because this entry replaces its list.
+      'no-restricted-globals': [
+        'error',
+        { message: 'Use `globalThis` instead.', name: 'global' },
+        { message: 'Use `globalThis` instead.', name: 'self' },
+        { message: 'Import DisposableStack from src/lib/util/disposableStack.ts, because Node 22 has no such global.', name: 'DisposableStack' },
+        { message: 'Import AsyncDisposableStack from src/lib/util/asyncDisposableStack.ts, because Node 22 has no such global.', name: 'AsyncDisposableStack' },
+        { message: 'Import SuppressedError from src/lib/util/disposableStack.ts, because Node 22 has no such global.', name: 'SuppressedError' },
+      ],
       'no-undef': 'error',
       'perfectionist/sort-exports': 'error',
       'perfectionist/sort-imports': [
