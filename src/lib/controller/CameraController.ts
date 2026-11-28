@@ -366,6 +366,38 @@ export enum CameraControllerEvents {
   SPEAKER_PROPERTIES_CHANGED = 'speaker-change',
 }
 
+/**
+ * A live view, as the `live-view-started` and `live-view-ended` events tell of it, told apart by `where`: a view at home, which a session of the video
+ * sensor's Camera Multi-Tier RTP Stream Management streams from the one video tier its Start names, or a view from away, which a session of the sensor's
+ * Camera WebRTC Stream Management streams from every video tier.
+ *
+ * @group Camera
+ */
+export type CameraLiveView = {
+  /**
+   * The video sensor viewed, in lowercase.
+   */
+  readonly sensorUUID: string
+  /**
+   * The identifier of the view's session.
+   */
+  readonly sessionIdentifier: string
+} & ({
+  /**
+   * A view at home.
+   */
+  readonly where: 'home'
+  /**
+   * The video tier the view streams.
+   */
+  readonly tierId: number
+} | {
+  /**
+   * A view from away.
+   */
+  readonly where: 'away'
+})
+
 export declare interface CameraController {
   on(event: 'microphone-change', listener: (muted: boolean, volume: number) => void): this
   on(event: 'speaker-change', listener: (muted: boolean, volume: number) => void): this
