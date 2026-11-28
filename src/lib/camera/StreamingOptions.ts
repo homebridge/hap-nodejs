@@ -20,6 +20,11 @@ import {
 } from './capabilities/streamTiers.js'
 
 /**
+ * A medium of a tier's stream, its picture or its sound, which the library reads from the stream and sends on runs of its own.
+ */
+export type StreamTierMedium = 'audio' | 'video'
+
+/**
  * What a tier's stream has carried since its demand started, its picture and its sound together: the RTP packets the library sent the tier's RTP sessions,
  * summed over them, and the consumers the tier serves. A consumer the library hands whole frames is counted among the consumers and in none of the packet
  * counts.
@@ -46,6 +51,37 @@ export interface TierStreamStatistics {
    */
   readonly consumers: number
 }
+
+/**
+ * One encoded frame of a tier's stream, in the form the library sends it, read from one sample of the stream's picture or its sound.
+ */
+export interface TierFrame {
+  /**
+   * The frame's bytes. A video frame is its HEVC NAL units in decode order, each behind its length in four octets, big-endian, with a keyframe's parameter
+   * sets before its picture: a keyframe that holds each of HEVC's video, sequence and picture parameter sets is its sample's octets, and one that holds
+   * fewer takes its stream's whole block of them after its access unit delimiter or at its front. An audio frame is one Opus packet. A consumer reads the
+   * bytes before its call returns and never keeps them.
+   */
+  readonly data: Buffer
+  /**
+   * The frame's presentation time, the moment its picture or sound was captured, in microseconds on its source's own clock, which picture and sound
+   * share: a frame is placed at its time's distance from its run's first, and the distance between a picture and a sound is their source's own, whenever
+   * the tier's pacer releases it.
+   */
+  readonly time: number
+  /**
+   * Whether a video frame can be decoded with nothing before it.
+   */
+  readonly keyframe?: boolean
+}
+
+// The octets of the big-endian length each NAL unit of a video frame stands behind.
+export const FRAME_LENGTH_SIZE = 4
+
+// The octets of HEVC's NAL unit header, which every unit of a video frame opens with, and the mask of the unit's type, which the header's first octet
+// carries in the six bits below its top bit (ITU-T H.265 7.3.1.2).
+export const HEVC_HEADER_LENGTH = 2
+export const HEVC_TYPE_MASK = 0x3F
 
 /**
  * How a plugin registers what it makes on a handle the library gives it, for something whose life the library decides: the plugin registers each resource
@@ -671,6 +707,9 @@ const RESOLUTION_CLASSES: readonly (ResolutionLimit & { readonly resolutions: st
   { resolutionClass: '720p', maximumKbps: 800, resolutions: '1280x720 720x1280 1440x1080 960x1280 1080x1080' },
   { resolutionClass: '360p or 240p', maximumKbps: 190, resolutions: '640x360 360x640 640x480 480x640 480x480 480x360 427x240 320x240' },
 ]
+
+// The specification's heaviest maximum, the highest any resolution class allows, in kbps: the rate an opening's burst is held to a multiple of.
+export const HEAVIEST_MAXIMUM_KBPS = Math.max(...RESOLUTION_CLASSES.map(({ maximumKbps }) => maximumKbps))
 
 const RESOLUTION_LIMITS: ReadonlyMap<string, ResolutionLimit> = new Map(
   RESOLUTION_CLASSES.flatMap(limit => limit.resolutions.split(' ').map(resolution => [resolution, limit] as const)),
