@@ -276,6 +276,31 @@ export function readUInt64LE(buffer: Buffer, offset = 0): number {
 }
 
 /**
+ * Reads an unsigned 64-bit little-endian integer as a bigint, exact across the whole uint64 range.
+ * New code reads 64-bit values through this rather than {@link readUInt64LE}, whose number result loses precision above 2^53.
+ * @param buffer - The buffer to read from.
+ * @param offset - The byte offset the integer starts at.
+ * @returns The integer.
+ * @group TLV8
+ */
+export function readBigUInt64LE(buffer: Buffer, offset = 0): bigint {
+  return buffer.readBigUInt64LE(offset)
+}
+
+/**
+ * Writes an unsigned 64-bit little-endian integer from a bigint, exact across the whole uint64 range.
+ * A value outside the uint64 range throws the RangeError of the underlying `Buffer` write.
+ * @param value - The integer to write.
+ * @returns A new eight-byte buffer.
+ * @group TLV8
+ */
+export function writeBigUInt64LE(value: bigint): Buffer {
+  const buffer = Buffer.alloc(8)
+  buffer.writeBigUInt64LE(value, 0)
+  return buffer
+}
+
+/**
  * `writeUint32LE`
  * @group TLV8
  */
@@ -369,5 +394,48 @@ export function writeVariableUIntLE(number: number): Buffer {
     const buffer = Buffer.alloc(8)
     hapCrypto.writeUInt64LE(number, buffer, 0)
     return buffer
+  }
+}
+
+/**
+ * Reads a variable size unsigned integer as a bigint, the counterpart of {@link writeVariableBigUIntLE}.
+ * @param buffer - The buffer to read from. Its length is the integer's width, one of those {@link writeVariableBigUIntLE} writes.
+ * @returns The integer.
+ * @group TLV8
+ */
+export function readVariableBigUIntLE(buffer: Buffer): bigint {
+  switch (buffer.length) {
+    case 1:
+      return BigInt(buffer.readUInt8(0))
+    case 2:
+      return BigInt(buffer.readUInt16LE(0))
+    case 4:
+      return BigInt(buffer.readUInt32LE(0))
+    case 8:
+      return buffer.readBigUInt64LE(0)
+    default:
+      throw new Error(`Can't read uint LE with length ${buffer.length}`)
+  }
+}
+
+/**
+ * Writes a bigint as a variable size unsigned integer in the fewest bytes that hold it: 1, 2, 4 or 8.
+ * @param value - The integer to write. A negative value fails an assertion, and a value past the uint64 range throws a RangeError.
+ * @returns A new buffer of the chosen size.
+ * @group TLV8
+ */
+export function writeVariableBigUIntLE(value: bigint): Buffer {
+  assert(value >= 0n, 'Can\'t encode a negative integer as unsigned integer')
+
+  if (value <= 0xFFn) {
+    const buffer = Buffer.alloc(1)
+    buffer.writeUInt8(Number(value), 0)
+    return buffer
+  } else if (value <= 0xFFFFn) {
+    return writeUInt16(Number(value))
+  } else if (value <= 0xFFFFFFFFn) {
+    return writeUInt32(Number(value))
+  } else {
+    return writeBigUInt64LE(value)
   }
 }
