@@ -149,3 +149,10 @@ export default antfu(
       'test/valid-title': 'error',
     },
   })
+  .append({
+    // A constant set and the type derived from it share one name in the capability codecs, which this rule reads as a redeclaration.
+    files: ['src/lib/camera/capabilities/**/*.ts'],
+    rules: {
+      'ts/no-redeclare': 'off',
+    },
+  })
