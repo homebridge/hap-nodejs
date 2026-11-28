@@ -1,6 +1,7 @@
 export * from './capabilities/index.js'
 export * from './diagnostics/problems.js'
 export type { MotionZones, MotionZonesManagementState } from './MotionZonesManagement.js'
+export type { MultiTierStreamManagementState } from './MultiTierStreamManagement.js'
 export type { CameraChangeReason, OperatingModeChange, OperatingModeField, OperatingModeState, StreamingEnabledChange } from './OperatingModePolicy.js'
 export * from './RecordingManagement.js'
 export * from './RTPProxy.js'
