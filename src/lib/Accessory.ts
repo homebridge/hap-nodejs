@@ -96,6 +96,8 @@ function isCharacteristicOperationContext(context: unknown): context is Characte
 const hksvDebug = createDebug('HAP-NodeJS:HKSV')
 const MAX_ACCESSORIES = 149 // Maximum number of bridged accessories per bridge.
 const MAX_SERVICES = 100
+// The debug lines print this in place of a value written to or read from a sensitive characteristic, because users paste debug logs into public issues.
+const REDACTED_VALUE = '<redacted>'
 
 /**
  * Known category values. Category is a hint to iOS clients about what "type" of Accessory this represents, for UI only.
@@ -1862,7 +1864,10 @@ export class Accessory extends EventEmitter {
 
     return characteristic.handleGetRequest(connection).then((value) => {
       value = formatOutgoingCharacteristicValue(value, characteristic.props)
-      debug('[%s] Got Characteristic "%s" value: "%s"', this.displayName, characteristic.displayName, loggableValue(characteristic, value))
+      debug('[%s] Got Characteristic "%s" value: "%s"', this.displayName, characteristic.displayName,
+        characteristic.props.sensitive
+          ? REDACTED_VALUE
+          : loggableValue(characteristic, value))
 
       const data: PartialCharacteristicReadData = {
         value: value ?? null,
@@ -2023,13 +2028,16 @@ export class Accessory extends EventEmitter {
       }
 
       const accessory = this.getAccessoryByAID(data.aid)
+      const loggedValue = characteristic.props.sensitive
+        ? REDACTED_VALUE
+        : loggableValue(characteristic, data.value)
       return characteristic.handleSetRequest(data.value, connection).then(async (value) => {
         if (data.value && accessory?.isIdentifyCharacteristic(characteristic)) {
           await accessory.handlePairedIdentify(characteristic)
         }
         return value
       }).then((value) => {
-        debug('[%s] Setting Characteristic "%s" to value %s', this.displayName, characteristic.displayName, loggableValue(characteristic, data.value))
+        debug('[%s] Setting Characteristic "%s" to value %s', this.displayName, characteristic.displayName, loggedValue)
         return {
           // if write response is requested and a value is provided (0, false and '' are values too), return that
           value: data.r && value != null
@@ -2039,7 +2047,7 @@ export class Accessory extends EventEmitter {
           status: HAPStatus.SUCCESS,
         }
       }, (status: HAPStatus) => {
-        debug('[%s] Error setting Characteristic "%s" to value %s: ', this.displayName, characteristic.displayName, loggableValue(characteristic, data.value), HAPStatus[status])
+        debug('[%s] Error setting Characteristic "%s" to value %s: ', this.displayName, characteristic.displayName, loggedValue, HAPStatus[status])
 
         return { status }
       })

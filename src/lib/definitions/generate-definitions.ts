@@ -155,6 +155,8 @@ export interface GeneratedCharacteristic {
   validBitMasks?: Record<string, string>
 
   adminOnlyAccess?: Access[]
+  transient?: boolean
+  sensitive?: boolean
 
   classAdditions?: string[]
 }
@@ -525,6 +527,12 @@ for (const generated of Object.values(generatedCharacteristics)
     if (generated.adminOnlyAccess) {
       const access = generated.adminOnlyAccess.map(value => `Access.${characteristicAccess(value)}`)
       characteristicOutput += `      adminOnlyAccess: ${arrayLiteral(access, '      ')},\n`
+    }
+    if (generated.transient) {
+      characteristicOutput += '      transient: true,\n'
+    }
+    if (generated.sensitive) {
+      characteristicOutput += '      sensitive: true,\n'
     }
     characteristicOutput += '    })\n'
     characteristicOutput += '    this.value = this.getDefaultValue()\n'

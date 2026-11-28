@@ -272,6 +272,7 @@ import { CharacteristicWarningType } from './Accessory.js'
 import { HAPStatus } from './HAPServer.js'
 import { clone } from './util/clone.js'
 import { errorMessage, errorStack } from './util/errors.js'
+import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { once } from './util/once.js'
 import {
@@ -457,6 +458,22 @@ export interface CharacteristicProps {
    */
   validValueRanges?: [min: number, max: number]
   adminOnlyAccess?: Access[]
+  /**
+   * Marks a control point whose values are transient: a value a HAP request carries never lingers in {@link Characteristic.value}, and it cannot
+   * reach another controller. The value the set handler returns for a write, Write Response or not, is held for the connection that wrote it and
+   * answers that connection's plain reads ahead of any read handler, until the connection's next write of the characteristic, a write that is refused
+   * or answers nothing, the connection's close, or the release the owning class calls when a session or the service ends. Every other read returns
+   * what the read handler supplies, or the format's default value when there is none, and never a status a write left. A write response reaches only
+   * the write that produced it. A write leaves the value unchanged and emits no change event. A serialized characteristic neither carries a value
+   * nor takes one back from the cache.
+   */
+  transient?: boolean
+  /**
+   * Marks a characteristic whose values carry secret material, such as a key: the accessory's debug lines print `<redacted>` in place of a value
+   * written to it or read from it. The flag governs logging alone: a control point that must also keep the value out of
+   * {@link Characteristic.value} and the cache sets {@link CharacteristicProps.transient} beside it.
+   */
+  sensitive?: boolean
 }
 
 /**
@@ -730,6 +747,13 @@ function minWithUndefined(a?: number, b?: number): number | undefined {
   } else {
     return Math.min(a, b)
   }
+}
+
+// The answer a transient characteristic holds for one connection: the value its last answered write returned, which a later answer replaces, and the
+// close listener that releases it. The connection's close drops the answer with the connection.
+interface TransientAnswer {
+  value: CharacteristicValue
+  readonly listener: () => void
 }
 
 /**
@@ -1812,6 +1836,9 @@ export class Characteristic extends EventEmitter {
   private setHandler?: CharacteristicSetHandler
 
   private subscriptions = 0
+  // The answers a transient characteristic holds, by the connection that wrote each. The map is created with the first answer: a characteristic no
+  // connection ever answered, which is nearly every one on a large bridge, allocates none.
+  private transientAnswers?: Map<HAPConnection, TransientAnswer>
   /**
    * @private
    */
@@ -2086,6 +2113,12 @@ export class Characteristic extends EventEmitter {
     }
     if (props.adminOnlyAccess !== undefined) {
       this.props.adminOnlyAccess = props.adminOnlyAccess ?? undefined
+    }
+    if (props.transient !== undefined) {
+      this.props.transient = props.transient ?? undefined
+    }
+    if (props.sensitive !== undefined) {
+      this.props.sensitive = props.sensitive ?? undefined
     }
 
     if (this.props.minValue != null && this.props.maxValue != null) { // the eqeq instead of eqeqeq is important here
@@ -2408,6 +2441,17 @@ export class Characteristic extends EventEmitter {
       throw HAPStatus.WRITE_ONLY_CHARACTERISTIC
     }
 
+    // A transient characteristic answers its writer's plain read with the answer that writer holds, ahead of any read handler, because a plain read is the
+    // only way an answer reaches a writer whose request asked for no write response.
+    const held = this.props.transient && connection
+      ? this.transientAnswers?.get(connection)
+      : undefined
+
+    if (held) {
+      this.statusCode = HAPStatus.SUCCESS
+      return held.value
+    }
+
     if (this.UUID === Characteristic.ProgrammableSwitchEvent.UUID) {
       // special workaround for event only programmable switch event, which must always return null
       return null
@@ -2429,6 +2473,10 @@ export class Characteristic extends EventEmitter {
             CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
           this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
           return Promise.reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        }
+
+        if (this.props.transient) {
+          return value
         }
 
         const oldValue = this.value
@@ -2464,6 +2512,11 @@ export class Characteristic extends EventEmitter {
     }
 
     if (this.listenerCount(CharacteristicEventTypes.GET) === 0) {
+      // A transient characteristic answers the default ahead of the status check: a status a refused write left never answers a read.
+      if (this.props.transient) {
+        return this.getDefaultValue()
+      }
+
       if (this.statusCode) {
         throw this.statusCode
       }
@@ -2506,6 +2559,12 @@ export class Characteristic extends EventEmitter {
             reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
             return
           }
+
+          if (this.props.transient) {
+            resolve(value)
+            return
+          }
+
           const oldValue = this.value
           this.value = value
 
@@ -2552,6 +2611,7 @@ export class Characteristic extends EventEmitter {
         value = this.validateClientSuppliedValue(value)
       } catch (e) {
         debug(`[${this.displayName}]`, errorMessage(e))
+        this.answerTransientWrite(connection)
         return Promise.reject(HAPStatus.INVALID_VALUE_IN_REQUEST)
       }
     }
@@ -2571,13 +2631,26 @@ export class Characteristic extends EventEmitter {
         this.statusCode = HAPStatus.SUCCESS
 
         if (writeResponse != null && this.props.perms.includes(Perms.WRITE_RESPONSE)) {
-          this.value = this.validateUserInput(writeResponse)
-          return this.value!
+          const response = this.validateUserInput(writeResponse)
+
+          if (this.props.transient) {
+            this.answerTransientWrite(connection, response)
+          } else {
+            this.value = response
+          }
+
+          return response!
         } else {
+          if (this.props.transient) {
+            this.answerWithoutWriteResponse(connection, writeResponse)
+            return
+          }
+
           if (writeResponse != null) {
             this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response',
               CharacteristicWarningType.DEBUG_MESSAGE)
           }
+
           this.value = value
 
           this.emit(
@@ -2593,6 +2666,8 @@ export class Characteristic extends EventEmitter {
           return
         }
       } catch (error) {
+        this.answerTransientWrite(connection)
+
         if (typeof error === 'number') {
           const hapStatusError = new HapStatusError(error)
           this.statusCode = hapStatusError.hapStatus
@@ -2608,6 +2683,11 @@ export class Characteristic extends EventEmitter {
     }
 
     if (this.listenerCount(CharacteristicEventTypes.SET) === 0) {
+      if (this.props.transient) {
+        this.answerTransientWrite(connection)
+        return Promise.resolve()
+      }
+
       this.value = value
       this.emit(CharacteristicEventTypes.CHANGE, {
         originator: connection,
@@ -2622,6 +2702,8 @@ export class Characteristic extends EventEmitter {
         try {
           this.emit(CharacteristicEventTypes.SET, value, once((status, writeResponse) => {
             if (status) {
+              this.answerTransientWrite(connection)
+
               if (typeof status === 'number') {
                 const hapStatusError = new HapStatusError(status)
                 this.statusCode = hapStatusError.hapStatus
@@ -2639,22 +2721,38 @@ export class Characteristic extends EventEmitter {
 
             if (writeResponse != null && this.props.perms.includes(Perms.WRITE_RESPONSE)) {
               // support write response simply by letting the implementor pass the response as second argument to the callback
+              let response: Nullable<CharacteristicValue>
               try {
-                this.value = this.validateUserInput(writeResponse)
+                response = this.validateUserInput(writeResponse)
               } catch (error) {
                 // this runs inside the plugin's callback; a throw would land in the plugin and leave the request unanswered
                 this.characteristicWarning(`An illegal write response value was supplied by the write handler for characteristic: ${errorMessage(error)}`,
                   CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
                 this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
+                this.answerTransientWrite(connection)
                 reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
                 return
               }
-              resolve(this.value!)
+
+              if (this.props.transient) {
+                this.answerTransientWrite(connection, response)
+              } else {
+                this.value = response
+              }
+
+              resolve(response!)
             } else {
+              if (this.props.transient) {
+                this.answerWithoutWriteResponse(connection, writeResponse)
+                resolve()
+                return
+              }
+
               if (writeResponse != null) {
                 this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response',
                   CharacteristicWarningType.DEBUG_MESSAGE)
               }
+
               this.value = value
               resolve()
 
@@ -2674,10 +2772,101 @@ export class Characteristic extends EventEmitter {
           this.characteristicWarning(`Unhandled error thrown inside write handler for characteristic: ${errorMessage(error)}`,
             CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
           this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
+          this.answerTransientWrite(connection)
           reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         }
       })
     }
+  }
+
+  /**
+   * Releases the answers a transient characteristic holds for its writers: one connection's, its close listener and its extra max-listener slot with it,
+   * or every connection's when none is given. A connection that holds no answer is left as it was, its listeners and its max listeners untouched. The
+   * owning classes call this at each boundary that ends or bounds an answer, a session's end or the service's reset among them, and the connection's close
+   * and its refused or answerless writes reach it as well.
+   * @param connection - The connection whose answer goes, or `undefined` for every connection's.
+   * @private
+   */
+  releaseTransientAnswers(connection?: HAPConnection): void {
+    const answers = this.transientAnswers
+
+    if (!answers) {
+      return
+    }
+
+    // The writers are read into an array first, which is why the loop deletes from a map it is not walking.
+    const writers = connection
+      ? [connection]
+      : Array.from(answers.keys())
+
+    for (const writer of writers) {
+      const answer = answers.get(writer)
+
+      if (answer) {
+        answers.delete(writer)
+        writer.removeListener(HAPConnectionEvent.CLOSED, answer.listener)
+        writer.setMaxListeners(writer.getMaxListeners() - 1)
+      }
+    }
+  }
+
+  /* Settles a transient write's answer for its writer: an answer holds, replacing the one the connection held, and a write that is refused or answers
+   * nothing releases it. A write without a connection, which a plugin makes, and a write to a characteristic that is not transient touch nothing.
+   */
+  private answerTransientWrite(connection: HAPConnection | undefined, answer?: Nullable<CharacteristicValue>): void {
+    if (!this.props.transient || connection === undefined) {
+      return
+    }
+
+    if (answer == null) {
+      this.releaseTransientAnswers(connection)
+      return
+    }
+
+    // A connection that no longer reads as authenticated is closing or closed, and a closed one would never release an answer, because its close
+    // listeners have run and been removed: it holds nothing.
+    if (!connection.isAuthenticated()) {
+      this.releaseTransientAnswers(connection)
+      return
+    }
+
+    this.transientAnswers ??= new Map()
+
+    const held = this.transientAnswers.get(connection)
+
+    if (held) {
+      held.value = answer
+      return
+    }
+
+    // The first answer a connection holds adds one close listener and one max-listener slot, as ConnectionSessions does, and its release removes both.
+    const listener = (): void => this.releaseTransientAnswers(connection)
+    this.transientAnswers.set(connection, { listener, value: answer })
+    connection.setMaxListeners(connection.getMaxListeners() + 1)
+    connection.on(HAPConnectionEvent.CLOSED, listener)
+  }
+
+  /* A transient write's handler that returns an answer without the Write Response permission, Setup Endpoints' case, holds it once it validates as a write
+   * response would, because a plain read is the only way it reaches its writer. One that fails validation holds nothing and logs the warning any handler
+   * returning a response without the permission logs, and its author still hears of it.
+   */
+  private answerWithoutWriteResponse(connection: HAPConnection | undefined, writeResponse: Nullable<CharacteristicValue> | void): void {
+    if (writeResponse == null) {
+      this.answerTransientWrite(connection)
+      return
+    }
+
+    let answer: Nullable<CharacteristicValue>
+    try {
+      answer = this.validateUserInput(writeResponse)
+    } catch {
+      this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response',
+        CharacteristicWarningType.DEBUG_MESSAGE)
+      this.answerTransientWrite(connection)
+      return
+    }
+
+    this.answerTransientWrite(connection, answer)
   }
 
   /**
@@ -3161,7 +3350,9 @@ export class Characteristic extends EventEmitter {
             debug('[%s] Error getting value for characteristic on /accessories request. Returning default value instead: %s', this.displayName, `${value}`)
             return value // use default value
           })
-        : this.value
+        : this.props.transient
+          ? this.getDefaultValue()
+          : this.value
 
       object.value = formatOutgoingCharacteristicValue(value, this.props)
     }
@@ -3211,7 +3402,7 @@ export class Characteristic extends EventEmitter {
       UUID: characteristic.UUID,
       eventOnlyCharacteristic: characteristic.UUID === Characteristic.ProgrammableSwitchEvent.UUID, // support downgrades for now
       constructorName,
-      value: characteristic.value,
+      value: characteristic.props.transient ? null : characteristic.value,
       props: clone({}, characteristic.props),
     }
   }
@@ -3239,7 +3430,10 @@ export class Characteristic extends EventEmitter {
       characteristic = new Characteristic(json.displayName, json.UUID, json.props)
     }
 
-    characteristic.value = json.value
+    // A transient characteristic takes no value from the cache, which can predate its flag and hold a value a HAP request carried.
+    if (!characteristic.props.transient) {
+      characteristic.value = json.value
+    }
 
     return characteristic
   }
