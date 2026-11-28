@@ -784,6 +784,19 @@ interface TransientAnswer {
   readonly listener: () => void
 }
 
+/* The types whose value states a camera's configuration, which the hashed representation writes where it writes `null` for every other value: a hub
+ * learns a camera's capabilities and its stream tiers from these values alone. A change to one must raise the configuration number as a change to a
+ * service does. Each is named by its class on `Characteristic` and read at the call, since the generated definitions attach the classes after this module
+ * loads, and the names are held to the class's own: a misspelled one fails the compile.
+ */
+const CONFIGURATION_VALUE_TYPES = [
+  'CameraCapabilitiesData',
+  'SupportedVideoStreamTiers',
+  'SupportedAudioStreamTiers',
+  'WebRTCSupportedVideoStreamTiers',
+  'WebRTCSupportedAudioStreamTiers',
+] as const satisfies readonly (keyof typeof Characteristic)[]
+
 /**
  * Characteristic represents a particular typed variable that can be assigned to a Service. For instance, a
  * "Hue" Characteristic might store a 'float' value of type 'arcdegrees'. You could add the Hue Characteristic
@@ -3516,16 +3529,19 @@ export class Characteristic extends EventEmitter {
   }
 
   /**
-   * Returns a JSON representation of this characteristic without the value.
+   * Returns the JSON representation of this characteristic the configuration number is hashed from: its value is `null`, but for a type whose value
+   * states a camera's configuration, `CONFIGURATION_VALUE_TYPES`, whose value it holds. A change to that value raises the number.
    * @private
    */
   internalHAPRepresentation(): CharacteristicJsonObject {
     assert(this.iid, `iid cannot be undefined for characteristic '${this.displayName}'`)
-    // TODO include the value for characteristics of the AccessoryInformation service
+    // TODO the values of the AccessoryInformation service's characteristics state the accessory's configuration too, and could join the list.
     return {
       'type': toShortForm(this.UUID),
       'iid': this.iid,
-      'value': null,
+      'value': CONFIGURATION_VALUE_TYPES.some(name => Characteristic[name].UUID === this.UUID)
+        ? this.value
+        : null,
       'perms': this.props.perms,
       'description': this.props.description || this.displayName,
       'format': this.props.format,

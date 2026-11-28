@@ -930,7 +930,8 @@ export class Service extends EventEmitter {
               this.emitCharacteristicWarningEvent(characteristic, CharacteristicWarningType.TIMEOUT_READ,
                 `The read handler for the characteristic '${characteristic?.displayName
                 }' didn't respond at all! Please check that you properly call the callback!`)
-              service.characteristics.push(characteristic.internalHAPRepresentation()) // value is set to null
+              // The representation's value is null, but for a type whose value states a camera's configuration, whose held value stands.
+              service.characteristics.push(characteristic.internalHAPRepresentation())
             }
           } catch (error) {
             // thrown inside a timer, this would end the process

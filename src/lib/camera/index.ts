@@ -9,6 +9,7 @@ export * from './RTPStreamManagement.js'
 export type {
   CameraAudioTier,
   CameraKeyframe,
+  CameraSnapshotRequest,
   CameraVideoSensor,
   CameraVideoTier,
   MultiTierStreamingDelegate,

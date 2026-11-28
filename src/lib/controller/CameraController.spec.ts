@@ -1,158 +1,75 @@
-import type {
-  CameraRecordingOptions,
-  CameraStreamingOptions,
-  RecordingPacket,
-  SnapshotRequest,
-} from '../camera/index.js'
-import type {
-  CameraControllerOptions,
-  CameraRecordingDelegate,
-  CameraStreamingDelegate,
-  SnapshotRequestCallback,
-} from './index.js'
+import type { ScriptedTierDelegate } from '../../test-utils/cameraFixtures.js'
+import type { CharacteristicValue, Nullable, WithUUID } from '../../types.js'
+import type { SerializedAccessory } from '../Accessory.js'
+import type { CameraReporter } from '../camera/diagnostics/CameraReporter.js'
+import type { CameraProblem } from '../camera/diagnostics/problems.js'
+import type { OperatingModeChange, OperatingModePolicy, StreamingEnabledChange } from '../camera/OperatingModePolicy.js'
+import type { ServedRecording, ServedRecordings } from '../camera/recording/ServedRecording.js'
+import type { MultiTierStreamingDelegate, TalkbackSink, TierStream } from '../camera/StreamingOptions.js'
+import type { CharacteristicChange, CharacteristicProps } from '../Characteristic.js'
+import type { RecordingProvisioningEntry } from '../model/RecordingProvisioning.js'
+import type { HAPConnection } from '../util/eventedhttp.js'
+import type { CameraControllerOptions, CameraControllerServiceMap, CameraControllerState } from './index.js'
 
 import { Buffer } from 'node:buffer'
-import crypto from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
-  AudioBitrate,
-  AudioRecordingCodecType,
-  AudioRecordingSamplerate,
-  AudioStreamingCodecType,
-  AudioStreamingSamplerate,
-  EventTriggerOption,
-  H264Level,
-  H264Profile,
-  MediaContainerType,
-  SRTPCryptoSuites,
-  VideoCodecType,
-} from '../camera/index.js'
-import { Characteristic } from '../Characteristic.js'
+  bufferCamera,
+  capabilitiesCameraOptions,
+  createCameraControllerOptions,
+  endedOf,
+  endsOf,
+  FIRST_VIDEO_SENSOR,
+  handPublishedContext,
+  idleStreaming,
+  MOCK_IMAGE,
+  MockDelegate,
+  mockRecordingOptions,
+  mockStreamingOptions,
+  motionZonesFunction,
+  NUMBERED_ACCESSORY_UUID,
+  numberedAccessory,
+  numbersOf,
+  restartHarness,
+  savedMapOf,
+  scriptedTierDelegate,
+  SECOND_VIDEO_SENSOR,
+  snapshotFunction,
+  streamsOf,
+  twoSensorCameraOptions,
+  videoSensor,
+} from '../../test-utils/cameraFixtures.js'
+import { CertificateAuthority } from '../../test-utils/certificateAuthority.js'
+import { DataStreamClient } from '../../test-utils/dataStreamClient.js'
+import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
+import { TIER_STREAM_PARAMETER_SETS, tierPicture, tierStreamFragment, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
+import { problemsOf } from '../../test-utils/reporterFixtures.js'
+import { deferred, settle } from '../../test-utils/settle.js'
+import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
+import { Bridge } from '../Bridge.js'
+import { TierKeeper } from '../camera/buffer/TierKeeper.js'
+import { decodeCameraClientCertificateStatus } from '../camera/capabilities/provisioning.js'
+import { onCameraProblem } from '../camera/diagnostics/problems.js'
+import { CameraSensorIntent, EventTriggerOption } from '../camera/index.js'
+import { TierTable } from '../camera/TierTable.js'
+import { Access, Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
+import { HDSProtocolSpecificErrorReason, HDSStatus, Protocols, Topics } from '../datastream/index.js'
 import { HAPStatus } from '../HAPServer.js'
-import { Service } from '../Service.js'
-import {
-  CameraController,
-  DoorbellController,
-  ResourceRequestReason,
-} from './index.js'
+import { AccessoryInfo } from '../model/AccessoryInfo.js'
+import { ControllerStorage } from '../model/ControllerStorage.js'
+import { HAPStorage } from '../model/HAPStorage.js'
+import { RecordingProvisioning } from '../model/RecordingProvisioning.js'
+import { Service, ServiceEventTypes } from '../Service.js'
+import { HapStatusError } from '../util/hapStatusError.js'
+import * as uuid from '../util/uuid.js'
+import { CameraController, CameraControllerEvents, DoorbellController, ResourceRequestReason } from './index.js'
 
 import '../definitions/index.js'
 
-export const MOCK_IMAGE = crypto.randomBytes(64)
-
-export const mockStreamingOptions: CameraStreamingOptions = {
-  supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
-  video: {
-    codec: {
-      profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
-      levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0],
-    },
-    resolutions: [
-      [1920, 1080, 30], // width, height, framerate
-      [1280, 960, 30],
-      [1280, 720, 30],
-      [1024, 768, 30],
-      [640, 480, 30],
-      [640, 360, 30],
-      [480, 360, 30],
-      [480, 270, 30],
-      [320, 240, 30],
-      [320, 240, 15],
-      [320, 180, 30],
-    ],
-  },
-  audio: {
-    twoWayAudio: true,
-    codecs: [
-      {
-        type: AudioStreamingCodecType.AAC_ELD,
-        samplerate: AudioStreamingSamplerate.KHZ_24,
-      },
-    ],
-  },
-}
-
-export const mockRecordingOptions: CameraRecordingOptions = {
-  prebufferLength: 4000,
-  mediaContainerConfiguration: [
-    {
-      type: MediaContainerType.FRAGMENTED_MP4,
-      fragmentLength: 8000,
-    },
-  ],
-
-  video: {
-    type: VideoCodecType.H264,
-    parameters: mockStreamingOptions.video.codec,
-    resolutions: mockStreamingOptions.video.resolutions,
-  },
-  audio: {
-    codecs: [
-      {
-        type: AudioRecordingCodecType.AAC_ELD,
-        audioChannels: 1,
-        bitrateMode: AudioBitrate.VARIABLE,
-        samplerate: AudioRecordingSamplerate.KHZ_48,
-      },
-    ],
-  },
-}
-
-export class MockDelegate implements CameraStreamingDelegate, CameraRecordingDelegate {
-  handleSnapshotRequest(_request: SnapshotRequest, callback: SnapshotRequestCallback): void {
-    callback(undefined, MOCK_IMAGE)
-  }
-
-  handleStreamRequest(): void {
-    throw new Error('Unsupported!')
-  }
-
-  prepareStream(): void {
-    throw new Error('Unsupported!')
-  }
-
-  async* handleRecordingStreamRequest(): AsyncGenerator<RecordingPacket> {
-    yield {
-      data: Buffer.alloc(64, 0),
-      isLast: true,
-    }
-  }
-
-  closeRecordingStream(): void {
-    // do nothing
-  }
-
-  updateRecordingActive(): void {
-    // do nothing
-  }
-
-  updateRecordingConfiguration(): void {
-    // do nothing
-  }
-}
-
-export function createCameraControllerOptions(
-  recordingOptions: CameraRecordingOptions = mockRecordingOptions,
-  streamingOptions: CameraStreamingOptions = mockStreamingOptions,
-  cameraStreamCount = 2,
-  delegate: CameraStreamingDelegate & CameraRecordingDelegate = new MockDelegate(),
-): CameraControllerOptions {
-  return {
-    cameraStreamCount,
-    delegate,
-    streamingOptions,
-    recording: {
-      options: recordingOptions,
-      delegate,
-    },
-    sensors: {
-      motion: true,
-      occupancy: true,
-    },
-  }
-}
+const SELECTED_CONFIGURATION = 'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNAHAAAEBKAPAAADCwECsAQCAkAGAwEYAxQBAQACDwEBAQIBAAMBAwQEQAAAAA=='
 
 describe('CameraController', () => {
   let controller: CameraController
@@ -233,8 +150,10 @@ describe('CameraController', () => {
     })
 
     it('with motion service and doorbell and override', () => {
-      const options = mockRecordingOptions
-      options.overrideEventTriggerOptions = [EventTriggerOption.MOTION]
+      const options = {
+        ...mockRecordingOptions,
+        overrideEventTriggerOptions: [EventTriggerOption.MOTION],
+      }
       const doorbell = new DoorbellController(createCameraControllerOptions(options))
       doorbell.constructServices()
       doorbell.configureServices()
@@ -244,8 +163,10 @@ describe('CameraController', () => {
     })
 
     it('with motion service and doorbell specified as override', () => {
-      const options = mockRecordingOptions
-      options.overrideEventTriggerOptions = [EventTriggerOption.DOORBELL]
+      const options = {
+        ...mockRecordingOptions,
+        overrideEventTriggerOptions: [EventTriggerOption.DOORBELL],
+      }
       const camera = new CameraController(createCameraControllerOptions(options))
       camera.constructServices()
       camera.configureServices()
@@ -253,6 +174,607 @@ describe('CameraController', () => {
       // @ts-expect-error (private access)
       expect(camera.recordingManagement?.eventTriggerOptions).toBe(EventTriggerOption.MOTION | EventTriggerOption.DOORBELL)
     })
+  })
+
+  describe('the forms of the options', () => {
+    const delegate = new MockDelegate()
+    const { recording } = createCameraControllerOptions()
+
+    // The cameras a row builds, removed after it. No policy or keeper outlives its row.
+    const cameras: CameraController[] = []
+
+    afterEach(() => {
+      for (const camera of cameras.splice(0)) {
+        camera.handleControllerRemoved()
+      }
+    })
+
+    // A camera with the block whose delegate is the one given, over the first sensor alone.
+    function blockCamera(streamingDelegate: MultiTierStreamingDelegate): CameraController {
+      const camera = new CameraController(capabilitiesCameraOptions({
+        streaming: { delegate: streamingDelegate },
+        videoSensors: [FIRST_VIDEO_SENSOR],
+      }))
+
+      cameras.push(camera)
+
+      return camera
+    }
+
+    it('throws a TypeError naming each member of the other form, the legacyMode, a missing motion sensor and a block without its snapshot function, '
+      + 'the block\'s own members first, and builds a doorbell with the block and no motion sensor', () => {
+      const block = twoSensorCameraOptions()
+      const beside = (member: string): TypeError => new TypeError(`A camera with the camera capabilities block streams through the block and takes no ${member} `
+        + 'option.')
+      const needs = (member: string): TypeError => new TypeError(`A camera without the camera capabilities block needs its ${member} option, since it streams `
+        + 'through its legacy stream management.')
+      const motion = new TypeError('A camera with the camera capabilities block needs a motion sensor in its sensors option, since a hub starts its '
+        + 'recordings at motion.')
+      const legacyMode = new TypeError('A camera with the camera capabilities block takes no legacyMode, since it always publishes its Microphone.')
+
+      // @ts-expect-error The types refuse the legacy streaming delegate beside the block.
+      expect(() => new CameraController({ ...block, delegate })).toThrow(beside('delegate'))
+      // @ts-expect-error The types refuse the legacy streaming options beside the block.
+      expect(() => new CameraController({ ...block, streamingOptions: mockStreamingOptions })).toThrow(beside('streamingOptions'))
+      // @ts-expect-error The types refuse a legacy stream count beside the block.
+      expect(() => new CameraController({ ...block, cameraStreamCount: 2 })).toThrow(beside('cameraStreamCount'))
+      // @ts-expect-error The types refuse the top-level recording option beside the block.
+      expect(() => new CameraController({ ...block, recording })).toThrow(new TypeError(
+        'A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.',
+      ))
+      expect(() => new CameraController(block, true)).toThrow(legacyMode)
+
+      for (const sensors of [
+        undefined,
+        { occupancy: true },
+        { motion: false },
+      ]) {
+        expect(() => new CameraController({ ...block, sensors })).toThrow(motion)
+      }
+
+      // @ts-expect-error The types refuse options of neither form.
+      expect(() => new CameraController({})).toThrow(needs('delegate'))
+      // @ts-expect-error The types refuse a legacy streaming delegate without its options.
+      expect(() => new CameraController({ delegate })).toThrow(needs('streamingOptions'))
+      // @ts-expect-error The types refuse legacy streaming options without their delegate.
+      expect(() => new CameraController({ streamingOptions: mockStreamingOptions })).toThrow(needs('delegate'))
+      expect(() => new CameraController({
+        ...block,
+        // @ts-expect-error The types refuse a block whose snapshot is no function.
+        cameraCapabilities: { ...block.cameraCapabilities, snapshot: 'picture' },
+      })).toThrow(new TypeError('The camera capabilities block has no snapshot function, which answers every snapshot a hub asks for.'))
+
+      // The block's own members are read before the members beside it, those before the legacyMode, and the legacyMode before the motion sensor.
+      expect(() => new CameraController({
+        ...block,
+        // @ts-expect-error The types refuse a block whose snapshot is no function.
+        cameraCapabilities: { ...block.cameraCapabilities, snapshot: undefined },
+        delegate,
+      })).toThrow(new TypeError('The camera capabilities block has no snapshot function, which answers every snapshot a hub asks for.'))
+      // @ts-expect-error The types refuse the legacy streaming delegate beside the block.
+      expect(() => new CameraController({ ...block, delegate, sensors: {} }, true)).toThrow(beside('delegate'))
+      expect(() => new CameraController({ ...block, sensors: {} }, true)).toThrow(legacyMode)
+
+      // A doorbell needs no motion sensor, and a plugin's own subclass of the camera controller is refused as the base is.
+      class PluginCamera extends CameraController {}
+
+      const doorbell = new DoorbellController({ ...block, sensors: undefined })
+
+      cameras.push(doorbell)
+
+      expect(doorbell.motionService).toBeUndefined()
+      expect(() => new PluginCamera({ ...block, sensors: {} })).toThrow(motion)
+    })
+
+    it('builds a camera with the block with no legacy stream, its Microphone always and its Speaker exactly where its delegate has talkbackStarted, '
+      + 'fresh and restored over a legacy camera\'s saved map, and saves no legacy stream', () => {
+      // A delegate written as a class, whose prototype carries talkbackStarted, and one written as an object without it.
+      class TalkingDelegate implements MultiTierStreamingDelegate {
+        tierDemandStarted(): void {}
+
+        talkbackStarted(): TalkbackSink | undefined {
+          return undefined
+        }
+      }
+
+      for (const [streamingDelegate, speaker] of [
+        [
+          new TalkingDelegate(),
+          true,
+        ],
+        [
+          {
+            tierDemandStarted: () => undefined,
+          },
+          false,
+        ],
+      ] as const) {
+        const fresh = blockCamera(streamingDelegate)
+        const built = fresh.constructServices()
+
+        fresh.configureServices()
+
+        const legacy = new CameraController(createCameraControllerOptions())
+
+        cameras.push(legacy)
+
+        const saved = savedMapOf(legacy)
+
+        expect(Object.keys(saved)).toEqual(expect.arrayContaining(['speaker', 'streamManagement0', 'streamManagement1']))
+
+        const restoredCamera = blockCamera(streamingDelegate)
+        const restored = restoredCamera.initWithServices(saved)!
+
+        restoredCamera.configureServices()
+
+        for (const [camera, map] of [
+          [fresh, built],
+          [restoredCamera, restored],
+        ] as const) {
+          expect(Object.keys(map).filter(key => key.startsWith('streamManagement'))).toEqual([])
+          expect(camera.streamManagements).toEqual([])
+          expect(map.microphone?.UUID).toBe(Service.Microphone.UUID)
+          expect(map.speaker?.UUID).toBe(speaker ? Service.Speaker.UUID : undefined)
+          expect(camera.serialize()!.streamManagements).toEqual([])
+        }
+      }
+    })
+
+    it('keeps a legacy camera\'s service map keys and order at a construct and at a restore from an empty map, and its saved state, as the base has '
+      + 'them, the restore inserting the sensors it creates after the recording keys', () => {
+      const constructed = new CameraController(createCameraControllerOptions())
+      const restored = new CameraController(createCameraControllerOptions())
+      const restoredMap: CameraControllerServiceMap = {}
+
+      cameras.push(constructed, restored)
+
+      expect(Object.keys(constructed.constructServices())).toEqual([
+        'microphone',
+        'speaker',
+        'motionService',
+        'occupancyService',
+        'cameraEventRecordingManagement',
+        'cameraOperatingMode',
+        'dataStreamTransportManagement',
+        'streamManagement0',
+        'streamManagement1',
+      ])
+
+      restored.initWithServices(restoredMap)
+
+      expect(Object.keys(restoredMap)).toEqual([
+        'streamManagement0',
+        'streamManagement1',
+        'microphone',
+        'speaker',
+        'cameraEventRecordingManagement',
+        'cameraOperatingMode',
+        'dataStreamTransportManagement',
+        'motionService',
+        'occupancyService',
+      ])
+
+      for (const camera of [constructed, restored]) {
+        expect(JSON.stringify(camera.serialize())).toBe('{"streamManagements":[{"id":0,"active":true},{"id":1,"active":true}],"recordingManagement":'
+          + '{"configurationHash":{"algorithm":"sha256","hash":"d1ccc6e88cfbb142ff81d235b3c9af110bca0a65c6b318d090d067c3d602f5eb"}},"operatingMode":'
+          + '{"recordingActive":false,"recordingAudioActive":false,"eventSnapshotsActive":true,"homeKitCameraActive":true,"periodicSnapshotsActive":true}}')
+      }
+    })
+  })
+
+  describe('the switch at a restart', () => {
+    /* The legacy camera, with its legacy streams, its Microphone and Speaker and its legacy recording, and the camera with the block over the first and
+     * second video sensors, whose delegate takes talkback, which is why it keeps the Speaker. Each gives the motion sensor and the occupancy sensor where the row
+     * says, and a switch into a camera that gives the occupancy sensor creates it at the restore.
+     */
+    const legacyCamera = (occupancy = true): CameraController => new CameraController({
+      ...createCameraControllerOptions(),
+      sensors: { motion: true, occupancy },
+    })
+    const blockCamera = (occupancy = true): CameraController => new CameraController({
+      ...capabilitiesCameraOptions({
+        videoSensors: [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR],
+        streaming: {
+          delegate: scriptedTierDelegate(),
+        },
+      }),
+      sensors: { motion: true, occupancy },
+    })
+
+    // The numbers of the recording configuration's characteristics, which only a legacy camera's recording service carries.
+    const CONFIGURATION_TYPES = [
+      Characteristic.SupportedCameraRecordingConfiguration,
+      Characteristic.SupportedVideoRecordingConfiguration,
+      Characteristic.SupportedAudioRecordingConfiguration,
+      Characteristic.SelectedCameraRecordingConfiguration,
+    ]
+    const CONFIGURATION_IDS = CONFIGURATION_TYPES.map(({ UUID }) => `${Service.CameraRecordingManagement.UUID}|${UUID}`)
+
+    // The keys of the camera's service map an accessory saved, the camera being its one controller.
+    function savedKeysOf(accessory: Accessory): string[] {
+      return Object.keys(Accessory.serialize(accessory).controllers![0].services)
+    }
+
+    // Every number one accessory holds that the other did not, each above every number the other held.
+    function addedAbove(held: Record<string, number>, numbers: Record<string, number>): boolean {
+      const highest = Math.max(...Object.values(held))
+
+      return Object.entries(numbers).every(([id, number]) => (id in held) || (number > highest))
+    }
+
+    function motionCharacteristicsOf(accessory: Accessory): boolean[] {
+      const sensor = accessory.getService(Service.MotionSensor)!
+
+      return [Characteristic.ContributingSensors, Characteristic.MotionEnabled].map(type => sensor.testCharacteristic(type))
+    }
+
+    // The authority the provisioning rows' credentials are issued under.
+    const authority = new CertificateAuthority()
+
+    // A whole provisioning entry, as the hubs leave a camera that ran with the block: a credential valid for sixty days, a Camera Key, a publishing point
+    // and the marks. A camera with the block that loads it reads no update needed.
+    function wholeEntry(): RecordingProvisioningEntry {
+      const day = 24 * 60 * 60 * 1000
+      const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+
+      return {
+        cameraKey: {
+          key: Buffer.alloc(32, 0x5A),
+          keyNumber: 7n,
+        },
+        clipMark: 9n,
+        credential: {
+          ca: authority.certificate,
+          certificate: authority.issue(publicKey, new Date(Date.now() - day), new Date(Date.now() + 60 * day)),
+          privateKey,
+        },
+        publishingPoint: {
+          serverCACertificates: [
+            {
+              certificate: Buffer.from('3082a1', 'hex'),
+            },
+          ],
+          url: 'https://ingest.example/v1/token/',
+        },
+        sequenceMark: 5n,
+      }
+    }
+
+    // Every camera's entry the record stores under a username, as stored.
+    function storedEntries(username: string): Record<string, unknown> {
+      const stored = HAPStorage.storage().getItem(RecordingProvisioning.persistKey(username)) as { accessories?: Record<string, unknown> } | undefined
+
+      return stored?.accessories ?? {}
+    }
+
+    // Each switch row runs with the camera configured before its publish and after it, the order Homebridge restores a cached accessory in: it publishes
+    // the accessory and then configures the camera, which means the number rises at the configure's pass rather than at the publish.
+    const ORDERS = [
+      ['before its publish', 'before'],
+      ['after its publish, as Homebridge restores a cached accessory, publishes it and then configures it', 'after'],
+    ] as const
+
+    it.each(ORDERS)('drops the legacy streams of a legacy camera restored with the block and adds the block and the sensor it creates above every number '
+      + 'held, keeping every other number but the recording configuration\'s, the motion sensor gaining the block\'s characteristics, the saved streams '
+      + 'and selection leaving, the operating mode carried and the configuration number raised once, the camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+      const legacy = legacyCamera(false)
+      const first = await harness.run(legacy, configure, () => {
+        legacy.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
+          .setValue(SELECTED_CONFIGURATION)
+        legacy.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.EventSnapshotsActive, false)
+      })
+      const held = numbersOf(first.accessory)
+
+      expect(legacy.serialize()).toMatchObject({
+        streamManagements: [
+          { id: 0, active: true },
+          { id: 1, active: true },
+        ],
+        recordingManagement: { selectedConfiguration: SELECTED_CONFIGURATION },
+      })
+
+      const block = blockCamera()
+      const restore = vi.spyOn(block, 'deserialize')
+      const warn = vi.spyOn(console, 'warn')
+      const second = await harness.run(block, configure)
+      const numbers = numbersOf(second.accessory)
+      const kept = Object.fromEntries(Object.entries(held).filter(([id]) => !id.startsWith(Service.CameraRTPStreamManagement.UUID)
+        && !CONFIGURATION_IDS.includes(id)))
+
+      expect(savedKeysOf(second.accessory).filter(key => key.startsWith('streamManagement'))).toEqual([])
+      expect(Object.keys(numbers).filter(id => id.startsWith(Service.CameraRTPStreamManagement.UUID) || CONFIGURATION_IDS.includes(id))).toEqual([])
+      expect(savedKeysOf(second.accessory).filter(key => key.startsWith('cameraCapabilities:')).length).toBeGreaterThan(0)
+      expect(numbers).toMatchObject(kept)
+      expect(addedAbove(held, numbers)).toBe(true)
+      expect(Object.keys(kept)).toContain(second.accessory.getService(Service.Speaker)!.getServiceId())
+      expect(second.accessory.services).toContain(block.occupancyService)
+      expect(block.occupancyService!.iid).toBeGreaterThan(Math.max(...Object.values(held)))
+      expect(motionCharacteristicsOf(first.accessory)).toEqual([false, false])
+      expect(motionCharacteristicsOf(second.accessory)).toEqual([true, true])
+      expect(restore.mock.calls.map(([state]) => state)).toMatchObject([
+        {
+          streamManagements: [
+            { id: 0, active: true },
+            { id: 1, active: true },
+          ],
+          recordingManagement: { selectedConfiguration: SELECTED_CONFIGURATION },
+        },
+      ])
+      expect(warn.mock.calls.filter(([line]) => String(line).startsWith('Could not initialize controller'))).toEqual([])
+      // @ts-expect-error: private access
+      expect(block.recordingManagement!.selectedConfiguration).toBeUndefined()
+      expect(block.serialize()!.operatingMode).toMatchObject({ eventSnapshotsActive: false })
+      expect([second.atPublish, second.afterPass]).toEqual(configure === 'before'
+        ? [first.afterPass + 1, first.afterPass + 1]
+        : [first.afterPass, first.afterPass + 1])
+    })
+
+    it.each(ORDERS)('drops the block of a camera restored without it and builds legacy streams and the sensor it creates above every number held, '
+      + 'keeping every number held under an id it still carries, the recording service regaining the configuration\'s characteristics, the motion sensor '
+      + 'losing the block\'s characteristics, the block\'s saved slices and its provisioning record\'s marks carried and the configuration number raised '
+      + 'once, the camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+      const block = blockCamera(false)
+      const first = await harness.run(block, configure, (accessory) => {
+        accessory.getServiceById(Service.CameraMultiTierRTPStreamManagement, FIRST_VIDEO_SENSOR.uuid.toLowerCase())!
+          .setCharacteristic(Characteristic.StreamingEnabled, false)
+      })
+      const held = numbersOf(first.accessory)
+      const slices = {
+        multiTierStreamManagements: block.serialize()!.multiTierStreamManagements,
+        webRTCStreamManagements: block.serialize()!.webRTCStreamManagements,
+      }
+      const savedServices = Accessory.serialize(first.accessory).controllers![0].services
+      const blockIds = Object.keys(savedServices).filter(key => key.startsWith('cameraCapabilities:')).map(key => savedServices[key])
+
+      RecordingProvisioning.save(harness.username, first.accessory.UUID, wholeEntry())
+
+      const legacy = legacyCamera()
+      const second = await harness.run(legacy, configure)
+      const numbers = numbersOf(second.accessory)
+      const kept = Object.fromEntries(Object.entries(held).filter(([id]) => id in numbers))
+      const recording = second.accessory.getService(Service.CameraRecordingManagement)!
+
+      expect(slices.multiTierStreamManagements).toMatchObject({
+        [FIRST_VIDEO_SENSOR.uuid.toLowerCase()]: { streamingEnabled: false },
+      })
+      expect(blockIds.length).toBeGreaterThan(0)
+      expect(savedKeysOf(second.accessory).filter(key => key.startsWith('cameraCapabilities:'))).toEqual([])
+      expect(blockIds.filter(id => second.accessory.services.some(service => service.getServiceId() === id))).toEqual([])
+      expect(legacy.streamManagements.map(stream => stream.getService().iid! > Math.max(...Object.values(held)))).toEqual([true, true])
+      expect(second.accessory.services).toContain(legacy.occupancyService)
+      expect(legacy.occupancyService!.iid).toBeGreaterThan(Math.max(...Object.values(held)))
+      expect(numbers).toMatchObject(kept)
+      expect(addedAbove(held, numbers)).toBe(true)
+      expect(CONFIGURATION_TYPES.map(type => recording.testCharacteristic(type))).toEqual([true, true, true, true])
+      expect(motionCharacteristicsOf(first.accessory)).toEqual([true, true])
+      expect(motionCharacteristicsOf(second.accessory)).toEqual([false, false])
+      expect(legacy.serialize()).toMatchObject(slices)
+      expect(RecordingProvisioning.load(harness.username, first.accessory.UUID)).toEqual({ clipMark: 9n, sequenceMark: 5n })
+      expect([second.atPublish, second.afterPass]).toEqual(configure === 'before'
+        ? [first.afterPass + 1, first.afterPass + 1]
+        : [first.afterPass, first.afterPass + 1])
+    })
+
+    it.each(ORDERS)('writes nothing to the provisioning record of a camera never run with the block, the camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+      const storage = HAPStorage.storage()
+      const key = RecordingProvisioning.persistKey(harness.username)
+      const setItem = vi.spyOn(storage, 'setItemSync')
+      const removeItem = vi.spyOn(storage, 'removeItemSync')
+
+      // The storage is the suite's one store, which is why its spies go with the row.
+      onTestFinished(() => {
+        setItem.mockRestore()
+        removeItem.mockRestore()
+      })
+
+      await harness.run(legacyCamera(false), configure)
+      await harness.run(legacyCamera(false), configure)
+
+      expect([
+        ...setItem.mock.calls,
+        ...removeItem.mock.calls,
+      ].filter(([written]) => written === key)).toEqual([])
+    })
+
+    it.each(ORDERS)('reads Camera Client Certificate Status as needing an update on a camera with the block run again after a run without it, the camera '
+      + 'configured %s', async (_, configure) => {
+      const harness = restartHarness()
+
+      await harness.run(blockCamera(false), configure)
+      RecordingProvisioning.save(harness.username, NUMBERED_ACCESSORY_UUID, wholeEntry())
+      await harness.run(legacyCamera(false), configure)
+
+      const back = await harness.run(blockCamera(false), configure)
+      const status = back.accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificateStatus)
+
+      expect(decodeCameraClientCertificateStatus(status.value as string)).toEqual({ needsUpdate: true })
+    })
+
+    it.each(ORDERS)('clears its own entry to its marks at a start without the block and leaves whole another camera\'s entry under the same username, the '
+      + 'camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+      const other = uuid.generate('another camera under the same username')
+
+      RecordingProvisioning.save(harness.username, NUMBERED_ACCESSORY_UUID, wholeEntry())
+      RecordingProvisioning.save(harness.username, other, wholeEntry())
+
+      const before = storedEntries(harness.username)
+
+      await harness.run(legacyCamera(false), configure)
+
+      expect(storedEntries(harness.username)).toEqual({
+        [NUMBERED_ACCESSORY_UUID]: { clipMark: '9', sequenceMark: '5' },
+        [other]: before[other],
+      })
+    })
+
+    it.each(ORDERS)('warns once where the store throws at the clear of a start without the block, and completes the restore, its recording delegate told '
+      + 'as where the store does not throw, the camera configured %s', async (_, configure) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const storage = HAPStorage.storage()
+      const setItemSync = storage.setItemSync.bind(storage)
+      const failing = restartHarness()
+      const steady = restartHarness()
+      const failingKey = RecordingProvisioning.persistKey(failing.username)
+
+      // A first run of each camera turns recording on, which means the next run's restore has a recording state to report to the delegate once it completes. The
+      // cameras run side by side, each under a username of its own.
+      await Promise.all([failing, steady].map(async (harness) => {
+        await harness.run(legacyCamera(false), configure, (accessory) => {
+          accessory.getService(Service.CameraRecordingManagement)!.setCharacteristic(Characteristic.Active, Characteristic.Active.ACTIVE)
+        })
+        RecordingProvisioning.save(harness.username, NUMBERED_ACCESSORY_UUID, wholeEntry())
+      }))
+
+      // The store throws at every write of the failing camera's record, the clear's among them, and writes every other key as it stands. The storage is
+      // the suite's one store and the console every row's, which is why their spies go with the row.
+      const setItem = vi.spyOn(storage, 'setItemSync').mockImplementation((key, value) => {
+        if (key === failingKey) {
+          throw new Error('The disk is full.')
+        }
+
+        setItemSync(key, value)
+      })
+
+      onTestFinished(() => {
+        setItem.mockRestore()
+        warn.mockRestore()
+      })
+
+      const runs = await Promise.all([failing, steady].map(async (harness) => {
+        const heard: string[] = []
+        const delegate = Object.assign(new MockDelegate(), {
+          updateRecordingActive: (active: boolean) => heard.push(`active ${active}`),
+        })
+        const { accessory } = await harness.run(new CameraController({
+          ...createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate),
+          sensors: { motion: true },
+        }), configure)
+
+        return { accessory, heard }
+      }))
+
+      // The name the warning carries is the failing accessory's Accessory Information Name, which its publish wrote.
+      const name = runs[0].accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name).value
+
+      expect(warn.mock.calls.filter(([line]) => String(line).includes('recording provisioning record'))).toEqual([
+        [`[${String(name)}] The camera's recording provisioning record could not be written: The disk is full.`],
+      ])
+      expect(runs[0].heard).toContain('active true')
+      expect(runs[0].heard).toEqual(runs[1].heard)
+      expect(Object.keys(storedEntries(failing.username)[NUMBERED_ACCESSORY_UUID] as object)).toContain('certificate')
+    })
+
+    it.each(ORDERS)('clears nothing of a camera with the block at its first context, the camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+
+      RecordingProvisioning.save(harness.username, NUMBERED_ACCESSORY_UUID, wholeEntry())
+
+      // The entry's provisioned parts as stored, its marks left out, since the camera's clips may move them.
+      const provisioned = Object.fromEntries(Object.entries(storedEntries(harness.username)[NUMBERED_ACCESSORY_UUID] as object)
+        .filter(([field]) => !['clipMark', 'sequenceMark'].includes(field)))
+
+      await harness.run(blockCamera(false), configure)
+
+      expect(storedEntries(harness.username)[NUMBERED_ACCESSORY_UUID]).toMatchObject(provisioned)
+    })
+
+    it.each([
+      ['a legacy camera restored with the block', legacyCamera, blockCamera],
+      ['a camera with the block restored without it', blockCamera, legacyCamera],
+    ])('moves nothing at a second restart in the same mode after %s, its sensors adopted and its numbers, its saved state and its configuration '
+      + 'number kept', async (_, from, to) => {
+      const harness = restartHarness()
+
+      await harness.run(from(false), 'before')
+
+      const switched = to()
+      const second = await harness.run(switched, 'before')
+      const again = to()
+      const third = await harness.run(again, 'before')
+
+      expect(third.accessory.services).toEqual(expect.arrayContaining([again.motionService, again.occupancyService]))
+      expect(numbersOf(third.accessory)).toEqual(numbersOf(second.accessory))
+      expect(savedKeysOf(third.accessory)).toEqual(savedKeysOf(second.accessory))
+      expect(again.serialize()).toEqual(switched.serialize())
+      expect([third.atPublish, third.afterPass]).toEqual([second.afterPass, second.afterPass])
+    })
+  })
+
+  describe('the configuration number', () => {
+    // The types whose value the hashed representation writes, each a value that states a camera's configuration.
+    const VALUE_TYPES = [
+      Characteristic.CameraCapabilitiesData,
+      Characteristic.SupportedVideoStreamTiers,
+      Characteristic.SupportedAudioStreamTiers,
+      Characteristic.WebRTCSupportedVideoStreamTiers,
+      Characteristic.WebRTCSupportedAudioStreamTiers,
+    ].map(({ UUID }) => UUID)
+
+    // A camera removed at its row's end. No policy outlives the row.
+    function removedAfter(camera: CameraController): CameraController {
+      onTestFinished(() => camera.handleControllerRemoved())
+
+      return camera
+    }
+
+    // Each characteristic of a numbered accessory: its type, the value it holds and the value its hashed representation writes.
+    function hashedValuesOf(camera: CameraController): { hashed: unknown, held: unknown, UUID: string }[] {
+      return numberedAccessory(removedAfter(camera)).services.flatMap(service => service.characteristics.map(characteristic => ({
+        hashed: characteristic.internalHAPRepresentation().value,
+        held: characteristic.value,
+        UUID: characteristic.UUID,
+      })))
+    }
+
+    // The two-sensor camera with the block, the first sensor's second tier at the given bitrate.
+    function cameraAt(bitrate: number): CameraController {
+      return new CameraController(capabilitiesCameraOptions({
+        videoSensors: [
+          videoSensor(FIRST_VIDEO_SENSOR.uuid, {
+            tiers: FIRST_VIDEO_SENSOR.tiers.map((tier, index) => (index === 1)
+              ? { ...tier, bitrate }
+              : { ...tier }),
+          }),
+          SECOND_VIDEO_SENSOR,
+        ],
+        streaming: idleStreaming(),
+      }))
+    }
+
+    it('hashes the values of Camera Capabilities Data and each tier list of a camera with the block and null for every other value, and null for '
+      + 'every value of a legacy camera', () => {
+      const block = hashedValuesOf(new CameraController(twoSensorCameraOptions()))
+      const listed = block.filter(({ UUID }) => VALUE_TYPES.includes(UUID))
+
+      expect(new Set(listed.map(({ UUID }) => UUID))).toEqual(new Set(VALUE_TYPES))
+      expect(listed.every(({ hashed, held }) => (typeof held === 'string') && (hashed === held))).toBe(true)
+      expect(block.filter(({ UUID }) => !VALUE_TYPES.includes(UUID)).map(({ hashed }) => hashed)).toEqual(block.filter(({ UUID }) => !VALUE_TYPES.includes(UUID))
+        .map(() => null))
+      expect(hashedValuesOf(new CameraController(createCameraControllerOptions())).every(({ hashed }) => hashed === null)).toBe(true)
+    })
+
+    it.each([
+      ['before its publish', 'before'],
+      ['after its publish, as Homebridge restores a cached accessory, publishes it and then configures it', 'after'],
+    ] as const)('keeps its number at a restart with the same tier lists and raises it once at a changed tier\'s bitrate, the camera configured %s',
+      async (_, configure) => {
+        const harness = restartHarness()
+        const first = await harness.run(cameraAt(768), configure)
+        const same = await harness.run(cameraAt(768), configure)
+        const changed = await harness.run(cameraAt(900), configure)
+        const again = await harness.run(cameraAt(900), configure)
+        const raised = first.afterPass + 1
+
+        expect([same.atPublish, same.afterPass]).toEqual([first.afterPass, first.afterPass])
+        expect([changed.atPublish, changed.afterPass]).toEqual(configure === 'before'
+          ? [raised, raised]
+          : [first.afterPass, raised])
+        expect([again.atPublish, again.afterPass]).toEqual([raised, raised])
+      }, 20000)
   })
 
   describe('handleSnapshotRequest', () => {
@@ -398,6 +920,3058 @@ describe('CameraController', () => {
       const serialized1 = controller.serialize()
 
       expect(serialized0).toEqual(serialized1)
+    })
+  })
+
+  describe('whether recording and streaming are allowed', () => {
+    // The cameras a row builds, removed after it. No policy or hold outlives its row.
+    const cameras: CameraController[] = []
+
+    afterEach(() => {
+      for (const camera of cameras.splice(0)) {
+        camera.handleControllerRemoved()
+      }
+    })
+
+    function configured(options: CameraControllerOptions): CameraController {
+      const made = new CameraController(options)
+
+      cameras.push(made)
+      made.constructServices()
+      made.configureServices()
+
+      return made
+    }
+
+    // The two-sensor camera with the block, its delegate a script that settles each start. A tier the camera raises in service ends quietly.
+    function blockOptions(): CameraControllerOptions {
+      return bufferCamera().options
+    }
+
+    // The camera's policy, which every gate and each property reads, the one a removal makes among them.
+    function policyOf(made: CameraController): OperatingModePolicy {
+      // @ts-expect-error: private access
+      return made.operatingMode
+    }
+
+    // What the properties read, streaming's first.
+    function allowed(made: CameraController): boolean[] {
+      return [made.streamingAllowed, made.recordingAllowed]
+    }
+
+    function cameraActive(made: CameraController): Characteristic {
+      return made.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive)
+    }
+
+    function recordingActive(made: CameraController): Characteristic {
+      return made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
+    }
+
+    it.each([
+      ['with the camera capabilities block', blockOptions],
+      ['without the block', createCameraControllerOptions],
+    ])('reads the user\'s switches on a camera %s, the whole state a factory reset leaves inside an operating-mode-change listener, and the new policy '
+      + 'after a removal', (_, options) => {
+      const made = configured(options())
+      const read: unknown[] = []
+      // Reads the properties at each change of a switch they read.
+      const heard = ({ field }: OperatingModeChange): void => {
+        if (['homeKitCameraActive', 'recordingActive'].includes(field)) {
+          read.push([
+            field,
+            ...allowed(made),
+          ])
+        }
+      }
+
+      handPublishedContext(made)
+      read.push(allowed(made))
+      recordingActive(made).updateValue(Characteristic.Active.ACTIVE)
+      read.push(allowed(made))
+      cameraActive(made).updateValue(Characteristic.HomeKitCameraActive.OFF)
+      read.push(allowed(made))
+
+      // The reset stores every switch before it raises the event for any: the listener reads the whole state it leaves at each change, the camera on and
+      // recording off.
+      made.on(CameraControllerEvents.OPERATING_MODE_CHANGED, heard)
+      made.handleFactoryReset()
+      made.off(CameraControllerEvents.OPERATING_MODE_CHANGED, heard)
+      recordingActive(made).updateValue(Characteristic.Active.ACTIVE)
+      read.push(allowed(made))
+
+      // A removal resets the camera and makes a new policy, which a configure binds to the new services: recording turned on there reads on while the
+      // dropped policy, bound to the dropped services the removal's reset turned off, reads off.
+      const dropped = policyOf(made)
+
+      made.handleControllerRemoved()
+      made.constructServices()
+      made.configureServices()
+      recordingActive(made).updateValue(Characteristic.Active.ACTIVE)
+      read.push([
+        ...allowed(made),
+        dropped.recordingAllowed(),
+      ])
+
+      expect(policyOf(made)).not.toBe(dropped)
+      expect(read).toEqual([
+        [true, false],
+        [true, true],
+        [false, false],
+        ['recordingActive', true, false],
+        ['homeKitCameraActive', true, false],
+        [true, true],
+        [true, true, false],
+      ])
+    })
+
+    it('reads each property true on a camera with the block whose switches allow recording and streaming and which is out of service, handed no context '
+      + 'and then stated away, while its own gates read it out of service', () => {
+      const made = configured(blockOptions())
+      const read: boolean[][] = []
+      // What the properties read, then the policy's own in-service reads beside them.
+      const reading = (): boolean[] => [
+        ...allowed(made),
+        policyOf(made).streamingInService(),
+        policyOf(made).recordingInService(),
+      ]
+
+      recordingActive(made).updateValue(Characteristic.Active.ACTIVE)
+      read.push(reading())
+      made.updateSourceState('away')
+      read.push(reading())
+
+      expect(read).toEqual([
+        [true, true, false, false],
+        [true, true, false, false],
+      ])
+    })
+
+    it.each([
+      {
+        disabled: [false, false],
+        options: blockOptions,
+        reading: 'not allowed',
+        which: 'with the camera capabilities block',
+      },
+      {
+        disabled: [true, true],
+        options: createCameraControllerOptions,
+        reading: 'as its other switches read',
+        which: 'without the block',
+      },
+    ])('reads recording and streaming $reading on a camera $which whose Camera Operating Mode service carries a Manually Disabled turned on', ({
+      disabled,
+      options,
+    }) => {
+      const made = configured(options())
+      const read: boolean[][] = []
+
+      recordingActive(made).updateValue(Characteristic.Active.ACTIVE)
+      read.push(allowed(made))
+      made.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.ManuallyDisabled).updateValue(1)
+      read.push(allowed(made))
+
+      expect(read).toEqual([
+        [true, true],
+        disabled,
+      ])
+    })
+  })
+
+  describe('the recording state reported once the restore completes', () => {
+    const USERNAME = 'AB:CD:EF:00:44:01'
+    const BRIDGE_USERNAME = 'AB:CD:EF:00:44:02'
+    const ACCESSORY_UUID = uuid.generate('camera restore report')
+    const published: Accessory[] = []
+
+    afterEach(async () => {
+      for (const target of published.splice(0)) {
+        await target.unpublish()
+        await target.destroy()
+      }
+
+      for (const username of [USERNAME, BRIDGE_USERNAME]) {
+        Accessory.cleanupAccessoryData(username)
+      }
+    })
+
+    // Publishes an accessory through the advertiser the suite mocks, and nothing is announced.
+    async function publish(target: Accessory, username: string): Promise<void> {
+      published.push(target)
+      await target.publish({
+        advertiser: MDNSAdvertiser.BONJOUR,
+        category: Categories.CAMERA,
+        pincode: '031-45-154',
+        username,
+      })
+    }
+
+    // A camera whose delegate records each recording state and configuration it hears, in order.
+    function recordedCamera(): { camera: CameraController, heard: string[] } {
+      const heard: string[] = []
+      const delegate = Object.assign(new MockDelegate(), {
+        updateRecordingActive: (active: boolean) => heard.push(`active ${active}`),
+        updateRecordingConfiguration: (configuration: unknown) => heard.push(configuration === undefined
+          ? 'no configuration'
+          : 'configuration'),
+      })
+
+      return {
+        camera: new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate)),
+        heard,
+      }
+    }
+
+    // The accessory a cache restores at startup, its camera's recording Active saved on.
+    function cachedAccessory(): Accessory {
+      const saved = new Accessory('Camera', ACCESSORY_UUID)
+      const camera = new CameraController(createCameraControllerOptions())
+      saved.configureController(camera)
+      camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value = Characteristic.Active.ACTIVE
+
+      return Accessory.deserialize(Accessory.serialize(saved))
+    }
+
+    // A stored camera record in the layout that keeps the operating mode beside the selected configuration, with or without recording active.
+    function storeRecord(recordingActive?: boolean): void {
+      const reference = new CameraController(createCameraControllerOptions())
+      reference.constructServices()
+      const state: CameraControllerState = {
+        streamManagements: [],
+        recordingManagement: {
+          configurationHash: reference.serialize()!.recordingManagement!.configurationHash,
+          selectedConfiguration: SELECTED_CONFIGURATION,
+          recordingActive,
+          recordingAudioActive: false,
+          eventSnapshotsActive: true,
+          homeKitCameraActive: true,
+          periodicSnapshotsActive: true,
+        },
+      }
+
+      reference.handleControllerRemoved()
+      HAPStorage.storage().setItemSync(ControllerStorage.persistKey(USERNAME), {
+        accessories: {
+          [ACCESSORY_UUID]: [
+            {
+              type: 'camera',
+              controllerData: {
+                data: state,
+              },
+            },
+          ],
+        },
+      })
+    }
+
+    // Opens a recording the camera lets through and acknowledges its end as the hub does. The stream frees the camera.
+    async function recordAndAcknowledge(camera: CameraController): Promise<void> {
+      const connection = {
+        addProtocolHandler: vi.fn(),
+        on: vi.fn(),
+        remoteAddress: 'test',
+        removeListener: vi.fn(),
+        removeProtocolHandler: vi.fn(),
+        sendEvent: vi.fn(),
+        sendResponse: vi.fn(),
+      }
+
+      // @ts-expect-error: private access
+      camera.recordingManagement!.handleDataSendOpen(connection, 7, {
+        reason: 'motion',
+        streamId: 1,
+        target: 'controller',
+        type: 'ipcamera.recording',
+      })
+      await settle()
+      connection.addProtocolHandler.mock.calls[0][1].eventHandler[Topics.ACK]({ endOfStream: true, streamId: 1 })
+    }
+
+    it('tells the delegate a cached recording Active once its published accessory\'s restore completes, after a configuration the restore replays', async () => {
+      const bare = recordedCamera()
+      const withoutRecord = cachedAccessory()
+      withoutRecord.configureController(bare.camera)
+
+      expect(bare.heard).toEqual([])
+
+      await publish(withoutRecord, USERNAME)
+
+      expect(bare.heard).toEqual(['active true'])
+
+      await withoutRecord.unpublish()
+      await withoutRecord.destroy()
+      storeRecord()
+      const replayed = recordedCamera()
+      const withRecord = cachedAccessory()
+      withRecord.configureController(replayed.camera)
+
+      await publish(withRecord, USERNAME)
+
+      expect(replayed.heard).toEqual(['configuration', 'active true'])
+    })
+
+    it('reports nothing more at the first recording once the restore reported the recording state', async () => {
+      storeRecord()
+      const { camera, heard } = recordedCamera()
+      const target = cachedAccessory()
+      target.configureController(camera)
+      await publish(target, USERNAME)
+
+      await recordAndAcknowledge(camera)
+
+      expect(heard).toEqual(['configuration', 'active true'])
+    })
+
+    it('reports nothing at the context once a stored record restored and reported the recording state', async () => {
+      storeRecord(true)
+      const { camera, heard } = recordedCamera()
+      const target = cachedAccessory()
+      target.configureController(camera)
+
+      await publish(target, USERNAME)
+
+      expect(heard).toEqual(['configuration', 'active true'])
+    })
+
+    it('reports a cached recording Active again at the first context of a controller removed and configured again on its accessory', async () => {
+      const bridge = new Bridge('Bridge', uuid.generate('camera restore report bridge'))
+      await publish(bridge, BRIDGE_USERNAME)
+      const { camera, heard } = recordedCamera()
+      const target = new Accessory('Camera', ACCESSORY_UUID)
+      const adopt = (): void => {
+        camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value = Characteristic.Active.ACTIVE
+      }
+      target.configureController(camera)
+      adopt()
+
+      bridge.addBridgedAccessory(target)
+
+      expect(heard).toEqual(['active true'])
+
+      target.removeController(camera)
+      bridge.removeBridgedAccessory(target)
+      target.configureController(camera)
+      adopt()
+      heard.length = 0
+
+      bridge.addBridgedAccessory(target)
+
+      expect(heard).toEqual(['active true'])
+    })
+  })
+
+  describe('the recording services of a camera with the capabilities block, which gives no legacy recording options', () => {
+    const CONFIGURATION_CHARACTERISTICS = [
+      Characteristic.SupportedCameraRecordingConfiguration,
+      Characteristic.SupportedVideoRecordingConfiguration,
+      Characteristic.SupportedAudioRecordingConfiguration,
+      Characteristic.SelectedCameraRecordingConfiguration,
+    ]
+
+    // The cameras a row builds, removed after it. No policy or stream outlives its row.
+    const cameras: CameraController[] = []
+
+    afterEach(() => {
+      for (const camera of cameras.splice(0)) {
+        camera.handleControllerRemoved()
+      }
+
+      vi.restoreAllMocks()
+    })
+
+    // A camera built from the options given, its services constructed or adopted from a saved map and configured.
+    function configured(options: CameraControllerOptions, saved?: CameraControllerServiceMap): CameraController {
+      const camera = new CameraController(options)
+
+      cameras.push(camera)
+
+      if (saved) {
+        camera.initWithServices(saved)
+      } else {
+        camera.constructServices()
+      }
+
+      camera.configureServices()
+
+      return camera
+    }
+
+    function heldConfigurationCharacteristics(camera: CameraController): boolean[] {
+      return CONFIGURATION_CHARACTERISTICS.map(type => camera.recordingManagement!.recordingManagementService.testCharacteristic(type))
+    }
+
+    it('keeps the legacy recording services under their keys, its recording service carrying Active and Recording Audio Active alone', () => {
+      const camera = new CameraController(twoSensorCameraOptions())
+
+      cameras.push(camera)
+
+      const map = camera.constructServices()
+
+      camera.configureServices()
+
+      expect(map.cameraEventRecordingManagement).toBe(camera.recordingManagement!.recordingManagementService)
+      expect(map.cameraOperatingMode).toBe(camera.recordingManagement!.operatingModeService)
+      expect(map.dataStreamTransportManagement).toBe(camera.recordingManagement!.dataStreamManagement.getService())
+      expect(camera.recordingManagement!.options).toBeUndefined()
+      expect(camera.recordingManagement!.recordingManagementService.characteristics.map(({ UUID }) => UUID)).toEqual([
+        Characteristic.Active.UUID,
+        Characteristic.RecordingAudioActive.UUID,
+      ])
+    })
+
+    it('reports recording Active to its recorder and never a configuration, and saves no recording state, the factory reset\'s report included', async () => {
+      const camera = configured(twoSensorCameraOptions())
+      const recorder = camera.recordingManagement!.delegate
+      const updateRecordingActive = vi.spyOn(recorder, 'updateRecordingActive')
+      const updateRecordingConfiguration = vi.spyOn(recorder, 'updateRecordingConfiguration')
+
+      camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      await settle()
+
+      const state = camera.serialize()!
+
+      camera.handleFactoryReset()
+
+      expect(state.recordingManagement).toBeUndefined()
+      expect(state.operatingMode?.recordingActive).toBe(true)
+      expect(updateRecordingActive.mock.calls).toEqual([
+        [true],
+        [false],
+      ])
+      expect(updateRecordingConfiguration).not.toHaveBeenCalled()
+    })
+
+    it('adopts the services a camera with the options saved, removing the configuration characteristics, ignoring the selection and forcing no stream on', async () => {
+      const dual = new CameraController(createCameraControllerOptions())
+      const saved = dual.constructServices()
+
+      dual.configureServices()
+      dual.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
+      dual.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      await settle()
+
+      for (const stream of dual.streamManagements) {
+        stream.service.updateCharacteristic(Characteristic.Active, false)
+      }
+
+      // The camera that saved the services leaves them, as a restart does, before the camera with the block adopts them.
+      const state = dual.serialize()!
+      const configurationChanges = vi.fn()
+
+      dual.handleControllerRemoved()
+
+      expect(state.recordingManagement?.selectedConfiguration).toBe(SELECTED_CONFIGURATION)
+      saved.cameraEventRecordingManagement!.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, configurationChanges)
+
+      const camera = configured(twoSensorCameraOptions(), saved)
+      const updateRecordingConfiguration = vi.spyOn(camera.recordingManagement!.delegate, 'updateRecordingConfiguration')
+
+      camera.deserialize(state)
+
+      expect(camera.recordingManagement!.recordingManagementService).toBe(saved.cameraEventRecordingManagement)
+      expect(heldConfigurationCharacteristics(camera)).toEqual([false, false, false, false])
+      expect(configurationChanges).toHaveBeenCalled()
+      expect(updateRecordingConfiguration).not.toHaveBeenCalled()
+      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+
+      for (const stream of camera.streamManagements) {
+        expect(stream.service.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      }
+    })
+
+    it('restores its state on a camera that gives the options with no throw and no reset, its recording Active restored and nothing selected', async () => {
+      const buffered = configured(twoSensorCameraOptions())
+
+      buffered.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      await settle()
+
+      const camera = configured(createCameraControllerOptions())
+      const handleFactoryReset = vi.spyOn(camera, 'handleFactoryReset')
+
+      expect(() => camera.deserialize(buffered.serialize()!)).not.toThrow()
+      expect(handleFactoryReset).not.toHaveBeenCalled()
+      expect(camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      expect(heldConfigurationCharacteristics(camera)).toEqual([true, true, true, true])
+      // @ts-expect-error: private access
+      expect(camera.recordingManagement!.selectedConfiguration).toBeUndefined()
+    })
+
+    it('forces every stream on when its stored state meets a camera without recording', () => {
+      const buffered = configured(twoSensorCameraOptions())
+      const camera = configured({
+        ...createCameraControllerOptions(),
+        recording: undefined,
+      })
+      const stateChange = vi.fn()
+
+      for (const stream of buffered.streamManagements) {
+        stream.service.updateCharacteristic(Characteristic.Active, false)
+      }
+
+      camera.setupStateChangeDelegate(stateChange)
+      camera.deserialize(buffered.serialize()!)
+
+      for (const stream of camera.streamManagements) {
+        expect(stream.service.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      }
+
+      expect(stateChange).toHaveBeenCalled()
+    })
+
+    it('leaves its streams as they stand on a camera that gives the legacy recording options restoring a state saved with the capabilities block, which '
+      + 'holds no stream, forcing none on while it records', () => {
+      const state = configured(twoSensorCameraOptions()).serialize()!
+      const camera = configured(createCameraControllerOptions())
+
+      for (const stream of camera.streamManagements) {
+        stream.service.updateCharacteristic(Characteristic.Active, false)
+      }
+
+      camera.deserialize(state)
+
+      expect(state.recordingManagement).toBeUndefined()
+      expect(state.streamManagements).toEqual([])
+      expect(camera.streamManagements).toHaveLength(2)
+
+      for (const stream of camera.streamManagements) {
+        expect(stream.service.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.INACTIVE)
+      }
+    })
+
+    it('throws a TypeError naming the rule for a camera without the capabilities block whose recording option gives no recording options', () => {
+      const delegate = new MockDelegate()
+
+      expect(() => new CameraController({
+        ...createCameraControllerOptions(),
+        // @ts-expect-error The types refuse a recording option without its options, which an untyped caller can still give.
+        recording: { delegate },
+      })).toThrow(new TypeError(
+        'A camera without the camera capabilities block needs the recording option\'s options, because it records through them alone.',
+      ))
+    })
+  })
+
+  describe('a camera that records from its camera buffer', () => {
+    const USERNAME = 'AB:CD:EF:00:44:03'
+    const ACCESSORY_UUID = uuid.generate('camera buffer recording')
+    const SENSOR_UUID = FIRST_VIDEO_SENSOR.uuid.toLowerCase()
+
+    // The accessories and cameras a row builds, destroyed and removed after it. No hold, recording or policy outlives its row.
+    const accessories: Accessory[] = []
+    const cameras: CameraController[] = []
+
+    afterEach(async () => {
+      for (const accessory of accessories.splice(0)) {
+        await accessory.unpublish()
+        await accessory.destroy()
+      }
+
+      for (const camera of cameras.splice(0)) {
+        camera.handleControllerRemoved()
+      }
+
+      Accessory.cleanupAccessoryData(USERNAME)
+      vi.restoreAllMocks()
+    })
+
+    function camera(options: CameraControllerOptions): CameraController {
+      const made = new CameraController(options)
+
+      cameras.push(made)
+
+      return made
+    }
+
+    // Publishes an accessory through the advertiser the suite mocks, and nothing is announced.
+    async function publish(target: Accessory): Promise<void> {
+      accessories.push(target)
+      await target.publish({
+        advertiser: MDNSAdvertiser.BONJOUR,
+        category: Categories.CAMERA,
+        pincode: '031-45-154',
+        username: USERNAME,
+      })
+    }
+
+    // An accessory's multi-tier stream services, in its order.
+    function multiTierOf(target: Accessory): Service[] {
+      return target.services.filter(service => service.UUID === Service.CameraMultiTierRTPStreamManagement.UUID)
+    }
+
+    function statusActiveOf(services: readonly Service[]): unknown[] {
+      return services.map(service => service.getCharacteristic(Characteristic.StatusActive).value)
+    }
+
+    // Each service of an accessory in order with its type and subtype, and each of its characteristics' types in order.
+    function shapeOf(target: Accessory): unknown[] {
+      return target.services.map(({ characteristics, subtype, UUID }) => [
+        UUID,
+        subtype,
+        characteristics.map(({ UUID }) => UUID),
+      ])
+    }
+
+    /* What the two-sensor camera saved at its first publish when it recorded through its plugin's recording delegate with no legacy recording options, a
+     * setup the camera controller refuses beside the block, written out because no camera the library builds saves it: each service the camera built,
+     * under its key and in its order, with each characteristic's value and the properties the library set on it beyond its type's own; the camera's
+     * state; and the accessory record's configuration hash and number. The accessory's own services stand first and last, as its publish places them.
+     */
+    type SavedCharacteristic = readonly [WithUUID<new () => Characteristic>, Nullable<CharacteristicValue>, Partial<CharacteristicProps>?]
+
+    type SavedService = readonly [
+      string | undefined,
+      WithUUID<new (displayName?: string, subtype?: string) => Service>,
+      string | undefined,
+      readonly SavedCharacteristic[],
+    ]
+
+    const ADMIN_WRITE = {
+      adminOnlyAccess: [Access.WRITE],
+    }
+
+    function savedTierStream(sensorUUID: string, identifier: string): SavedService {
+      return [
+        `cameraCapabilities:multiTierStream:${sensorUUID}`,
+        Service.CameraMultiTierRTPStreamManagement,
+        sensorUUID,
+        [
+          [Characteristic.StreamingEnabled, true],
+          [Characteristic.StatusActive, true],
+          [
+            Characteristic.SupportedVideoStreamTiers,
+            'AQECAgFjAxoBBAEAAAACAQIDBKQGAAAEAoAHBQI4BAYBHgAAAxoBBAIAAAACAQMDBAADAAAEAgAFBQLQAgYBHgAAAxoBBAMAAAACAQQDBLQAAAAEAoACBQJoAQYBDw==',
+          ],
+          [Characteristic.SupportedAudioStreamTiers, 'AQEDAgFuAxgBBAEAAAACBMBdAAADAQQEAQIFARQGAQE='],
+          [Characteristic.SupportedRTPConfiguration, 'AgEA'],
+          [Characteristic.SetupEndpoints, null],
+          [Characteristic.RTPStreamingControl, null],
+          [Characteristic.SensorUUID, identifier],
+        ],
+      ]
+    }
+
+    const SAVED_SERVICES: readonly SavedService[] = [
+      [
+        'cameraCapabilities:cameraCapabilities',
+        Service.CameraCapabilities,
+        '',
+        [
+          [Characteristic.Version, '17.99'],
+          [Characteristic.CameraCapabilitiesData, 'AQEBAk4BJAEIAQKABwICOAQCENEAAAEAAEAAgAAAAAAAAAEDAQEEAQEFAAAAASQBCAECAAUCAtACAhDSAAACAABAAIAAAAAAAAACAwH/BAECBQA='],
+        ],
+      ],
+      [
+        'cameraCapabilities:globalOperatingMode',
+        Service.CameraGlobalOperatingMode,
+        '',
+        [
+          [Characteristic.HomeKitCameraActive, 1, ADMIN_WRITE],
+          [Characteristic.StreamingEnabled, true],
+          [Characteristic.CameraOperatingModeIndicator, 1, ADMIN_WRITE],
+        ],
+      ],
+      savedTierStream(FIRST_VIDEO_SENSOR.uuid.toLowerCase(), '0QAAAQAAQACAAAAAAAAAAQ=='),
+      savedTierStream(SECOND_VIDEO_SENSOR.uuid.toLowerCase(), '0gAAAgAAQACAAAAAAAAAAg=='),
+      [
+        'cameraCapabilities:cameraBufferManagement',
+        Service.CameraBufferManagement,
+        '',
+        [
+          [Characteristic.BufferUploadCommand, null],
+          [
+            Characteristic.BufferActivityCommand,
+            null,
+            { transient: true },
+          ],
+          [Characteristic.BufferEventCommand, null],
+          [Characteristic.BufferEventSequenceNumber, 0],
+          [
+            Characteristic.CameraRecordingPublishingPoint,
+            null,
+            {
+              adminOnlyAccess: [Access.READ, Access.WRITE],
+              sensitive: true,
+              transient: true,
+            },
+          ],
+        ],
+      ],
+      [
+        'cameraCapabilities:cameraKeyManagement',
+        Service.CameraKeyManagement,
+        '',
+        [
+          [Characteristic.CameraKey, null, ADMIN_WRITE],
+          [Characteristic.CameraKeyID, ''],
+        ],
+      ],
+      [
+        'cameraCapabilities:cameraClientCertificateManagement',
+        Service.CameraClientCertificateManagement,
+        '',
+        [
+          [Characteristic.CameraClientCSR, null],
+          [
+            Characteristic.CameraClientCertificate,
+            null,
+            {
+              adminOnlyAccess: [Access.READ, Access.WRITE],
+            },
+          ],
+          [Characteristic.CameraClientCertificateStatus, 'AQEB'],
+        ],
+      ],
+      [
+        'microphone',
+        Service.Microphone,
+        '',
+        [
+          [Characteristic.Mute, false],
+          [Characteristic.Volume, 100],
+        ],
+      ],
+      [
+        'speaker',
+        Service.Speaker,
+        '',
+        [
+          [Characteristic.Mute, false],
+          [Characteristic.Volume, 100],
+        ],
+      ],
+      [
+        'motionService',
+        Service.MotionSensor,
+        '',
+        [
+          [Characteristic.MotionDetected, false],
+          [Characteristic.StatusActive, true],
+          [Characteristic.MotionEnabled, true],
+          [Characteristic.ContributingSensors, 'AQA='],
+        ],
+      ],
+      [
+        'occupancyService',
+        Service.OccupancySensor,
+        '',
+        [
+          [Characteristic.OccupancyDetected, 0],
+          [Characteristic.StatusActive, true],
+        ],
+      ],
+      [
+        'cameraEventRecordingManagement',
+        Service.CameraRecordingManagement,
+        '',
+        [
+          [Characteristic.Active, 0, ADMIN_WRITE],
+          [Characteristic.RecordingAudioActive, 0],
+        ],
+      ],
+      [
+        'cameraOperatingMode',
+        Service.CameraOperatingMode,
+        '',
+        [
+          [Characteristic.EventSnapshotsActive, 1, ADMIN_WRITE],
+          [Characteristic.HomeKitCameraActive, 1, ADMIN_WRITE],
+          [Characteristic.PeriodicSnapshotsActive, 1, ADMIN_WRITE],
+        ],
+      ],
+      [
+        'dataStreamTransportManagement',
+        Service.DataStreamTransportManagement,
+        '',
+        [
+          [Characteristic.SetupDataStreamTransport, ''],
+          [Characteristic.SupportedDataStreamTransportConfiguration, 'AQMBAQA='],
+          [Characteristic.Version, '1.0'],
+        ],
+      ],
+      [
+        undefined,
+        Service.ProtocolInformation,
+        undefined,
+        [
+          [Characteristic.Version, '1.1.0'],
+        ],
+      ],
+    ]
+
+    const SAVED_STATE: CameraControllerState = {
+      streamManagements: [],
+      operatingMode: {
+        eventSnapshotsActive: true,
+        globalStreamingEnabled: true,
+        homeKitCameraActive: true,
+        manuallyDisabled: false,
+        motionEnabled: true,
+        nightVision: false,
+        operatingModeIndicator: true,
+        periodicSnapshotsActive: true,
+        recordingActive: false,
+        recordingAudioActive: false,
+        thirdPartyCameraActive: false,
+      },
+      multiTierStreamManagements: {
+        [FIRST_VIDEO_SENSOR.uuid.toLowerCase()]: { streamingEnabled: true },
+        [SECOND_VIDEO_SENSOR.uuid.toLowerCase()]: { streamingEnabled: true },
+      },
+    }
+
+    const SAVED_RECORD = { configHash: 'd565436eb68211c1e8dbaf7556c74052d7babbab', configVersion: 2 }
+
+    // The accessory as the accessory cache holds it, the camera's service map among its controllers, built from the saved services.
+    function savedAccessory(): SerializedAccessory {
+      const saved = new Accessory('Camera D598', ACCESSORY_UUID)
+      const map: Record<string, Service> = {}
+
+      for (const [key, type, subtype, characteristics] of SAVED_SERVICES) {
+        const service = new type('', subtype)
+
+        for (const characteristic of [...service.characteristics]) {
+          if (!characteristics.some(([held]) => held.UUID === characteristic.UUID)) {
+            service.removeCharacteristic(characteristic)
+          }
+        }
+
+        for (const [held, value, props] of characteristics) {
+          const characteristic = service.getCharacteristic(held)
+
+          if (props) {
+            characteristic.setProps(props)
+          }
+
+          characteristic.value = value
+        }
+
+        saved.addService(service)
+
+        if (key !== undefined) {
+          map[key] = service
+        }
+      }
+
+      for (const key of ['dataStreamTransportManagement', 'motionService', 'occupancyService']) {
+        map.cameraEventRecordingManagement.addLinkedService(map[key])
+      }
+
+      return {
+        ...Accessory.serialize(saved),
+        controllers: [
+          {
+            services: Object.fromEntries(Object.entries(map).map(([key, service]) => [
+              key,
+              service.getServiceId(),
+            ])),
+            type: 'camera',
+          },
+        ],
+        lastKnownUsername: USERNAME,
+      }
+    }
+
+    it('throws a TypeError naming the rule for a top-level recording option beside the block, with the block\'s own and without it, and a prebuffer '
+      + 'that is not a whole number from 0 to 30000', () => {
+      const block = bufferCamera().options.cameraCapabilities
+      const { recording } = createCameraControllerOptions()
+
+      for (const own of [{}, undefined]) {
+        // @ts-expect-error The types refuse the top-level recording option beside the block.
+        expect(() => new CameraController({
+          ...twoSensorCameraOptions(),
+          cameraCapabilities: { ...block, recording: own },
+          recording,
+        })).toThrow(new TypeError('A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.'))
+      }
+
+      for (const prebuffer of [-1, 1.5, 30001]) {
+        expect(() => new CameraController(bufferCamera({ prebuffer }).options)).toThrow(new TypeError(
+          `The prebuffer of the camera capabilities block's recording option, ${prebuffer}, is not a whole number of milliseconds from 0 to 30000.`,
+        ))
+      }
+    })
+
+    it('throws a TypeError naming a shouldRecord that is not a function, and throws it before refusing a member of the other form beside the block', () => {
+      const { options } = bufferCamera({
+        // @ts-expect-error The types refuse a shouldRecord that is not a function, which an untyped caller can still give.
+        shouldRecord: 1,
+      })
+      const refusal = new TypeError('The recording option of the camera capabilities block has a shouldRecord that is not a function.')
+
+      expect(() => new CameraController(options)).toThrow(refusal)
+      // @ts-expect-error The types refuse a member of the other form beside the block.
+      expect(() => new CameraController({
+        ...options,
+        delegate: new MockDelegate(),
+        recording: createCameraControllerOptions().recording,
+      })).toThrow(refusal)
+    })
+
+    it('throws the same TypeError for a top-level recording option beside the block that carries a delegate and no recording options', () => {
+      const delegate = new MockDelegate()
+
+      expect(() => new CameraController({
+        ...bufferCamera().options,
+        // @ts-expect-error The types refuse a top-level recording option without its options, which an untyped caller can still give beside the block.
+        recording: { delegate },
+      })).toThrow(new TypeError('A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.'))
+    })
+
+    it('records by default the block\'s first sensor and its best tier with a prebuffer of 5000, and throws nothing for a block with no recording option',
+      () => {
+        const options = bufferCamera().options
+        const { cameraCapabilities: block } = options
+        // The first sensor's tiers stated smallest first.
+        const reordered = camera({
+          ...options,
+          cameraCapabilities: {
+            ...block,
+            videoSensors: block.videoSensors.map((sensor, index) => index === 0
+              ? {
+                  ...sensor,
+                  tiers: [...sensor.tiers].reverse(),
+                }
+              : sensor),
+          },
+        })
+
+        expect(() => camera(bufferCamera().options)).not.toThrow()
+        // @ts-expect-error: private access
+        expect(reordered.bufferRecording).toEqual({ prebuffer: 5000, sensorUUID: SENSOR_UUID, tierId: 1 })
+      })
+
+    it('records the tier its entry marks recorded, the second sensor\'s tier 2, holding that tier while recording is allowed', async () => {
+      const options = bufferCamera({ prebuffer: 0 }).options
+      const { delegate } = options.cameraCapabilities.streaming
+      const marked = camera({
+        ...options,
+        cameraCapabilities: {
+          ...options.cameraCapabilities,
+          videoSensors: options.cameraCapabilities.videoSensors.map((sensor, index) => index === 1
+            ? {
+                ...sensor,
+                tiers: sensor.tiers.map(tier => ({ ...tier, recorded: tier.id === 2 })),
+              }
+            : sensor),
+        },
+      })
+
+      marked.constructServices()
+      marked.configureServices()
+      handPublishedContext(marked)
+      marked.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+      await settle()
+
+      // @ts-expect-error: private access
+      expect(marked.bufferRecording).toEqual({
+        prebuffer: 0,
+        sensorUUID: SECOND_VIDEO_SENSOR.uuid.toLowerCase(),
+        tierId: 2,
+      })
+      expect(streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id])).toEqual([
+        [
+          SECOND_VIDEO_SENSOR.uuid.toLowerCase(),
+          2,
+        ],
+      ])
+    })
+
+    it('reaches nothing a configure advertises, holds or calls from a change to the plugin\'s entries after construction', async () => {
+      const zones = motionZonesFunction()
+      const later = motionZonesFunction()
+      const options = bufferCamera().options
+      const { delegate } = options.cameraCapabilities.streaming
+      const sensors = [
+        videoSensor(FIRST_VIDEO_SENSOR.uuid, { motionZones: zones }),
+        videoSensor(SECOND_VIDEO_SENSOR.uuid, {
+          dimensions: { width: 1280, height: 720 },
+          intent: CameraSensorIntent.PACKAGE,
+        }),
+      ]
+      const built = camera({
+        ...options,
+        cameraCapabilities: { ...options.cameraCapabilities, videoSensors: sensors },
+      })
+      const advertised = (map: CameraControllerServiceMap): unknown[] => Object.keys(map).filter(key => key.startsWith('cameraCapabilities:')).flatMap(key => [
+        map[key]!.getCharacteristic(Characteristic.CameraCapabilitiesData).value,
+        map[key]!.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value,
+        map[key]!.getCharacteristic(Characteristic.SupportedAudioStreamTiers).value,
+      ])
+      const first = advertised(built.constructServices())
+
+      built.configureServices()
+      sensors[0].tiers[0].bitrate = 900
+      sensors[0].tiers[1].keepRunning = true
+      sensors[0].audio.bitrate = 64
+      sensors[0].motionZones = later
+      built.handleControllerRemoved()
+
+      const second = advertised(built.constructServices())
+
+      built.configureServices()
+      built.handleFactoryReset()
+      await settle()
+
+      expect(second).toEqual(first)
+      expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
+      expect(zones).toHaveBeenCalled()
+      expect(later).not.toHaveBeenCalled()
+    })
+
+    it('raises its hold once published on a restored camera recording is allowed on, and raises and releases it with each move of recording allowed, a '
+      + 'reset and a removal releasing it', async () => {
+      const saved = camera(bufferCamera().options).constructServices()
+
+      saved.cameraEventRecordingManagement!.getCharacteristic(Characteristic.Active).value = Characteristic.Active.ACTIVE
+
+      const options = bufferCamera().options
+      const { delegate } = options.cameraCapabilities.streaming
+      const restored = camera(options)
+      const active = (): Characteristic => restored.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
+      const calls = (): number[] => [
+        delegate.tierDemandStarted.mock.calls.length,
+        endsOf(delegate),
+      ]
+
+      restored.initWithServices(saved)
+      restored.configureServices()
+      handPublishedContext(restored)
+      await settle()
+
+      expect(calls()).toEqual([1, 0])
+      expect([streamsOf(delegate)[0].tier.sensorUUID, streamsOf(delegate)[0].tier.id]).toEqual([SENSOR_UUID, 1])
+
+      active().updateValue(Characteristic.Active.INACTIVE)
+      await settle()
+
+      expect(calls()).toEqual([1, 1])
+
+      active().updateValue(Characteristic.Active.ACTIVE)
+      await settle()
+      restored.handleFactoryReset()
+      await settle()
+
+      expect(calls()).toEqual([2, 2])
+
+      active().updateValue(Characteristic.Active.ACTIVE)
+      await settle()
+      restored.handleControllerRemoved()
+      await settle()
+
+      expect(calls()).toEqual([3, 3])
+    })
+
+    it('keeps its services and its state and gains each sensor\'s webrtc service, raising its configuration number once, when it moves from its '
+      + 'plugin\'s recording delegate to its camera buffer', async () => {
+      // A restart finds the accessory record, the cached accessory and the camera's state the camera saved, before the camera with the block adopts them.
+      HAPStorage.storage().setItemSync(AccessoryInfo.persistKey(USERNAME), SAVED_RECORD)
+
+      const restored = Accessory.deserialize(savedAccessory())
+      const shape = shapeOf(restored)
+      const buffered = camera(bufferCamera().options)
+      const sensorUUIDs = [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR].map(sensor => sensor.uuid.toLowerCase())
+
+      restored.configureController(buffered)
+      buffered.deserialize(SAVED_STATE)
+      await publish(restored)
+
+      // A camera with the block answers views from away, which is why the restore adds each sensor's WebRTC stream service after every service the accessory
+      // held, with that service's streaming enabled in the camera's state, and the configuration number rises once for them.
+      expect(restored._accessoryInfo!.getConfigVersion()).toBe(SAVED_RECORD.configVersion + 1)
+      expect(shapeOf(restored).slice(0, shape.length)).toEqual(shape)
+      expect(restored.services.slice(shape.length).map(({ subtype, UUID }) => [UUID, subtype]))
+        .toEqual(sensorUUIDs.map(sensorUUID => [Service.CameraWebRTCStreamManagement.UUID, sensorUUID]))
+      expect(buffered.serialize()).toEqual({
+        ...SAVED_STATE,
+        webRTCStreamManagements: Object.fromEntries(sensorUUIDs.map(sensorUUID => [
+          sensorUUID,
+          { streamingEnabled: true },
+        ])),
+        microphoneMuted: false,
+        speakerMuted: false,
+      })
+    })
+
+    it('adds each segment its recorder sends to the served record, where the HKSV3 recording management\'s open finds it by its place', async () => {
+      const options = bufferCamera().options
+      const { delegate } = options.cameraCapabilities.streaming
+      const buffered = camera(options)
+
+      buffered.constructServices()
+      buffered.configureServices()
+      handPublishedContext(buffered)
+
+      const { dataStreamManagement, recordingManagementService } = buffered.recordingManagement!
+
+      recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+
+      const stream = delegate.tierDemandStarted.mock.calls[0][0]
+
+      stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+
+      for (let index = 0; index < 241; index++) {
+        stream.write(tierStreamFragment({
+          picture: [
+            tierPicture({ keyframe: index % 30 === 0 }),
+          ],
+          pictureTime: BigInt(index * 3000),
+        }))
+      }
+
+      // @ts-expect-error: private access
+      const feed: ServedRecordings = buffered.servedRecordings
+      const begin = vi.spyOn(feed, 'begin')
+      const client = await DataStreamClient.connect(dataStreamManagement)
+
+      client.request(Protocols.DATA_SEND, Topics.OPEN, {
+        reason: 'motion',
+        streamId: 1,
+        target: 'controller',
+        type: 'ipcamera.recording',
+      })
+      await settle()
+
+      const recording = begin.mock.results[0].value as ServedRecording
+      const sent = client.events(Protocols.DATA_SEND, Topics.DATA).map(({ packets: [{ data }] }) => data as Buffer)
+      const fragment = recording.fragment(0)!
+
+      // The camera's default prebuffer of 5 seconds opens the recording at the keyframe of 3 seconds: one segment of 4 seconds stands whole at the open.
+      expect(recording.run?.initialization).toEqual(sent[0])
+      expect([sent.length, recording.length, fragment.timescaleDuration]).toEqual([2, 1, 120n * 3000n])
+      expect(feed.fragmentAt(fragment.place, 'start')).toEqual({ fragment, recording })
+    })
+
+    describe('its service, while its accessory is published', () => {
+      // Each value the services' Status Active moves to from here on, in order, a write that leaves it as it stands recording nothing.
+      function movesOf(services: readonly Service[]): unknown[] {
+        const moves: unknown[] = []
+
+        for (const service of services) {
+          service.getCharacteristic(Characteristic.StatusActive).on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue }: CharacteristicChange) => {
+            if (newValue !== oldValue) {
+              moves.push(newValue)
+            }
+          })
+        }
+
+        return moves
+      }
+
+      it('raises no kept tier and no recorded tier while its accessory is not published, recording and streaming on, leaving each multi-tier status active '
+        + 'on, and raises each once its accessory is published', async () => {
+        const { delegate, options } = bufferCamera({ prebuffer: 0 })
+        const made = camera({
+          ...options,
+          cameraCapabilities: {
+            ...options.cameraCapabilities,
+            videoSensors: options.cameraCapabilities.videoSensors.map((sensor, index) => ({
+              ...sensor,
+              tiers: sensor.tiers.map(tier => ({ ...tier, keepRunning: (index === 0) && (tier.id === 2) })),
+            })),
+          },
+        })
+        const accessory = new Accessory('Camera', ACCESSORY_UUID)
+
+        accessory.configureController(made)
+        made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+        await settle()
+
+        const unpublished = [
+          streamsOf(delegate).length,
+          statusActiveOf(multiTierOf(accessory)),
+        ]
+
+        await publish(accessory)
+        await settle()
+
+        expect(unpublished).toEqual([
+          0,
+          [true, true],
+        ])
+        expect([
+          streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id]),
+          statusActiveOf(multiTierOf(accessory)),
+        ]).toEqual([
+          [
+            [SENSOR_UUID, 2],
+            [SENSOR_UUID, 1],
+          ],
+          [true, true],
+        ])
+      })
+
+      it.each([
+        [
+          'before its unpublish, the cache holding each true, moving none',
+          'before',
+          [true, true],
+          [],
+        ],
+        [
+          'after its unpublish, as Homebridge\'s shutdown saves it, the cache holding each true, moving none',
+          'after',
+          [true, true],
+          [],
+        ],
+      ] as const)('moves no multi-tier status active to false at a configure after its accessory\'s publish, the accessory saved %s', async (_saved, order,
+        cached, moved) => {
+        const first = new Accessory('Camera', ACCESSORY_UUID)
+        const earlier = camera(bufferCamera().options)
+        let saved: SerializedAccessory
+
+        first.configureController(earlier)
+        await publish(first)
+        first.controllerStorage.save()
+
+        if (order === 'before') {
+          saved = Accessory.serialize(first)
+          await first.unpublish()
+        } else {
+          await first.unpublish()
+          saved = Accessory.serialize(first)
+        }
+
+        first.removeController(earlier)
+
+        // Homebridge restores the cached accessory, publishes it and then configures its camera, which means the listeners stand before the configure.
+        const restored = Accessory.deserialize(saved)
+
+        await publish(restored)
+
+        const services = multiTierOf(restored)
+        const held = statusActiveOf(services)
+        const moves = movesOf(services)
+
+        restored.configureController(camera(bufferCamera().options))
+        await settle()
+
+        expect([
+          held,
+          moves,
+          statusActiveOf(services),
+        ]).toEqual([
+          cached,
+          moved,
+          [true, true],
+        ])
+      })
+
+      it('writes each multi-tier status active false at its first context for a camera its stored state reads off and its cache holds true, configured '
+        + 'before its publish, and moves each to true once as the camera is switched on', async () => {
+        const first = new Accessory('Camera', ACCESSORY_UUID)
+        const earlier = camera(bufferCamera().options)
+        const cameraActive = (target: Accessory): Characteristic => target.getService(Service.CameraGlobalOperatingMode)!
+          .getCharacteristic(Characteristic.HomeKitCameraActive)
+
+        // The accessory is saved with the camera on, and the camera's stored state with it switched off after.
+        first.configureController(earlier)
+        await publish(first)
+
+        const saved = Accessory.serialize(first)
+
+        cameraActive(first).setValue(false)
+        await settle()
+        first.controllerStorage.save()
+        await first.unpublish()
+        first.removeController(earlier)
+
+        const restored = Accessory.deserialize(saved)
+        const services = multiTierOf(restored)
+        const cached = statusActiveOf(services)
+
+        restored.configureController(camera(bufferCamera().options))
+        await publish(restored)
+        await settle()
+
+        const stored = statusActiveOf(services)
+        const moves = movesOf(services)
+
+        cameraActive(restored).setValue(true)
+        await settle()
+
+        expect([
+          cached,
+          stored,
+          moves,
+        ]).toEqual([
+          [true, true],
+          [false, false],
+          [true, true],
+        ])
+      })
+    })
+
+    describe('its source\'s state', () => {
+      // The two-sensor camera with its first sensor's tier 2 marked keepRunning, recording its first sensor's tier 1 with no prebuffer, and an accessory
+      // for it, which the row configures it on, its delegate's starts read by their tiers.
+      function keptCamera(): { accessory: Accessory, made: CameraController, starts: () => number[] } {
+        const { delegate, options } = bufferCamera({ prebuffer: 0 })
+        const made = camera({
+          ...options,
+          cameraCapabilities: {
+            ...options.cameraCapabilities,
+            videoSensors: options.cameraCapabilities.videoSensors.map((sensor, index) => ({
+              ...sensor,
+              tiers: sensor.tiers.map(tier => ({ ...tier, keepRunning: (index === 0) && (tier.id === 2) })),
+            })),
+          },
+        })
+
+        return {
+          accessory: new Accessory('Camera', ACCESSORY_UUID),
+          made,
+          starts: () => streamsOf(delegate).map(({ tier }) => tier.id),
+        }
+      }
+
+      function recordingOn(made: CameraController): void {
+        made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+      }
+
+      it('raises no tier once published for a camera whose source was stated away before its configure, leaving each multi-tier status active on, and '
+        + 'raises each tier it holds once its source is stated available', async () => {
+        const { accessory, made, starts } = keptCamera()
+
+        made.updateSourceState('away')
+        accessory.configureController(made)
+        recordingOn(made)
+        await publish(accessory)
+        await settle()
+
+        const away = [
+          starts(),
+          statusActiveOf(multiTierOf(accessory)),
+        ]
+
+        made.updateSourceState('available')
+        await settle()
+
+        expect([
+          away,
+          [
+            starts(),
+            statusActiveOf(multiTierOf(accessory)),
+          ],
+        ]).toEqual([
+          [
+            [],
+            [true, true],
+          ],
+          [
+            [2, 1],
+            [true, true],
+          ],
+        ])
+      })
+
+      it('holds its source stated away through a factory reset, an unpublish and a publish, and a removal and a configure again, raising no tier until '
+        + 'its source is stated available', async () => {
+        const { accessory, made, starts } = keptCamera()
+
+        accessory.configureController(made)
+        await publish(accessory)
+        await settle()
+        made.updateSourceState('away')
+        made.handleFactoryReset()
+        await accessory.unpublish()
+        await publish(accessory)
+        accessory.removeController(made)
+        accessory.configureController(made)
+        await settle()
+
+        const held = starts()
+
+        made.updateSourceState('available')
+        await settle()
+
+        expect([
+          held,
+          starts().slice(held.length),
+        ]).toEqual([
+          [2],
+          [2],
+        ])
+      })
+
+      it('reads recovering stated while its source is away as available, raising each tier it holds and reading each multi-tier status active true', async () => {
+        const { accessory, made, starts } = keptCamera()
+
+        accessory.configureController(made)
+        recordingOn(made)
+        await publish(accessory)
+        made.updateSourceState('away')
+        await settle()
+
+        const away = starts().length
+
+        made.updateSourceState('recovering')
+        await settle()
+
+        expect([
+          starts().slice(away),
+          statusActiveOf(multiTierOf(accessory)),
+        ]).toEqual([
+          [2, 1],
+          [true, true],
+        ])
+      })
+
+      it('tells every keeper and then every tier table its source is recovering at a statement of recovering while its source is not away', async () => {
+        const { accessory, made } = keptCamera()
+
+        accessory.configureController(made)
+        recordingOn(made)
+        await publish(accessory)
+
+        const recovering = vi.spyOn(TierKeeper.prototype, 'sourceRecovering')
+        const tablesRecovering = vi.spyOn(TierTable.prototype, 'sourceRecovering')
+        // @ts-expect-error: private access
+        const { every }: { every: readonly TierKeeper[] } = made.keepers
+        // @ts-expect-error: private access
+        const tables: TierTable[] = Array.from(made.tierTables.values())
+
+        made.updateSourceState('recovering')
+
+        // Every keeper is told before any table, which keeps each keeper's gap ahead of its demand's end.
+        expect([
+          recovering.mock.contexts.length,
+          every.map(keeper => recovering.mock.contexts.includes(keeper)),
+          tablesRecovering.mock.contexts.length,
+          tables.map(table => tablesRecovering.mock.contexts.includes(table)),
+          Math.max(...recovering.mock.invocationCallOrder) < Math.min(...tablesRecovering.mock.invocationCallOrder),
+        ]).toEqual([
+          2,
+          [true, true],
+          2,
+          [true, true],
+          true,
+        ])
+      })
+
+      it('leaves a camera without the block as it stands at each statement of its source, and throws a TypeError naming the states for a value that is '
+        + 'none of them, on a camera without the block and with it', async () => {
+        const legacy = camera(createCameraControllerOptions())
+        const map = legacy.constructServices()
+
+        legacy.configureServices()
+
+        // Every value the camera's services hold, its stored state and a snapshot it serves.
+        const reading = async (): Promise<unknown[]> => [
+          Object.values(map).map(service => service?.characteristics.map(({ UUID, value }) => [UUID, value])),
+          legacy.serialize(),
+          await legacy.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT),
+        ]
+        const before = await reading()
+
+        legacy.updateSourceState('away')
+
+        const away = await reading()
+
+        legacy.updateSourceState('available')
+
+        expect([
+          away,
+          await reading(),
+        ]).toEqual([
+          before,
+          before,
+        ])
+
+        for (const made of [
+          legacy,
+          camera(bufferCamera().options),
+        ]) {
+          // @ts-expect-error The types refuse a value that is none of the source's states.
+          const statement = (): void => made.updateSourceState('gone')
+
+          expect(statement).toThrow(TypeError)
+          expect(statement).toThrow('The source state gone is none of \'available\', \'recovering\' and \'away\'.')
+        }
+      })
+
+      it('moves no motion or occupancy sensor\'s status active and writes none as its source is stated away and then available, its stream services\' '
+        + 'status active staying on', async () => {
+        const made = camera(bufferCamera().options)
+        const accessory = new Accessory('Camera', ACCESSORY_UUID)
+
+        accessory.configureController(made)
+        await publish(accessory)
+
+        const sensors = [made.motionService!, made.occupancyService!]
+        const written: unknown[] = []
+
+        for (const sensor of sensors) {
+          sensor.getCharacteristic(Characteristic.StatusActive).on(CharacteristicEventTypes.CHANGE, ({ newValue }: CharacteristicChange) => {
+            written.push(newValue)
+          })
+        }
+
+        const held = [
+          made.recordingManagement!.sensorServices,
+          sensors.map(sensor => sensor.getCharacteristic(Characteristic.StatusActive).value),
+        ]
+
+        made.updateSourceState('away')
+
+        const away = statusActiveOf(multiTierOf(accessory))
+
+        made.updateSourceState('available')
+
+        expect([
+          held,
+          away,
+          statusActiveOf(multiTierOf(accessory)),
+          written,
+          sensors.map(sensor => sensor.getCharacteristic(Characteristic.StatusActive).value),
+        ]).toEqual([
+          [
+            sensors,
+            [true, true],
+          ],
+          [true, true],
+          [true, true],
+          [],
+          [true, true],
+        ])
+      })
+
+      it('raises no kept tier after a start that states its source away, that tier\'s stream ending with no alert and no warning, and raises each kept '
+        + 'tier once its source is stated available', async () => {
+        const { delegate, options } = bufferCamera({ prebuffer: 0 })
+        const made = camera({
+          ...options,
+          cameraCapabilities: {
+            ...options.cameraCapabilities,
+            videoSensors: options.cameraCapabilities.videoSensors.map((sensor, index) => ({
+              ...sensor,
+              tiers: sensor.tiers.map(tier => ({ ...tier, keepRunning: (index === 0) && (tier.id !== 1) })),
+            })),
+          },
+        })
+        const accessory = new Accessory('Camera', ACCESSORY_UUID)
+        const start = delegate.tierDemandStarted.getMockImplementation()!
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const { problems: alerts } = problemsOf(ACCESSORY_UUID)
+        const starts = (): number[] => streamsOf(delegate).map(({ tier }) => tier.id)
+
+        // The plugin's first start finds its source unreachable and states it away before it answers.
+        delegate.tierDemandStarted.mockImplementationOnce(async (stream, signal) => {
+          made.updateSourceState('away')
+          await start(stream, signal)
+        })
+        accessory.configureController(made)
+        await publish(accessory)
+        await settle()
+
+        const away = [
+          starts(),
+          endsOf(delegate, 2),
+          alerts,
+          warn.mock.calls,
+          statusActiveOf(multiTierOf(accessory)),
+        ]
+
+        made.updateSourceState('available')
+        await settle()
+
+        expect([
+          away,
+          starts().slice(1),
+        ]).toEqual([
+          [
+            [2],
+            1,
+            [],
+            [],
+            [true, true],
+          ],
+          [2, 3],
+        ])
+      })
+    })
+
+    describe('the tiers its sensors keep running', () => {
+      interface Keeping {
+        readonly camera: CameraController
+        readonly delegate: ScriptedTierDelegate
+        // The problems heard on the channel of the published context's accessory.
+        readonly alerts: CameraProblem[]
+        // Writes Recording Active, which with HomeKit Camera Active on decides whether recording is allowed, and the global Streaming Enabled, which
+        // with it decides whether streaming is allowed.
+        recording: (active: boolean) => void
+        streaming: (enabled: boolean) => void
+        // Each demand's start and end the delegate heard, as its sensor, the first or the second, and its tier, and the span of the first sensor's tier.
+        starts: () => [string, number][]
+        ends: () => [string, number][]
+        span: (tierId: number) => number
+      }
+
+      // The two-sensor camera recording the first sensor's best tier, tier 1, each sensor's tiers in the list at its index marked keepRunning, constructed,
+      // configured and handed a published context, whose accessory's problems it reads, its global Streaming Enabled turned off before the configure where a
+      // row asks.
+      function keeping(lists: readonly (number[] | undefined)[], { streamingEnabled = true }: { streamingEnabled?: boolean } = {}): Keeping {
+        const { delegate, options } = bufferCamera()
+        const kept = camera({
+          ...options,
+          cameraCapabilities: {
+            ...options.cameraCapabilities,
+            videoSensors: options.cameraCapabilities.videoSensors.map((sensor, index) => ({
+              ...sensor,
+              tiers: sensor.tiers.map(tier => ({ ...tier, keepRunning: lists[index]?.includes(tier.id) ?? false })),
+            })),
+          },
+        })
+        const { problems: alerts } = problemsOf(NUMBERED_ACCESSORY_UUID)
+        const map = kept.constructServices()
+        const named = (streams: readonly TierStream[]): [string, number][] => streams.map(({ tier }) => [
+          tier.sensorUUID === SENSOR_UUID
+            ? 'first'
+            : 'second',
+          tier.id,
+        ])
+
+        if (!streamingEnabled) {
+          map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, false)
+        }
+
+        kept.configureServices()
+        handPublishedContext(kept)
+
+        return {
+          alerts,
+          camera: kept,
+          delegate,
+          ends: () => named(endedOf(delegate)),
+          recording: (active) => {
+            kept.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(active
+              ? Characteristic.Active.ACTIVE
+              : Characteristic.Active.INACTIVE)
+          },
+          // @ts-expect-error: private access
+          span: tierId => kept.tierTables.get(SENSOR_UUID)!.videoTiers.get(tierId)!.buffer.span,
+          starts: () => named(streamsOf(delegate)),
+          streaming: (enabled) => {
+            map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, enabled)
+          },
+        }
+      }
+
+      it('holds each tier marked keepRunning once published while streaming is allowed, with one tierDemandStarted, releases it when streaming stops '
+        + 'being allowed and raises it again when it returns', async () => {
+        const { ends, starts, streaming } = keeping([
+          [2],
+          [3],
+        ])
+
+        await settle()
+
+        expect([
+          starts(),
+          ends(),
+        ]).toEqual([
+          [
+            ['first', 2],
+            ['second', 3],
+          ],
+          [],
+        ])
+
+        streaming(false)
+        await settle()
+
+        expect([
+          starts().length,
+          ends(),
+        ]).toEqual([
+          2,
+          [
+            ['first', 2],
+            ['second', 3],
+          ],
+        ])
+
+        streaming(true)
+        await settle()
+
+        expect([
+          starts().slice(2),
+          ends().length,
+        ]).toEqual([
+          [
+            ['first', 2],
+            ['second', 3],
+          ],
+          2,
+        ])
+      })
+
+      it('answers the first sensor\'s newest keyframe with no sensor named and the named sensor\'s in any case, and nothing for a sensor the camera does '
+        + 'not have, a camera not configured and a camera without the block', async () => {
+        const { camera: kept, delegate } = keeping([
+          [2],
+          [3],
+        ])
+
+        await settle()
+
+        // Each sensor's kept tier is written a keyframe of octets of its own, which the movie's one sample, its last octets, carries.
+        const keyframes = new Map(streamsOf(delegate).map((stream) => {
+          const keyframe = tierPicture({
+            inBand: true,
+            keyframe: true,
+            octets: stream.tier.sensorUUID === SENSOR_UUID
+              ? 120
+              : 140,
+          })
+
+          stream.write(tierStreamInitialization())
+          stream.write(tierStreamFragment({
+            picture: [keyframe],
+          }))
+
+          return [stream.tier.sensorUUID, keyframe.data]
+        }))
+        const tail = (movie: Buffer, keyframe: Buffer): Buffer => movie.subarray(movie.length - keyframe.length)
+        const first = keyframes.get(SENSOR_UUID)!
+        const second = keyframes.get(SECOND_VIDEO_SENSOR.uuid.toLowerCase())!
+        const legacy = camera(createCameraControllerOptions())
+
+        legacy.constructServices()
+        legacy.configureServices()
+
+        expect(tail(kept.latestKeyframe()!.movie, first)).toEqual(first)
+        expect(tail(kept.latestKeyframe(SECOND_VIDEO_SENSOR.uuid.toUpperCase())!.movie, second)).toEqual(second)
+        expect(kept.latestKeyframe('C0000003-0000-4000-8000-000000000003')).toBeUndefined()
+        expect(camera(bufferCamera().options).latestKeyframe()).toBeUndefined()
+        expect(legacy.latestKeyframe()).toBeUndefined()
+      })
+
+      it('raises none of the tiers marked keepRunning at a configure while streaming is not allowed, and each once streaming is allowed', async () => {
+        const { ends, starts, streaming } = keeping([
+          [2],
+          [3],
+        ], { streamingEnabled: false })
+
+        await settle()
+
+        expect([
+          starts(),
+          ends(),
+        ]).toEqual([
+          [],
+          [],
+        ])
+
+        streaming(true)
+        await settle()
+
+        expect([
+          starts(),
+          ends(),
+        ]).toEqual([
+          [
+            ['first', 2],
+            ['second', 3],
+          ],
+          [],
+        ])
+      })
+
+      it('takes one keeper for the recorded tier marked keepRunning too: one demand, one join and one set of alerts, its buffer spanning the prebuffer '
+        + 'while recording is allowed and nothing while streaming alone holds it', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const { alerts, delegate, ends, recording, span, starts } = keeping([
+          [1],
+        ])
+        const readings: number[][] = []
+        const read = (): void => {
+          readings.push([
+            starts().length,
+            ends().length,
+            delegate.tierDemandStarted.mock.calls[0][0].statistics().consumers,
+            span(1),
+          ])
+        }
+
+        await settle()
+        read()
+        recording(true)
+        await settle()
+        read()
+        recording(false)
+        await settle()
+        read()
+        recording(true)
+        await settle()
+        read()
+        delegate.tierDemandStarted.mock.calls[0][0].fail('The camera went away.')
+
+        expect(readings).toEqual([
+          [1, 0, 1, 0],
+          [1, 0, 1, 5000],
+          [1, 0, 1, 0],
+          [1, 0, 1, 5000],
+        ])
+        // The stream's failure is the tier table's problem and the keeper's one tier-failed follows it, each on the camera's channel: the console hears
+        // neither.
+        expect([
+          alerts.map(({ kind, tierId }: Partial<Record<string, unknown>>) => [kind, tierId]),
+          warn.mock.calls.length,
+        ]).toEqual([
+          [
+            ['stream-failed', 1],
+            ['tier-failed', 1],
+          ],
+          0,
+        ])
+      })
+
+      it('holds each listed tier again after a factory reset while streaming is allowed, where the reset moved streaming allowed and where it did not, '
+        + 'leaves the recorded tier released, and raises no start and no tier-failed at a removal', async () => {
+        const { alerts, camera: kept, ends, recording, starts, streaming } = keeping([
+          [2],
+          [3],
+        ])
+
+        recording(true)
+        await settle()
+
+        expect(starts()).toEqual([
+          ['first', 2],
+          ['second', 3],
+          ['first', 1],
+        ])
+
+        // Streaming is allowed before the reset and after it: of what the policy tells its listeners the reset moves recording allowed alone, which falls
+        // to its default of off.
+        kept.handleFactoryReset()
+        await settle()
+
+        expect([
+          starts().slice(3),
+          ends(),
+        ]).toEqual([
+          [
+            ['first', 2],
+            ['second', 3],
+          ],
+          [
+            ['first', 1],
+            ['first', 2],
+            ['second', 3],
+          ],
+        ])
+
+        // Streaming is not allowed before the reset, which moves it back to allowed.
+        streaming(false)
+        await settle()
+        kept.handleFactoryReset()
+        await settle()
+
+        expect([
+          starts().slice(5),
+          ends().length,
+        ]).toEqual([
+          [
+            ['first', 2],
+            ['second', 3],
+          ],
+          5,
+        ])
+
+        kept.handleControllerRemoved()
+        await settle()
+
+        expect([
+          starts().length,
+          ends().length,
+          alerts.filter(({ kind }) => kind === 'tier-failed'),
+        ]).toEqual([7, 7, []])
+      })
+
+      it('calls both cleanups registered on a tier only its keeper holds before that tier\'s next tierDemandStarted, at a factory reset that ends the tier '
+        + 'and raises it again in one call', async () => {
+        const { camera: kept, delegate, starts } = keeping([
+          [2],
+        ])
+
+        await settle()
+
+        // The start registered its disposable, and a second cleanup is registered on its stream once it has started, as at a reconnect. The release
+        // calls the newer cleanup and then the older.
+        const [stream] = streamsOf(delegate)
+        const newer = vi.fn<() => void>()
+
+        stream.defer(newer)
+        kept.handleFactoryReset()
+
+        const [, nextStart] = delegate.tierDemandStarted.mock.invocationCallOrder
+
+        expect([
+          starts(),
+          newer.mock.invocationCallOrder[0] < nextStart,
+          delegate.disposals.get(stream)!.mock.invocationCallOrder[0] < nextStart,
+        ]).toEqual([
+          [
+            ['first', 2],
+            ['first', 2],
+          ],
+          true,
+          true,
+        ])
+      })
+
+      it('releases each keeper at a factory reset ahead of its table\'s withdrawal', async () => {
+        const { camera: kept, ends, starts } = keeping([
+          [2],
+          [3],
+        ])
+
+        await settle()
+
+        const held = starts().length
+        const release = vi.spyOn(TierKeeper.prototype, 'release')
+        const withdraw = vi.spyOn(TierTable.prototype, 'withdraw')
+
+        kept.handleFactoryReset()
+
+        const firstWithdrawal = Math.min(...withdraw.mock.invocationCallOrder)
+
+        expect([held, ends().length, withdraw.mock.calls.length]).toEqual([2, 2, 2])
+        expect(release.mock.calls.map(([reason], index) => [reason, release.mock.invocationCallOrder[index] < firstWithdrawal])).toEqual([
+          ['recording', true],
+          ['kept-running', true],
+          ['kept-running', true],
+          ['kept-running', true],
+        ])
+      })
+    })
+
+    it('warns once of a stream past twice its tier\'s peak for a camera given strict, writing no debug line', async () => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      onTestFinished(() => {
+        vi.useRealTimers()
+      })
+
+      const lines = captureDebug('HAP-NodeJS:Camera:Tier')
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { options, stream } = bufferCamera()
+      const strict = camera({
+        ...options,
+        cameraCapabilities: {
+          ...options.cameraCapabilities,
+          strict: true,
+        },
+      })
+
+      strict.constructServices()
+      strict.configureServices()
+
+      // The first sensor's tier 1, whose peak is its class's maximum of 1800 kbps, is held by a viewer of the live releases and written a keyframe alone of
+      // 625000 octets, read as a second long at 5000 kbps, which a viewer joining once it is released opens on.
+      // @ts-expect-error: private access
+      const table: TierTable = strict.tierTables.get(SENSOR_UUID)
+      const tier = table.videoTiers.get(1)!
+      const holder = {
+        tierFailed: (): void => undefined,
+      }
+      const consumer = {
+        take: (): void => undefined,
+      }
+      const live = table.joinFrames(tier, 'video', holder, consumer)
+
+      stream().write(tierStreamInitialization())
+      stream().write(tierStreamFragment({
+        picture: [
+          tierPicture({ inBand: true, keyframe: true, octets: 625000 }),
+        ],
+      }))
+      await vi.advanceTimersByTimeAsync(50)
+
+      const opening = table.joinFrames(tier, 'video', holder, consumer)
+
+      await vi.advanceTimersByTimeAsync(10)
+      opening.release()
+      live.release()
+
+      expect([
+        warn.mock.calls,
+        lines,
+      ]).toEqual([
+        [
+          [`The stream of the video tier 1 of the video sensor "${SENSOR_UUID}" runs at 5000 kbps over the stretch a view opens on, read over a second at least, `
+            + 'past twice the peak of 1800 kbps its tier advertises.'],
+        ],
+        [],
+      ])
+    })
+
+    describe('its problems', () => {
+      // A problem the camera's reporter raises at the step named, its sentence naming the step.
+      function raise(reporter: CameraReporter, step: string): void {
+        reporter.problem({ kind: 'value-refused', level: 'warning', sentence: `The synthetic value was refused at the ${step}.` })
+      }
+
+      // The reporter the camera holds as the row reads it.
+      function reporterOf(made: CameraController): CameraReporter {
+        // @ts-expect-error: private access
+        return made.reporter
+      }
+
+      it('reports each problem on the channel of the accessory it is configured on through its publish, its unpublish and its destroy, prints its bare '
+        + 'sentence before its configure and once removed, and reports on the channel of the accessory it is configured on next', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const first = new Accessory('Camera', ACCESSORY_UUID)
+        const second = new Accessory('Camera', uuid.generate('camera buffer recording, configured again'))
+        const heard: string[] = []
+        const subscriptions = [first, second].map(({ UUID }, index) => onCameraProblem(UUID, ({ accessoryUUID, sentence }) => {
+          heard.push(`${['first', 'second'][index]} ${accessoryUUID === UUID} ${sentence}`)
+        }))
+        const made = camera(bufferCamera().options)
+
+        onTestFinished(() => {
+          for (const subscription of subscriptions) {
+            subscription[Symbol.dispose]()
+          }
+        })
+        raise(reporterOf(made), 'construction')
+        first.configureController(made)
+        raise(reporterOf(made), 'configure')
+        await publish(first)
+        raise(reporterOf(made), 'publish')
+        await first.unpublish()
+        raise(reporterOf(made), 'unpublish')
+        await first.destroy()
+        raise(reporterOf(made), 'destroy')
+        first.removeController(made)
+        raise(reporterOf(made), 'removal')
+        second.configureController(made)
+        raise(reporterOf(made), 'second configure')
+        await settle()
+
+        expect(heard).toEqual([
+          'first true The synthetic value was refused at the configure.',
+          'first true The synthetic value was refused at the publish.',
+          'first true The synthetic value was refused at the unpublish.',
+          'first true The synthetic value was refused at the destroy.',
+          'second true The synthetic value was refused at the second configure.',
+        ])
+        expect(warn.mock.calls.filter(([line]) => String(line).startsWith('The synthetic'))).toEqual([
+          ['The synthetic value was refused at the construction.'],
+          ['The synthetic value was refused at the removal.'],
+        ])
+      })
+
+      it('keeps the accessory a part of a removed configuration reports for, after the removal and once the camera is configured on another accessory', () => {
+        const first = new Accessory('Camera', ACCESSORY_UUID)
+        const second = new Accessory('Camera', uuid.generate('camera buffer recording, configured again'))
+        const { problems } = problemsOf(first.UUID)
+        const made = camera(bufferCamera().options)
+
+        first.configureController(made)
+
+        // @ts-expect-error: private access
+        const held: CameraReporter = made.bufferRecorder.options.reporter
+
+        first.removeController(made)
+        raise(held, 'removal')
+        second.configureController(made)
+        raise(held, 'second configure')
+
+        expect(problems.map(({ accessoryUUID, sentence }) => [accessoryUUID, sentence])).toEqual([
+          [first.UUID, 'The synthetic value was refused at the removal.'],
+          [first.UUID, 'The synthetic value was refused at the second configure.'],
+        ])
+      })
+
+      describe('a restore before its first context', () => {
+        // The opening of the sentence of the problem the first sensor's saved zones raise at the restore.
+        const REFUSED_ZONES = `The saved motion zones of video sensor ${SENSOR_UUID} cannot be restored because`
+
+        /* Stores a camera record whose saved zones the first sensor refuses, since they are no canonical base64, under the accessory, which its controller
+         * storage loads at its publish. The camera's configure on the published accessory restores them before the accessory hands it its first
+         * context, as Homebridge configures a cached accessory's camera.
+         */
+        function storeRefusedZones(): void {
+          const state: CameraControllerState = {
+            motionZonesManagements: {
+              [SENSOR_UUID]: { active: true, zones: 'not canonical base64' },
+            },
+            streamManagements: [],
+          }
+
+          HAPStorage.storage().setItemSync(ControllerStorage.persistKey(USERNAME), {
+            accessories: {
+              [ACCESSORY_UUID]: [
+                {
+                  controllerData: {
+                    data: state,
+                  },
+                  type: 'camera',
+                },
+              ],
+            },
+          })
+        }
+
+        // Every problem a subscriber by the accessory's UUID hears while the row runs.
+        function subscribed(): CameraProblem[] {
+          const heard: CameraProblem[] = []
+          const subscription = onCameraProblem(ACCESSORY_UUID, problem => heard.push(problem))
+
+          onTestFinished(() => {
+            subscription[Symbol.dispose]()
+          })
+
+          return heard
+        }
+
+        it.each([
+          ['a subscriber by the accessory\'s UUID', true],
+          ['no subscriber', false],
+        ] as const)('reports the problem of saved zones its restore refuses as its accessory hands it its first context, with %s', async (_, subscribing) => {
+          const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+          const heard = subscribing
+            ? subscribed()
+            : []
+          const accessory = new Accessory('Camera', ACCESSORY_UUID)
+
+          storeRefusedZones()
+          await publish(accessory)
+          accessory.configureController(camera(twoSensorCameraOptions({
+            first: motionZonesFunction(),
+          })))
+          await settle()
+
+          // The camera's name, as its accessory's Accessory Information carries it once published.
+          const name = accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name).value
+          const printed = warn.mock.calls.map(([line]) => String(line)).filter(line => line.includes(REFUSED_ZONES))
+
+          expect(heard.map(({ accessoryUUID, kind, level, sentence, ...fields }) => ({
+            accessoryUUID,
+            fields,
+            kind,
+            level,
+            refused: sentence.startsWith(REFUSED_ZONES),
+          }))).toEqual(subscribing
+            ? [
+                {
+                  accessoryUUID: ACCESSORY_UUID,
+                  fields: { sensorUUID: SENSOR_UUID },
+                  kind: 'value-refused',
+                  level: 'warning',
+                  refused: true,
+                },
+              ]
+            : [])
+          expect(printed.map(line => line.startsWith(`[${String(name)}] ${REFUSED_ZONES}`))).toEqual(subscribing
+            ? []
+            : [true])
+        })
+
+        it('reports the refusal of its saved zones and then the failure of its zones function at that restore, in that order', async () => {
+          const heard = subscribed()
+          const accessory = new Accessory('Camera', ACCESSORY_UUID)
+          const motionZones = motionZonesFunction().mockRejectedValue(new Error('The synthetic zones function failed.'))
+
+          storeRefusedZones()
+          await publish(accessory)
+          accessory.configureController(camera(twoSensorCameraOptions({
+            first: motionZones,
+          })))
+          await settle()
+
+          expect(motionZones.mock.calls.map(([, reason]) => reason)).toEqual(['restore'])
+          expect(heard.map(({ kind, sentence }) => ({
+            kind,
+            refused: sentence.startsWith(REFUSED_ZONES),
+          }))).toEqual([
+            { kind: 'value-refused', refused: true },
+            { kind: 'plugin-failure', refused: false },
+          ])
+        })
+      })
+    })
+
+    describe('the debug events of its settings', () => {
+      // A hub's write, which carries a connection: each change reads its reason as a write.
+      const HUB = {} as HAPConnection
+
+      it.each([
+        {
+          before: Characteristic.Active.INACTIVE,
+          field: 'recordingActive',
+          setting: 'recording\'s Active on',
+          value: Characteristic.Active.ACTIVE,
+        },
+        {
+          before: Characteristic.Active.ACTIVE,
+          field: 'recordingActive',
+          setting: 'recording\'s Active off',
+          value: Characteristic.Active.INACTIVE,
+        },
+        {
+          before: Characteristic.HomeKitCameraActive.ON,
+          field: 'homeKitCameraActive',
+          setting: 'HomeKit Camera Active off',
+          value: Characteristic.HomeKitCameraActive.OFF,
+        },
+      ] as const)('publishes one debug event and calls its listener once for a hub\'s write of $setting', async ({ before, field, value }) => {
+        const made = camera(bufferCamera().options)
+        const accessory = new Accessory('Camera', ACCESSORY_UUID)
+        const heard: OperatingModeChange[] = []
+
+        accessory.configureController(made)
+
+        const setting = (field === 'recordingActive')
+          ? made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
+          : accessory.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(Characteristic.HomeKitCameraActive)
+
+        setting.updateValue(before)
+
+        const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
+
+        made.on(CameraControllerEvents.OPERATING_MODE_CHANGED, change => heard.push(change))
+        await setting.handleSetRequest(value, HUB)
+
+        const change = { field, reason: 'write', value: value === 1 }
+
+        expect(events.filter(({ kind }) => kind === 'operating-mode-change')).toEqual([
+          {
+            ...change,
+            accessoryUUID: ACCESSORY_UUID,
+            kind: 'operating-mode-change',
+            sentence: `The camera's ${field} reads ${String(change.value)}, its reason write.`,
+          },
+        ])
+        expect(heard).toEqual([change])
+      })
+
+      it('publishes one debug event and calls its listener once for a hub\'s write of a multi-tier stream service\'s streaming enabled', async () => {
+        const made = camera(bufferCamera().options)
+        const accessory = new Accessory('Camera', ACCESSORY_UUID)
+        const heard: StreamingEnabledChange[] = []
+
+        accessory.configureController(made)
+
+        const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
+
+        made.on(CameraControllerEvents.STREAMING_ENABLED_CHANGED, change => heard.push(change))
+        await multiTierOf(accessory)[0].getCharacteristic(Characteristic.StreamingEnabled).handleSetRequest(false, HUB)
+
+        const change = {
+          reason: 'write',
+          sensorUUID: SENSOR_UUID,
+          value: false,
+          where: 'home',
+        }
+
+        expect(events.filter(({ kind }) => kind === 'streaming-enabled-change')).toEqual([
+          {
+            ...change,
+            accessoryUUID: ACCESSORY_UUID,
+            kind: 'streaming-enabled-change',
+            sentence: `Streaming Enabled for views at home of the video sensor ${SENSOR_UUID} reads false, its reason write.`,
+          },
+        ])
+        expect(heard).toEqual([change])
+      })
+    })
+
+    describe('a plugin\'s set handler on a setting', () => {
+      // A hub's write, which carries a connection.
+      const HUB = {} as HAPConnection
+
+      it.each([
+        {
+          field: 'operatingModeIndicator',
+          held: 1,
+          setting: 'the operating mode indicator',
+          type: Characteristic.CameraOperatingModeIndicator,
+          written: 0,
+        },
+        {
+          field: 'nightVision',
+          held: false,
+          setting: 'night vision',
+          type: Characteristic.NightVision,
+          written: true,
+        },
+      ] as const)('refuses a hub\'s write of $setting before the camera stores it, at each service that carries it', async ({ field, held, type, written }) => {
+        const made = camera(bufferCamera().options)
+        const accessory = new Accessory('Camera', ACCESSORY_UUID)
+        const heard: OperatingModeChange[] = []
+
+        accessory.configureController(made)
+
+        // The setting on the camera-wide service and on the recording camera's operating mode, where a plugin that adds it to both puts its handler on each.
+        const places = [
+          accessory.getService(Service.CameraGlobalOperatingMode)!,
+          made.recordingManagement!.operatingModeService,
+        ].map(service => service.getCharacteristic(type))
+        const refuse = vi.fn((): void => {
+          throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        })
+
+        for (const place of places) {
+          place.onSet(refuse)
+        }
+
+        const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
+        const saved = made.serialize()
+
+        made.on(CameraControllerEvents.OPERATING_MODE_CHANGED, change => heard.push(change))
+
+        for (const place of places) {
+          await expect(place.handleSetRequest(written, HUB)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        }
+
+        expect(refuse).toHaveBeenCalledTimes(places.length)
+        expect(places.map(place => place.value)).toEqual(places.map(() => held))
+        expect(heard).toEqual([])
+        expect(events.filter(({ kind }) => kind === 'operating-mode-change')).toEqual([])
+        expect(made.serialize()).toEqual(saved)
+
+        // A write the handler lets through is stored and told once, and the camera's copy to the other service calls no handler.
+        refuse.mockImplementation(() => {})
+        await places[0].handleSetRequest(written, HUB)
+
+        expect(refuse).toHaveBeenCalledTimes(places.length + 1)
+        expect(places.map(place => place.value)).toEqual(places.map(() => written))
+        expect(heard).toEqual([
+          {
+            field,
+            reason: 'write',
+            value: Boolean(written),
+          },
+        ])
+      })
+    })
+
+    describe('the snapshot function', () => {
+      // The sentences of the function's warnings, and the function's lines as the camera prints them where nothing subscribes, opened by the Name of the
+      // accessory the camera holds.
+      const SLOW_SENTENCE = 'The image snapshot function for the given accessory is slow to respond! See https://homebridge.io/w/JtMGR for more info.'
+      const SILENT_SENTENCE = 'The image snapshot function for the given accessory didn\'t respond at all! See https://homebridge.io/w/JtMGR for more info.'
+      const SLOW = `[Camera] ${SLOW_SENTENCE}`
+      const SILENT = `[Camera] ${SILENT_SENTENCE}`
+      const NO_PICTURE = '[Camera] The snapshot function answered no picture, and the snapshot failed.'
+
+      afterEach(() => {
+        vi.useRealTimers()
+      })
+
+      interface Snapshotting {
+        readonly camera: CameraController
+        readonly map: CameraControllerServiceMap
+        readonly snapshot: ReturnType<typeof snapshotFunction>
+        readonly streamDelegate: ScriptedTierDelegate
+      }
+
+      // The two-sensor camera with the block, constructed, configured and handed a published context, its snapshot function a mock answering the mock
+      // picture, and the first sensor's tiers in the list given marked keepRunning.
+      function snapshotting(kept: readonly number[] = []): Snapshotting {
+        const { delegate: streamDelegate, options } = bufferCamera()
+        const snapshot = snapshotFunction()
+        const made = camera({
+          ...options,
+          cameraCapabilities: {
+            ...options.cameraCapabilities,
+            snapshot,
+            videoSensors: options.cameraCapabilities.videoSensors.map((sensor, index) => ({
+              ...sensor,
+              tiers: sensor.tiers.map(tier => ({ ...tier, keepRunning: (index === 0) && kept.includes(tier.id) })),
+            })),
+          },
+        })
+        const map = made.constructServices()
+
+        made.configureServices()
+        handPublishedContext(made)
+
+        return {
+          camera: made,
+          map,
+          snapshot,
+          streamDelegate,
+        }
+      }
+
+      // A snapshot's outcome as the row reads it, its picture or the status it was refused or failed with, each pushed as it settles.
+      function outcomes(pending: Promise<Buffer>, settled: unknown[]): void {
+        pending.then(picture => settled.push(picture), status => settled.push(status))
+      }
+
+      it('answers a resource request through its function for the first sensor, handed the size, the reason, the newest keyframe and a signal, refused '
+        + 'while streaming is not allowed or the request\'s kind is switched off, where a legacy camera meets its legacy gate alone', async () => {
+        const { camera: made, map, snapshot, streamDelegate } = snapshotting([2])
+
+        await settle()
+
+        const [stream] = streamsOf(streamDelegate, 2)
+
+        stream.write(tierStreamInitialization())
+        stream.write(tierStreamFragment({
+          picture: [
+            tierPicture({ inBand: true, keyframe: true, octets: 120 }),
+          ],
+        }))
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).resolves.toBe(MOCK_IMAGE)
+
+        expect(snapshot).toHaveBeenCalledExactlyOnceWith({
+          height: 360,
+          keyframe: {
+            age: expect.any(Number),
+            height: 36,
+            movie: made.latestKeyframe()!.movie,
+            width: 64,
+          },
+          reason: ResourceRequestReason.EVENT,
+          sensorUUID: SENSOR_UUID,
+          width: 640,
+        }, expect.any(AbortSignal))
+
+        map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, false)
+
+        for (const reason of [undefined, ResourceRequestReason.PERIODIC, ResourceRequestReason.EVENT]) {
+          await expect(made.handleSnapshotRequest(360, 640, 'Front Door', reason)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        }
+
+        map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, true)
+        made.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.EventSnapshotsActive, false)
+        made.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.PeriodicSnapshotsActive, false)
+
+        for (const reason of [undefined, ResourceRequestReason.PERIODIC, ResourceRequestReason.EVENT]) {
+          await expect(made.handleSnapshotRequest(360, 640, 'Front Door', reason)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        }
+
+        expect(snapshot).toHaveBeenCalledTimes(1)
+
+        // A legacy camera never reads whether its policy allows streaming, and one whose policy reads false is served as its legacy gate lets it.
+        const legacy = camera(createCameraControllerOptions())
+
+        legacy.constructServices()
+        legacy.configureServices()
+        // @ts-expect-error: private access
+        vi.spyOn(legacy.operatingMode, 'streamingAllowed').mockReturnValue(false)
+
+        await expect(legacy.handleSnapshotRequest(360, 640, 'Front Door')).resolves.toBe(MOCK_IMAGE)
+      })
+
+      it('refuses a snapshot with HAP status -70412 and over the data stream as not allowed while the global streaming enabled is off, with -70402 and '
+        + 'as busy while its source is stated away, and with -70412 and as not allowed while both hold, the user\'s switch read first, calling no snapshot '
+        + 'function and publishing one debug event of each open\'s refusal', async () => {
+        const { camera: made, map, snapshot } = snapshotting()
+        const events = captureDebugEvents('HAP-NodeJS:Camera:RecordingManagement')
+        const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
+        const globalOperatingMode = map['cameraCapabilities:globalOperatingMode']!
+
+        // A data stream open of a snapshot under the given stream ID, answered before the row moves the camera on, and the reason its answer carries.
+        async function opened(streamId: number): Promise<{ reason?: number, status?: number }> {
+          const id = client.request(Protocols.DATA_SEND, Topics.OPEN, {
+            metadata: { imageHeight: 360, imageWidth: 640, reason: ResourceRequestReason.EVENT },
+            reason: 'snapshot',
+            streamId,
+            target: 'controller',
+            type: 'ipcamera.snapshot',
+          })
+
+          await settle()
+
+          const written = client.answerTo(id)
+
+          return { reason: written?.message.status, status: written?.header.status }
+        }
+
+        globalOperatingMode.updateCharacteristic(Characteristic.StreamingEnabled, false)
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        expect(await opened(2)).toEqual({ reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+
+        globalOperatingMode.updateCharacteristic(Characteristic.StreamingEnabled, true)
+        made.updateSourceState('away')
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        expect(await opened(3)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+
+        globalOperatingMode.updateCharacteristic(Characteristic.StreamingEnabled, false)
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        expect(await opened(4)).toEqual({ reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+        expect(client.events(Protocols.DATA_SEND, Topics.DATA)).toEqual([])
+        expect(snapshot).not.toHaveBeenCalled()
+        expect(events).toStrictEqual([
+          [2, 'snapshot-open-not-allowed', 'as snapshots are not allowed.'],
+          [3, 'snapshot-open-out-of-service', 'as the camera is out of service.'],
+          [4, 'snapshot-open-not-allowed', 'as snapshots are not allowed.'],
+        ].map(([streamId, kind, ending]) => ({
+          accessoryUUID: NUMBERED_ACCESSORY_UUID,
+          kind,
+          remoteAddress: events[0]?.remoteAddress,
+          sentence: `[HDS ${String(events[0]?.remoteAddress)}] Rejecting DATA_SEND OPEN of snapshot stream ${streamId} ${ending}`,
+          streamId,
+        })))
+      })
+
+      it.each([
+        {
+          off: 'event',
+          refused: ResourceRequestReason.EVENT,
+          served: ResourceRequestReason.PERIODIC,
+          setting: 'event snapshots active',
+          switched: Characteristic.EventSnapshotsActive,
+        },
+        {
+          off: 'periodic',
+          refused: ResourceRequestReason.PERIODIC,
+          served: ResourceRequestReason.EVENT,
+          setting: 'periodic snapshots active',
+          switched: Characteristic.PeriodicSnapshotsActive,
+        },
+      ])('refuses with HAP status -70412 a resource request of $off snapshots while $setting is off, one naming no reason and one naming neither kind, '
+        + 'and as not allowed a data stream open of that kind and one naming no reason, serving the other kind on each path and publishing one debug event '
+        + 'naming the switched off kind for each refusal', async ({ off, refused, served, switched }) => {
+        const { camera: made, snapshot } = snapshotting()
+
+        made.recordingManagement!.operatingModeService.setCharacteristic(switched, false)
+
+        // The capture begins after the switch-off: it reads every event the channel publishes from there on.
+        const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
+
+        // A resource request's reason reaches the controller as the request carries it, and one naming neither kind is read as naming none.
+        for (const reason of [refused, undefined, 2 as ResourceRequestReason]) {
+          await expect(made.handleSnapshotRequest(360, 640, 'Front Door', reason)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        }
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', served)).resolves.toBe(MOCK_IMAGE)
+
+        const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
+        const size = { imageHeight: 360, imageWidth: 640 }
+
+        // The data stream's opens name the switched off kind, no reason and the other kind in their metadata.
+        const opens = [
+          { ...size, reason: refused },
+          size,
+          { ...size, reason: served },
+        ].map((metadata, index) => client.request(Protocols.DATA_SEND, Topics.OPEN, {
+          metadata,
+          reason: 'snapshot',
+          streamId: index + 2,
+          target: 'controller',
+          type: 'ipcamera.snapshot',
+        }))
+
+        await settle()
+
+        expect(opens.map(id => client.answerTo(id)).map(written => ({ reason: written?.message.status, status: written?.header.status }))).toEqual([
+          { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+          { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+          { reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS },
+        ])
+        expect(snapshot.mock.calls.map(([{ reason }]) => reason)).toEqual([served, served])
+        // The resource requests name their accessory as the request hands it, and the data stream's opens by the Name the camera's context holds.
+        expect(events).toStrictEqual([
+          'Front Door',
+          'Front Door',
+          'Front Door',
+          'Camera',
+          'Camera',
+        ].map(accessoryName => ({
+          accessoryName,
+          accessoryUUID: NUMBERED_ACCESSORY_UUID,
+          kind: 'snapshot-switched-off',
+          sentence: `[${accessoryName}] Rejecting snapshot as ${off} snapshots are switched off.`,
+          switchedOff: off,
+        })))
+      })
+
+      it('refuses a resource request of a width or height of 0, -1, 1.5 or NaN as an invalid value without calling its function, where a legacy camera '
+        + 'hands the same request to its handler', async () => {
+        const { camera: made, snapshot } = snapshotting()
+        const delegate = new MockDelegate()
+        const legacyHandler = vi.spyOn(delegate, 'handleSnapshotRequest')
+        const legacy = camera(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
+        const sizes = [0, -1, 1.5, Number.NaN].flatMap(size => [
+          [size, 360],
+          [640, size],
+        ])
+
+        legacy.constructServices()
+        legacy.configureServices()
+
+        for (const [width, height] of sizes) {
+          await expect(made.handleSnapshotRequest(height, width, 'Front Door')).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+          await expect(legacy.handleSnapshotRequest(height, width, 'Front Door')).resolves.toBe(MOCK_IMAGE)
+        }
+
+        expect(snapshot).not.toHaveBeenCalled()
+        expect(legacyHandler.mock.calls.map(([{ height, width }]) => [width, height])).toEqual(sizes)
+      })
+
+      it('publishes its refusal of a size no picture has as a debug event carrying its accessory\'s UUID', async () => {
+        const { camera: made } = snapshotting()
+        const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
+
+        await expect(made.handleSnapshotRequest(360, 0, 'Front Door')).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect(events).toStrictEqual([
+          {
+            accessoryName: 'Front Door',
+            accessoryUUID: NUMBERED_ACCESSORY_UUID,
+            kind: 'snapshot-size-refused',
+            sentence: '[Front Door] Rejecting snapshot as it names no valid picture size.',
+          },
+        ])
+      })
+
+      it('fails a snapshot whose function throws or rejects with its HapStatusError\'s status or a communication failure, logging each once, and one whose '
+        + 'function answers no picture with a communication failure, writing its sentence once and the answer nowhere', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const { camera: made, snapshot } = snapshotting()
+
+        snapshot.mockRejectedValueOnce(new HapStatusError(HAPStatus.RESOURCE_BUSY))
+        snapshot.mockRejectedValueOnce(new Error('The camera has no picture.'))
+        snapshot.mockImplementationOnce(() => {
+          throw new Error('The camera is unreachable.')
+        })
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door')).rejects.toBe(HAPStatus.RESOURCE_BUSY)
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await settle()
+
+        expect(error.mock.calls).toEqual([
+          [
+            expect.stringMatching(/^\[Camera\] The snapshot function failed: HapStatusError: HAP Status Error: -70403/),
+          ],
+          [
+            expect.stringMatching(/^\[Camera\] The snapshot function failed: Error: The camera has no picture\./),
+          ],
+          [
+            expect.stringMatching(/^\[Camera\] The snapshot function failed: Error: The camera is unreachable\./),
+          ],
+        ])
+
+        error.mockClear()
+
+        const answers = [
+          'a picture',
+          Buffer.alloc(0),
+          undefined,
+        ]
+
+        for (const answer of answers) {
+          snapshot.mockResolvedValueOnce(answer as Buffer)
+
+          await expect(made.handleSnapshotRequest(360, 640, 'Front Door')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        }
+
+        await settle()
+
+        expect(error.mock.calls).toEqual([
+          [NO_PICTURE],
+          [NO_PICTURE],
+          [NO_PICTURE],
+        ])
+      })
+
+      it('warns of a function that never settles at 8 seconds and fails its snapshot as timed out at 25, aborting its signal then, dropping its later '
+        + 'answer and logging no later rejection', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        })
+
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const { camera: made, snapshot } = snapshotting()
+        const answers = [
+          deferred<Buffer>(),
+          deferred<Buffer>(),
+        ]
+        const settled: unknown[] = []
+
+        for (const answer of answers) {
+          snapshot.mockImplementationOnce(async () => await answer.promise)
+          outcomes(made.handleSnapshotRequest(360, 640, 'Front Door'), settled)
+        }
+
+        const signals = snapshot.mock.calls.map(([, signal]) => signal)
+
+        await vi.advanceTimersByTimeAsync(7999)
+
+        expect(warn).not.toHaveBeenCalled()
+
+        await vi.advanceTimersByTimeAsync(1)
+
+        expect(warn.mock.calls).toEqual([
+          [SLOW],
+          [SLOW],
+        ])
+
+        await vi.advanceTimersByTimeAsync(16999)
+
+        expect(settled).toEqual([])
+        expect(signals.map(signal => signal.aborted)).toEqual([false, false])
+
+        await vi.advanceTimersByTimeAsync(1)
+
+        expect(settled).toEqual([HAPStatus.OPERATION_TIMED_OUT, HAPStatus.OPERATION_TIMED_OUT])
+        expect(signals.map(signal => signal.aborted)).toEqual([true, true])
+        expect(warn.mock.calls.slice(2)).toEqual([
+          [SILENT],
+          [SILENT],
+        ])
+
+        answers[0].reject(new Error('The camera answered too late.'))
+        answers[1].resolve(MOCK_IMAGE)
+        await settle()
+
+        expect(settled).toHaveLength(2)
+        expect(error).not.toHaveBeenCalled()
+      })
+
+      it('reports a function that never settles as the plugin\'s failure on the channel of the camera\'s accessory at 8 seconds and at 25, printing '
+        + 'nothing while the channel has a subscriber', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        })
+
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const { camera: made, snapshot } = snapshotting()
+        const answer = deferred<Buffer>()
+        const problems: CameraProblem[] = []
+        const settled: unknown[] = []
+        const subscription = onCameraProblem(NUMBERED_ACCESSORY_UUID, problem => problems.push(problem))
+
+        onTestFinished(() => {
+          subscription[Symbol.dispose]()
+        })
+        snapshot.mockImplementationOnce(async () => await answer.promise)
+        outcomes(made.handleSnapshotRequest(360, 640, 'Front Door'), settled)
+
+        await vi.advanceTimersByTimeAsync(8000)
+
+        expect(problems.map(({ sentence }) => sentence)).toEqual([SLOW_SENTENCE])
+
+        await vi.advanceTimersByTimeAsync(17000)
+
+        expect(settled).toEqual([HAPStatus.OPERATION_TIMED_OUT])
+        expect(problems).toEqual([
+          {
+            accessoryUUID: NUMBERED_ACCESSORY_UUID,
+            kind: 'plugin-failure',
+            level: 'warning',
+            sensorUUID: SENSOR_UUID,
+            sentence: SLOW_SENTENCE,
+          },
+          {
+            accessoryUUID: NUMBERED_ACCESSORY_UUID,
+            kind: 'plugin-failure',
+            level: 'warning',
+            sensorUUID: SENSOR_UUID,
+            sentence: SILENT_SENTENCE,
+          },
+        ])
+        expect(warn).not.toHaveBeenCalled()
+
+        answer.resolve(MOCK_IMAGE)
+        await settle()
+      })
+
+      it('aborts a pending call\'s signal at the camera\'s removal, failing its snapshot and logging none of the rejection that follows', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const { camera: made, snapshot } = snapshotting()
+
+        snapshot.mockImplementationOnce(async (_request, signal) => await new Promise<Buffer>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('The fetch was cut.')), { once: true })
+        }))
+
+        const pending = made.handleSnapshotRequest(360, 640, 'Front Door')
+        const [[, signal]] = snapshot.mock.calls
+
+        await settle()
+
+        expect(signal.aborted).toBe(false)
+
+        made.handleControllerRemoved()
+
+        expect(signal.aborted).toBe(true)
+        await expect(pending).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await settle()
+
+        expect(error).not.toHaveBeenCalled()
+      })
+
+      it('leaves a pending call\'s signal unaborted at a factory reset, and aborts it at the removal after', async () => {
+        const { camera: made, snapshot } = snapshotting()
+        const answer = deferred<Buffer>()
+
+        snapshot.mockImplementationOnce(async () => await answer.promise)
+
+        const pending = made.handleSnapshotRequest(360, 640, 'Front Door')
+        const [[, signal]] = snapshot.mock.calls
+
+        made.handleFactoryReset()
+        await settle()
+
+        expect(signal.aborted).toBe(false)
+
+        made.handleControllerRemoved()
+
+        expect(signal.aborted).toBe(true)
+        await expect(pending).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      })
+
+      it('settles a pending call at once when its asker goes at 1 second and when the camera is removed, each leaving the timers as they stood before it '
+        + 'and drawing no warning through 30 seconds', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        })
+
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const { camera: made, snapshot } = snapshotting()
+        const asker = new AbortController()
+        const settled: unknown[] = []
+
+        snapshot.mockImplementation(async () => await deferred<Buffer>().promise)
+
+        const timers = vi.getTimerCount()
+
+        outcomes(made.handleSnapshotRequest(360, 640, 'Front Door', undefined, asker.signal), settled)
+        await vi.advanceTimersByTimeAsync(1000)
+
+        expect(settled).toEqual([])
+
+        asker.abort()
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(settled).toEqual([HAPStatus.SERVICE_COMMUNICATION_FAILURE])
+        expect(vi.getTimerCount()).toBe(timers)
+
+        outcomes(made.handleSnapshotRequest(360, 640, 'Front Door'), settled)
+        await vi.advanceTimersByTimeAsync(1000)
+        made.handleControllerRemoved()
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(settled).toEqual([HAPStatus.SERVICE_COMMUNICATION_FAILURE, HAPStatus.SERVICE_COMMUNICATION_FAILURE])
+        expect(vi.getTimerCount()).toBe(timers)
+
+        await vi.advanceTimersByTimeAsync(30000)
+
+        expect(warn).not.toHaveBeenCalled()
+        expect(snapshot.mock.calls.map(([, signal]) => signal.aborted)).toEqual([true, true])
+      })
+
+      it('keeps the signal of a call that answered unaborted when its asker goes and when the camera is removed after the answer', async () => {
+        const { camera: made, snapshot } = snapshotting()
+        const asker = new AbortController()
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', undefined, asker.signal)).resolves.toBe(MOCK_IMAGE)
+
+        const [[, signal]] = snapshot.mock.calls
+
+        asker.abort()
+        made.handleControllerRemoved()
+
+        expect(signal.aborted).toBe(false)
+      })
+    })
+
+    describe('its mutes', () => {
+      const HUB = {} as HAPConnection
+
+      // The two-sensor camera with the block, constructed, configured and handed a published context, its delegate taking talkback: it publishes its
+      // Speaker beside its Microphone.
+      function muting(): { readonly made: CameraController, readonly map: CameraControllerServiceMap } {
+        const made = camera(bufferCamera().options)
+        const map = made.constructServices()
+
+        made.configureServices()
+        handPublishedContext(made)
+
+        return { made, map }
+      }
+
+      // The tier tables a camera holds, one for each video sensor.
+      function tablesOf(made: CameraController): TierTable[] {
+        // @ts-expect-error: private access
+        return Array.from(made.tierTables.values())
+      }
+
+      // The flag the sound half of each table's demands reads, as each table holds it.
+      function microphoneFlags(tables: readonly TierTable[]): boolean[] {
+        return tables.map(table => table.audioTier.context.microphoneMuted)
+      }
+
+      it('raises one event and one change for a HomeKit write of each mute and one change and no event for the plugin\'s setter, sets the field, Mute and '
+        + 'every tier table at a restore, and unmutes them at a reset', async () => {
+        const { made, map } = muting()
+        const mutes = [map.microphone!, map.speaker!].map(service => service.getCharacteristic(Characteristic.Mute))
+        const heard: string[] = []
+        // Each mute's field, which its GET handler answers.
+        const fields = async (): Promise<unknown[]> => Promise.all(mutes.map(async mute => mute.handleGetRequest(HUB)))
+
+        made.on(CameraControllerEvents.MICROPHONE_PROPERTIES_CHANGED, muted => heard.push(`microphone-change ${muted}`))
+        made.on(CameraControllerEvents.SPEAKER_PROPERTIES_CHANGED, muted => heard.push(`speaker-change ${muted}`))
+
+        for (const [index, mute] of mutes.entries()) {
+          const name = ['microphone', 'speaker'][index]
+
+          mute.on(CharacteristicEventTypes.CHANGE, ({ newValue, reason }: CharacteristicChange) => heard.push(`${name} ${String(newValue)} ${reason}`))
+        }
+
+        for (const mute of mutes) {
+          await expect(mute.handleSetRequest(true, HUB)).resolves.toBeUndefined()
+        }
+
+        expect(heard.splice(0)).toEqual([
+          'microphone true write',
+          'microphone-change true',
+          'speaker true write',
+          'speaker-change true',
+        ])
+        expect(microphoneFlags(tablesOf(made))).toEqual([true, true])
+
+        made.setMicrophoneMuted(false)
+        made.setSpeakerMuted(false)
+
+        expect(heard.splice(0)).toEqual([
+          'microphone false update',
+          'speaker false update',
+        ])
+        expect(microphoneFlags(tablesOf(made))).toEqual([false, false])
+
+        made.deserialize({
+          ...made.serialize()!,
+          microphoneMuted: true,
+          speakerMuted: true,
+        })
+
+        expect(heard.splice(0)).toEqual([
+          'microphone true update',
+          'speaker true update',
+        ])
+        expect(await fields()).toEqual([true, true])
+        expect(microphoneFlags(tablesOf(made))).toEqual([true, true])
+
+        made.handleFactoryReset()
+
+        expect(heard.splice(0)).toEqual([
+          'microphone false update',
+          'speaker false update',
+        ])
+        expect(await fields()).toEqual([false, false])
+        expect(microphoneFlags(tablesOf(made))).toEqual([false, false])
+      })
+
+      it('tells the state-change delegate once for a HomeKit write and for the plugin\'s setter of each mute that moves its value, and nothing for one '
+        + 'that leaves it as it stands', async () => {
+        const { made, map } = muting()
+        const stateChange = vi.fn<() => void>()
+        const mutes = [map.microphone!, map.speaker!].map(service => service.getCharacteristic(Characteristic.Mute))
+        const setters = [
+          (muted: boolean): void => made.setMicrophoneMuted(muted),
+          (muted: boolean): void => made.setSpeakerMuted(muted),
+        ]
+        const calls: number[] = []
+        // The delegate's calls one step makes, read once the step has returned.
+        const step = async (act: () => unknown): Promise<void> => {
+          stateChange.mockClear()
+          await act()
+          calls.push(stateChange.mock.calls.length)
+        }
+
+        made.setupStateChangeDelegate(stateChange)
+
+        for (const [index, mute] of mutes.entries()) {
+          await step(async () => mute.handleSetRequest(true, HUB))
+          await step(async () => mute.handleSetRequest(true, HUB))
+          await step(() => setters[index](false))
+          await step(() => setters[index](false))
+        }
+
+        expect(calls).toEqual([1, 0, 1, 0, 1, 0, 1, 0])
+      })
+
+      it('tells the state-change delegate nothing at its removal, whose reset unmutes a muted camera and moves every part back to its first state', () => {
+        const { made } = muting()
+        const stateChange = vi.fn<() => void>()
+
+        made.setMicrophoneMuted(true)
+        made.setSpeakerMuted(true)
+        made.setupStateChangeDelegate(stateChange)
+        made.handleControllerRemoved()
+
+        expect(stateChange).not.toHaveBeenCalled()
+      })
+
+      it('stores its mutes on a camera with the block and drops them through a run without the block, whose stored state carries no mute and reads as '
+        + 'one never muted: the block\'s next run restores each unmuted', () => {
+        const { made } = muting()
+
+        made.setMicrophoneMuted(true)
+        made.setSpeakerMuted(true)
+
+        const stored = made.serialize()!
+
+        expect([stored.microphoneMuted, stored.speakerMuted]).toEqual([true, true])
+
+        // Runs without the block restore the record, as at a restart that switches the camera, one of them muted through its own setters.
+        const [legacy, neverMuted] = [true, false].map((muted) => {
+          const run = camera(createCameraControllerOptions())
+
+          run.constructServices()
+          run.configureServices()
+          run.deserialize(stored)
+
+          if (muted) {
+            run.setMicrophoneMuted(true)
+            run.setSpeakerMuted(true)
+          }
+
+          return run.serialize()!
+        })
+
+        expect(legacy).not.toHaveProperty('microphoneMuted')
+        expect(legacy).not.toHaveProperty('speakerMuted')
+        expect(JSON.stringify(legacy)).toBe(JSON.stringify(neverMuted))
+
+        const { made: back } = muting()
+
+        back.deserialize(legacy)
+
+        expect([back.serialize()!.microphoneMuted, back.serialize()!.speakerMuted]).toEqual([false, false])
+        expect(microphoneFlags(tablesOf(back))).toEqual([false, false])
+      })
+
+      it('hands each tier table a configure makes again after a removal the Microphone\'s mute as it stands, and the next mute reaches that table and not '
+        + 'the one the removal dropped', () => {
+        const { made } = muting()
+
+        made.setMicrophoneMuted(true)
+
+        const dropped = tablesOf(made)
+
+        made.handleControllerRemoved()
+        made.constructServices()
+        made.configureServices()
+        handPublishedContext(made)
+
+        const remade = tablesOf(made)
+
+        // The removal's reset unmuted the camera, and each table made again reads unmuted, as the field does.
+        expect(remade.some(table => dropped.includes(table))).toBe(false)
+        expect(made.serialize()!.microphoneMuted).toBe(false)
+        expect(microphoneFlags(remade)).toEqual([false, false])
+
+        made.setMicrophoneMuted(true)
+
+        expect(microphoneFlags(remade)).toEqual([true, true])
+        expect(microphoneFlags(dropped)).toEqual([false, false])
+      })
     })
   })
 })

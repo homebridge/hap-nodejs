@@ -1524,13 +1524,26 @@ describe('HAPServer', () => {
         'resource-type': ResourceRequestType.IMAGE,
       }
 
-      server.on(HAPServerEventTypes.REQUEST_RESOURCE, (resource, callback) => {
+      const connections: HAPConnection[] = []
+
+      server.on(HAPServerEventTypes.ACCESSORIES, (connection, callback) => {
+        connections.push(connection)
+        callback(undefined, { accessories: [] })
+      })
+      server.on(HAPServerEventTypes.REQUEST_RESOURCE, (resource, callback, connection) => {
         expect(resource).toEqual(request)
+        connections.push(connection)
         callback(undefined, image)
       })
 
+      await client.sendAccessoriesRequest()
+
       const result = await client.sendResourceRequest(request)
       expect(result).toEqual(image)
+
+      // The listener is handed the connection the request arrived on, the one the client's earlier request reached.
+      expect(connections).toHaveLength(2)
+      expect(connections[1]).toBe(connections[0])
     })
   })
 

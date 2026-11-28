@@ -19,7 +19,7 @@ import type {
   CharacteristicGetCallback,
   CharacteristicSetCallback,
 } from './Characteristic.js'
-import type { Controller, ControllerIdentifier, ControllerServiceMap } from './controller/index.js'
+import type { Controller, ControllerAccessoryContext, ControllerIdentifier, ControllerServiceMap } from './controller/index.js'
 import type { IdentifyCallback } from './HAPServer.js'
 import type { PairingInformation } from './model/AccessoryInfo.js'
 
@@ -28,9 +28,21 @@ import crypto from 'node:crypto'
 import { format } from 'node:util'
 
 import createDebug from 'debug'
+import tweetnacl from 'tweetnacl'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import {
+  capabilitiesCameraOptions,
+  createCameraControllerOptions,
+  FIRST_VIDEO_SENSOR,
+  idleStreaming,
+  MOCK_IMAGE,
+  snapshotFunction,
+} from '../test-utils/cameraFixtures.js'
 import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
+import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
+import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
+import { deferred, until } from '../test-utils/settle.js'
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -45,13 +57,15 @@ import {
   Perms,
   Units,
 } from './Characteristic.js'
-import { createCameraControllerOptions, MOCK_IMAGE } from './controller/CameraController.spec.js'
 import { CameraController } from './controller/index.js'
 import { HAPHTTPCode, HAPServer, HAPStatus, TLVErrorCode } from './HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from './model/AccessoryInfo.js'
+import { ControllerStorage } from './model/ControllerStorage.js'
+import { HAPStorage } from './model/HAPStorage.js'
 import { IdentifierCache } from './model/IdentifierCache.js'
+import { RecordingProvisioning } from './model/RecordingProvisioning.js'
 import { Service } from './Service.js'
-import { EventedHTTPServer, HAPConnection } from './util/eventedhttp.js'
+import { EventedHTTPServer, HAPConnection, HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { awaitEventOnce, PromiseTimeout } from './util/promise-utils.js'
 import * as uuid from './util/uuid.js'
@@ -521,6 +535,653 @@ describe('Accessory', () => {
       expect(restoredAccessory.getService(Service.LightSensor)).toBeDefined()
       expect(restoredAccessory.getService(Service.Outlet)).toBeDefined()
       expect(restoredAccessory.getService(Service.Switch)).toBeUndefined()
+    })
+  })
+
+  // The rows that follow publish under usernames of their own, every one cleaned after its row with whatever the row published.
+  const usernames: string[] = []
+  const published: Accessory[] = []
+
+  afterEach(async () => {
+    for (const target of published.splice(0)) {
+      await target.unpublish()
+      await target.destroy()
+    }
+
+    for (const username of usernames.splice(0)) {
+      Accessory.cleanupAccessoryData(username)
+    }
+  })
+
+  function username(last: number): string {
+    const name = `AB:CD:EF:00:33:${last.toString(16).padStart(2, '0').toUpperCase()}`
+
+    usernames.push(name)
+    return name
+  }
+
+  // Publishes an accessory through the advertiser the suite mocks, and nothing is announced.
+  async function publish(target: Accessory, name: string): Promise<void> {
+    if (!published.includes(target)) {
+      published.push(target)
+    }
+
+    await target.publish({
+      advertiser: MDNSAdvertiser.BONJOUR,
+      category: Categories.CAMERA,
+      pincode: '031-45-154',
+      username: name,
+    })
+  }
+
+  describe('a controller\'s accessory context', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    // A camera whose every handed context is recorded as its UUID, whether it reads published and its username, the method itself still running.
+    function recordedCamera(): { camera: CameraController, contexts: { accessoryUUID: string, published: boolean, username?: string }[] } {
+      const camera = new CameraController(createCameraControllerOptions())
+      const contexts: { accessoryUUID: string, published: boolean, username?: string }[] = []
+      const handle = camera.handleAccessoryContext.bind(camera)
+
+      vi.spyOn(camera, 'handleAccessoryContext').mockImplementation((context) => {
+        contexts.push({ accessoryUUID: context.accessoryUUID, published: context.published, username: context.username })
+        handle(context)
+      })
+
+      return { camera, contexts }
+    }
+
+    function heldContext(camera: CameraController): unknown {
+      // @ts-expect-error: private access
+      return camera.accessoryContext
+    }
+
+    it('hands a published accessory\'s camera a context with its username and UUID once the restore has run', async () => {
+      const name = username(1)
+      const target = new Accessory('Camera', uuid.generate('context published'))
+      const source = new CameraController(createCameraControllerOptions())
+      source.constructServices()
+      source.configureServices()
+      HAPStorage.storage().setItemSync(ControllerStorage.persistKey(name), {
+        accessories: {
+          [target.UUID]: [
+            {
+              type: 'camera',
+              controllerData: {
+                data: source.serialize(),
+              },
+            },
+          ],
+        },
+      })
+      source.handleControllerRemoved()
+      const { camera, contexts } = recordedCamera()
+      const restore = camera.deserialize.bind(camera)
+      const handedBeforeRestore: number[] = []
+      vi.spyOn(camera, 'deserialize').mockImplementation((state) => {
+        handedBeforeRestore.push(contexts.length)
+        restore(state)
+      })
+      target.configureController(camera)
+
+      await publish(target, name)
+
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: true, username: name },
+      ])
+      expect(handedBeforeRestore).toEqual([1])
+      expect(heldContext(camera)).toEqual({
+        accessoryInformation: target.getService(Service.AccessoryInformation),
+        accessoryUUID: target.UUID,
+        published: true,
+        username: name,
+      })
+    })
+
+    it('hands an unpublished accessory\'s camera a context without a username', () => {
+      const target = new Accessory('Camera', uuid.generate('context unpublished'))
+      const { camera, contexts } = recordedCamera()
+
+      target.configureController(camera)
+
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+      ])
+    })
+
+    it('hands a bridged camera its bridge\'s username, and none once it leaves the bridge', async () => {
+      const name = username(2)
+      const bridge = new Bridge('Bridge', uuid.generate('context bridge'))
+      await publish(bridge, name)
+      const target = new Accessory('Camera', uuid.generate('context bridged'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+
+      bridge.addBridgedAccessory(target)
+      bridge.removeBridgedAccessory(target)
+
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: true, username: name },
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+      ])
+    })
+
+    it('hands a camera the new username when its accessory is published again under another', async () => {
+      const first = username(3)
+      const second = username(4)
+      const target = new Accessory('Camera', uuid.generate('context renamed'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+      await publish(target, first)
+      await target.unpublish()
+
+      await publish(target, second)
+
+      expect(contexts.map(context => context.username)).toEqual([
+        undefined,
+        first,
+        first,
+        first,
+        second,
+        second,
+      ])
+      expect((heldContext(camera) as { username: string }).username).toBe(second)
+    })
+
+    it('hands a controller that is not serializable no context', async () => {
+      const target = new Accessory('Switch', uuid.generate('context plain'))
+      const controller = Object.assign(new TestController(), {
+        handleAccessoryContext: vi.fn(),
+      })
+      target.configureController(controller)
+
+      await publish(target, username(5))
+
+      expect(controller.handleAccessoryContext).not.toHaveBeenCalled()
+    })
+
+    it('hands a camera the same context again at a second publish, alone and behind a bridge, holding one equal to the first and loading or writing no '
+      + 'record', async () => {
+      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const load = vi.spyOn(RecordingProvisioning, 'load')
+      const name = username(6)
+      const target = new Accessory('Camera', uuid.generate('context repeated'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+      await publish(target, name)
+      const held = heldContext(camera)
+
+      await target.unpublish()
+      await publish(target, name)
+
+      const bridgeName = username(7)
+      const bridge = new Bridge('Bridge', uuid.generate('context repeated bridge'))
+      const bridged = new Accessory('Camera', uuid.generate('context repeated bridged'))
+      const behind = recordedCamera()
+      bridged.configureController(behind.camera)
+      bridge.addBridgedAccessory(bridged)
+      await publish(bridge, bridgeName)
+      const heldBehind = heldContext(behind.camera)
+
+      await bridge.unpublish()
+      await publish(bridge, bridgeName)
+
+      expect(contexts.map(context => context.username)).toEqual([
+        undefined,
+        name,
+        name,
+        name,
+        name,
+        name,
+      ])
+      expect(heldContext(camera)).toEqual(held)
+      expect(heldContext(camera)).not.toBe(held)
+      expect(behind.contexts.map(context => context.username)).toEqual([
+        undefined,
+        undefined,
+        bridgeName,
+        bridgeName,
+        bridgeName,
+        bridgeName,
+        bridgeName,
+      ])
+      expect(heldContext(behind.camera)).toEqual(heldBehind)
+      expect(heldContext(behind.camera)).not.toBe(heldBehind)
+      expect(setItemSync.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+      expect(load).not.toHaveBeenCalled()
+    })
+
+    it('hands a standalone accessory\'s camera a context reading not published at its configure and after its first publish\'s restore, published at '
+      + 'the publish\'s end and not published at its unpublish', async () => {
+      const name = username(8)
+      const target = new Accessory('Camera', uuid.generate('context published standalone'))
+      const { camera, contexts } = recordedCamera()
+
+      target.configureController(camera)
+      await publish(target, name)
+      await target.unpublish()
+
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: true, username: name },
+        { accessoryUUID: target.UUID, published: false, username: name },
+      ])
+    })
+
+    it('hands a bridged camera a context reading published at its link to a published bridge, not published at its unlink and at the bridge\'s '
+      + 'unpublish, and published at the end of the bridge\'s publish', async () => {
+      const name = username(9)
+      const bridge = new Bridge('Bridge', uuid.generate('context published bridge'))
+      const target = new Accessory('Camera', uuid.generate('context published bridged'))
+      const { camera, contexts } = recordedCamera()
+
+      await publish(bridge, name)
+      target.configureController(camera)
+      bridge.addBridgedAccessory(target)
+      bridge.removeBridgedAccessory(target)
+      bridge.addBridgedAccessory(target)
+      await bridge.unpublish()
+      await publish(bridge, name)
+
+      // The configure, the link, the unlink, the link again, the bridge's unpublish, and the bridge's publish after its restore and at its end.
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: true, username: name },
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: true, username: name },
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: true, username: name },
+      ])
+    })
+
+    it('hands a context reading not published at a destroy to its own camera and to each bridged camera, a bridged accessory\'s own destroy among '
+      + 'them', async () => {
+      const name = username(10)
+      const bridgeName = username(11)
+      const target = new Accessory('Camera', uuid.generate('context destroyed'))
+      const bridge = new Bridge('Bridge', uuid.generate('context destroyed bridge'))
+      const bridged = new Accessory('Camera', uuid.generate('context destroyed bridged'))
+      const leaving = new Accessory('Camera', uuid.generate('context destroyed leaving'))
+      const own = recordedCamera()
+      const behind = recordedCamera()
+      const left = recordedCamera()
+      target.configureController(own.camera)
+      bridged.configureController(behind.camera)
+      leaving.configureController(left.camera)
+      bridge.addBridgedAccessory(bridged)
+      bridge.addBridgedAccessory(leaving)
+      await publish(target, name)
+      await publish(bridge, bridgeName)
+      const ownHanded = own.contexts.length
+      const behindHanded = behind.contexts.length
+      const leftHanded = left.contexts.length
+
+      await leaving.destroy()
+      const leftAtOwnDestroy = left.contexts.slice(leftHanded)
+      await target.destroy()
+      await bridge.destroy()
+
+      // A destroy unpublishes first, and then hands its own context once its data is removed, a bridged accessory's own reading its bridge's username.
+      expect(leftAtOwnDestroy).toEqual([
+        { accessoryUUID: leaving.UUID, published: false, username: bridgeName },
+      ])
+      expect(own.contexts.slice(ownHanded)).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+      ])
+      expect(behind.contexts.slice(behindHanded)).toEqual([
+        { accessoryUUID: bridged.UUID, published: false, username: bridgeName },
+        { accessoryUUID: bridged.UUID, published: false, username: undefined },
+      ])
+    })
+
+    it('hands a camera being removed a context reading not published, after its untrack and before its factory reset', async () => {
+      const name = username(12)
+      const target = new Accessory('Camera', uuid.generate('context removed'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+      await publish(target, name)
+      const untrack = vi.spyOn(ControllerStorage.prototype, 'untrackController')
+      const reset = vi.spyOn(camera, 'handleFactoryReset')
+      const handle = vi.mocked(camera.handleAccessoryContext)
+      const handed = contexts.length
+
+      target.removeController(camera)
+
+      expect(contexts.slice(handed)).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: name },
+      ])
+      expect(untrack.mock.invocationCallOrder[0]).toBeLessThan(handle.mock.invocationCallOrder[handed])
+      expect(handle.mock.invocationCallOrder[handed]).toBeLessThan(reset.mock.invocationCallOrder[0])
+    })
+
+    it('replaces the context a camera holds with one differing in whether it reads published alone, its clip path loading and writing no provisioning '
+      + 'record', async () => {
+      const name = username(13)
+      const target = new Accessory('Camera', uuid.generate('context published alone'))
+      const camera = new CameraController(capabilitiesCameraOptions({
+        streaming: idleStreaming(),
+        videoSensors: [FIRST_VIDEO_SENSOR],
+      }))
+      target.configureController(camera)
+      await publish(target, name)
+      const held = heldContext(camera) as ControllerAccessoryContext
+      const load = vi.spyOn(RecordingProvisioning, 'load')
+      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const removeItemSync = vi.spyOn(HAPStorage.storage(), 'removeItemSync')
+      const moved = { ...held, published: !held.published }
+
+      camera.handleAccessoryContext(moved)
+
+      expect(heldContext(camera)).toBe(moved)
+      // @ts-expect-error: private access
+      expect(camera.cmafRecordingManagement.identity).toEqual({ accessoryUUID: target.UUID, username: name })
+      expect(load).not.toHaveBeenCalled()
+      expect(setItemSync.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+      expect(removeItemSync.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+    })
+
+    it('logs a controller\'s failure to take its accessory\'s context and goes on with the hand and its caller, a bridge\'s unpublish destroying its '
+      + 'advertiser and telling every later controller, and a publish, an unlink and the controller\'s own removal each running to its end', async () => {
+      const name = username(14)
+      const bridge = new Bridge('Bridge', uuid.generate('context guarded bridge'))
+      const failing = new Accessory('Failing Camera', uuid.generate('context guarded failing'))
+      const later = new Accessory('Camera', uuid.generate('context guarded later'))
+      const own = recordedCamera()
+      const after = recordedCamera()
+      const thrower = new CameraController(createCameraControllerOptions())
+      const handle = thrower.handleAccessoryContext.bind(thrower)
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      // The first line of each logged failure: the accessory's name, the sentence and the thrown error's own first line.
+      const failures = (): string[] => error.mock.calls.map(([line]) => String(line).split('\n')[0])
+      const FAILED = '[Failing Camera] A controller failed to take its accessory\'s context: Error: A listener of the plugin\'s failed.'
+      let throwing = false
+
+      // Once armed, the controller throws out of its handler, as a listener a plugin attached to a characteristic the handler writes would.
+      vi.spyOn(thrower, 'handleAccessoryContext').mockImplementation((context) => {
+        if (throwing) {
+          throw new Error('A listener of the plugin\'s failed.')
+        }
+
+        handle(context)
+      })
+
+      bridge.configureController(own.camera)
+      failing.configureController(thrower)
+      later.configureController(after.camera)
+      bridge.addBridgedAccessory(failing)
+      bridge.addBridgedAccessory(later)
+      await publish(bridge, name)
+
+      const destroy = vi.spyOn(bridge._advertiser!, 'destroy')
+      const ownHanded = own.contexts.length
+      const laterHanded = after.contexts.length
+
+      throwing = true
+
+      await expect(bridge.unpublish()).resolves.toBeUndefined()
+      expect(destroy).toHaveBeenCalledOnce()
+      expect(own.contexts.slice(ownHanded)).toEqual([
+        { accessoryUUID: bridge.UUID, published: false, username: name },
+      ])
+      expect(after.contexts.slice(laterHanded)).toEqual([
+        { accessoryUUID: later.UUID, published: false, username: name },
+      ])
+      expect(failures()).toEqual([FAILED])
+
+      error.mockClear()
+      await publish(bridge, name)
+
+      // A publish hands its context once its controller storage has restored what it holds and again at its end, and the controller fails at each.
+      expect(after.contexts.at(-1)).toEqual({ accessoryUUID: later.UUID, published: true, username: name })
+      expect(failures()).toEqual([FAILED, FAILED])
+
+      error.mockClear()
+      bridge.removeBridgedAccessory(failing)
+
+      expect(bridge.bridgedAccessories).toEqual([later])
+      expect(failures()).toEqual([FAILED])
+
+      const reset = vi.spyOn(thrower, 'handleFactoryReset')
+      const removed = vi.spyOn(thrower, 'handleControllerRemoved')
+
+      error.mockClear()
+      failing.removeController(thrower)
+
+      // The removal's own factory reset runs before handleControllerRemoved, which resets the camera again itself.
+      expect(removed).toHaveBeenCalledOnce()
+      expect(reset.mock.invocationCallOrder[0]).toBeLessThan(removed.mock.invocationCallOrder[0])
+      expect(failures()).toEqual([FAILED])
+    })
+  })
+
+  describe('the recording provisioning record', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    const CAMERA_KEY = {
+      key: Buffer.alloc(32, 0x5A),
+      keyNumber: 1n,
+    }
+    const PUBLISHING_POINT = {
+      serverCACertificates: [
+        {
+          certificate: Buffer.from('3082a1', 'hex'),
+        },
+      ],
+      url: 'https://ingest.example/v1/token/',
+    }
+
+    // A camera's entry with a hub's Camera Key and publishing point beside its marks.
+    function provisioned(name: string, accessoryUUID: string): void {
+      RecordingProvisioning.save(name, accessoryUUID, {
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+    }
+
+    it('clears the camera\'s entry to its marks at the last pairing\'s removal before the camera resets', () => {
+      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      const name = username(16)
+      const target = new Accessory('Camera', uuid.generate('record unpaired'))
+      const camera = new CameraController(createCameraControllerOptions())
+      target.configureController(camera)
+      const pairings = AccessoryInfo.create(name)
+      pairings.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
+      pairings.save = vi.fn()
+      target._accessoryInfo = pairings
+      provisioned(name, target.UUID)
+      const readAtReset: unknown[] = []
+      const reset = camera.handleFactoryReset.bind(camera)
+      vi.spyOn(camera, 'handleFactoryReset').mockImplementation(() => {
+        readAtReset.push(RecordingProvisioning.load(name, target.UUID))
+        reset()
+      })
+
+      // @ts-expect-error: private access
+      target.handleRemovePairing(connection, clientUsername0, callback)
+
+      expect(callback).toHaveBeenCalledWith(0)
+      expect(readAtReset).toEqual([
+        { clipMark: 9n, sequenceMark: 5n },
+      ])
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+    })
+
+    it('clears every bridged camera\'s entry to its marks at the bridge\'s last pairing\'s removal before the camera resets', async () => {
+      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      const name = username(19)
+      const bridge = new Bridge('Bridge', uuid.generate('record unpaired bridge'))
+      const target = new Accessory('Camera', uuid.generate('record unpaired bridged'))
+      const camera = new CameraController(createCameraControllerOptions())
+      target.configureController(camera)
+      bridge.addBridgedAccessory(target)
+      await publish(bridge, name)
+      bridge._accessoryInfo!.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
+      provisioned(name, target.UUID)
+      const readAtReset: unknown[] = []
+      const reset = camera.handleFactoryReset.bind(camera)
+      vi.spyOn(camera, 'handleFactoryReset').mockImplementation(() => {
+        readAtReset.push(RecordingProvisioning.load(name, target.UUID))
+        reset()
+      })
+
+      // @ts-expect-error: private access
+      bridge.handleRemovePairing(connection, clientUsername0, callback)
+
+      expect(callback).toHaveBeenCalledWith(0)
+      expect(readAtReset).toEqual([
+        { clipMark: 9n, sequenceMark: 5n },
+      ])
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+    })
+
+    it('keeps the record as stored and warns once per failed write at a bridged camera\'s removal, a first publish and the last pairing\'s removal', async () => {
+      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const removedName = username(20)
+      const removedBridge = new Bridge('Front Bridge', uuid.generate('record failed removal bridge'))
+      const removed = new Accessory('Front Camera', uuid.generate('record failed removal'))
+      const earlyName = username(21)
+      const earlyBridge = new Bridge('Back Bridge', uuid.generate('record failed early bridge'))
+      const early = new Accessory('Back Camera', uuid.generate('record failed early'))
+      const unpairedName = username(22)
+      const unpaired = new Accessory('Side Camera', uuid.generate('record failed unpaired'))
+      const pairings = AccessoryInfo.create(unpairedName)
+      const keyOnly = { cameraKey: CAMERA_KEY, publishingPoint: PUBLISHING_POINT }
+      await publish(removedBridge, removedName)
+      removedBridge.addBridgedAccessory(removed)
+      provisioned(removedName, removed.UUID)
+      provisioned(earlyName, early.UUID)
+      earlyBridge.addBridgedAccessory(early)
+      earlyBridge.removeBridgedAccessory(early)
+      pairings.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
+      pairings.save = vi.fn()
+      unpaired._accessoryInfo = pairings
+      RecordingProvisioning.save(unpairedName, unpaired.UUID, keyOnly)
+
+      // Only the record's own writes fail. The publish still stores the accessory's pairing data.
+      const storage = HAPStorage.storage()
+      const setItemSync = storage.setItemSync.bind(storage)
+      const removeItemSync = storage.removeItemSync.bind(storage)
+      const failing = (key: string): void => {
+        if (key.startsWith('RecordingProvisioning.')) {
+          throw new Error('The disk is full.')
+        }
+      }
+      vi.spyOn(storage, 'setItemSync').mockImplementation((key, value) => {
+        failing(key)
+        setItemSync(key, value)
+      })
+      vi.spyOn(storage, 'removeItemSync').mockImplementation((key) => {
+        failing(key)
+        removeItemSync(key)
+      })
+
+      expect(() => removedBridge.removeBridgedAccessory(removed)).not.toThrow()
+      await expect(publish(earlyBridge, earlyName)).resolves.toBeUndefined()
+      // @ts-expect-error: private access
+      expect(() => unpaired.handleRemovePairing(connection, clientUsername0, callback)).not.toThrow()
+
+      expect(callback).toHaveBeenCalledWith(0)
+      expect(warn.mock.calls).toEqual([
+        [`[${removedBridge.displayName}] The recording provisioning record could not be written: The disk is full.`],
+        [`[${earlyBridge.displayName}] The recording provisioning record could not be written: The disk is full.`],
+        ['[Side Camera] The recording provisioning record could not be written: The disk is full.'],
+      ])
+      expect(RecordingProvisioning.load(removedName, removed.UUID)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+      expect(RecordingProvisioning.load(earlyName, early.UUID)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+      expect(RecordingProvisioning.load(unpairedName, unpaired.UUID)).toStrictEqual(keyOnly)
+    })
+
+    it('clears a camera\'s entry to its marks when it leaves a published bridge and keeps its neighbor\'s whole', async () => {
+      const name = username(17)
+      const bridge = new Bridge('Bridge', uuid.generate('record bridge'))
+      const target = new Accessory('Camera', uuid.generate('record bridged'))
+      const neighbor = uuid.generate('record neighbor')
+      await publish(bridge, name)
+      provisioned(name, target.UUID)
+      provisioned(name, neighbor)
+      bridge.addBridgedAccessory(target)
+
+      bridge.removeBridgedAccessory(target)
+
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+    })
+
+    it('clears the entry of a camera that left a bridge before its first publish to its marks once that publish loads storage, before the camera hears it', async () => {
+      const name = username(18)
+      const bridge = new Bridge('Bridge', uuid.generate('record unpublished bridge'))
+      const target = new Accessory('Camera', uuid.generate('record removed early'))
+      const neighbor = uuid.generate('record early neighbor')
+      const camera = new CameraController(createCameraControllerOptions())
+      target.configureController(camera)
+      provisioned(name, target.UUID)
+      provisioned(name, neighbor)
+      bridge.addBridgedAccessory(target)
+      bridge.removeBridgedAccessory(target)
+
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+
+      // The camera is added back before the publish: the publish hands it the username, which it must hear only after its entry is cleared.
+      bridge.addBridgedAccessory(target)
+      const load = vi.spyOn(bridge.controllerStorage, 'load')
+      const clearProvisioning = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+      const handleAccessoryContext = vi.spyOn(camera, 'handleAccessoryContext')
+
+      await publish(bridge, name)
+
+      const heard = handleAccessoryContext.mock.calls.findIndex(([context]) => context.username === name)
+
+      expect(handleAccessoryContext.mock.invocationCallOrder[heard]).toBeGreaterThan(clearProvisioning.mock.invocationCallOrder[0])
+
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+
+      // The accessory's clear comes first, and the camera, which starts without the capabilities block, then clears its own entry inside the context it
+      // hears, finding it cleared already and writing nothing.
+      expect(clearProvisioning.mock.calls).toEqual([
+        [name, target.UUID],
+        [name, target.UUID],
+      ])
+      expect(clearProvisioning.mock.invocationCallOrder[1]).toBeGreaterThan(handleAccessoryContext.mock.invocationCallOrder[heard])
+      expect(clearProvisioning.mock.invocationCallOrder[0]).toBeGreaterThan(load.mock.invocationCallOrder[0])
     })
   })
 
@@ -3009,21 +3670,21 @@ describe('Accessory', () => {
         accessory.configureController(cameraController)
       })
 
-      const testRequestResponse = async (partial: Partial<ResourceRequest> = {}) => {
+      const testRequestResponse = async (partial: Partial<ResourceRequest> = {}, requestConnection = buildEmitterConnection()) => {
         // @ts-expect-error: private access
         accessory.handleResource({
           'resource-type': ResourceRequestType.IMAGE,
           'image-width': 200,
           'image-height': 200,
           ...partial,
-        }, callback)
+        }, callback, requestConnection)
 
         await callbackPromise
       }
 
       it('unknown resource type', () => {
         // @ts-expect-error: private access
-        accessory.handleResource({ 'resource-type': 'unknown' }, callback)
+        accessory.handleResource({ 'resource-type': 'unknown' }, callback, buildEmitterConnection())
 
         expect(callback).toHaveBeenCalledWith({
           httpCode: HAPHTTPCode.NOT_FOUND,
@@ -3039,7 +3700,7 @@ describe('Accessory', () => {
           'resource-type': ResourceRequestType.IMAGE,
           'image-width': 200,
           'image-height': 200,
-        }, callback)
+        }, callback, buildEmitterConnection())
 
         expect(callback).toHaveBeenCalledWith({
           httpCode: HAPHTTPCode.NOT_FOUND,
@@ -3100,6 +3761,36 @@ describe('Accessory', () => {
         await testRequestResponse()
         expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
       })
+
+      it('takes back the close listener and the max-listener slot a snapshot adds to a connection that stays open once it settles, answered and refused',
+        async () => {
+          const open = buildEmitterConnection()
+          const held = (): number[] => [
+            open.listenerCount(HAPConnectionEvent.CLOSED),
+            open.getMaxListeners(),
+          ]
+          const before = held()
+          const pending = testRequestResponse({}, open)
+
+          expect(held()).toEqual([before[0] + 1, before[1] + 1])
+
+          await pending
+
+          expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
+          expect(held()).toEqual(before)
+
+          callback.mockReset()
+          cameraController.recordingManagement!.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
+
+          const refused = testRequestResponse({}, open)
+
+          expect(held()).toEqual([before[0] + 1, before[1] + 1])
+
+          await refused
+
+          expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
+          expect(held()).toEqual(before)
+        })
     })
 
     describe('characteristic read/write characteristicWarning', () => {
@@ -3276,6 +3967,74 @@ describe('Accessory', () => {
           ],
         })
       })
+    })
+  })
+
+  describe('a snapshot over a paired connection', () => {
+    const clientUsername = 'CA:FE:00:00:00:05'
+
+    it('aborts the signal of a pending snapshot of a camera with the block as the connection its resource request arrived on is destroyed', async () => {
+      const clientKeyPair = tweetnacl.sign.keyPair()
+      const clientInfo = {
+        privateKey: Buffer.from(clientKeyPair.secretKey),
+        publicKey: Buffer.from(clientKeyPair.publicKey),
+        username: clientUsername,
+      }
+      const paired = AccessoryInfo.create(serverUsername)
+      const snapshot = snapshotFunction()
+
+      // @ts-expect-error: private access
+      paired.setupID = Accessory._generateSetupID()
+      paired.displayName = 'Camera'
+      paired.category = Categories.IP_CAMERA
+      paired.pincode = '031-45-154'
+      paired.save = saveMock
+      paired.addPairedClient(clientUsername, clientInfo.publicKey, PermissionTypes.ADMIN)
+      // The published accessory loads the paired record above in place of a stored one.
+      vi.spyOn(AccessoryInfo, 'load').mockReturnValue(paired)
+      snapshot.mockImplementation(async () => await deferred<Buffer>().promise)
+      accessory.configureController(new CameraController(capabilitiesCameraOptions({
+        snapshot,
+        streaming: idleStreaming(),
+        videoSensors: [FIRST_VIDEO_SENSOR],
+      })))
+
+      const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(accessory, AccessoryEventTypes.LISTENING)
+
+      await accessory.publish({
+        advertiser: MDNSAdvertiser.BONJOUR,
+        category: Categories.IP_CAMERA,
+        pincode: paired.pincode,
+        port: 0,
+        username: serverUsername,
+      })
+
+      const [port] = await listening
+      const client = new HAPHTTPClient('127.0.0.1', port)
+
+      await client.connect()
+      client.enableEncryption(await new PairVerifyClient(client).sendPairVerify({
+        publicKey: Buffer.from(paired.signPk),
+        username: serverUsername,
+      }, clientInfo))
+
+      // The request is never answered, since its asker is gone. The row waits on the function's signal and not on the request.
+      void client.sendResourceRequest({
+        'image-height': 360,
+        'image-width': 640,
+        'resource-type': ResourceRequestType.IMAGE,
+      }).catch(() => undefined)
+
+      await until(() => snapshot.mock.calls.length === 1)
+
+      const [[, signal]] = snapshot.mock.calls
+
+      expect(signal.aborted).toBe(false)
+
+      client.destroy()
+      await until(() => signal.aborted)
+
+      expect(signal.aborted).toBe(true)
     })
   })
 

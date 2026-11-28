@@ -1,28 +1,183 @@
-import type {
-  CameraRecordingConfiguration,
-  RecordingPacket,
-} from './RecordingManagement.js'
+import type { Mock, MockInstance } from 'vitest'
+
+import type { CameraControllerServiceMap, CameraRecordingDelegate, CameraStreamingDelegate } from '../controller/index.js'
+import type { AccessoryInformation } from '../definitions/index.js'
+import type { BufferRecorder, RecordingAdmission } from './recording/BufferRecorder.js'
+import type { CameraRecordingConfiguration, RecordingManagementState, RecordingPacket } from './RecordingManagement.js'
+import type { CameraSnapshotRequest } from './StreamingOptions.js'
 
 import { Buffer } from 'node:buffer'
-import { EventEmitter } from 'node:events'
+import crypto from 'node:crypto'
 import process from 'node:process'
+import { ReadableStream } from 'node:stream/web'
+import { format } from 'node:util'
 
-import { describe, expect, it, vi } from 'vitest'
+import createDebug from 'debug'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import {
+  bufferCamera,
+  createCameraControllerOptions,
+  FIRST_VIDEO_SENSOR,
+  frames,
+  handPublishedContext,
+  MockDelegate,
+  mockRecordingOptions,
+  mockStreamingOptions,
+  NUMBERED_ACCESSORY_UUID,
+} from '../../test-utils/cameraFixtures.js'
+import { DataStreamClient } from '../../test-utils/dataStreamClient.js'
+import { captureDebug } from '../../test-utils/engineDebug.js'
+import { skeletonPackets, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
+import { problemsOf, REPORTER_ACCESSORY_UUID } from '../../test-utils/reporterFixtures.js'
+import { deferred, settle } from '../../test-utils/settle.js'
 import { Characteristic } from '../Characteristic.js'
-import { MockDelegate, mockRecordingOptions } from '../controller/CameraController.spec.js'
+import { CameraController, ResourceRequestReason } from '../controller/index.js'
+import {
+  DataStreamManagement,
+  HDSConnectionError,
+  HDSConnectionErrorType,
+  HDSProtocolError,
+  HDSProtocolSpecificErrorReason,
+  HDSStatus,
+  Protocols,
+  Topics,
+} from '../datastream/index.js'
 import { HAPStatus } from '../HAPServer.js'
+import { Service, ServiceEventTypes } from '../Service.js'
 import { HapStatusError } from '../util/hapStatusError.js'
+import { onCameraProblem } from './diagnostics/problems.js'
+import { OperatingModePolicy } from './OperatingModePolicy.js'
+import { ServedRecording, ServedRecordings } from './recording/ServedRecording.js'
 import {
   AudioRecordingCodecType,
   AudioRecordingSamplerate,
   EventTriggerOption,
   MediaContainerType,
+  PacketDataType,
   RecordingManagement,
 } from './RecordingManagement.js'
 import { AudioBitrate, H264Level, H264Profile, VideoCodecType } from './RTPStreamManagement.js'
 
+const SELECTED_CONFIGURATION = 'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNAHAAAEBKAPAAADCwECsAQCAkAGAwEYAxQBAQACDwEBAQIBAAMBAwQEQAAAAA=='
+const OPEN_RECORDING = {
+  reason: 'motion',
+  streamId: 1,
+  target: 'controller',
+  type: 'ipcamera.recording',
+}
+const MAX_CHUNK = 0x40000
+
+type RecordingRequest = CameraRecordingDelegate['handleRecordingStreamRequest']
+
+// A delegate whose recording is the row's own, every call it hears a spy.
+type RecordingDelegate = MockDelegate & {
+  acknowledgeStream: Mock<NonNullable<CameraRecordingDelegate['acknowledgeStream']>>
+  closeRecordingStream: Mock<CameraRecordingDelegate['closeRecordingStream']>
+  handleRecordingStreamRequest: Mock<RecordingRequest>
+}
+
+function recordingDelegate(record: RecordingRequest): RecordingDelegate {
+  return Object.assign(new MockDelegate(), {
+    acknowledgeStream: vi.fn<NonNullable<CameraRecordingDelegate['acknowledgeStream']>>(),
+    closeRecordingStream: vi.fn<CameraRecordingDelegate['closeRecordingStream']>(),
+    handleRecordingStreamRequest: vi.fn(record),
+  })
+}
+
+// A standalone camera that records: a configuration selected and recording switched on, each through its characteristic, its management made with the
+// capabilities a row hands, and none otherwise.
+function recordingCamera(delegate: CameraRecordingDelegate, capabilities?: ConstructorParameters<typeof RecordingManagement>[5]): RecordingManagement {
+  const management = new RecordingManagement(mockRecordingOptions, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, capabilities)
+
+  management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
+  management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+
+  return management
+}
+
+function packet(length: number, isLast = false): RecordingPacket {
+  return {
+    data: crypto.randomBytes(length),
+    isLast,
+  }
+}
+
+function aborted(signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+}
+
+function open(client: DataStreamClient, streamId = 1, overrides: Record<string, unknown> = {}): number {
+  return client.request(Protocols.DATA_SEND, Topics.OPEN, {
+    ...OPEN_RECORDING,
+    streamId,
+    ...overrides,
+  })
+}
+
+function acknowledge(client: DataStreamClient, streamId = 1): void {
+  client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId })
+}
+
+function hubClose(client: DataStreamClient, streamId: number, reason: HDSProtocolSpecificErrorReason): void {
+  client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason, streamId })
+}
+
+// The status an open was answered with, and the reason a refusal carries.
+function answer(client: DataStreamClient, id: number): { reason?: number, status?: number } {
+  const written = client.answerTo(id)
+
+  return { reason: written?.message.status, status: written?.header.status }
+}
+
+function dataEvents(client: DataStreamClient): Record<string, any>[] {
+  return client.events(Protocols.DATA_SEND, Topics.DATA)
+}
+
+function closeEvents(client: DataStreamClient): Record<string, any>[] {
+  return client.events(Protocols.DATA_SEND, Topics.CLOSE)
+}
+
+// Each data event's chunk as the hub reads it: its metadata and whether it ends the stream.
+function chunks(client: DataStreamClient): Record<string, unknown>[] {
+  return dataEvents(client).map(({ endOfStream, packets: [{ metadata }], streamId }) => ({ endOfStream, metadata, streamId }))
+}
+
+function signalOf(delegate: RecordingDelegate, call = 0): AbortSignal {
+  return delegate.handleRecordingStreamRequest.mock.calls[call][1]!
+}
+
+function recordingStreamOf(management: RecordingManagement): unknown {
+  // @ts-expect-error: private access
+  return management.recordingStream
+}
+
 describe('RecordingManagement', () => {
+  it('leaves each sensor\'s status active at the policy\'s camera state when it restores a legacy layout without one', () => {
+    const policy = new OperatingModePolicy()
+    const management = new RecordingManagement(mockRecordingOptions, new MockDelegate(), new Set([EventTriggerOption.MOTION]), undefined, policy)
+    const sensor = new Service.MotionSensor('', '')
+    const legacyLayout = {
+      configurationHash: { algorithm: 'sha256' as const, hash: '' },
+      recordingAudioActive: false,
+      eventSnapshotsActive: true,
+      periodicSnapshotsActive: true,
+    }
+    sensor.setCharacteristic(Characteristic.StatusActive, false)
+    management.sensorServices.push(sensor)
+
+    management.deserialize(legacyLayout)
+
+    expect(sensor.getCharacteristic(Characteristic.StatusActive).value).toBe(true)
+
+    management.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
+    sensor.setCharacteristic(Characteristic.StatusActive, true)
+    management.deserialize(legacyLayout)
+
+    expect(policy.homeKitCameraActive).toBe(false)
+    expect(sensor.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
+  })
+
   it('handleSelectedCameraRecordingConfiguration', () => {
     const base64Input = 'AR0BBKAPAAACCAEAAAAAAAAAAwsBAQACBgEEoA8AAAIkAQEAAhIBAQECAQIDBNAHAAAEBKAPAAADCwECsAQCAkAGAwEYAxQBAQACDwEBAQIBAAMBAwQEQAAAAA=='
 
@@ -104,235 +259,159 @@ describe('RecordingManagement', () => {
   })
 
   describe('dataSend open', () => {
-    function managementReadyToRecord(delegate = new MockDelegate()): RecordingManagement {
-      const management = new RecordingManagement(
-        mockRecordingOptions,
-        delegate,
-        new Set([EventTriggerOption.MOTION, EventTriggerOption.DOORBELL]),
-      )
-      const internals = management as any
-      internals.recordingActive = true
-      internals.selectedConfiguration = {}
-      internals.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value = true
-      return management
-    }
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
 
-    function fakeConnection(sendResponse: () => void) {
-      return Object.assign(new EventEmitter(), {
-        remoteAddress: '127.0.0.1',
-        sendResponse: vi.fn(sendResponse),
-        sendEvent: vi.fn(),
-        addProtocolHandler: vi.fn(() => true),
-        removeProtocolHandler: vi.fn(),
-        isConsideredClosed: () => false,
-      })
+    // A recording that yields one packet and then holds until the row releases it.
+    function heldRecording(): { delegate: RecordingDelegate, release: () => void } {
+      const held = deferred()
+
+      return {
+        delegate: recordingDelegate(async function* () {
+          yield packet(10)
+          await held.promise
+        }),
+        release: () => held.resolve(),
+      }
     }
 
     it('should free the stream instead of rejecting when the open response can not be sent', async () => {
       const unhandled: unknown[] = []
       const onUnhandled = (reason: unknown) => unhandled.push(reason)
       process.on('unhandledRejection', onUnhandled)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       try {
-        const management = managementReadyToRecord()
-        const connection = fakeConnection(() => {
+        const management = recordingCamera(recordingDelegate(async function* () {
+          yield packet(10, true)
+        }))
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+        const sendResponse = vi.spyOn(client.connection, 'sendResponse').mockImplementationOnce(() => {
           throw new Error('Cannot send message on closing/closed socket!')
         })
 
-        ;(management as any).handleDataSendOpen(connection, 1, {
-          streamId: 5,
-          type: 'ipcamera.recording',
-          target: 'controller',
-          reason: 'record',
-        })
-        await new Promise(resolve => setTimeout(resolve, 10))
+        open(client, 5)
+        await settle()
 
-        expect(connection.sendResponse).toHaveBeenCalledTimes(1)
+        expect(sendResponse).toHaveBeenCalledTimes(1)
         expect(unhandled).toEqual([])
-        expect((management as any).recordingStream).toBeUndefined() // the next open is not answered with "busy"
+        expect(recordingStreamOf(management)).toBeUndefined() // the next open is not answered with "busy"
       } finally {
         process.off('unhandledRejection', onUnhandled)
-        error.mockRestore()
       }
     })
 
     it('should signal the end of the stream when the last packet has no data', async () => {
-      class EmptyLastPacketDelegate extends MockDelegate {
-        override async* handleRecordingStreamRequest(): AsyncGenerator<RecordingPacket> {
-          yield {
-            data: Buffer.alloc(100, 1),
-            isLast: false,
-          }
-          yield {
-            data: Buffer.alloc(0),
-            isLast: false,
-          } // skipped, without using up a sequence number
-          yield {
-            data: Buffer.alloc(50, 2),
-            isLast: false,
-          }
-          yield {
-            data: Buffer.alloc(0),
-            isLast: true,
-          }
+      const management = recordingCamera(recordingDelegate(async function* () {
+        yield {
+          data: Buffer.alloc(100, 1),
+          isLast: false,
         }
-      }
-      const management = managementReadyToRecord(new EmptyLastPacketDelegate())
-      const connection = fakeConnection(() => undefined)
-
-      ;(management as any).handleDataSendOpen(connection, 1, {
-        streamId: 5,
-        type: 'ipcamera.recording',
-        target: 'controller',
-        reason: 'record',
-      })
-      await new Promise(resolve => setTimeout(resolve, 10))
-
-      const events = connection.sendEvent.mock.calls.map(call => ({
-        length: call[2].packets[0].data.length,
-        sequenceNumber: call[2].packets[0].metadata.dataSequenceNumber,
-        endOfStream: call[2].endOfStream,
+        yield {
+          data: Buffer.alloc(0),
+          isLast: false,
+        } // skipped, without using up a sequence number
+        yield {
+          data: Buffer.alloc(50, 2),
+          isLast: false,
+        }
+        yield {
+          data: Buffer.alloc(0),
+          isLast: true,
+        }
       }))
-      expect(events).toEqual([
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client, 5)
+      await settle()
+
+      expect(dataEvents(client).map(({ endOfStream, packets: [{ data, metadata }] }) => ({
+        length: data.length,
+        sequenceNumber: metadata.dataSequenceNumber,
+        endOfStream,
+      }))).toEqual([
         { length: 100, sequenceNumber: 1, endOfStream: false },
         { length: 50, sequenceNumber: 2, endOfStream: false },
         { length: 0, sequenceNumber: 3, endOfStream: true },
       ])
-      ;(management as any).recordingStream?.close(0)
+      acknowledge(client, 5)
     })
 
     it('should ignore an acknowledgment for another stream', async () => {
-      class WaitingDelegate extends MockDelegate {
-        acknowledgeStream = vi.fn()
+      const { delegate, release } = heldRecording()
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
 
-        override async* handleRecordingStreamRequest(): AsyncGenerator<RecordingPacket> {
-          yield {
-            data: Buffer.alloc(10, 1),
-            isLast: false,
-          }
-          await new Promise(resolve => setTimeout(resolve, 1000)) // still recording
-        }
-      }
-      const delegate = new WaitingDelegate()
-      const management = managementReadyToRecord(delegate)
-      const connection = fakeConnection(() => undefined)
+      open(client, 5)
+      await settle()
+      const stream = recordingStreamOf(management)
 
-      ;(management as any).handleDataSendOpen(connection, 1, {
-        streamId: 5,
-        type: 'ipcamera.recording',
-        target: 'controller',
-        reason: 'record',
-      })
-      await new Promise(resolve => setTimeout(resolve, 10))
-      const stream = (management as any).recordingStream
-
-      stream.handleDataSendAck({ streamId: 999, endOfStream: true })
+      acknowledge(client, 999)
       expect(delegate.acknowledgeStream).not.toHaveBeenCalled()
-      expect((management as any).recordingStream).toBe(stream)
+      expect(recordingStreamOf(management)).toBe(stream)
 
-      stream.handleDataSendAck({ streamId: 5, endOfStream: true })
+      acknowledge(client, 5)
       expect(delegate.acknowledgeStream).toHaveBeenCalledExactlyOnceWith(5)
-      expect((management as any).recordingStream).toBeUndefined()
+      expect(recordingStreamOf(management)).toBeUndefined()
+      release()
     })
 
     it('should not keep the process alive while it waits for the home hub to close a finished stream', async () => {
-      class FinishedDelegate extends MockDelegate {
-        override async* handleRecordingStreamRequest(): AsyncGenerator<RecordingPacket> {
-          yield {
-            data: Buffer.alloc(10, 1),
-            isLast: true,
-          }
-        }
-      }
-      const management = managementReadyToRecord(new FinishedDelegate())
-      const connection = fakeConnection(() => undefined)
+      const management = recordingCamera(recordingDelegate(async function* () {
+        yield packet(10, true)
+      }))
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const timers = vi.spyOn(globalThis, 'setTimeout')
 
-      ;(management as any).handleDataSendOpen(connection, 1, {
-        streamId: 5,
-        type: 'ipcamera.recording',
-        target: 'controller',
-        reason: 'record',
-      })
-      await new Promise(resolve => setTimeout(resolve, 10))
-      const stream = (management as any).recordingStream
+      open(client, 5)
+      await settle()
 
-      expect(stream.closingTimeout.hasRef()).toBe(false)
-      stream.close(0)
+      // The close wait is the 12 second timer the finished stream armed, read through the handle setTimeout answered.
+      const closeWait = timers.mock.calls.findLastIndex(([, delay]) => delay === 12000)
+
+      expect(closeWait).toBeGreaterThanOrEqual(0)
+      expect((timers.mock.results[closeWait].value as ReturnType<typeof setTimeout>).hasRef()).toBe(false)
+      acknowledge(client, 5)
     })
 
     it('should not keep the process alive while it waits for the generator of a closed stream', async () => {
-      let finish = (): void => undefined
-      class WaitingDelegate extends MockDelegate {
-        override async* handleRecordingStreamRequest(): AsyncGenerator<RecordingPacket> {
-          yield {
-            data: Buffer.alloc(10, 1),
-            isLast: false,
-          }
-          await new Promise<void>(resolve => finish = resolve) // still recording
-        }
-      }
-      const management = managementReadyToRecord(new WaitingDelegate())
-      const connection = fakeConnection(() => undefined)
+      const { delegate, release } = heldRecording()
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
 
-      ;(management as any).handleDataSendOpen(connection, 1, {
-        streamId: 5,
-        type: 'ipcamera.recording',
-        target: 'controller',
-        reason: 'record',
-      })
-      await new Promise(resolve => setTimeout(resolve, 10))
-      const stream = (management as any).recordingStream
+      open(client, 5)
+      await settle()
+      const stream = recordingStreamOf(management) as { generatorTimeout?: ReturnType<typeof setTimeout> }
 
-      stream.close(0)
-      expect(stream.generatorTimeout.hasRef()).toBe(false)
-      finish()
-      await new Promise(resolve => setTimeout(resolve, 10))
+      hubClose(client, 5, HDSProtocolSpecificErrorReason.NORMAL)
+      expect(stream.generatorTimeout?.hasRef()).toBe(false)
+      release()
+      await settle()
     })
 
     it('should hand a close reason which is not a number to the delegate as a missing reason', async () => {
-      class WaitingDelegate extends MockDelegate {
-        override closeRecordingStream = vi.fn()
+      const { delegate, release } = heldRecording()
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
 
-        override async* handleRecordingStreamRequest(): AsyncGenerator<RecordingPacket> {
-          yield {
-            data: Buffer.alloc(10, 1),
-            isLast: false,
-          }
-          await new Promise(resolve => setTimeout(resolve, 1000)) // still recording
-        }
-      }
-      const delegate = new WaitingDelegate()
-      const management = managementReadyToRecord(delegate)
-      const connection = fakeConnection(() => undefined)
-
-      ;(management as any).handleDataSendOpen(connection, 1, {
-        streamId: 5,
-        type: 'ipcamera.recording',
-        target: 'controller',
-        reason: 'record',
-      })
-      await new Promise(resolve => setTimeout(resolve, 10))
-
-      ;(management as any).recordingStream.handleDataSendClose({ streamId: 5, reason: 'because' })
+      open(client, 5)
+      await settle()
+      client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: 'because', streamId: 5 })
 
       expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(5, undefined)
-      expect((management as any).recordingStream).toBeUndefined()
+      expect(recordingStreamOf(management)).toBeUndefined()
+      release()
     })
 
-    it('should reject an open without a numeric stream id', () => {
-      const management = managementReadyToRecord()
-      const connection = fakeConnection(() => undefined)
+    it('should reject an open without a numeric stream id', async () => {
+      const management = recordingCamera(recordingDelegate(async function* () {
+        yield packet(10, true)
+      }))
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const id = open(client, 1, { streamId: 'five' })
 
-      ;(management as any).handleDataSendOpen(connection, 1, {
-        streamId: 'five',
-        type: 'ipcamera.recording',
-        target: 'controller',
-      })
-
-      expect(connection.sendResponse).toHaveBeenCalledExactlyOnceWith('dataSend', 'open', 1, 6, {
-        status: 5,
-      })
-      expect((management as any).recordingStream).toBeUndefined()
+      expect(answer(client, id)).toEqual({ reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      expect(client.written.filter(({ header }) => header.response !== undefined && header.id === id)).toHaveLength(1)
+      expect(recordingStreamOf(management)).toBeUndefined()
     })
   })
 
@@ -399,5 +478,2155 @@ describe('RecordingManagement', () => {
       + 'AGAgKwBAMBDwAAAwsBAqAFAgI4BAMBDwAAAwsBAgAFAgLAAwMBDwAAAwsBAgAEAgIAAwMBDwAAAwsBArAEAgJABgMBGAAAAwsBAjgEAgKgBQMBGAAAAwsBAsADAgIABQMBGAAAAwsBAgADAgIABA'
       + 'MBGAAAAwsBArAEAgJABgMBDwAAAwsBAjgEAgKgBQMBDwAAAwsBAsADAgIABQMBDwAAAwsBAgADAgIABAMBDw==')
     expect(supportedAudio).toEqual('AQ4BAQACCQEBAQIBAAMBAw==')
+  })
+
+  describe('a recording management without the legacy recording options', () => {
+    const CONFIGURATION_CHARACTERISTICS = [
+      Characteristic.SupportedCameraRecordingConfiguration,
+      Characteristic.SupportedVideoRecordingConfiguration,
+      Characteristic.SupportedAudioRecordingConfiguration,
+      Characteristic.SelectedCameraRecordingConfiguration,
+    ]
+
+    // The cameras a row builds, removed after it. No stream or policy outlives its row.
+    const cameras: CameraController[] = []
+
+    afterEach(() => {
+      for (const camera of cameras.splice(0)) {
+        camera.handleControllerRemoved()
+      }
+
+      vi.restoreAllMocks()
+    })
+
+    function slim(delegate: CameraRecordingDelegate = new MockDelegate(), policy?: OperatingModePolicy): RecordingManagement {
+      return new RecordingManagement(undefined, delegate, new Set([EventTriggerOption.MOTION]), undefined, policy)
+    }
+
+    function configurationCharacteristics(service: Service): boolean[] {
+      return CONFIGURATION_CHARACTERISTICS.map(type => service.testCharacteristic(type))
+    }
+
+    it('builds its recording service with Active and Recording Audio Active and none of the configuration characteristics', () => {
+      const management = slim()
+
+      expect(management.options).toBeUndefined()
+      expect(management.recordingManagementService.characteristics.map(({ UUID }) => UUID)).toEqual([
+        Characteristic.Active.UUID,
+        Characteristic.RecordingAudioActive.UUID,
+      ])
+      expect(configurationCharacteristics(management.recordingManagementService)).toEqual([false, false, false, false])
+    })
+
+    it('removes the configuration characteristics from an adopted recording service that carries them, each raising the service\'s configuration change', async () => {
+      const legacy = new RecordingManagement(mockRecordingOptions, new MockDelegate(), new Set([EventTriggerOption.MOTION]))
+      const { recordingManagementService, operatingModeService } = legacy
+      // Each configuration change is read with the configuration characteristics the service still holds at it, and each removal's own change shows.
+      const heldAtChange: number[] = []
+
+      recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      await settle()
+      legacy.destroy()
+      recordingManagementService.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, () => {
+        heldAtChange.push(configurationCharacteristics(recordingManagementService).filter(Boolean).length)
+      })
+
+      const management = new RecordingManagement(undefined, new MockDelegate(), new Set([EventTriggerOption.MOTION]), {
+        dataStreamManagement: new DataStreamManagement(legacy.dataStreamManagement.getService()),
+        operatingMode: operatingModeService,
+        recordingManagement: recordingManagementService,
+      })
+
+      expect(configurationCharacteristics(management.recordingManagementService)).toEqual([false, false, false, false])
+      expect(heldAtChange).toEqual(expect.arrayContaining([3, 2, 1, 0]))
+      expect(management.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+    })
+
+    it('serves a recording with none selected, the open\'s other checks standing', async () => {
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const management = slim(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const refused = open(client)
+
+      await settle()
+
+      expect(answer(client, refused)).toEqual({ reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      await settle()
+
+      const served = open(client)
+
+      await settle()
+
+      expect(answer(client, served)).toEqual({ reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS })
+      expect(delegate.handleRecordingStreamRequest).toHaveBeenCalledExactlyOnceWith(1, expect.any(AbortSignal))
+      expect(chunks(client).map(({ endOfStream }) => endOfStream)).toEqual([true])
+
+      acknowledge(client)
+
+      expect(delegate.acknowledgeStream).toHaveBeenCalledExactlyOnceWith(1)
+    })
+
+    it('answers an open its capabilities\' admit refuses with the refusal\'s reason, telling the delegate nothing and holding no stream, and serves one it '
+      + 'admits through the admission\'s serving function, while a management whose capabilities hold no admit asks its delegate', async () => {
+      const { reporter } = problemsOf()
+      const capabilities = {
+        feed: new ServedRecordings({ reporter, sensorUUID: FIRST_VIDEO_SENSOR.uuid }),
+        reporter,
+      }
+      const serve = vi.fn(async function* (signal?: AbortSignal): AsyncGenerator<RecordingPacket> {
+        await aborted(signal!)
+      })
+      const answers: RecordingAdmission[] = [
+        { admitted: false, reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED },
+        { admitted: false, reason: HDSProtocolSpecificErrorReason.BUSY },
+        { admitted: true, serve },
+      ]
+      const admit = vi.fn<(streamId: number) => RecordingAdmission>(() => answers.shift()!)
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const updateRecordingActive = vi.spyOn(delegate, 'updateRecordingActive')
+      const management = new RecordingManagement(undefined, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, { ...capabilities, admit })
+
+      // Active is assigned directly: the policy reads recording allowed and the delegate has heard nothing of it before an open the management lets
+      // through.
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).value = Characteristic.Active.ACTIVE
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const refusals = [
+        open(client, 1),
+        open(client, 2),
+      ]
+
+      await settle()
+
+      expect(refusals.map(id => answer(client, id))).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+        { reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+      ])
+      expect(updateRecordingActive).not.toHaveBeenCalled()
+      expect(recordingStreamOf(management)).toBeUndefined()
+
+      const admitted = open(client, 3)
+
+      await settle()
+
+      expect(answer(client, admitted)).toEqual({ reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS })
+      expect(admit.mock.calls).toEqual([
+        [1],
+        [2],
+        [3],
+      ])
+      expect(updateRecordingActive.mock.calls).toEqual([
+        [true],
+      ])
+      expect(serve).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal))
+
+      const [signal] = serve.mock.calls[0]
+
+      expect(signal!.aborted).toBe(false)
+
+      hubClose(client, 3, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      expect(signal!.aborted).toBe(true)
+      expect(delegate.handleRecordingStreamRequest).not.toHaveBeenCalled()
+
+      const asked = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const plain = new RecordingManagement(undefined, asked, new Set([EventTriggerOption.MOTION]), undefined, undefined, capabilities)
+
+      plain.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+
+      const plainClient = await DataStreamClient.connect(plain.dataStreamManagement)
+      const served = open(plainClient)
+
+      await settle()
+
+      expect(answer(plainClient, served)).toEqual({ reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS })
+      expect(asked.handleRecordingStreamRequest).toHaveBeenCalledExactlyOnceWith(1, expect.any(AbortSignal))
+
+      acknowledge(plainClient)
+    })
+
+    it('saves no recording state', () => {
+      expect(slim().serialize()).toBeUndefined()
+    })
+
+    it('reports recording Active to its delegate and never a configuration, its factory reset\'s report included', async () => {
+      const delegate = new MockDelegate()
+      const updateRecordingActive = vi.spyOn(delegate, 'updateRecordingActive')
+      const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+      const management = slim(delegate)
+
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      await settle()
+      management.handleFactoryReset()
+
+      expect(updateRecordingActive.mock.calls).toEqual([
+        [true],
+        [false],
+      ])
+      expect(updateRecordingConfiguration).not.toHaveBeenCalled()
+    })
+
+    it('restores the operating mode, the sensors\' Status Active and recording Active, reading neither a stored configuration hash nor a selection', () => {
+      const delegate = new MockDelegate()
+      const updateRecordingActive = vi.spyOn(delegate, 'updateRecordingActive')
+      const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+      const policy = new OperatingModePolicy()
+      const management = slim(delegate, policy)
+      const sensor = new Service.MotionSensor('', '')
+
+      management.sensorServices.push(sensor)
+      management.deserialize({
+        configurationHash: { algorithm: 'sha256', hash: 'a hash of the options the camera gave before' },
+        selectedConfiguration: SELECTED_CONFIGURATION,
+      }, {
+        eventSnapshotsActive: false,
+        homeKitCameraActive: false,
+        periodicSnapshotsActive: true,
+        recordingActive: true,
+        recordingAudioActive: true,
+      })
+
+      expect(management.recordingManagementService.getCharacteristic(Characteristic.Active).value).toBe(Characteristic.Active.ACTIVE)
+      expect(management.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value).toBe(Characteristic.RecordingAudioActive.ENABLE)
+      expect(management.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value).toBe(Characteristic.EventSnapshotsActive.DISABLE)
+      expect(policy.homeKitCameraActive).toBe(false)
+      expect(sensor.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
+      expect(updateRecordingActive.mock.calls).toEqual([
+        [true],
+      ])
+      expect(updateRecordingConfiguration).not.toHaveBeenCalled()
+      expect(configurationCharacteristics(management.recordingManagementService)).toEqual([false, false, false, false])
+
+      // A state with no configuration hash, which no camera with the options writes, restores as well.
+      expect(() => management.deserialize({} as RecordingManagementState)).not.toThrow()
+    })
+  })
+
+  describe('a recording over a data stream connection', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      })
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+    })
+
+    it('answers the open, then sends each packet in chunks of 256 KiB labeled by position, numbered and sized as the hub reads them', async () => {
+      const packets = [
+        packet(MAX_CHUNK + 1),
+        packet(MAX_CHUNK),
+        packet(100, true),
+      ]
+      const delegate = recordingDelegate(async function* () {
+        yield* packets
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const id = open(client)
+
+      await settle()
+
+      expect(client.written[1]).toEqual({
+        header: {
+          id,
+          protocol: Protocols.DATA_SEND,
+          response: Topics.OPEN,
+          status: HDSStatus.SUCCESS,
+        },
+        message: { status: HDSStatus.SUCCESS },
+      })
+      expect(chunks(client)).toEqual([
+        {
+          metadata: {
+            dataChunkSequenceNumber: 1,
+            dataSequenceNumber: 1,
+            dataTotalSize: MAX_CHUNK + 1,
+            dataType: PacketDataType.MEDIA_INITIALIZATION,
+            isLastDataChunk: false,
+          },
+          streamId: 1,
+        },
+        {
+          endOfStream: false,
+          metadata: {
+            dataChunkSequenceNumber: 2,
+            dataSequenceNumber: 1,
+            dataType: PacketDataType.MEDIA_FRAGMENT,
+            isLastDataChunk: true,
+          },
+          streamId: 1,
+        },
+        {
+          endOfStream: false,
+          metadata: {
+            dataChunkSequenceNumber: 1,
+            dataSequenceNumber: 2,
+            dataTotalSize: MAX_CHUNK,
+            dataType: PacketDataType.MEDIA_FRAGMENT,
+            isLastDataChunk: true,
+          },
+          streamId: 1,
+        },
+        {
+          endOfStream: true,
+          metadata: {
+            dataChunkSequenceNumber: 1,
+            dataSequenceNumber: 3,
+            dataTotalSize: 100,
+            dataType: PacketDataType.MEDIA_FRAGMENT,
+            isLastDataChunk: true,
+          },
+          streamId: 1,
+        },
+      ])
+
+      const sent = dataEvents(client).map(({ packets: [{ data }] }) => data)
+
+      expect(Buffer.concat(sent.slice(0, 2))).toEqual(packets[0].data)
+      expect(sent[2]).toEqual(packets[1].data)
+      expect(sent[3]).toEqual(packets[2].data)
+    })
+
+    it('sends each packet of a muxer\'s recording byte for byte on a camera without the capabilities block', async () => {
+      const packets = skeletonPackets()
+      const delegate = recordingDelegate(async function* () {
+        yield { data: packets[0], isLast: false }
+        yield { data: packets[1], isLast: false }
+        yield { data: packets[2], isLast: true }
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      expect(dataEvents(client).map(({ packets: [{ data }] }) => data)).toEqual(packets)
+    })
+
+    it('writes its own producer reference time box before each fragment, with a capability camera\'s box writing turned on', async () => {
+      const [muxed, first, muxedSecond] = skeletonPackets()
+      // The skeleton's packets without the muxer's own producer reference time boxes, as the library's recorder writes none.
+      const initialization = muxed.subarray(0, muxed.length - 32)
+      const second = muxedSecond.subarray(32)
+      const delegate = recordingDelegate(async function* () {
+        yield { data: initialization, isLast: false }
+        yield { data: first, isLast: false }
+        yield { data: second, isLast: true }
+      })
+      const management = recordingCamera(delegate)
+
+      // @ts-expect-error: private access
+      management.producerReferenceTime = true
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-12T00:00:00.000Z'))
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      const sent = dataEvents(client).map(({ packets: [{ data }] }) => data as Buffer)
+
+      expect(sent[0]).toEqual(initialization)
+      expect(sent[1].subarray(0, 32).toString('hex')).toBe('00000020707266740100001800000001ee9f8000000000000000000000000000')
+      expect(sent[1].subarray(32)).toEqual(first)
+      expect(sent[2].subarray(0, 32).toString('hex')).toBe('00000020707266740100001800000001ee9f800410666666000000000000f3d8')
+      expect(sent[2].subarray(32)).toEqual(second)
+      expect(chunks(client).map(({ metadata }) => metadata)).toEqual(sent.map((data, index) => ({
+        dataChunkSequenceNumber: 1,
+        dataSequenceNumber: index + 1,
+        dataTotalSize: data.length,
+        dataType: index === 0
+          ? PacketDataType.MEDIA_INITIALIZATION
+          : PacketDataType.MEDIA_FRAGMENT,
+        isLastDataChunk: true,
+      })))
+    })
+
+    it('closes a recording as an unexpected failure at a fragment before any initialization segment, with a capability camera\'s box writing turned on', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const [, first] = skeletonPackets()
+      const delegate = recordingDelegate(async function* () {
+        yield { data: first, isLast: false }
+      })
+      const management = recordingCamera(delegate)
+
+      // @ts-expect-error: private access
+      management.producerReferenceTime = true
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      expect(dataEvents(client)).toEqual([])
+      expect(closeEvents(client)).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, streamId: 1 },
+      ])
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE)
+      expect(error.mock.calls).toEqual([
+        [
+          expect.stringContaining('[HDS 192.0.2.1] Encountered unexpected error for recording stream 1: Error: '
+            + 'The recording yielded a media fragment before any initialization segment.'),
+        ],
+      ])
+    })
+
+    it('sends nothing for an empty packet, which takes no sequence number, ends the stream at once at an empty last packet, and closes it as cancelled once the '
+      + 'hub has left it open 12 seconds', async () => {
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100)
+        yield packet(0)
+        yield packet(100)
+        yield packet(0, true)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      expect(chunks(client).map(({ endOfStream, metadata }) => ({ endOfStream, sequence: (metadata as { dataSequenceNumber: number }).dataSequenceNumber })))
+        .toEqual([
+          { endOfStream: false, sequence: 1 },
+          { endOfStream: false, sequence: 2 },
+          { endOfStream: true, sequence: 3 },
+        ])
+
+      vi.advanceTimersByTime(12000)
+
+      expect(closeEvents(client)).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
+      ])
+    })
+
+    it('stamps and serves each packet with data on a stamping camera, an empty packet taking no sequence number and an empty last packet ending the stream '
+      + 'at once with no data', async () => {
+      const [muxed, first, muxedSecond] = skeletonPackets()
+      // The skeleton's packets without the muxer's own producer reference time boxes, as the library's recorder writes none.
+      const initialization = muxed.subarray(0, muxed.length - 32)
+      const second = muxedSecond.subarray(32)
+      const delegate = recordingDelegate(async function* () {
+        yield { data: initialization, isLast: false }
+        yield { data: first, isLast: false }
+        yield packet(0)
+        yield { data: second, isLast: false }
+        yield packet(0, true)
+      })
+      const { reporter } = problemsOf()
+      const management = recordingCamera(delegate, {
+        feed: new ServedRecordings({ reporter, sensorUUID: FIRST_VIDEO_SENSOR.uuid }),
+        reporter,
+      })
+      const served = vi.spyOn(ServedRecording.prototype, 'add')
+
+      // @ts-expect-error: private access
+      management.producerReferenceTime = true
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-12T00:00:00.000Z'))
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      const sent = dataEvents(client).map(({ packets: [{ data }] }) => data as Buffer)
+
+      expect(chunks(client).map(({ endOfStream, metadata }) => ({ endOfStream, sequence: (metadata as { dataSequenceNumber: number }).dataSequenceNumber })))
+        .toEqual([
+          { endOfStream: false, sequence: 1 },
+          { endOfStream: false, sequence: 2 },
+          { endOfStream: false, sequence: 3 },
+          { endOfStream: true, sequence: 4 },
+        ])
+      expect(sent[1].subarray(0, 32).toString('hex')).toBe('00000020707266740100001800000001ee9f8000000000000000000000000000')
+      expect(sent[1].subarray(32)).toEqual(first)
+      expect(sent[2].subarray(0, 32).toString('hex')).toBe('00000020707266740100001800000001ee9f800410666666000000000000f3d8')
+      expect(sent[2].subarray(32)).toEqual(second)
+      expect(sent[3]).toHaveLength(0)
+      expect(served.mock.calls.map(([written]) => written.bytes)).toEqual(sent)
+    })
+
+    it('tells the delegate of the hub\'s acknowledgement alone, aborts nothing and frees the camera', async () => {
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+      acknowledge(client)
+
+      expect(delegate.acknowledgeStream).toHaveBeenCalledExactlyOnceWith(1)
+      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+      expect(signalOf(delegate).aborted).toBe(false)
+
+      const next = open(client, 2)
+
+      await settle()
+
+      expect(answer(client, next).status).toBe(HDSStatus.SUCCESS)
+    })
+
+    it('ignores an acknowledgement naming another stream, after its loop and while it runs', async () => {
+      const finished = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const first = recordingCamera(finished)
+      const firstClient = await DataStreamClient.connect(first.dataStreamManagement)
+
+      open(firstClient)
+      await settle()
+      acknowledge(firstClient, 99)
+      vi.advanceTimersByTime(12000)
+
+      expect(finished.acknowledgeStream).not.toHaveBeenCalled()
+      expect(closeEvents(firstClient)).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
+      ])
+      expect(finished.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.CANCELLED)
+
+      const held = deferred()
+      const running = recordingDelegate(async function* () {
+        yield packet(100)
+        await held.promise
+        yield packet(100, true)
+      })
+      const second = recordingCamera(running)
+      const secondClient = await DataStreamClient.connect(second.dataStreamManagement)
+
+      open(secondClient)
+      await settle()
+      acknowledge(secondClient, 99)
+      held.resolve()
+      await settle()
+
+      expect(running.acknowledgeStream).not.toHaveBeenCalled()
+      expect(signalOf(running).aborted).toBe(false)
+      expect(chunks(secondClient).map(({ endOfStream }) => endOfStream)).toEqual([false, true])
+    })
+
+    it('stops a recording at the hub\'s close: the delegate told its reason while the camera is busy, its signal aborted and no packet sent after', async () => {
+      let reached = 0
+      let released = false
+      const delegate = recordingDelegate(async function* (_streamId, signal) {
+        try {
+          yield packet(100)
+          await aborted(signal!)
+          reached++
+          yield packet(100)
+          reached++
+          yield packet(100, true)
+        } finally {
+          released = true
+        }
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const atCall: unknown[] = []
+
+      delegate.closeRecordingStream.mockImplementation(() => {
+        atCall.push({ aborted: signalOf(delegate).aborted, busy: recordingStreamOf(management) !== undefined })
+      })
+
+      open(client)
+      await settle()
+      hubClose(client, 99, HDSProtocolSpecificErrorReason.TIMEOUT)
+      await settle()
+
+      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+
+      hubClose(client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
+      await settle()
+
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.TIMEOUT)
+      expect(atCall).toEqual([
+        { aborted: true, busy: true },
+      ])
+      expect(released).toBe(true)
+      expect(reached).toBe(1)
+      expect(dataEvents(client)).toHaveLength(1)
+      expect(answer(client, open(client, 2)).status).toBe(HDSStatus.SUCCESS)
+    })
+
+    it('stops a recording when its connection closes: the delegate told with no reason while the camera is busy, its signal aborted', async () => {
+      const delegate = recordingDelegate(async function* (_streamId, signal) {
+        yield packet(100)
+        await aborted(signal!)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const other = await DataStreamClient.connect(management.dataStreamManagement)
+      const atCall: unknown[] = []
+
+      delegate.closeRecordingStream.mockImplementation(() => {
+        atCall.push({ aborted: signalOf(delegate).aborted, busy: recordingStreamOf(management) !== undefined })
+      })
+
+      open(client)
+      await settle()
+      client.closeSocket()
+      await settle()
+
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, undefined)
+      expect(atCall).toEqual([
+        { aborted: true, busy: true },
+      ])
+      expect(answer(other, open(other)).status).toBe(HDSStatus.SUCCESS)
+    })
+
+    it('reports a delegate\'s throw at a stream\'s close as the library\'s failure on the channel of a camera whose management holds its reporter, and logs '
+      + 'it where the management holds none', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { problems, reporter } = problemsOf()
+      const failure = new Error('The delegate failed to close the recording.')
+      // A recording that waits for its close, whose delegate throws as it is told of it.
+      const closing = (): RecordingDelegate => {
+        const delegate = recordingDelegate(async function* (_streamId, signal) {
+          await aborted(signal!)
+        })
+
+        delegate.closeRecordingStream.mockImplementation(() => {
+          throw failure
+        })
+
+        return delegate
+      }
+      const reporting = recordingCamera(closing(), {
+        feed: new ServedRecordings({ reporter, sensorUUID: FIRST_VIDEO_SENSOR.uuid }),
+        reporter,
+      })
+      const legacy = recordingCamera(closing())
+      const sentence = '[HDS 192.0.2.1] CameraRecordingDelegate failed to handle closing the stream 1: Error: The delegate failed to close the recording.'
+
+      for (const management of [reporting, legacy]) {
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+        open(client)
+        await settle()
+        hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+        await settle()
+      }
+
+      expect(problems.map(problem => ({ ...problem, sentence: problem.sentence.split('\n')[0] }))).toEqual([
+        {
+          accessoryUUID: REPORTER_ACCESSORY_UUID,
+          error: failure,
+          kind: 'library-failure',
+          level: 'error',
+          sentence,
+        },
+      ])
+      expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([sentence])
+    })
+
+    it('closes a recording with not allowed at a write of HomeKit Camera Active off, the close sent before the delegate hears it', async () => {
+      const delegate = recordingDelegate(async function* (_streamId, signal) {
+        yield packet(100)
+        await aborted(signal!)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const atCall: unknown[] = []
+
+      delegate.closeRecordingStream.mockImplementation(() => {
+        atCall.push({
+          busy: recordingStreamOf(management) !== undefined,
+          closes: closeEvents(client),
+        })
+      })
+
+      open(client)
+      await settle()
+      management.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).setValue(Characteristic.HomeKitCameraActive.OFF)
+
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.NOT_ALLOWED)
+      expect(atCall).toEqual([
+        {
+          busy: true,
+          closes: [
+            { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, streamId: 1 },
+          ],
+        },
+      ])
+    })
+
+    it('closes a finished recording the hub does not acknowledge as cancelled 12 seconds after its loop, warning of one that ends without its last packet', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const marked = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const unmarked = recordingDelegate(async function* () {
+        yield packet(100)
+      })
+
+      for (const delegate of [marked, unmarked]) {
+        const management = recordingCamera(delegate)
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+        open(client)
+        await settle()
+        vi.advanceTimersByTime(11999)
+
+        expect(closeEvents(client)).toEqual([])
+        expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+
+        vi.advanceTimersByTime(1)
+
+        expect(closeEvents(client)).toEqual([
+          { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
+        ])
+        expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.CANCELLED)
+        expect(signalOf(delegate).aborted).toBe(false)
+      }
+
+      expect(warn.mock.calls).toEqual([
+        ['[HDS 192.0.2.1] Delegate finished streaming for 1 without setting RecordingPacket.isLast. Can\'t notify Controller about endOfStream!'],
+      ])
+    })
+
+    it('logs a delegate still running 10 seconds after its recording closed, and not one that settles at its signal', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const held = deferred()
+      const ignoring = recordingDelegate(async function* () {
+        yield packet(100)
+        await held.promise
+      })
+      const settling = recordingDelegate(async function* (_streamId, signal) {
+        yield packet(100)
+        await aborted(signal!)
+      })
+      const first = recordingCamera(ignoring)
+      const firstClient = await DataStreamClient.connect(first.dataStreamManagement)
+
+      open(firstClient)
+      await settle()
+      hubClose(firstClient, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+      vi.advanceTimersByTime(9999)
+
+      expect(error).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(1)
+
+      expect(error.mock.calls).toEqual([
+        [
+          '[HDS %s] Recording download stream %d is still awaiting generator although stream was closed 10s ago! '
+          + 'This is a programming mistake by the camera implementation which prevents freeing up resources.',
+          '192.0.2.1',
+          1,
+        ],
+      ])
+
+      held.resolve()
+      error.mockClear()
+
+      const second = recordingCamera(settling)
+      const secondClient = await DataStreamClient.connect(second.dataStreamManagement)
+
+      open(secondClient)
+      await settle()
+      hubClose(secondClient, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+      vi.advanceTimersByTime(10000)
+
+      expect(error).not.toHaveBeenCalled()
+    })
+
+    it('closes a recording whose delegate throws with the reason it names, as an unexpected failure, or at 12 seconds for a closed socket', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const throwing = (failure: Error): RecordingDelegate => recordingDelegate(async function* () {
+        yield packet(100)
+        throw failure
+      })
+      const named = throwing(new HDSProtocolError(HDSProtocolSpecificErrorReason.TIMEOUT))
+      const unexpected = throwing(new Error('The recording failed.'))
+      const closedSocket = throwing(new HDSConnectionError('The socket closed.', HDSConnectionErrorType.CLOSED_SOCKET))
+
+      for (const [delegate, reason] of [
+        [named, HDSProtocolSpecificErrorReason.TIMEOUT],
+        [unexpected, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+      ] as const) {
+        const management = recordingCamera(delegate)
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+        open(client)
+        await settle()
+
+        expect(closeEvents(client)).toEqual([
+          { reason, streamId: 1 },
+        ])
+        expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, reason)
+      }
+
+      expect(error.mock.calls).toEqual([
+        [
+          expect.stringContaining('[HDS 192.0.2.1] Encountered unexpected error for recording stream 1: Error: The recording failed.'),
+        ],
+      ])
+      error.mockClear()
+
+      const management = recordingCamera(closedSocket)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+      vi.advanceTimersByTime(11999)
+
+      expect(closeEvents(client)).toEqual([])
+      expect(closedSocket.closeRecordingStream).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(1)
+
+      expect(closeEvents(client)).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
+      ])
+      expect(closedSocket.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.CANCELLED)
+      expect(error).not.toHaveBeenCalled()
+      expect(warn).not.toHaveBeenCalled()
+    })
+
+    it('leaves a running recording to its socket\'s close at destroy, telling the delegate nothing until then and reading no later frame', async () => {
+      const delegate = recordingDelegate(async function* (_streamId, signal) {
+        yield packet(100)
+        await aborted(signal!)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+      management.destroy()
+
+      expect(client.socket.end).toHaveBeenCalledTimes(1)
+      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+
+      acknowledge(client)
+
+      expect(delegate.acknowledgeStream).not.toHaveBeenCalled()
+
+      client.closeSocket()
+
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, undefined)
+    })
+
+    it('keeps a running recording through a factory reset', async () => {
+      const held = deferred()
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100)
+        await held.promise
+        yield packet(100, true)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+      management.handleFactoryReset()
+      held.resolve()
+      await settle()
+
+      expect(dataEvents(client)).toHaveLength(2)
+      expect(closeEvents(client)).toEqual([])
+      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+    })
+
+    it('writes every chunk of a packet to a socket that reports a full buffer before it pulls the next packet', async () => {
+      const writesAtPull: number[] = []
+      let client: DataStreamClient | undefined
+      const delegate = recordingDelegate(async function* () {
+        yield packet(3 * MAX_CHUNK)
+        writesAtPull.push(client!.socket.write.mock.calls.length)
+        yield packet(100, true)
+      })
+      const management = recordingCamera(delegate)
+
+      client = await DataStreamClient.connect(management.dataStreamManagement)
+      client.socket.write.mockReturnValue(false)
+
+      const before = client.socket.write.mock.calls.length
+
+      open(client)
+      await settle()
+
+      // The open's answer, then the packet's three chunks.
+      expect(writesAtPull).toEqual([before + 4])
+    })
+
+    it('releases the delegate\'s recording at the break that follows its last packet', async () => {
+      let released = false
+      const delegate = recordingDelegate(async function* () {
+        try {
+          yield packet(100, true)
+          yield packet(100)
+        } finally {
+          released = true
+        }
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      expect(released).toBe(true)
+    })
+
+    it('answers each open on a running recording\'s own connection by the open\'s checks, the recording running on', async () => {
+      const delegate = recordingDelegate(async function* (_streamId, signal) {
+        yield packet(100)
+        await aborted(signal!)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      const second = open(client, 2)
+      const snapshot = open(client, 3, { type: 'ipcamera.snapshot' })
+
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.INACTIVE)
+      await settle()
+
+      const switchedOff = open(client, 4)
+
+      expect([second, snapshot, switchedOff].map(id => answer(client, id))).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+        { reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+        { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+      ])
+      expect(recordingStreamOf(management)).toBeDefined()
+      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+    })
+
+    it('refuses an open as not allowed unless recording is active and the camera is on, and lets one through with both', async () => {
+      const answers: unknown[] = []
+
+      for (const recordingActive of [false, true]) {
+        for (const cameraActive of [false, true]) {
+          const management = recordingCamera(recordingDelegate(async function* () {
+            yield packet(100, true)
+          }))
+
+          management.recordingManagementService.getCharacteristic(Characteristic.Active)
+            .setValue(recordingActive ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE)
+          management.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive)
+            .setValue(cameraActive ? Characteristic.HomeKitCameraActive.ON : Characteristic.HomeKitCameraActive.OFF)
+
+          const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+          answers.push(answer(client, open(client)))
+        }
+      }
+
+      const notAllowed = { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR }
+
+      expect(answers).toEqual([
+        notAllowed,
+        notAllowed,
+        notAllowed,
+        { reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS },
+      ])
+    })
+
+    it('refuses an open by the first check it fails: target, recording allowed, busy, configuration, a later check failing too where it can', async () => {
+      const delegate = recordingDelegate(async function* (_streamId, signal) {
+        yield packet(100)
+        await aborted(signal!)
+      })
+      const management = recordingCamera(delegate)
+      const recording = await DataStreamClient.connect(management.dataStreamManagement)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const refused = (overrides: Record<string, unknown> = {}): { reason?: number, status?: number } => answer(client, open(client, 2, overrides))
+      const specificError = (reason: HDSProtocolSpecificErrorReason): { reason: number, status: number } => ({
+        reason,
+        status: HDSStatus.PROTOCOL_SPECIFIC_ERROR,
+      })
+
+      open(recording)
+      await settle()
+
+      // A factory reset clears the configuration and switches recording off, and leaves the recording running.
+      management.handleFactoryReset()
+
+      expect(refused({ target: 'accessory' })).toEqual(specificError(HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE))
+      expect(refused()).toEqual(specificError(HDSProtocolSpecificErrorReason.NOT_ALLOWED))
+
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      await settle()
+
+      expect(refused()).toEqual(specificError(HDSProtocolSpecificErrorReason.BUSY))
+
+      // HomeKit Camera Active off closes the running recording.
+      management.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).setValue(Characteristic.HomeKitCameraActive.OFF)
+
+      expect(refused()).toEqual(specificError(HDSProtocolSpecificErrorReason.NOT_ALLOWED))
+
+      management.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).setValue(Characteristic.HomeKitCameraActive.ON)
+
+      expect(refused()).toEqual(specificError(HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION))
+    })
+
+    it('lets a stream go from its route and the camera at a delegate\'s synchronous throw, and a route go from the management at its connection\'s close', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+      const delegate = recordingDelegate(() => {
+        throw new Error('The recording could not start.')
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      // @ts-expect-error: private access
+      const routes: Map<unknown, { streams: Map<number, unknown> }> = management.routes
+
+      expect(routes.get(client.connection)?.streams.size).toBe(0)
+      expect(recordingStreamOf(management)).toBeUndefined()
+
+      client.closeSocket()
+
+      expect(routes.size).toBe(0)
+    })
+
+    it('serves a second recording on one connection after the first, its acknowledgement its own', async () => {
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+      acknowledge(client)
+
+      expect(answer(client, open(client, 9, { type: 'ipcamera.snapshot' }))).toEqual({
+        reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+        status: HDSStatus.PROTOCOL_SPECIFIC_ERROR,
+      })
+
+      open(client, 2)
+      await settle()
+      acknowledge(client, 2)
+      vi.advanceTimersByTime(12000)
+
+      expect(delegate.acknowledgeStream.mock.calls).toEqual([
+        [1],
+        [2],
+      ])
+      expect(closeEvents(client)).toEqual([])
+    })
+
+    it('closes a recording as an unexpected failure when its release at the last packet throws, after the end was sent', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const delegate = recordingDelegate(async function* () {
+        try {
+          yield packet(100, true)
+        } finally {
+          // eslint-disable-next-line no-unsafe-finally
+          throw new Error('The recording could not be released.')
+        }
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      const topics = client.written.slice(2).map(({ header, message }) => [header.event, message.endOfStream ?? message.reason])
+
+      expect(topics).toEqual([
+        [Topics.DATA, true],
+        [Topics.CLOSE, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+      ])
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE)
+      expect(error.mock.calls).toEqual([
+        [
+          expect.stringContaining('[HDS 192.0.2.1] Encountered unexpected error for recording stream 1: Error: The recording could not be released.'),
+        ],
+      ])
+    })
+
+    it('keeps the error of a recording\'s packet over the error of its release', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const delegate = recordingDelegate(async function* () {
+        try {
+          yield undefined as unknown as RecordingPacket
+        } finally {
+          // eslint-disable-next-line no-unsafe-finally
+          throw new Error('The recording could not be released.')
+        }
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      expect(error.mock.calls).toEqual([
+        [
+          expect.stringContaining('[HDS 192.0.2.1] Encountered unexpected error for recording stream 1: TypeError: '),
+        ],
+      ])
+      expect(error.mock.calls[0][0]).not.toContain('The recording could not be released.')
+      expect(closeEvents(client)).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, streamId: 1 },
+      ])
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE)
+    })
+
+    it('streams a synchronous recording, an array or a generator of promised packets, as it streams a generator', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const array = recordingDelegate(() => [
+        packet(100),
+        packet(100, true),
+      ] as unknown as AsyncGenerator<RecordingPacket>)
+      const promised = recordingDelegate(function* () {
+        yield Promise.resolve(packet(100))
+        yield Promise.resolve(packet(100, true))
+      } as unknown as RecordingRequest)
+
+      for (const delegate of [array, promised]) {
+        const management = recordingCamera(delegate)
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+        open(client)
+        await settle()
+        acknowledge(client)
+
+        expect(chunks(client).map(({ endOfStream, metadata }) => [(metadata as { dataSequenceNumber: number }).dataSequenceNumber, endOfStream]))
+          .toEqual([
+            [1, false],
+            [2, true],
+          ])
+        expect(delegate.acknowledgeStream).toHaveBeenCalledExactlyOnceWith(1)
+      }
+
+      expect(error).not.toHaveBeenCalled()
+      expect(warn).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('a recording\'s timers', () => {
+    afterEach(() => {
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+    })
+
+    it('leaves no timer holding the process once a recording closes at the hub\'s acknowledgement, the hub\'s close or the connection\'s close', async () => {
+      const finished = recordingDelegate(async function* () {
+        yield packet(100)
+        yield packet(100, true)
+      })
+      // Parked on its signal: each close comes while the loop runs and arms the watchdog the loop's exit clears.
+      const parked = recordingDelegate(async function* (_streamId, signal) {
+        yield packet(100)
+        await aborted(signal!)
+      })
+      const closes: [RecordingDelegate, (client: DataStreamClient) => void][] = [
+        [
+          finished,
+          client => acknowledge(client),
+        ],
+        [
+          parked,
+          client => hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL),
+        ],
+        [
+          parked,
+          client => client.closeSocket(),
+        ],
+      ]
+
+      // The fake clock, installed after the connect, counts each timer armed through the global setTimeout from then on, referenced or not, and none armed
+      // through Node's own timers, as the runner's are. The count at the close reads the recording's timers alone.
+      for (const [delegate, close] of closes) {
+        const management = recordingCamera(delegate)
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        })
+
+        const before = vi.getTimerCount()
+
+        open(client)
+        await settle()
+        close(client)
+        await settle()
+
+        expect(vi.getTimerCount()).toBe(before)
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  describe('a recording\'s failures that reach the process', () => {
+    // The listener collects each rejection no handler takes during a row, any of which would end a Homebridge process, and Vitest reports none of them while
+    // it stands.
+    const unhandled: unknown[] = []
+    const collect = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+
+    // The debug lines of the data stream server, whose dispatch reports a handler that throws, and of the recording management, which reports a failed
+    // return of a closed recording.
+    const logged: string[] = []
+    let enabled: string
+    let log: (...args: unknown[]) => void
+
+    beforeEach(() => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      })
+      unhandled.length = 0
+      logged.length = 0
+      process.on('unhandledRejection', collect)
+      enabled = createDebug.disable()
+      log = (createDebug as unknown as { log: typeof log }).log;
+      (createDebug as unknown as { log: typeof log }).log = (...args: unknown[]) => {
+        logged.push(format(...args))
+      }
+      createDebug.enable('HAP-NodeJS:DataStream:Server,HAP-NodeJS:Camera:RecordingManagement')
+    })
+
+    afterEach(() => {
+      (createDebug as unknown as { log: typeof log }).log = log
+      createDebug.disable()
+
+      if (enabled) {
+        createDebug.enable(enabled)
+      }
+
+      process.off('unhandledRejection', collect)
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+    })
+
+    // An answer whose iterator is an object of its own with no return: it hands one packet and then waits for the row.
+    function iterableWithoutReturn(held: Promise<void>): AsyncGenerator<RecordingPacket> {
+      return {
+        [Symbol.asyncIterator]: () => {
+          let sent = false
+
+          return {
+            next: async (): Promise<IteratorResult<RecordingPacket>> => {
+              if (!sent) {
+                sent = true
+
+                return {
+                  done: false,
+                  value: packet(100),
+                }
+              }
+
+              await held
+
+              return { done: true, value: undefined }
+            },
+          }
+        },
+      } as unknown as AsyncGenerator<RecordingPacket>
+    }
+
+    // An answer that is its own iterator, handing one packet and then waiting, with the return the row gives it.
+    function selfIterator(onReturn: () => unknown): AsyncGenerator<RecordingPacket> {
+      let sent = false
+      const iterator = {
+        [Symbol.asyncIterator]: () => iterator,
+        next: async (): Promise<IteratorResult<RecordingPacket>> => {
+          if (!sent) {
+            sent = true
+
+            return {
+              done: false,
+              value: packet(100),
+            }
+          }
+
+          return new Promise(() => undefined)
+        },
+        return: onReturn,
+      }
+
+      return iterator as unknown as AsyncGenerator<RecordingPacket>
+    }
+
+    it('ends a stream whose open\'s answer finds its connection closing, with no close event, nothing told to the delegate and nothing unhandled', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const other = await DataStreamClient.connect(management.dataStreamManagement)
+
+      management.dataStreamManagement.onEventMessage('test', 'shut', connection => connection.close())
+      client.send(client.eventFrame('test', 'shut'), client.requestFrame(Protocols.DATA_SEND, Topics.OPEN, OPEN_RECORDING))
+      await settle()
+
+      expect(unhandled).toEqual([])
+      expect(delegate.handleRecordingStreamRequest).not.toHaveBeenCalled()
+      expect(recordingStreamOf(management)).toBeUndefined()
+
+      client.closeSocket()
+
+      expect(closeEvents(client)).toEqual([])
+      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+      expect(answer(other, open(other)).status).toBe(HDSStatus.SUCCESS)
+      expect(warn).not.toHaveBeenCalled()
+      expect(error).not.toHaveBeenCalled()
+    })
+
+    describe('a recording whose answer is not a generator', () => {
+      it('frees the camera with the delegate told at the hub\'s close, the library\'s close and the connection\'s close of an iterator with no return', async () => {
+        const held = deferred()
+        const delegate = recordingDelegate(() => iterableWithoutReturn(held.promise))
+        const hub = recordingCamera(delegate)
+        const hubClient = await DataStreamClient.connect(hub.dataStreamManagement)
+
+        open(hubClient)
+        await settle()
+        hubClose(hubClient, 1, HDSProtocolSpecificErrorReason.NORMAL)
+        await settle()
+
+        expect(answer(hubClient, open(hubClient, 2)).status).toBe(HDSStatus.SUCCESS)
+
+        const library = recordingCamera(delegate)
+        const libraryClient = await DataStreamClient.connect(library.dataStreamManagement)
+
+        open(libraryClient)
+        await settle()
+
+        await expect(library.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).handleSetRequest(Characteristic.HomeKitCameraActive.OFF))
+          .resolves
+          .toBeUndefined()
+        expect(closeEvents(libraryClient)).toEqual([
+          { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, streamId: 1 },
+        ])
+        expect(recordingStreamOf(library)).toBeUndefined()
+
+        const connection = recordingCamera(delegate)
+        const connectionClient = await DataStreamClient.connect(connection.dataStreamManagement)
+        const other = await DataStreamClient.connect(connection.dataStreamManagement)
+
+        open(connectionClient)
+        await settle()
+
+        expect(() => connectionClient.closeSocket()).not.toThrow()
+        expect(answer(other, open(other)).status).toBe(HDSStatus.SUCCESS)
+        expect(delegate.closeRecordingStream.mock.calls).toEqual([
+          [1, HDSProtocolSpecificErrorReason.NORMAL],
+          [1, HDSProtocolSpecificErrorReason.NOT_ALLOWED],
+          [1, undefined],
+        ])
+        expect(logged.join('\n')).not.toContain('TypeError')
+        expect(unhandled).toEqual([])
+      })
+
+      it('frees the camera with the delegate told at an iterator whose next rejects and at a delegate answering a promise, closing as unexpected', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const rejecting = recordingDelegate(() => ({
+          [Symbol.asyncIterator]: () => ({
+            next: async (): Promise<IteratorResult<RecordingPacket>> => {
+              throw new Error('The recording failed.')
+            },
+          }),
+        }) as unknown as AsyncGenerator<RecordingPacket>)
+        const promising = recordingDelegate((async () => packet(100, true)) as unknown as RecordingRequest)
+
+        for (const delegate of [rejecting, promising]) {
+          const management = recordingCamera(delegate)
+          const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+          open(client)
+          await settle()
+
+          expect(closeEvents(client)).toEqual([
+            { reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, streamId: 1 },
+          ])
+          expect(recordingStreamOf(management)).toBeUndefined()
+          expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE)
+        }
+
+        expect(error.mock.calls).toEqual([
+          [
+            expect.stringContaining('[HDS 192.0.2.1] Encountered unexpected error for recording stream 1: Error: The recording failed.'),
+          ],
+          [
+            expect.stringContaining('[HDS 192.0.2.1] Encountered unexpected error for recording stream 1: TypeError: '),
+          ],
+        ])
+        expect(unhandled).toEqual([])
+      })
+
+      it('frees the camera with the delegate told at the hub\'s close of an iterator whose return throws, answers a plain object or rejects', async () => {
+        const throwing = recordingDelegate(() => selfIterator(() => {
+          throw new Error('The recording could not stop.')
+        }))
+        const plain = recordingDelegate(() => selfIterator(() => ({ done: true, value: undefined })))
+        const rejecting = recordingDelegate(() => selfIterator(async () => {
+          throw new Error('The recording could not stop.')
+        }))
+
+        for (const [delegate, failed] of [
+          [throwing, true],
+          [plain, false],
+          [rejecting, true],
+        ] as const) {
+          const management = recordingCamera(delegate)
+          const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+          logged.length = 0
+          open(client)
+          await settle()
+          hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+          await settle()
+
+          expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.NORMAL)
+          expect(answer(client, open(client, 2)).status).toBe(HDSStatus.SUCCESS)
+          expect(logged.join('\n').includes('Error while closing the recording of stream 1: Error: The recording could not stop.')).toBe(failed)
+        }
+
+        expect(unhandled).toEqual([])
+      })
+
+      it('takes one iterator from a recording that makes a fresh one at each call, and asks that one to stop at the hub\'s close', async () => {
+        let made = 0
+        let returned = 0
+        const delegate = recordingDelegate(() => ({
+          [Symbol.asyncIterator]: () => {
+            let sent = false
+
+            made++
+
+            return {
+              next: async (): Promise<IteratorResult<RecordingPacket>> => {
+                if (!sent) {
+                  sent = true
+
+                  return {
+                    done: false,
+                    value: packet(100),
+                  }
+                }
+
+                return new Promise(() => undefined)
+              },
+              return: async (): Promise<IteratorResult<RecordingPacket>> => {
+                returned++
+
+                return { done: true, value: undefined }
+              },
+            }
+          },
+        }) as unknown as AsyncGenerator<RecordingPacket>)
+        const management = recordingCamera(delegate)
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+        open(client)
+        await settle()
+        hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+        await settle()
+
+        expect(made).toBe(1)
+        expect(returned).toBe(1)
+        expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.NORMAL)
+        expect(unhandled).toEqual([])
+      })
+
+      it('streams an answer whose async iterator method reads undefined or null by its iterator, and closes at a non-object with the library\'s sentence', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+        for (const method of [undefined, null]) {
+          const synchronous = recordingDelegate(() => ({
+            [Symbol.asyncIterator]: method,
+            * [Symbol.iterator]() {
+              yield packet(100)
+              yield packet(100, true)
+            },
+          }) as unknown as AsyncGenerator<RecordingPacket>)
+          const management = recordingCamera(synchronous)
+          const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+          open(client)
+          await settle()
+          acknowledge(client)
+
+          expect(chunks(client).map(({ endOfStream }) => endOfStream)).toEqual([false, true])
+          expect(synchronous.acknowledgeStream).toHaveBeenCalledExactlyOnceWith(1)
+        }
+
+        for (const value of [undefined, 'a recording']) {
+          const delegate = recordingDelegate(() => value as unknown as AsyncGenerator<RecordingPacket>)
+          const refused = recordingCamera(delegate)
+          const refusedClient = await DataStreamClient.connect(refused.dataStreamManagement)
+
+          open(refusedClient)
+          await settle()
+
+          expect(closeEvents(refusedClient)).toEqual([
+            { reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, streamId: 1 },
+          ])
+          expect(recordingStreamOf(refused)).toBeUndefined()
+          expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE)
+        }
+
+        const sentence = '[HDS 192.0.2.1] Encountered unexpected error for recording stream 1: TypeError: '
+          + 'The recording delegate answered a value that is neither an async iterable nor an iterable.'
+
+        expect(error.mock.calls).toEqual([
+          [
+            expect.stringContaining(sentence),
+          ],
+          [
+            expect.stringContaining(sentence),
+          ],
+        ])
+        expect(unhandled).toEqual([])
+      })
+
+      // The delegate is typed against the interface with no cast, and the spec typecheck reads whether the interface takes an async iterable that is no
+      // generator.
+      it('streams a recording a delegate answers as a readable stream, an async iterable that is no generator', async () => {
+        const delegate = recordingDelegate(() => new ReadableStream<RecordingPacket>({
+          start(controller) {
+            controller.enqueue(packet(100))
+            controller.enqueue(packet(100, true))
+            controller.close()
+          },
+        }))
+        const management = recordingCamera(delegate)
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+        open(client)
+        await settle()
+        acknowledge(client)
+
+        expect(chunks(client).map(({ endOfStream }) => endOfStream)).toEqual([false, true])
+        expect(delegate.acknowledgeStream).toHaveBeenCalledExactlyOnceWith(1)
+        expect(recordingStreamOf(management)).toBeUndefined()
+        expect(unhandled).toEqual([])
+      })
+    })
+  })
+
+  describe('a snapshot over a data stream connection', () => {
+    const PICTURE = crypto.randomBytes(1000)
+
+    // The cameras a row builds, removed after it. No stream or policy outlives its row.
+    const cameras: CameraController[] = []
+
+    beforeEach(() => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      })
+    })
+
+    afterEach(() => {
+      for (const camera of cameras.splice(0)) {
+        camera.handleControllerRemoved()
+      }
+
+      vi.restoreAllMocks()
+      vi.useRealTimers()
+    })
+
+    type SnapshotHandler = CameraStreamingDelegate['handleSnapshotRequest']
+
+    type SnapshotDelegate = RecordingDelegate & { handleSnapshotRequest: Mock<SnapshotHandler> }
+
+    type SnapshotFunction = (request: CameraSnapshotRequest, signal: AbortSignal) => Promise<Buffer>
+
+    // The calls of a camera's recording delegate a row reads, each a spy.
+    type RecordingCalls = { [Method in 'acknowledgeStream' | 'closeRecordingStream' | 'handleRecordingStreamRequest']: MockInstance }
+
+    /* A recording camera, handed a published context, its recording switched on and its services kept, whose snapshots are answered with the row's
+     * picture, each call a spy. With the capabilities block the block's snapshot function answers them, the camera keeping the legacy delegate its fixture
+     * gives, and it records from its camera buffer, whose recorded tier holds a keyframe so its recorder serves a recording. A legacy camera, when the row
+     * asks for one, answers them through its delegate's handler and records through that delegate, whose recording yields an initialization segment and
+     * then waits on its signal. The delegate is handed to no camera with the block, and the function to no legacy camera.
+     */
+    function snapshotCamera(capabilities = true, picture = PICTURE): {
+      camera: CameraController
+      delegate: SnapshotDelegate
+      management: RecordingManagement
+      map: CameraControllerServiceMap
+      recording: RecordingCalls
+      snapshot: Mock<SnapshotFunction>
+    } {
+      const delegate: SnapshotDelegate = Object.assign(recordingDelegate(async function* (_streamId, signal) {
+        yield { data: skeletonPackets()[0], isLast: false }
+        await aborted(signal!)
+      }), {
+        handleSnapshotRequest: vi.fn<SnapshotHandler>((_request, callback) => callback(undefined, picture)),
+      })
+      const snapshot = vi.fn<SnapshotFunction>(async () => picture)
+      const buffered = bufferCamera({ prebuffer: 0 })
+      const camera = new CameraController(capabilities
+        ? {
+            ...buffered.options,
+            cameraCapabilities: { ...buffered.options.cameraCapabilities, snapshot },
+          }
+        : createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
+
+      cameras.push(camera)
+
+      const map = camera.constructServices()
+
+      camera.configureServices()
+      handPublishedContext(camera)
+
+      const management = camera.recordingManagement!
+
+      if (!capabilities) {
+        management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
+        management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+
+        return {
+          camera,
+          delegate,
+          management,
+          map,
+          recording: delegate,
+          snapshot,
+        }
+      }
+
+      const recorder = management.delegate as BufferRecorder
+
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+      buffered.stream().write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+      frames(buffered.stream(), 0, 1)
+
+      return {
+        camera,
+        delegate,
+        management,
+        map,
+        recording: {
+          acknowledgeStream: vi.spyOn(recorder, 'acknowledgeStream'),
+          closeRecordingStream: vi.spyOn(recorder, 'closeRecordingStream'),
+          handleRecordingStreamRequest: vi.spyOn(recorder, 'handleRecordingStreamRequest'),
+        },
+        snapshot,
+      }
+    }
+
+    function openSnapshot(client: DataStreamClient, streamId = 2, metadata: Record<string, unknown> = { imageHeight: 360, imageWidth: 640, reason: 1 }): number {
+      return client.request(Protocols.DATA_SEND, Topics.OPEN, {
+        metadata,
+        reason: 'snapshot',
+        streamId,
+        target: 'controller',
+        type: 'ipcamera.snapshot',
+      })
+    }
+
+    function streamEvents(client: DataStreamClient, topic: string, streamId = 2): Record<string, any>[] {
+      return client.events(Protocols.DATA_SEND, topic).filter(event => event.streamId === streamId)
+    }
+
+    it('waits for the hub\'s acknowledgement of a sent snapshot on a timer that keeps no process alive', async () => {
+      const { management } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const timers = vi.spyOn(globalThis, 'setTimeout')
+
+      openSnapshot(client)
+      await settle()
+
+      // The wait is the 12 second timer the sent snapshot armed, read through the handle setTimeout answered.
+      const wait = timers.mock.calls.findLastIndex(([, delay]) => delay === 12000)
+
+      expect(streamEvents(client, Topics.DATA)).toHaveLength(1)
+      expect(wait).toBeGreaterThanOrEqual(0)
+      expect((timers.mock.results[wait].value as ReturnType<typeof setTimeout>).hasRef()).toBe(false)
+    })
+
+    it('answers a snapshot open with one data event carrying no data type while a recording runs on the same connection', async () => {
+      const { management, snapshot } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      const id = openSnapshot(client)
+
+      await settle()
+
+      expect(answer(client, id)).toEqual({ reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS })
+      expect(snapshot).toHaveBeenCalledExactlyOnceWith({
+        height: 360,
+        keyframe: expect.objectContaining({ height: 36, width: 64 }),
+        reason: ResourceRequestReason.EVENT,
+        sensorUUID: FIRST_VIDEO_SENSOR.uuid.toLowerCase(),
+        width: 640,
+      }, expect.any(AbortSignal))
+      expect(streamEvents(client, Topics.DATA)).toEqual([
+        {
+          endOfStream: true,
+          packets: [
+            {
+              data: PICTURE,
+              metadata: {
+                dataChunkSequenceNumber: 1,
+                dataSequenceNumber: 1,
+                dataTotalSize: PICTURE.length,
+                isLastDataChunk: true,
+              },
+            },
+          ],
+          streamId: 2,
+        },
+      ])
+      expect(recordingStreamOf(management)).toBeDefined()
+    })
+
+    it('sends a picture above 256 KiB in chunks of one data sequence, the last alone ending it', async () => {
+      const picture = crypto.randomBytes(MAX_CHUNK + 100)
+      const { management } = snapshotCamera(true, picture)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      openSnapshot(client)
+      await settle()
+
+      expect(streamEvents(client, Topics.DATA).map(({ endOfStream, packets: [{ data, metadata }] }) => ({ endOfStream, length: data.length, metadata }))).toEqual([
+        {
+          endOfStream: undefined,
+          length: MAX_CHUNK,
+          metadata: {
+            dataChunkSequenceNumber: 1,
+            dataSequenceNumber: 1,
+            dataTotalSize: picture.length,
+            isLastDataChunk: false,
+          },
+        },
+        {
+          endOfStream: true,
+          length: 100,
+          metadata: { dataChunkSequenceNumber: 2, dataSequenceNumber: 1, isLastDataChunk: true },
+        },
+      ])
+    })
+
+    it('serves a snapshot while the global service allows streaming, and refuses one while its Streaming Enabled reads off', async () => {
+      const { management, map, snapshot } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      openSnapshot(client)
+      await settle()
+
+      expect(streamEvents(client, Topics.DATA)).toHaveLength(1)
+
+      map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, false)
+
+      const refused = openSnapshot(client, 3)
+
+      await settle()
+
+      expect(answer(client, refused)).toEqual({ reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      expect(streamEvents(client, Topics.DATA, 3)).toEqual([])
+      expect(snapshot).toHaveBeenCalledTimes(1)
+    })
+
+    it('refuses a snapshot of a camera out of service as busy over the data stream and with the communication failure over the resource request, '
+      + 'calling no snapshot function and writing why to the debug log', async () => {
+      const { camera, management, snapshot } = snapshotCamera()
+      // The capture begins after the camera's setup, and it reads every line the channel writes from there on.
+      const lines = captureDebug('HAP-NodeJS:Camera:Controller')
+      const accessoryInformation = new Service.AccessoryInformation() as AccessoryInformation
+
+      // The camera's accessory is unpublished: its context reads not published, under the name the data stream's refusal reads.
+      accessoryInformation.setCharacteristic(Characteristic.Name, 'Front Door')
+      camera.handleAccessoryContext({
+        accessoryInformation,
+        accessoryUUID: 'b1b2c3d4-0000-4000-8000-000000000002',
+        published: false,
+        username: undefined,
+      })
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const refused = openSnapshot(client)
+
+      await settle()
+
+      expect(answer(client, refused)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      expect(streamEvents(client, Topics.DATA)).toEqual([])
+      await expect(camera.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      expect(snapshot).not.toHaveBeenCalled()
+      expect(lines).toEqual([
+        '[Front Door] Rejecting snapshot as the camera is out of service.',
+        '[Front Door] Rejecting snapshot as the camera is out of service.',
+      ])
+    })
+
+    it('refuses a snapshot of a camera whose source is stated away as busy over the data stream and with the communication failure over the resource '
+      + 'request, calling no snapshot function, and refuses its recording in the answer to the hub\'s open as busy, raising no alert and telling of no '
+      + 'recording, as it does for a camera out of service', async () => {
+      const { camera, management, snapshot } = snapshotCamera()
+      // The capture begins after the camera's setup, and it reads every line the channel writes from there on.
+      const lines = captureDebug('HAP-NodeJS:Camera:Controller')
+      const told: string[] = []
+      const problems = onCameraProblem(NUMBERED_ACCESSORY_UUID, ({ kind }) => told.push(kind))
+
+      onTestFinished(() => {
+        problems[Symbol.dispose]()
+      })
+      camera.on('recording-started', () => told.push('recording-started'))
+      camera.on('recording-ended', () => told.push('recording-ended'))
+      camera.updateSourceState('away')
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const refused = openSnapshot(client)
+      const recordingRefused = open(client)
+
+      await settle()
+
+      expect(answer(client, refused)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      await expect(camera.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      expect(snapshot).not.toHaveBeenCalled()
+      expect(streamEvents(client, Topics.DATA, 2)).toEqual([])
+      expect(answer(client, recordingRefused)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      expect(streamEvents(client, Topics.DATA, 1)).toEqual([])
+      expect(told).toEqual([])
+      expect(lines.map(line => line.slice(line.indexOf('] ') + 2))).toEqual([
+        'Rejecting snapshot as the camera is out of service.',
+        'Rejecting snapshot as the camera is out of service.',
+      ])
+    })
+
+    it('hands the snapshot function a request\'s reason 0 as periodic, 1 as an event and any other value as none', async () => {
+      const { management, snapshot } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      for (const [streamId, reason] of [
+        [2, 0],
+        [3, 1],
+        [4, 7],
+      ]) {
+        openSnapshot(client, streamId, { imageHeight: 720, imageWidth: 1280, reason })
+      }
+
+      await settle()
+
+      expect(snapshot.mock.calls.map(([{ height, reason, width }]) => ({ height, reason, width }))).toEqual([
+        { height: 720, reason: ResourceRequestReason.PERIODIC, width: 1280 },
+        { height: 720, reason: ResourceRequestReason.EVENT, width: 1280 },
+        { height: 720, reason: undefined, width: 1280 },
+      ])
+    })
+
+    it('ends a snapshot at the hub\'s ack, sending nothing more, and closes one the hub leaves unacknowledged as cancelled twelve seconds after its send', async () => {
+      const { management } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      openSnapshot(client)
+      openSnapshot(client, 3)
+      await settle()
+      client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 2 })
+      await vi.advanceTimersByTimeAsync(11999)
+
+      expect(client.events(Protocols.DATA_SEND, Topics.CLOSE)).toEqual([])
+
+      await vi.advanceTimersByTimeAsync(1)
+
+      expect(client.events(Protocols.DATA_SEND, Topics.CLOSE)).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 3 },
+      ])
+    })
+
+    it('closes a snapshot whose function rejects as an unexpected failure, sending no picture and logging the rejection once', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { management, snapshot } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      snapshot.mockRejectedValue(new Error('The camera has no picture.'))
+      openSnapshot(client)
+      await settle()
+
+      expect(streamEvents(client, Topics.DATA)).toEqual([])
+      expect(streamEvents(client, Topics.CLOSE)).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, streamId: 2 },
+      ])
+      expect(error.mock.calls).toEqual([
+        [
+          expect.stringContaining('The snapshot function failed: Error: The camera has no picture.'),
+        ],
+      ])
+    })
+
+    it.each([
+      [
+        'no size',
+        { reason: 1 },
+      ],
+      [
+        'a width of zero',
+        { imageHeight: 360, imageWidth: 0, reason: 1 },
+      ],
+      [
+        'a negative height',
+        { imageHeight: -360, imageWidth: 640, reason: 1 },
+      ],
+      [
+        'a fractional width',
+        { imageHeight: 360, imageWidth: 640.5, reason: 1 },
+      ],
+      [
+        'a height that is no number',
+        { imageHeight: 'tall', imageWidth: 640, reason: 1 },
+      ],
+    ])('refuses a snapshot open naming %s as an unexpected failure, joining no stream and fetching nothing', async (_name, metadata) => {
+      const { management, snapshot } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const refused = openSnapshot(client, 2, metadata)
+
+      await settle()
+
+      expect(answer(client, refused)).toEqual({ reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      expect(snapshot).not.toHaveBeenCalled()
+      expect(streamEvents(client, Topics.DATA)).toEqual([])
+
+      // The refused open left no stream under its ID. An open naming the same ID with a valid size is served.
+      const served = openSnapshot(client)
+
+      await settle()
+
+      expect(answer(client, served)).toEqual({ reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS })
+    })
+
+    it('closes a snapshot whose function answers an empty picture as an unexpected failure, naming the camera in its error', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { camera, management } = snapshotCamera(true, Buffer.alloc(0))
+      const accessoryInformation = new Service.AccessoryInformation() as AccessoryInformation
+
+      accessoryInformation.setCharacteristic(Characteristic.Name, 'Front Door')
+      camera.handleAccessoryContext({
+        accessoryInformation,
+        accessoryUUID: 'b1b2c3d4-0000-4000-8000-000000000002',
+        published: true,
+        username: undefined,
+      })
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      openSnapshot(client)
+      await settle()
+
+      expect(streamEvents(client, Topics.DATA)).toEqual([])
+      expect(streamEvents(client, Topics.CLOSE)).toEqual([
+        { reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, streamId: 2 },
+      ])
+      expect(error.mock.calls).toEqual([
+        ['[Front Door] The snapshot function answered no picture, and the snapshot failed.'],
+      ])
+    })
+
+    it('refuses a legacy camera\'s snapshot open as an unexpected failure, a type it does not serve, fetching nothing', async () => {
+      const { delegate, management } = snapshotCamera(false)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const id = openSnapshot(client)
+
+      await settle()
+
+      expect(answer(client, id)).toEqual({ reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      expect(delegate.handleSnapshotRequest).not.toHaveBeenCalled()
+    })
+
+    it('aborts a pending snapshot function\'s signal at the hub\'s close, the connection\'s close or the destroy, which closes it as cancelled, and '
+      + 'discards the picture arriving after, sending none', async () => {
+      for (const close of ['hub', 'connection', 'destroy'] as const) {
+        const { management, snapshot } = snapshotCamera()
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+        const answered = deferred<Buffer>()
+
+        snapshot.mockImplementation(async () => await answered.promise)
+        openSnapshot(client)
+        await settle()
+
+        const [[, signal]] = snapshot.mock.calls
+        const closers = {
+          connection: () => client.closeSocket(),
+          destroy: () => management.destroy(),
+          hub: () => hubClose(client, 2, HDSProtocolSpecificErrorReason.NORMAL),
+        }
+
+        expect(signal.aborted).toBe(false)
+
+        closers[close]()
+        await settle()
+
+        expect(signal.aborted).toBe(true)
+
+        answered.resolve(PICTURE)
+        await settle()
+
+        expect(streamEvents(client, Topics.DATA)).toEqual([])
+        expect(streamEvents(client, Topics.CLOSE)).toEqual(close === 'destroy'
+          ? [
+              { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 2 },
+            ]
+          : [])
+      }
+    })
+
+    it('keeps a pending snapshot function\'s signal unaborted and its stream open through a factory reset and then its source stated away, and aborts it '
+      + 'at the hub\'s close, logging none of its later rejection and leaving the camera no pending call and no timer', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { camera, management, snapshot } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const answered = deferred<Buffer>()
+
+      snapshot.mockImplementation(async () => await answered.promise)
+      openSnapshot(client)
+      await settle()
+
+      const [[, signal]] = snapshot.mock.calls
+
+      camera.handleFactoryReset()
+      await settle()
+
+      expect(signal.aborted).toBe(false)
+      // @ts-expect-error: private access
+      expect(management.snapshotStreams.size).toBe(1)
+
+      camera.updateSourceState('away')
+      await settle()
+
+      expect(signal.aborted).toBe(false)
+      // @ts-expect-error: private access
+      expect(management.snapshotStreams.size).toBe(1)
+
+      hubClose(client, 2, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      expect(signal.aborted).toBe(true)
+
+      answered.reject(new Error('The camera answered after the hub had gone.'))
+      await settle()
+
+      expect(error).not.toHaveBeenCalled()
+      // @ts-expect-error: private access
+      expect(camera.snapshotCalls.size).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('keeps an answered snapshot function\'s signal unaborted through the close of its stream after the picture, by the hub\'s ack, the hub\'s close '
+      + 'or the twelve-second wait', async () => {
+      for (const close of ['ack', 'hub', 'wait'] as const) {
+        const { management, snapshot } = snapshotCamera()
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+        openSnapshot(client)
+        await settle()
+
+        const [[, signal]] = snapshot.mock.calls
+        const closers = {
+          ack: async () => client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 2 }),
+          hub: async () => hubClose(client, 2, HDSProtocolSpecificErrorReason.NORMAL),
+          wait: async () => await vi.advanceTimersByTimeAsync(12000),
+        }
+
+        expect(streamEvents(client, Topics.DATA)).toHaveLength(1)
+
+        await closers[close]()
+        await settle()
+
+        // @ts-expect-error: private access
+        expect(management.snapshotStreams.size).toBe(0)
+        expect(signal.aborted).toBe(false)
+      }
+    })
+
+    // An ack ends the recording a later close would name, which is why the ack and the close each reach it in a case of their own.
+    it.each([
+      {
+        called: 'acknowledgeStream' as const,
+        hub: (client: DataStreamClient): void => acknowledge(client),
+        kind: 'ack',
+        with: [1],
+      },
+      {
+        called: 'closeRecordingStream' as const,
+        hub: (client: DataStreamClient): void => hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL),
+        kind: 'close',
+        with: [1, HDSProtocolSpecificErrorReason.NORMAL],
+      },
+    ])('refuses as busy a snapshot open naming the running recording\'s stream, whose $kind still reaches the recording', async ({ called, hub, with: args }) => {
+      const { management, recording, snapshot } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      const id = openSnapshot(client, 1)
+
+      await settle()
+
+      expect(answer(client, id)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      expect(snapshot).not.toHaveBeenCalled()
+
+      hub(client)
+      await settle()
+
+      expect(recording[called]).toHaveBeenCalledExactlyOnceWith(...args)
+      expect(recordingStreamOf(management)).toBeUndefined()
+    })
+
+    it('refuses as busy a recording open naming a held snapshot\'s stream, starting no recording, the picture still sent under its ID', async () => {
+      const { management, snapshot } = snapshotCamera()
+      const admit = vi.spyOn(management.delegate as BufferRecorder, 'admit')
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const answered = deferred<Buffer>()
+
+      snapshot.mockImplementation(async () => await answered.promise)
+      openSnapshot(client, 1)
+      await settle()
+
+      const id = open(client)
+
+      await settle()
+
+      expect(answer(client, id)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+      expect(admit).not.toHaveBeenCalled()
+      expect(recordingStreamOf(management)).toBeUndefined()
+
+      answered.resolve(PICTURE)
+      await settle()
+
+      expect(streamEvents(client, Topics.DATA, 1)).toEqual([
+        {
+          endOfStream: true,
+          packets: [
+            {
+              data: PICTURE,
+              metadata: {
+                dataChunkSequenceNumber: 1,
+                dataSequenceNumber: 1,
+                dataTotalSize: PICTURE.length,
+                isLastDataChunk: true,
+              },
+            },
+          ],
+          streamId: 1,
+        },
+      ])
+    })
   })
 })

@@ -1,16 +1,27 @@
+import type { CharacteristicValue, Nullable } from '../../types.js'
+
 import { Buffer } from 'node:buffer'
 
 import { describe, expect, it, vi } from 'vitest'
 
+import { createCameraControllerOptions, MockDelegate } from '../../test-utils/cameraFixtures.js'
 import { Accessory } from '../Accessory.js'
 import { EventTriggerOption } from '../camera/index.js'
-import { Characteristic } from '../Characteristic.js'
+import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { Service } from '../Service.js'
 import * as uuid from '../util/uuid.js'
-import { createCameraControllerOptions } from './CameraController.spec.js'
 import { DoorbellController, DoorbellOperatingState, DoorbellOperatingStateAbnormalReason, encodeOperatingStateResponse } from './DoorbellController.js'
 
 import '../definitions/index.js'
+
+// A doorbell configured on its accessory, removed from it and configured on it again, and the Doorbell services the accessory then holds.
+function reconfigured(accessory: Accessory, doorbell: DoorbellController): Service[] {
+  accessory.configureController(doorbell)
+  accessory.removeController(doorbell)
+  accessory.configureController(doorbell)
+
+  return accessory.services.filter(service => service.UUID === Service.Doorbell.UUID)
+}
 
 describe('DoorbellController', () => {
   it('event trigger options', () => {
@@ -26,6 +37,46 @@ describe('DoorbellController', () => {
     expect(controller.recordingManagement).toBeTruthy()
     // @ts-expect-error: private access
     expect(controller.recordingManagement.eventTriggerOptions).toEqual(3)
+  })
+
+  it('throws a TypeError naming the rule for a doorbell without the camera capabilities block whose recording option gives no recording options', () => {
+    const delegate = new MockDelegate()
+
+    expect(() => new DoorbellController({
+      ...createCameraControllerOptions(),
+      // @ts-expect-error The types refuse a recording option without its options, which an untyped caller can still give.
+      recording: { delegate },
+    })).toThrow(new TypeError('A camera without the camera capabilities block needs the recording option\'s options, because it records through them alone.'))
+  })
+
+  it('keeps its name through a removal, and a doorbell configured again holds one Doorbell service under that name', () => {
+    const doorbell = new DoorbellController({
+      ...createCameraControllerOptions(),
+      name: 'Front Door',
+    })
+
+    expect(reconfigured(new Accessory('Doorbell', uuid.generate('doorbell-reconfigured-named')), doorbell).map(service => service.displayName)).toEqual([
+      'Front Door',
+    ])
+  })
+
+  it('keeps its external Doorbell service through a removal, and a doorbell configured again holds that service alone, which a ring after the second '
+    + 'configure reaches once', () => {
+    const external = new Service.Doorbell('Porch', '')
+    const accessory = new Accessory('Doorbell', uuid.generate('doorbell-reconfigured-external'))
+    const doorbell = new DoorbellController({
+      ...createCameraControllerOptions(),
+      externalDoorbellService: external,
+    })
+    const rings: Nullable<CharacteristicValue>[] = []
+    accessory.addService(external)
+
+    expect(reconfigured(accessory, doorbell)).toEqual([external])
+
+    external.getCharacteristic(Characteristic.ProgrammableSwitchEvent).on(CharacteristicEventTypes.CHANGE, change => rings.push(change.newValue))
+    doorbell.ringDoorbell()
+
+    expect(rings).toEqual([Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS])
   })
 
   describe('ringDoorbell while the controller is not added to an accessory', () => {
