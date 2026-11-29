@@ -201,9 +201,9 @@ export function multivariantPlaylist({ average, codecs, keyAttributes, peak, res
 }
 
 /**
- * The media playlist's opening form, sent before any segment: its header and its first initialization segment's map and key line.
+ * The media playlist's opening form, sent before any segment: its header and its first initialization segment's key line and map.
  * @param options - The playlist's attributes.
- * @param options.keyAttributes - The key's attributes, which the key line after the map carries.
+ * @param options.keyAttributes - The key's attributes, which the key line before the map carries.
  * @param options.targetDuration - The longest segment the clip expects, in whole seconds.
  * @returns The playlist, every line ending in a newline.
  */
@@ -213,9 +213,9 @@ export function openingMediaPlaylist({ keyAttributes, targetDuration }: { keyAtt
 
 /**
  * The media playlist's closing form, listing every segment the clip sent and ending the playlist. A segment that follows a later initialization segment
- * opens a discontinuity with that segment's map and its key line.
+ * opens a discontinuity with the key line and that segment's map.
  * @param options - The playlist's attributes.
- * @param options.keyAttributes - The key's attributes, which the key line after each map carries.
+ * @param options.keyAttributes - The key's attributes, which the key line before each map carries.
  * @param options.segments - Each segment the clip sent, in order.
  * @returns The playlist, every line ending in a newline.
  */
@@ -239,7 +239,7 @@ export function closingMediaPlaylist({ keyAttributes, segments }: { keyAttribute
   ])
 }
 
-// A media playlist's header, through its first initialization segment's map and key line.
+// A media playlist's header, through its first initialization segment's key line and map.
 function mediaHeader(targetDuration: number, keyAttributes: string): string[] {
   return [
     '#EXTM3U',
@@ -252,11 +252,11 @@ function mediaHeader(targetDuration: number, keyAttributes: string): string[] {
   ]
 }
 
-// An initialization segment's map, then the key line.
+// The key line, then an initialization segment's map: a key line applies to the map after it, which states that the initialization segment is sealed.
 function mapLines(order: number, keyAttributes: string): string[] {
   return [
-    `#EXT-X-MAP:URI="${initializationName(order)}"`,
     `#EXT-X-KEY:${keyAttributes}`,
+    `#EXT-X-MAP:URI="${initializationName(order)}"`,
   ]
 }
 

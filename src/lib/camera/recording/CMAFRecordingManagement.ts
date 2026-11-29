@@ -823,8 +823,8 @@ class ClipSession {
     return await sessionEnd(session)
   }
 
-  // The bytes, content type, headers and path of an object: each media segment sealed under the clip's content key, each playlist naming that key, the
-  // multivariant playlist stating the clip's start sealed under it, and the initialization segment as the camera served it.
+  // The bytes, content type, headers and path of an object: each initialization segment and each media segment sealed under the clip's content key, each
+  // playlist naming that key, and the multivariant playlist stating the clip's start sealed under it.
   private payload(object: ClipObject): { body: Uint8Array, contentType: string, headers?: Record<string, string>, path: string } {
     const { contentKey } = this.identity
 
@@ -872,7 +872,7 @@ class ClipSession {
 
       case 'initialization':
         return {
-          body: object.read.run.initialization,
+          body: seal(contentKey, object.read.run.initialization),
           contentType: CONTENT_TYPES.initialization,
           path: initializationPath(this.initializations + 1),
         }
@@ -1030,8 +1030,8 @@ class ClipSession {
  * disallowed or the accessory is unpublished no clip runs, and a camera whose source the plugin states away leaves each clip in flight to finish with what
  * its recording served, a hub's Start for a recording already served opening a clip meanwhile.
  *
- * A clip's video and audio are always encrypted: each media segment uploads sealed under the content key of the Camera Key the clip opened with, while its
- * initialization segment and its playlists upload readable, each playlist naming that key and the multivariant playlist stating the clip's start, the
+ * A clip's video and audio are always encrypted: each initialization segment and each media segment uploads sealed under the content key of the Camera
+ * Key the clip opened with, while its playlists upload readable, each playlist naming that key and the multivariant playlist stating the clip's start, the
  * wall clock of its first fragment's place, sealed under it. A camera holding no Camera Key, or one no content key derives from, refuses every Start that
  * would open a clip, with an upload-refused problem saying why at the first such refusal and again at most once per interval while they go on. A clip
  * already open keeps the key it opened with.

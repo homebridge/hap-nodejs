@@ -17,12 +17,12 @@ const CONTENT_KEY_TAG = 0x4000n
 const METHOD = 'AES-256-GCM'
 
 /**
- * The bytes sealing adds to a media segment: its IV before the ciphertext and its tag after.
+ * The bytes sealing adds to a segment: its IV before the ciphertext and its tag after.
  */
 export const SEALING_OVERHEAD = IV_LENGTH + TAG_LENGTH
 
 /**
- * The key a clip's media segments and its stated start are sealed under, and the identifier its playlists name it by.
+ * The key a clip's segments, initialization and media alike, and its stated start are sealed under, and the identifier its playlists name it by.
  */
 export interface ContentKey {
   /**
@@ -59,7 +59,7 @@ export function contentKeyOf(cameraKey: CameraKeyPayload): ContentKey {
 }
 
 /**
- * The attributes of the key lines a clip's playlists carry, naming the key its media segments are sealed under.
+ * The attributes of the key lines a clip's playlists carry, naming the key its segments are sealed under.
  * @param contentKey - The clip's content key.
  * @returns The method and the key's address, its identifier in lowercase hexadecimal.
  */
@@ -68,7 +68,7 @@ export function keyAttributes(contentKey: ContentKey): string {
 }
 
 /**
- * Seals one media segment whole under a clip's content key.
+ * Seals one segment whole under a clip's content key, an initialization segment as a media segment is.
  * @param contentKey - The clip's content key.
  * @param segment - The segment.
  * @returns A fresh random 16-byte IV, the AES-256-GCM ciphertext of the segment with no additional data, and the 16-byte tag.

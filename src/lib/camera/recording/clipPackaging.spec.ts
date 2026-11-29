@@ -64,7 +64,7 @@ describe('clipPackaging', () => {
     ].join('\n'))
   })
 
-  it('writes the opening media playlist as an event from segment 1001 with its first map, and the key line after the map', () => {
+  it('writes the opening media playlist as an event from segment 1001 with its key line, and its first map after the key line', () => {
     expect(openingMediaPlaylist({ keyAttributes: KEY, targetDuration: 4 })).toBe([
       '#EXTM3U',
       '#EXT-X-VERSION:7',
@@ -72,8 +72,8 @@ describe('clipPackaging', () => {
       '#EXT-X-MEDIA-SEQUENCE:1001',
       '#EXT-X-PLAYLIST-TYPE:EVENT',
       '#EXT-X-INDEPENDENT-SEGMENTS',
-      '#EXT-X-MAP:URI="high.init"',
       `#EXT-X-KEY:${KEY}`,
+      '#EXT-X-MAP:URI="high.init"',
       '',
     ].join('\n'))
   })
@@ -93,8 +93,8 @@ describe('clipPackaging', () => {
       '#EXT-X-MEDIA-SEQUENCE:1001',
       '#EXT-X-PLAYLIST-TYPE:EVENT',
       '#EXT-X-INDEPENDENT-SEGMENTS',
-      '#EXT-X-MAP:URI="high.init"',
       `#EXT-X-KEY:${KEY}`,
+      '#EXT-X-MAP:URI="high.init"',
       '#EXTINF:4.000000,',
       'segment_1001.m4s',
       '#EXTINF:3.966667,',
@@ -106,7 +106,7 @@ describe('clipPackaging', () => {
     ].join('\n'))
   })
 
-  it('opens a discontinuity with the later initialization segment\'s map named by its order, and its key line', () => {
+  it('opens a discontinuity with the key line, and after it the later initialization segment\'s map named by its order', () => {
     expect(closingMediaPlaylist({
       keyAttributes: KEY,
       segments: [
@@ -121,13 +121,13 @@ describe('clipPackaging', () => {
       '#EXT-X-MEDIA-SEQUENCE:1001',
       '#EXT-X-PLAYLIST-TYPE:EVENT',
       '#EXT-X-INDEPENDENT-SEGMENTS',
-      '#EXT-X-MAP:URI="high.init"',
       `#EXT-X-KEY:${KEY}`,
+      '#EXT-X-MAP:URI="high.init"',
       '#EXTINF:4.000000,',
       'segment_1001.m4s',
       '#EXT-X-DISCONTINUITY',
-      '#EXT-X-MAP:URI="high_2.init"',
       `#EXT-X-KEY:${KEY}`,
+      '#EXT-X-MAP:URI="high_2.init"',
       '#EXTINF:4.000000,',
       'segment_1002.m4s',
       '#EXTINF:2.500000,',
