@@ -854,6 +854,41 @@ describe('RecordingManagement', () => {
       })))
     })
 
+    it('stamps a delegate\'s recording at the moment its first fragment is written, with a capability camera\'s box writing turned on, whatever wall '
+      + 'clock its packets carry', async () => {
+      const [muxed, first, muxedSecond] = skeletonPackets()
+      // The skeleton's packets without the muxer's own producer reference time boxes, each carrying a member named as the recorder's wall clock is.
+      const wallClock = Date.parse('2020-01-01T00:00:00.000Z')
+      const delegate = recordingDelegate(async function* () {
+        yield {
+          data: muxed.subarray(0, muxed.length - 32),
+          isLast: false,
+          wallClock,
+        }
+        yield { data: first, isLast: false, wallClock }
+        yield {
+          data: muxedSecond.subarray(32),
+          isLast: true,
+          wallClock,
+        }
+      })
+      const management = recordingCamera(delegate)
+
+      // @ts-expect-error: private access
+      management.producerReferenceTime = true
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-12T00:00:00.000Z'))
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      const sent = dataEvents(client).map(({ packets: [{ data }] }) => data as Buffer)
+
+      expect(sent[1].subarray(0, 32).toString('hex')).toBe('00000020707266740100001800000001ee9f8000000000000000000000000000')
+      expect(sent[2].subarray(0, 32).toString('hex')).toBe('00000020707266740100001800000001ee9f800410666666000000000000f3d8')
+    })
+
     it('closes a recording as an unexpected failure at a fragment before any initialization segment, with a capability camera\'s box writing turned on', async () => {
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const [, first] = skeletonPackets()

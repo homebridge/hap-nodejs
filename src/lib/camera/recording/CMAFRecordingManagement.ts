@@ -32,6 +32,7 @@ import { DisposableStack } from '../../util/disposableStack.js'
 import { errorMessage } from '../../util/errors.js'
 import { HapStatusError } from '../../util/hapStatusError.js'
 import { libraryVersion } from '../../util/libraryVersion.js'
+import { distance, wallClockOf } from '../../util/ntp.js'
 import {
   BufferActivity,
   BufferEventCommandType,
@@ -77,9 +78,9 @@ import {
   segmentPath,
   sessionFolder,
 } from './clipPackaging.js'
-import { contentKeyOf, keyAttributes, seal, SEALING_OVERHEAD } from './clipSealing.js'
+import { contentKeyOf, keyAttributes, seal, SEALING_OVERHEAD, sealStart } from './clipSealing.js'
 import { IngestError, IngestSession, parsePublishingPointURL } from './IngestSession.js'
-import { distance, SERVED_RECORDING_GRACE } from './ServedRecording.js'
+import { SERVED_RECORDING_GRACE } from './ServedRecording.js'
 import { createSigningRequest } from './signingRequest.js'
 
 const CMAF_RECORDING_DEBUG = debugChannel('HAP-NodeJS:Camera:CMAFRecording')
@@ -822,8 +823,8 @@ class ClipSession {
     return await sessionEnd(session)
   }
 
-  // The bytes, content type, headers and path of an object: each media segment sealed under the clip's content key, each playlist naming that key, and
-  // the initialization segment as the camera served it.
+  // The bytes, content type, headers and path of an object: each media segment sealed under the clip's content key, each playlist naming that key, the
+  // multivariant playlist stating the clip's start sealed under it, and the initialization segment as the camera served it.
   private payload(object: ClipObject): { body: Uint8Array, contentType: string, headers?: Record<string, string>, path: string } {
     const { contentKey } = this.identity
 
@@ -833,12 +834,13 @@ class ClipSession {
           ...this.requested,
           ...this.pending,
         ]
-        const { run } = this.requested[0]
+        const { fragment: first, run } = this.requested[0]
         const video = run.sampleEntries.get(run.video.id)
 
         // Each segment's bit rate counts it as sent, sealing's IV and tag around its bytes.
         const { average, peak } = bandwidthsOf(reads.map(({ fragment, seconds }) => ({ bytes: fragment.bytes.length + SEALING_OVERHEAD, seconds })))
 
+        // The clip starts at the wall clock of its first fragment's place on the hub's timeline, the place read in the NTP era nearest the wall clock now.
         return {
           body: new TextEncoder().encode(multivariantPlaylist({
             average,
@@ -848,6 +850,7 @@ class ClipSession {
             resolution: video?.width === undefined || video.height === undefined
               ? undefined
               : { height: video.height, width: video.width },
+            sealedStart: sealStart(contentKey, wallClockOf(first.place, Date.now())),
           })),
           contentType: CONTENT_TYPES.playlist,
           path: MULTIVARIANT_PLAYLIST,
@@ -1028,9 +1031,10 @@ class ClipSession {
  * its recording served, a hub's Start for a recording already served opening a clip meanwhile.
  *
  * A clip's video and audio are always encrypted: each media segment uploads sealed under the content key of the Camera Key the clip opened with, while its
- * initialization segment and its playlists upload readable, each playlist naming that key. A camera holding no Camera Key, or one no content key derives
- * from, refuses every Start that would open a clip, with an upload-refused problem saying why at the first such refusal and again at most once per
- * interval while they go on. A clip already open keeps the key it opened with.
+ * initialization segment and its playlists upload readable, each playlist naming that key and the multivariant playlist stating the clip's start, the
+ * wall clock of its first fragment's place, sealed under it. A camera holding no Camera Key, or one no content key derives from, refuses every Start that
+ * would open a clip, with an upload-refused problem saying why at the first such refusal and again at most once per interval while they go on. A clip
+ * already open keeps the key it opened with.
  */
 export class CMAFRecordingManagement {
   /**

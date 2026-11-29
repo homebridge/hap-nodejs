@@ -56,7 +56,7 @@ import { validateVideoSensors } from '../lib/camera/StreamingOptions.js'
 import { IdentifierCache } from '../lib/model/IdentifierCache.js'
 import { Service } from '../lib/Service.js'
 import * as uuid from '../lib/util/uuid.js'
-import { soundSample, tierPicture, tierStreamFragment, writeTierFrame } from './mp4Fixtures.js'
+import { prft, soundSample, TIER_STREAM_PICTURE, tierPicture, tierStreamFragment, writeTierFrame } from './mp4Fixtures.js'
 import { deferred } from './settle.js'
 
 export { buildEmitterConnection } from './connectionFixtures.js'
@@ -90,6 +90,7 @@ export const FRAME_TICKS = 3000
 export const SOUND_TICKS = 960
 
 const FRAMES_PER_SECOND = 30
+const PICTURE_TICKS_PER_SECOND = BigInt(FRAME_TICKS * FRAMES_PER_SECOND)
 
 // How far a row's clock moves from one picture a kept stream hands over to the next, in milliseconds: well inside a demand's long-gap time, and a step
 // whose pictures stand no more than the buffer's jump limit ahead of their arrival on a clock that does not move.
@@ -127,6 +128,9 @@ export interface FrameOptions {
   // The decode time a fragment's sound run states in place of the one its index times it at, from that index and that time, which lets a row move the sound
   // against its picture.
   retimeSound?: (index: number, decodeTime: number) => number
+  // The NTP time the stream states for its picture's decode time zero, through a producer reference time box in front of each fragment, the box stating
+  // that time moved on to its own picture's decode time. Absent, the stream carries no box.
+  clock?: bigint
 }
 
 export const MOCK_IMAGE = crypto.randomBytes(64)
@@ -502,7 +506,8 @@ export function bufferCamera(recording?: CameraBufferRecordingOptions): BufferCa
 }
 
 // Writes a tier stream's frames from one index up to another at 30 a second, one fragment a frame, a keyframe every gop frames, the picture timed at its
-// index and each fragment carrying the 20 ms sounds timed inside its frame, or inside the frame before it when the sound lags.
+// index and each fragment carrying the 20 ms sounds timed inside its frame, or inside the frame before it when the sound lags, behind a producer reference
+// time box where a clock is given.
 export function frames(stream: TierStream, from: number, to: number, options: FrameOptions = {}): void {
   const {
     gop = FRAMES_PER_SECOND,
@@ -511,6 +516,7 @@ export function frames(stream: TierStream, from: number, to: number, options: Fr
     lag = false,
     octets = 100,
     readable = false,
+    clock,
     retimeSound,
     sound = true,
     stated,
@@ -532,8 +538,7 @@ export function frames(stream: TierStream, from: number, to: number, options: Fr
     const last = Math.ceil((timed + 1) * 5 / 3)
     const pictureTime = index * FRAME_TICKS
     const soundTime = Math.max(first, 0) * SOUND_TICKS
-
-    stream.write(tierStreamFragment({
+    const fragment = tierStreamFragment({
       picture: [
         restated(tierPicture({
           inBand,
@@ -556,7 +561,18 @@ export function frames(stream: TierStream, from: number, to: number, options: Fr
           })
         : [],
       soundTime: BigInt(retimeSound?.(index, soundTime) ?? soundTime),
-    }))
+    })
+
+    stream.write(clock === undefined
+      ? fragment
+      : Buffer.concat([
+          prft({
+            mediaTime: BigInt(pictureTime),
+            ntpTime: clock + (BigInt(pictureTime) << 32n) / PICTURE_TICKS_PER_SECOND,
+            trackId: TIER_STREAM_PICTURE,
+          }),
+          fragment,
+        ]))
   }
 }
 

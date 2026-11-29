@@ -157,7 +157,7 @@ export function bandwidthsOf(segments: Iterable<{ bytes: number, seconds: number
 }
 
 /**
- * The multivariant playlist, naming the one rendition.
+ * The multivariant playlist, naming the one rendition and stating the clip's start, sealed, in its date line.
  * @param options - The rendition's attributes.
  * @param options.average - Its average bit rate.
  * @param options.codecs - Its codecs, left out when absent.
@@ -166,14 +166,16 @@ export function bandwidthsOf(segments: Iterable<{ bytes: number, seconds: number
  * @param options.resolution - Its picture's size, left out when absent.
  * @param options.resolution.height - The picture's height in pixels.
  * @param options.resolution.width - The picture's width in pixels.
+ * @param options.sealedStart - The clip's start sealed under its content key, which the date line after the session key line carries.
  * @returns The playlist, every line ending in a newline.
  */
-export function multivariantPlaylist({ average, codecs, keyAttributes, peak, resolution }: {
+export function multivariantPlaylist({ average, codecs, keyAttributes, peak, resolution, sealedStart }: {
   average: number
   codecs?: string
   keyAttributes: string
   peak: number
   resolution?: { height: number, width: number }
+  sealedStart: string
 }): string {
   const attributes = [
     `BANDWIDTH=${peak}`,
@@ -191,6 +193,7 @@ export function multivariantPlaylist({ average, codecs, keyAttributes, peak, res
     '#EXT-X-VERSION:7',
     '#EXT-X-INDEPENDENT-SEGMENTS',
     `#EXT-X-SESSION-KEY:${keyAttributes}`,
+    `#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="${sealedStart}"`,
     '',
     `#EXT-X-STREAM-INF:${attributes.join(',')}`,
     MEDIA_PLAYLIST,

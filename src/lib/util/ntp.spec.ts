@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer'
 
 import { describe, expect, it } from 'vitest'
 
-import { ntpTime } from './ntp.js'
+import { ntpSpan, ntpTime, wallClockOf } from './ntp.js'
 
 // The eight bytes of a 64-bit NTP field holding a value, reduced modulo 2^64 as a writer reduces it, in hexadecimal.
 function field(value: bigint): string {
@@ -70,5 +70,86 @@ describe('ntpTime', () => {
         now,
       })
     }
+  })
+})
+
+describe('wallClockOf', () => {
+  // Each NTP field is one the vectors above hold or one beside the era's wrap, read nearest a wall clock hours away from the time it names.
+  it.each([
+    [
+      'at whole seconds',
+      0xEE9F800000000000n,
+      '2026-11-12T08:00:00.000Z',
+      '2026-11-12T00:00:00.000Z',
+    ],
+    [
+      'with the fraction the writer floored',
+      0xEE9F800000C49BA5n,
+      '2026-11-11T20:00:00.000Z',
+      '2026-11-12T00:00:00.003Z',
+    ],
+    [
+      'past the era\'s wrap, from a wall clock before it',
+      0x0000000080000000n,
+      '2036-02-07T04:00:00.000Z',
+      '2036-02-07T06:28:16.500Z',
+    ],
+    [
+      'before the era\'s wrap, from a wall clock past it',
+      0xFFFFFFFFFFBE76C8n,
+      '2036-02-07T09:00:00.000Z',
+      '2036-02-07T06:28:15.999Z',
+    ],
+  ])('reads an NTP time %s as the wall clock it names nearest the one given', (_name, ntp, near, expected) => {
+    expect(new Date(wallClockOf(ntp, Date.parse(near))).toISOString()).toBe(expected)
+  })
+
+  it('reads the NTP time of a whole millisecond back as that millisecond, from a wall clock before it and after it, and across the era\'s wrap', () => {
+    const readings = [
+      Date.parse('2026-11-12T00:00:00.000Z'),
+      Date.parse('2026-11-12T00:00:00.001Z'),
+      Date.parse('2026-11-12T00:00:00.003Z'),
+      Date.parse('2026-11-12T00:00:05.321Z'),
+      Date.parse('2026-11-12T00:00:39.999Z'),
+      Date.parse('2036-02-07T06:28:15.999Z'),
+      Date.parse('2036-02-07T06:28:16.000Z'),
+      Date.parse('2036-02-07T06:28:16.001Z'),
+    ]
+    // Each reading is read from a wall clock a span before it and the same span after it, the spans running from a millisecond to years.
+    const spans = [
+      1,
+      7,
+      5321,
+      40000,
+      3 * 60 * 60 * 1000,
+      20 * 365 * 24 * 60 * 60 * 1000,
+    ]
+
+    for (const reading of readings) {
+      for (const near of spans.flatMap(span => [reading - span, reading + span])) {
+        expect({
+          near,
+          read: wallClockOf(BigInt.asUintN(64, ntpTime(reading)), near),
+        }).toEqual({ near, read: reading })
+      }
+    }
+  })
+})
+
+describe('ntpSpan', () => {
+  it('converts a span of a track\'s ticks to NTP units, the fraction divided away', () => {
+    expect([
+      ntpSpan(90000n, 90000n),
+      ntpSpan(360000n, 90000n),
+      ntpSpan(3000n, 90000n),
+      ntpSpan(0n, 48000n),
+      ntpSpan(1n << 33n, 90000n),
+    ]).toEqual([
+      0x100000000n,
+      0x400000000n,
+      0x8888888n,
+      0n,
+      0x174D3B7BA7582n,
+    ])
   })
 })

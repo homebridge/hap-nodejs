@@ -133,6 +133,14 @@ export interface ResourceScope {
  * cut by duration with `-frag_duration`, at any frame rate, a frame's length in microseconds giving the least delay; fragments written without
  * `default_base_moof` place their data by an absolute file offset, which a stream cannot follow, and fail the tier.
  *
+ * A stream states when its pictures were taken with a `prft` box in front of a `moof`: the box's NTP time stands at its media time, a presentation time
+ * on the track it names, and states the wall clock of that fragment's pictures and sound, which a recording of the tier is stamped from. A box states
+ * the clock of the fragment it stands in front of and of no other: a stream that states its times carries one in front of every fragment, and a
+ * fragment with none in front of it, as every fragment of a stream that carries none, is stamped from the moment each picture arrived. The library takes
+ * a stated time as it stands, with no check against its own clock: keeping the stream's clock true is the plugin's. A box the library cannot read states
+ * nothing and fails nothing. From ffmpeg, `-write_prft wallclock` writes the box in front of every fragment from the computer's clock, and
+ * `-write_prft pts` states the stream's own times as a date in 1970, which dates every recording there.
+ *
  * The library reads the stream as it arrives, with nothing decoded, and makes every RTP packet an RTP session is sent: it times the picture and the sound
  * on one run of times, every tier of a video sensor on the sensor's one clock, puts the initialization segment's parameter sets in each picture keyframe
  * it sends that holds fewer than each of HEVC's video, sequence and picture parameter sets, after its access unit delimiter or at its front, sends one
@@ -209,10 +217,10 @@ export interface TierStream extends ResourceScope {
    */
   write(chunk: Buffer): void
   /**
-   * Marks the source's restart, at a reconnect: the octets of a box read so far and a fragment waiting for its media data are dropped, the tracks read stay,
-   * and the next sample opens a new run of times for picture and sound alike, a fragment with no decode time of its own counting from zero. Inside a
-   * fragment's media data, the samples already read are sent in the pacer's next turn, with every sample of the run still waiting, and the rest of the box
-   * is dropped, and the next chunk is read from a box's first octet.
+   * Marks the source's restart, at a reconnect: the octets of a box read so far, a fragment waiting for its media data and a `prft` box waiting for its
+   * fragment are dropped, the tracks read stay, and the next sample opens a new run of times for picture and sound alike, a fragment with no decode time
+   * of its own counting from zero. Inside a fragment's media data, the samples already read are sent in the pacer's next turn, with every sample of the
+   * run still waiting, and the rest of the box is dropped, and the next chunk is read from a box's first octet.
    */
   discontinuity(): void
   /**

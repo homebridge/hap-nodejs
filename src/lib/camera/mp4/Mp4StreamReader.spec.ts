@@ -4,7 +4,7 @@ import type { Mp4StreamAudioTrack, Mp4StreamConsumer, Mp4StreamSample, Mp4Stream
 
 import { Buffer } from 'node:buffer'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   avcC,
@@ -17,6 +17,7 @@ import {
   mp4aSampleEntry,
   openBox,
   opusSampleEntry,
+  prft,
   sampleFragment,
   uint32,
   uint64,
@@ -1047,6 +1048,275 @@ describe('mp4StreamReader', () => {
       }),
       'end',
     ])
+  })
+
+  describe('a stream\'s stated time', () => {
+    // The NTP time of 2026-11-12T00:00:00.000Z, as the producer reference time writer's vectors hold it, and of the minute after it.
+    const STATED_NTP = 0xEE9F800000000000n
+    const MINUTE_LATER_NTP = STATED_NTP + (60n << 32n)
+
+    // Each sample a reader handed on, its medium beside the wall clock it states in ISO text, or `none` for a sample that carries none.
+    function statedOf(samples: readonly Mp4StreamSample[]): [StreamTierMedium, string][] {
+      return samples.map(sample => [
+        sample.track.medium,
+        Object.hasOwn(sample, 'wallClock')
+          ? new Date(sample.wallClock!).toISOString()
+          : 'none',
+      ])
+    }
+
+    // A keyframe and the picture after it, from a decode time on track 1.
+    function pictures(decodeTime: bigint): Buffer {
+      return videoFragment(decodeTime, picture(HEVC[0].slice(3), true), picture(HEVC[1]))
+    }
+
+    it('states each sample of the fragment a box fronts at the wall clock of its own presentation time, picture and sound each on its own timescale, a '
+      + 'picture with a composition offset among them, and nothing for the next fragment, which no box fronts', () => {
+      const fragment = sampleFragment(
+        {
+          decodeTime: 90000n,
+          samples: [
+            {
+              ...picture(HEVC[0].slice(3), true),
+              compositionOffset: 12000,
+            },
+            {
+              ...picture(HEVC[1]),
+              compositionOffset: 0,
+            },
+          ],
+          trackId: 1,
+        },
+        {
+          decodeTime: 48000n,
+          samples: [
+            sound(1),
+            sound(2),
+          ],
+          trackId: 2,
+        },
+      )
+      // The box states its time at the keyframe's presentation time, 102000 ticks at 90 kHz.
+      const { samples } = read(INITIALIZATION, prft({ mediaTime: 102000n, ntpTime: STATED_NTP }), fragment, videoFragment(102000n, picture(HEVC[2])))
+
+      expect(statedOf(samples)).toEqual([
+        ['video', '2026-11-12T00:00:00.000Z'],
+        ['video', '2026-11-11T23:59:59.933Z'],
+        ['audio', '2026-11-11T23:59:59.867Z'],
+        ['audio', '2026-11-11T23:59:59.887Z'],
+        ['video', 'none'],
+      ])
+    })
+
+    it('times a fragment from a box naming the sound track on that track\'s timescale, picture and sound each stating the box\'s time at its own '
+      + 'presentation time', () => {
+      const fragment = sampleFragment(
+        {
+          decodeTime: 90000n,
+          samples: [
+            picture(HEVC[0].slice(3), true),
+            picture(HEVC[1]),
+          ],
+          trackId: 1,
+        },
+        {
+          decodeTime: 48000n,
+          samples: [
+            sound(1),
+            sound(2),
+          ],
+          trackId: 2,
+        },
+      )
+      // The box states its time on track 2 at the first sound's presentation time, 48000 ticks at 48 kHz, which is one second, as the keyframe's 90000
+      // ticks at 90 kHz are.
+      const { samples } = read(INITIALIZATION, prft({ mediaTime: 48000n, ntpTime: STATED_NTP, trackId: 2 }), fragment)
+
+      expect(statedOf(samples)).toEqual([
+        ['video', '2026-11-12T00:00:00.000Z'],
+        ['video', '2026-11-12T00:00:00.067Z'],
+        ['audio', '2026-11-12T00:00:00.000Z'],
+        ['audio', '2026-11-12T00:00:00.020Z'],
+      ])
+    })
+
+    it('hands each sample the duration its stream states and the wall clock its fragment\'s box states, each present only where it is stated: a duration '
+      + 'and a wall clock, a wall clock alone, and neither', () => {
+      const { data, flags } = picture(HEVC[0].slice(3), true)
+      // Pictures that state their durations behind a box, then a picture that states none behind a box, then one that states none behind no box.
+      const { samples } = read(
+        INITIALIZATION,
+        prft({ mediaTime: 0n, ntpTime: STATED_NTP }),
+        pictures(0n),
+        prft({ mediaTime: 12000n, ntpTime: MINUTE_LATER_NTP }),
+        videoFragment(12000n, { data, flags }),
+        videoFragment(18000n, { data, flags }),
+      )
+
+      expect(samples.map(sample => [
+        Object.hasOwn(sample, 'duration')
+          ? sample.duration
+          : 'none',
+        Object.hasOwn(sample, 'wallClock')
+          ? new Date(sample.wallClock!).toISOString()
+          : 'none',
+      ])).toEqual([
+        [6000, '2026-11-12T00:00:00.000Z'],
+        [6000, '2026-11-12T00:00:00.067Z'],
+        ['none', '2026-11-12T00:01:00.000Z'],
+        ['none', 'none'],
+      ])
+    })
+
+    it('reads a version 0 box\'s 32-bit media time true against a track whose decode times have passed 2^32 ticks', () => {
+      const { samples } = read(INITIALIZATION, prft({ mediaTime: 90000n, ntpTime: STATED_NTP, version: 0 }), pictures(2n ** 32n + 90000n))
+
+      expect(statedOf(samples)).toEqual([
+        ['video', '2026-11-12T00:00:00.000Z'],
+        ['video', '2026-11-12T00:00:00.067Z'],
+      ])
+    })
+
+    it('reads a box stating a time past the NTP era\'s wrap in the era of the wall clock now, the clock set past the wrap for the read', () => {
+      // 2040-01-01T00:00:00.000Z, past the wrap on 2036-02-07, and its NTP time, which a 64-bit field holds as its seconds since the wrap.
+      const pastWrap = Date.parse('2040-01-01T00:00:00.000Z')
+      const pastWrapNtp = 0x0754FD0000000000n
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(pastWrap)
+      let samples: Mp4StreamSample[]
+
+      try {
+        ({ samples } = read(INITIALIZATION, prft({ mediaTime: 0n, ntpTime: pastWrapNtp }), pictures(0n)))
+      } finally {
+        clock.mockRestore()
+      }
+
+      expect(statedOf(samples)).toEqual([
+        ['video', '2040-01-01T00:00:00.000Z'],
+        ['video', '2040-01-01T00:00:00.067Z'],
+      ])
+    })
+
+    it('states nothing for a box naming a track the reader does not read, or one whose track has no sample in the fragment', () => {
+      const unread = read(
+        INITIALIZATION,
+        prft({ mediaTime: 0n, ntpTime: STATED_NTP, trackId: 3 }),
+        pictures(0n),
+        prft({ mediaTime: 0n, ntpTime: STATED_NTP, trackId: 2 }),
+        videoFragment(12000n, picture(HEVC[2])),
+      )
+      const { consumer, samples } = logging()
+      const silent = new Mp4StreamReader(consumer, { sound: false })
+
+      silent.write(Buffer.concat([
+        INITIALIZATION,
+        prft({ mediaTime: 48000n, ntpTime: STATED_NTP, trackId: 2 }),
+        sampleFragment(
+          {
+            decodeTime: 48000n,
+            samples: [
+              sound(1),
+            ],
+            trackId: 2,
+          },
+          {
+            decodeTime: 90000n,
+            samples: [
+              picture(HEVC[0].slice(3), true),
+            ],
+            trackId: 1,
+          },
+        ),
+      ]))
+
+      expect(statedOf(unread.samples)).toEqual([
+        ['video', 'none'],
+        ['video', 'none'],
+        ['video', 'none'],
+      ])
+      expect(statedOf(samples)).toEqual([
+        ['video', 'none'],
+      ])
+    })
+
+    it('times a fragment by the latest box in front of it, another box between them changing nothing and a box it cannot read stating nothing', () => {
+      const { samples } = read(
+        INITIALIZATION,
+        prft({ mediaTime: 0n, ntpTime: MINUTE_LATER_NTP }),
+        prft({ mediaTime: 0n, ntpTime: STATED_NTP }),
+        box('free', Buffer.alloc(6)),
+        pictures(0n),
+        prft({ mediaTime: 12000n, ntpTime: STATED_NTP }),
+        fullBox('prft', 2, 24, uint32(1), uint64(STATED_NTP), uint64(12000n)),
+        videoFragment(12000n, picture(HEVC[2])),
+      )
+
+      expect(statedOf(samples)).toEqual([
+        ['video', '2026-11-12T00:00:00.000Z'],
+        ['video', '2026-11-12T00:00:00.067Z'],
+        ['video', 'none'],
+      ])
+    })
+
+    it('gives a moof that replaces a waiting one only the box read since that one, and drops a box waiting for its moof at an initialization segment and '
+      + 'at a discontinuity', () => {
+      const [waiting] = boxesOf(pictures(0n))
+      const replaced = read(INITIALIZATION, prft({ mediaTime: 0n, ntpTime: STATED_NTP }), waiting, pictures(0n))
+      const restated = read(INITIALIZATION, prft({ mediaTime: 0n, ntpTime: MINUTE_LATER_NTP }), waiting, prft({ mediaTime: 0n, ntpTime: STATED_NTP }), pictures(0n))
+      const described = read(INITIALIZATION, prft({ mediaTime: 0n, ntpTime: STATED_NTP }), INITIALIZATION, pictures(0n))
+      const restarted = read(INITIALIZATION, prft({ mediaTime: 0n, ntpTime: STATED_NTP }))
+
+      restarted.reader.discontinuity()
+      restarted.reader.write(pictures(0n))
+
+      expect([
+        replaced,
+        restated,
+        described,
+        restarted,
+      ].map(({ samples }) => statedOf(samples))).toEqual([
+        [
+          ['video', 'none'],
+          ['video', 'none'],
+        ],
+        [
+          ['video', '2026-11-12T00:00:00.000Z'],
+          ['video', '2026-11-12T00:00:00.067Z'],
+        ],
+        [
+          ['video', 'none'],
+          ['video', 'none'],
+        ],
+        [
+          ['video', 'none'],
+          ['video', 'none'],
+        ],
+      ])
+    })
+
+    it('reads a fragment whose runs count their data past a box between its moof and its mdat, the box stating the next fragment\'s clock and not that '
+      + 'one\'s', () => {
+      const between = prft({ mediaTime: 12000n, ntpTime: STATED_NTP })
+      const [moof, mdat] = boxesOf(pictures(0n)).map(part => Buffer.from(part))
+      const traf = walkBoxes(moof, 8).boxes.find(({ type }) => type === 'traf')!
+      const trun = walkBoxes(moof, traf.payload, traf.end).boxes.find(({ type }) => type === 'trun')!
+
+      // The run's data offset, after its version, flags and sample count, counted on past the box between, as a muxer writing that box counts it.
+      moof.writeInt32BE(moof.readInt32BE(trun.payload + 8) + between.length, trun.payload + 8)
+
+      const { handed, samples } = read(INITIALIZATION, moof, between, mdat, videoFragment(12000n, picture(HEVC[2])))
+
+      expect(handed.filter(step => (typeof step === 'object') && ('fail' in step))).toEqual([])
+      expect(samples.map(({ data }) => data)).toEqual([
+        tierFrameData(HEVC[0].slice(3)),
+        tierFrameData(HEVC[1]),
+        tierFrameData(HEVC[2]),
+      ])
+      expect(statedOf(samples)).toEqual([
+        ['video', 'none'],
+        ['video', 'none'],
+        ['video', '2026-11-12T00:00:00.000Z'],
+      ])
+    })
   })
 })
 

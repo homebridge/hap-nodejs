@@ -13,13 +13,16 @@ const TAG_LENGTH = 16
 const KEY_NUMBER_LIMIT = 2n ** 48n
 const CONTENT_KEY_TAG = 0x4000n
 
+// The method a key line and a sealed start each name.
+const METHOD = 'AES-256-GCM'
+
 /**
  * The bytes sealing adds to a media segment: its IV before the ciphertext and its tag after.
  */
 export const SEALING_OVERHEAD = IV_LENGTH + TAG_LENGTH
 
 /**
- * The key a clip's media segments are sealed under, and the identifier its playlists name it by.
+ * The key a clip's media segments and its stated start are sealed under, and the identifier its playlists name it by.
  */
 export interface ContentKey {
   /**
@@ -61,7 +64,7 @@ export function contentKeyOf(cameraKey: CameraKeyPayload): ContentKey {
  * @returns The method and the key's address, its identifier in lowercase hexadecimal.
  */
 export function keyAttributes(contentKey: ContentKey): string {
-  return `METHOD=AES-256-GCM,URI="hksv3:${contentKey.identifier.toString(16)}.key"`
+  return `METHOD=${METHOD},URI="hksv3:${identifierOf(contentKey)}.key"`
 }
 
 /**
@@ -71,13 +74,55 @@ export function keyAttributes(contentKey: ContentKey): string {
  * @returns A fresh random 16-byte IV, the AES-256-GCM ciphertext of the segment with no additional data, and the 16-byte tag.
  */
 export function seal(contentKey: ContentKey, segment: Uint8Array): Buffer {
-  const iv = randomBytes(IV_LENGTH)
-  const cipher = createCipheriv('aes-256-gcm', contentKey.key, iv, { authTagLength: TAG_LENGTH })
+  const { ciphertext, iv, tag } = sealed(contentKey, segment)
 
   return Buffer.concat([
     iv,
-    cipher.update(segment),
-    cipher.final(),
-    cipher.getAuthTag(),
+    ...ciphertext,
+    tag,
   ])
+}
+
+/**
+ * Seals a clip's start under its content key as the value of the date line its multivariant playlist carries: the start's ISO 8601 text in UTC, sealed as
+ * {@link seal} seals a segment, its IV, ciphertext and tag each in standard base64 inside a JSON object that names the method and the key.
+ * @param contentKey - The clip's content key.
+ * @param start - The clip's start, in whole milliseconds since the Unix epoch.
+ * @returns The standard base64 of the object as UTF-8, its members `method`, `iv`, `ciphertext`, `tag` and `kid` in that order, `kid` the key's
+ * identifier as {@link keyAttributes} writes it in the key's address.
+ */
+export function sealStart(contentKey: ContentKey, start: number): string {
+  const { ciphertext, iv, tag } = sealed(contentKey, Buffer.from(new Date(start).toISOString(), 'utf8'))
+
+  // The members stand in the order the date line's format names them, which is why they are not sorted.
+  return Buffer.from(JSON.stringify({
+    method: METHOD,
+    iv: iv.toString('base64'),
+    ciphertext: Buffer.concat(ciphertext).toString('base64'),
+    tag: tag.toString('base64'),
+    kid: identifierOf(contentKey),
+  }), 'utf8').toString('base64')
+}
+
+// The key's identifier as its address and a sealed start name it, in lowercase hexadecimal.
+function identifierOf(contentKey: ContentKey): string {
+  return contentKey.identifier.toString(16)
+}
+
+/* A plaintext sealed whole under a clip's content key: a fresh random 16-byte IV, the AES-256-GCM ciphertext with no additional data in the parts the
+ * cipher gave it, and the 16-byte tag. The parts stay apart, which is why a sealed segment's bytes are copied once, into the buffer that holds them.
+ */
+function sealed(contentKey: ContentKey, plaintext: Uint8Array): { ciphertext: readonly Buffer[], iv: Buffer, tag: Buffer } {
+  const iv = randomBytes(IV_LENGTH)
+  const cipher = createCipheriv('aes-256-gcm', contentKey.key, iv, { authTagLength: TAG_LENGTH })
+  const ciphertext = [
+    cipher.update(plaintext),
+    cipher.final(),
+  ]
+
+  return {
+    ciphertext,
+    iv,
+    tag: cipher.getAuthTag(),
+  }
 }

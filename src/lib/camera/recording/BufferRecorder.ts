@@ -19,6 +19,7 @@ import { Buffer } from 'node:buffer'
 
 import { HDSProtocolError, HDSProtocolSpecificErrorReason } from '../../datastream/DataStreamServer.js'
 import { counted } from '../../util/counted.js'
+import { takenAt } from '../buffer/CameraBuffer.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
 import { readSampleEntryBoxes } from '../mp4/mp4Boxes.js'
 import { segmentLength, writeKeyframeInitializationSegment, writeSegment } from '../mp4/mp4Writer.js'
@@ -131,6 +132,17 @@ export interface BufferRecorderOptions {
 export type BufferRecording = Pick<BufferRecorderOptions, 'prebuffer' | 'sensorUUID' | 'shouldRecord' | 'tierId'>
 
 /**
+ * A packet the recorder yields: a recording packet, and for a media segment the wall clock its first picture was taken at, which the recording's
+ * producer reference time box is anchored at. The initialization segment and the end marker carry none.
+ */
+export interface RecorderPacket extends RecordingPacket {
+  /**
+   * The wall clock the segment's first picture was taken at, in whole milliseconds since the Unix epoch.
+   */
+  readonly wallClock?: number
+}
+
+/**
  * The recorder's answer to a hub's recording open, decided once before the recording management answers the open: a refusal, carrying the reason the
  * open's answer names, or an admission, carrying the function that serves the recording from what the decision read, called once the open is answered
  * with the stream's signal, which a close aborts.
@@ -140,7 +152,7 @@ export type RecordingAdmission = {
   readonly reason: HDSProtocolSpecificErrorReason
 } | {
   readonly admitted: true
-  readonly serve: (signal?: AbortSignal) => AsyncIterable<RecordingPacket>
+  readonly serve: (signal?: AbortSignal) => AsyncIterable<RecorderPacket>
 }
 
 // The one refusal the recorder gives, as busy, whatever it declined the open for.
@@ -242,7 +254,8 @@ function matches(carried: Mp4StreamTrack, track: Mp4StreamTrack | undefined): bo
  * on the recording, the picture's end on the sound's timescale: a sound standing there or after is left out, and the last sound carried ends no later,
  * since no later sample of the run follows it. A segment whose pictures span no time, a run's lone picture of no length before any picture's length is
  * known, is not sent, and the next run's first picture takes the decode time it would have held. After a run's end the recording carries on from the next
- * keyframe the buffer keeps. Its packets wait in a queue its iterable reads, the initialization segment first.
+ * keyframe the buffer keeps. Its packets wait in a queue its iterable reads, the initialization segment first, each segment's packet carrying the wall
+ * clock its first picture was taken at.
  */
 class OpenRecording implements BufferPlace {
   keyframe?: BufferedSample
@@ -254,7 +267,7 @@ class OpenRecording implements BufferPlace {
   // The sound the recording carries, absent for a recording without sound.
   private readonly audio?: Mp4StreamAudioTrack
   private readonly routes: RecordingRoutes
-  private readonly queue: Buffer[] = []
+  private readonly queue: RecorderPacket[] = []
   // How the recording ended, and whether its iterable ends with the end marker.
   private finished?: { readonly marked: boolean }
   // Resolves the wait of the recording's iterable for its next packet.
@@ -282,7 +295,10 @@ class OpenRecording implements BufferPlace {
     this.routes = routes
     this.streamId = streamId
     this.keyframe = head
-    this.queue.push(writeKeyframeInitializationSegment({ audio, keyframe: head.data, video }))
+    this.queue.push({
+      data: writeKeyframeInitializationSegment({ audio, keyframe: head.data, video }),
+      isLast: false,
+    })
   }
 
   // Sends the segments the buffer already holds whole, once the recording has begun.
@@ -387,7 +403,7 @@ class OpenRecording implements BufferPlace {
    * @param signal - The stream's signal, which a close aborts.
    * @yields Each packet.
    */
-  async* packets(signal?: AbortSignal): AsyncGenerator<RecordingPacket> {
+  async* packets(signal?: AbortSignal): AsyncGenerator<RecorderPacket> {
     signal?.addEventListener('abort', () => this.wake?.(), { once: true })
 
     for (;;) {
@@ -395,10 +411,10 @@ class OpenRecording implements BufferPlace {
         return
       }
 
-      const data = this.queue.shift()
+      const packet = this.queue.shift()
 
-      if (data !== undefined) {
-        yield { data, isLast: false }
+      if (packet !== undefined) {
+        yield packet
         continue
       }
 
@@ -562,12 +578,12 @@ class OpenRecording implements BufferPlace {
     ])
   }
 
-  /* Writes a segment and queues it: its picture from the recording's own decode time on, each sample's duration the one the buffer settled, the distance
-   * to its track's next decode time, or for a run's lone sample that states none the last its track sent, and its sound placed against its opening
-   * keyframe on the stream's times, an unsettled sound lasting as its packet states and the last sound of a segment closed as it stands ending no later
-   * than the segment's end. A run's lone sound whose length nothing tells, neither the stream, its packet nor a sound sent before it, is dropped: every
-   * sound the recording writes lasts some time. The place moves to the next segment's keyframe, or waits for the next keyframe after a segment a run's end
-   * closed as it stands, and the recording ends after a segment any other end closes as it stands.
+  /* Writes a segment and queues it with the wall clock its first picture was taken at: its picture from the recording's own decode time on, each sample's
+   * duration the one the buffer settled, the distance to its track's next decode time, or for a run's lone sample that states none the last its track
+   * sent, and its sound placed against its opening keyframe on the stream's times, an unsettled sound lasting as its packet states and the last sound of a
+   * segment closed as it stands ending no later than the segment's end. A run's lone sound whose length nothing tells, neither the stream, its packet nor
+   * a sound sent before it, is dropped: every sound the recording writes lasts some time. The place moves to the next segment's keyframe, or waits for
+   * the next keyframe after a segment a run's end closed as it stands, and the recording ends after a segment any other end closes as it stands.
    */
   private send({ end, next, overCap, pictures, sounds }: Segment): void {
     const [open] = pictures
@@ -607,16 +623,20 @@ class OpenRecording implements BufferPlace {
       this.soundDuration = own
     }
 
-    this.queue.push(writeSegment({
-      audio: (this.audio !== undefined) && (timed.length > 0)
-        ? {
-            decodeTime: timed[0].sound.decodeTime + offset,
-            samples: audio,
-          }
-        : undefined,
-      sequenceNumber: this.sequenceNumber++,
-      video: { decodeTime: pictureTime, samples: video },
-    }))
+    this.queue.push({
+      data: writeSegment({
+        audio: (this.audio !== undefined) && (timed.length > 0)
+          ? {
+              decodeTime: timed[0].sound.decodeTime + offset,
+              samples: audio,
+            }
+          : undefined,
+        sequenceNumber: this.sequenceNumber++,
+        video: { decodeTime: pictureTime, samples: video },
+      }),
+      isLast: false,
+      wallClock: takenAt(open),
+    })
     // The segment is counted and its pictures' time taken together, once it is queued: the length the end reports is that of the segments it counts.
     this.pictureTime = pictureTime + BigInt(durations.reduce((total, duration) => total + duration, 0))
     this.segments++
@@ -788,7 +808,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
   }
 
   // Serves an admitted recording: it opens at the keyframe the admission read at the buffer's head, takes its place on the tier, is told of and begins.
-  private serve({ head, start, tier, video }: AdmittedRecording, signal?: AbortSignal): AsyncIterable<RecordingPacket> {
+  private serve({ head, start, tier, video }: AdmittedRecording, signal?: AbortSignal): AsyncIterable<RecorderPacket> {
     const { policy, reporter, sensorUUID, started, tierId } = this.options
     const { streamId } = start
     const recording: OpenRecording = new OpenRecording(tier, video, head, {

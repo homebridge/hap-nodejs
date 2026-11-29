@@ -1261,10 +1261,11 @@ export class TierDemand implements TierStream {
     }
   }
 
-  // Hands a sample its format check lets through to the tier's buffer, with the moment of the steady clock it arrived, which tells every place in the
-  // buffer of it, the pacer's among them: no packet of it is sent before the buffer has it. A picture then moves the silence clock on, unless the take
-  // itself ended or failed the demand: a place reading the sample can run a plugin's code, as a recording's place does where a trim ends its recording
-  // and a plugin's recording-ended listener states the source away, and a demand failed or ended counts no silence.
+  // Hands a sample its format check lets through to the tier's buffer, with the moment of the steady clock it arrived and any wall clock its stream
+  // states for it, which tells every place in the buffer of it, the pacer's among them: no packet of it is sent before the buffer has it. A picture then
+  // moves the silence clock on, unless the take itself ended or failed the demand: a place reading the sample can run a plugin's code, as a recording's
+  // place does where a trim ends its recording and a plugin's recording-ended listener states the source away, and a demand failed or ended counts no
+  // silence.
   private take(sample: Mp4StreamSample): void {
     if (!this.feeds) {
       return

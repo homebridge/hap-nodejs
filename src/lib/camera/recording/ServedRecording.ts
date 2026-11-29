@@ -4,7 +4,7 @@ import type { CameraReporter, DebugWriter } from '../diagnostics/CameraReporter.
 import type { Mp4SampleEntry, Mp4Track } from '../mp4/mp4Boxes.js'
 import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
 
-import { NTP_FRACTION_BITS } from '../../util/ntp.js'
+import { distance, ntpSpan } from '../../util/ntp.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
 
 const SERVED_RECORDING_DEBUG = debugChannel('HAP-NodeJS:Camera:ServedRecording')
@@ -77,17 +77,6 @@ export interface ServedFragment {
    * The fragment's bytes as the stream sent them, from its `prft` box to the end of its `mdat`, absent once they are released.
    */
   readonly bytes?: Buffer
-}
-
-/**
- * Serial arithmetic modulo 2^64: the signed distance from one place on the hub's timeline to another. A span across the NTP era's wrap reads as the
- * short way round.
- * @param from - The place the distance is read from.
- * @param to - The place the distance is read to.
- * @returns The distance, negative when `to` lies before `from`.
- */
-export function distance(from: bigint, to: bigint): bigint {
-  return BigInt.asIntN(64, BigInt.asUintN(64, to) - from)
 }
 
 /**
@@ -305,7 +294,7 @@ export class ServedRecording {
       }
 
       const place = this.next ?? ntpTime
-      const duration = (timescaleDuration << NTP_FRACTION_BITS) / BigInt(video.timescale)
+      const duration = ntpSpan(timescaleDuration, BigInt(video.timescale))
 
       this.fragments.push({
         bytes,

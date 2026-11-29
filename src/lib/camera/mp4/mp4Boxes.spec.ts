@@ -18,6 +18,7 @@ import {
   mediaFragment,
   mp4aSampleEntry,
   openBox,
+  prft,
   sampleFragment,
   skeletonPackets,
   trun,
@@ -26,6 +27,7 @@ import {
   visualSampleEntry,
 } from '../../../test-utils/mp4Fixtures.js'
 import {
+  readProducerReferenceTime,
   readSampleDefaults,
   readTrackBoxEntry,
   readTrackBoxEntryBytes,
@@ -264,6 +266,60 @@ describe('mp4Boxes', () => {
       )
 
       expect(() => readTrackFragments(packet, only(packet, 'moof'))).toThrow(new RangeError('An MP4 tfdt box is too short for its fields.'))
+    })
+  })
+
+  describe('producer reference times', () => {
+    it('reads a prft box of either version, its media time from 32 bits in version 0 and 64 bits in version 1, beside its track and NTP time', () => {
+      const [first, second] = [
+        prft({
+          mediaTime: 0x89ABCDEFn,
+          ntpTime: 0xEE9F800000000000n,
+          trackId: 2,
+          version: 0,
+        }),
+        prft({
+          mediaTime: 0x123456789ABCDEFn,
+          ntpTime: 0xFFFFFFFFFFBE76C8n,
+          trackId: 1,
+          version: 1,
+        }),
+      ]
+
+      expect([first, second].map(packet => packet.length)).toEqual([28, 32])
+      expect(readProducerReferenceTime(first, only(first, 'prft'))).toEqual({
+        mediaTime: 0x89ABCDEFn,
+        ntpTime: 0xEE9F800000000000n,
+        trackId: 2,
+        version: 0,
+      })
+      expect(readProducerReferenceTime(second, only(second, 'prft'))).toEqual({
+        mediaTime: 0x123456789ABCDEFn,
+        ntpTime: 0xFFFFFFFFFFBE76C8n,
+        trackId: 1,
+        version: 1,
+      })
+    })
+
+    it.each([
+      [
+        'of version 2',
+        fullBox('prft', 2, 24, uint32(1), uint64(0xEE9F800000000000n), uint64(1234n)),
+      ],
+      [
+        'too short for its version',
+        box('prft', Buffer.alloc(3)),
+      ],
+      [
+        'of version 0 too short for its media time',
+        fullBox('prft', 0, 24, uint32(1), uint64(0xEE9F800000000000n), Buffer.alloc(3)),
+      ],
+      [
+        'of version 1 holding a 32-bit media time',
+        fullBox('prft', 1, 24, uint32(1), uint64(0xEE9F800000000000n), uint32(1234)),
+      ],
+    ])('reads nothing from a prft box %s, and throws nothing', (_name, packet) => {
+      expect(readProducerReferenceTime(packet, only(packet, 'prft'))).toBeUndefined()
     })
   })
 

@@ -13,7 +13,7 @@ import type { DelegateFailureReport } from '../util/promise-utils.js'
 import type { CameraReporter, DebugWriter } from './diagnostics/CameraReporter.js'
 import type { VideoCodecType } from './index.js'
 import type { OperatingModeState } from './OperatingModePolicy.js'
-import type { RecordingAdmission } from './recording/BufferRecorder.js'
+import type { RecorderPacket, RecordingAdmission } from './recording/BufferRecorder.js'
 import type { ServedRecording, ServedRecordings } from './recording/ServedRecording.js'
 import type { H264CodecParameters, H264Level, H264Profile, Resolution } from './RTPStreamManagement.js'
 import type { SnapshotFetchRequest, SnapshotRefusal } from './StreamingOptions.js'
@@ -1589,6 +1589,12 @@ class CameraRecordingStream extends EventEmitter {
 
       this.iterator = recording.iterator
 
+      // The wall clock each packet's first picture is stamped at, which the writer anchors the recording at: on the serve path the time the recorder's own
+      // packet says its first picture was taken, and the moment a delegate's packet is written, whatever members a plugin's own object carries.
+      const clockOf: (packet: RecorderPacket) => number = this.serve === undefined
+        ? () => Date.now()
+        : packet => packet.wallClock ?? Date.now()
+
       for await (const packet of recording.iterable) {
         if (this.closed) {
           debug('[HDS %s] Delegate yielded fragment after stream %d was already closed.', this.connection.remoteAddress, this.streamId)
@@ -1600,9 +1606,9 @@ class CameraRecordingStream extends EventEmitter {
           continue
         }
 
-        // The writer reads the wall clock once per packet and walks the packet once. The data size and chunks follow the bytes it answers, the data type
-        // still follows the packet's position in the recording, and the served recording takes what that one walk read.
-        const written = this.writer?.writePacket(packet.data, Date.now())
+        // The writer walks the packet once, handed the wall clock its first picture is stamped at. The data size and chunks follow the bytes it answers, the
+        // data type still follows the packet's position in the recording, and the served recording takes what that one walk read.
+        const written = this.writer?.writePacket(packet.data, clockOf(packet))
         const fragment = written?.bytes ?? packet.data
 
         if (written !== undefined) {

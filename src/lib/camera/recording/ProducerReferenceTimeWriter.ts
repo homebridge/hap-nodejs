@@ -2,7 +2,7 @@ import type { Mp4Box, Mp4SampleEntry, Mp4Track, Mp4TrackBox, Mp4TrackFragment } 
 
 import { Buffer } from 'node:buffer'
 
-import { NTP_FRACTION_BITS, ntpTime } from '../../util/ntp.js'
+import { ntpSpan, ntpTime } from '../../util/ntp.js'
 import { readTrackBoxEntry, readTrackBoxes, readTrackDefaults, readTrackFragments, readVideoTrackBox, walkBoxes } from '../mp4/mp4Boxes.js'
 
 /**
@@ -114,8 +114,8 @@ function sampleEntriesOf(packet: Buffer, trackBoxes: readonly Mp4TrackBox[]): Ma
 /**
  * Writes a producer reference time box before each media fragment of one recording stream, the box a hub reads the recording's clock from. The video
  * track and its timescale come from the latest initialization segment. The clock is one anchor plus each fragment's decode time: the anchor is the wall
- * clock at the stream's first stamped fragment less that fragment's decode time, and every later box counts on from the first by the recording's own
- * timeline.
+ * clock handed with the stream's first stamped fragment, the one its first picture is stamped at, less that fragment's decode time, and every later box
+ * counts on from the first by the recording's own timeline.
  *
  * A packet holding no boxes, the one-byte end marker among them, or boxes holding neither an initialization segment nor a fragment, goes out as it came.
  * Every other packet the writer cannot place a box in, or time, is refused with an error naming the contract it breaks.
@@ -133,7 +133,8 @@ export class ProducerReferenceTimeWriter {
   /**
    * Answers the packet to send in place of one the recording yielded.
    * @param packet - The packet as the delegate yielded it.
-   * @param wallClock - The wall clock in milliseconds since the Unix epoch, which only the stream's first stamped fragment uses.
+   * @param wallClock - The wall clock the packet's first picture is stamped at, in whole milliseconds since the Unix epoch, which only the stream's first
+   * stamped fragment uses.
    * @returns The packet with a `prft` box written immediately before each `moof` box, or the packet itself.
    * @throws Error naming the contract a packet breaks: a fragment before any initialization segment, one with no decode time for the video track, an
    * initialization segment with no video track, or boxes that cannot be read.
@@ -145,7 +146,8 @@ export class ProducerReferenceTimeWriter {
   /**
    * Writes a packet as {@link write} does and answers what its walk read beside the bytes to send.
    * @param packet - The packet as the delegate yielded it.
-   * @param wallClock - The wall clock in milliseconds since the Unix epoch, which only the stream's first stamped fragment uses.
+   * @param wallClock - The wall clock the packet's first picture is stamped at, in whole milliseconds since the Unix epoch, which only the stream's first
+   * stamped fragment uses.
    * @returns The bytes to send, and the initialization segment and fragments they hold; a packet passed as it came carries no reading.
    * @throws Error naming the contract a packet breaks, as {@link write} does.
    */
@@ -257,7 +259,7 @@ export class ProducerReferenceTimeWriter {
       throw new Error(CONTRACT_ERRORS.untimeable)
     }
 
-    const elapsed = (decodeTime << NTP_FRACTION_BITS) / video.timescale
+    const elapsed = ntpSpan(decodeTime, video.timescale)
 
     this.anchor ??= ntpTime(wallClock) - elapsed
 

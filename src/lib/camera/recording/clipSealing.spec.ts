@@ -3,7 +3,7 @@ import { createDecipheriv } from 'node:crypto'
 
 import { describe, expect, it } from 'vitest'
 
-import { contentKeyOf, keyAttributes, seal } from './clipSealing.js'
+import { contentKeyOf, keyAttributes, seal, sealStart } from './clipSealing.js'
 
 // A Camera Key of the bytes 0 to 31 and key number 0x1000. The content key was recomputed through WebCrypto's HKDF, independently of the module's.
 const CAMERA_KEY = {
@@ -41,6 +41,55 @@ describe('clipSealing', () => {
     const segment = Buffer.alloc(64, 0x2A)
 
     expect(seal(contentKey, segment).subarray(0, 16)).not.toEqual(seal(contentKey, segment).subarray(0, 16))
+  })
+
+  it('seals a clip\'s start as the base64 of a JSON object of its method, IV, ciphertext, tag and key identifier in that order, its ciphertext opening '
+    + 'under the content key to the start\'s ISO text, and its key identifier the one the key\'s address names', () => {
+    const contentKey = contentKeyOf(CAMERA_KEY)
+    const value = sealStart(contentKey, Date.parse('2026-11-12T00:00:05.321Z'))
+    const line = JSON.parse(Buffer.from(value, 'base64').toString('utf8')) as Record<string, string>
+    const decipher = createDecipheriv('aes-256-gcm', contentKey.key, Buffer.from(line.iv, 'base64'), { authTagLength: 16 })
+
+    decipher.setAuthTag(Buffer.from(line.tag, 'base64'))
+
+    // Each base64 text is the standard alphabet with its padding, which reads back as itself.
+    for (const text of [
+      value,
+      line.iv,
+      line.ciphertext,
+      line.tag,
+    ]) {
+      expect(Buffer.from(text, 'base64').toString('base64')).toBe(text)
+    }
+
+    expect(Object.keys(line)).toEqual([
+      'method',
+      'iv',
+      'ciphertext',
+      'tag',
+      'kid',
+    ])
+    expect(line.method).toBe('AES-256-GCM')
+    expect([line.iv, line.tag].map(text => Buffer.from(text, 'base64').length)).toEqual([16, 16])
+    expect(Buffer.concat([
+      decipher.update(Buffer.from(line.ciphertext, 'base64')),
+      decipher.final(),
+    ]).toString('utf8')).toBe('2026-11-12T00:00:05.321Z')
+    expect(keyAttributes(contentKey)).toBe(`METHOD=AES-256-GCM,URI="hksv3:${line.kid}.key"`)
+    expect(line.kid).toBe('10004000')
+    expect(sealStart(contentKey, Date.parse('2026-11-12T00:00:05.321Z'))).not.toBe(value)
+  })
+
+  it('names a key whose identifier holds letters in lowercase, in a sealed start\'s key identifier and in the key\'s address alike', () => {
+    const contentKey = contentKeyOf({
+      ...CAMERA_KEY,
+      keyNumber: 0xABCDEFn,
+    })
+    const line = JSON.parse(Buffer.from(sealStart(contentKey, Date.parse('2026-11-12T00:00:05.321Z')), 'base64').toString('utf8')) as Record<string, string>
+
+    expect(contentKey.identifier).toBe(0xABCDEF4000n)
+    expect(line.kid).toBe('abcdef4000')
+    expect(keyAttributes(contentKey)).toBe('METHOD=AES-256-GCM,URI="hksv3:abcdef4000.key"')
   })
 
   it.each([

@@ -8,6 +8,7 @@ import { Buffer } from 'node:buffer'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  prft,
   sampleFragment,
   soundSample,
   TIER_STREAM_PARAMETER_SETS,
@@ -19,7 +20,7 @@ import {
 } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, problemsOf, REPORTER_ACCESSORY_UUID } from '../../../test-utils/reporterFixtures.js'
 import { Mp4StreamReader } from '../mp4/Mp4StreamReader.js'
-import { TierBuffer } from './CameraBuffer.js'
+import { takenAt, TierBuffer } from './CameraBuffer.js'
 
 const SENSOR_UUID = 'a1b2c3d4-0000-4000-8000-000000000001'
 
@@ -817,6 +818,68 @@ describe('cameraBuffer', () => {
       })
 
       expect([buffer.head?.time, buffer.ready]).toEqual([2000000, true])
+    })
+  })
+
+  describe('the wall clock a sample was taken at', () => {
+    it('keeps the duration a sample states beside the wall clock its stream states for it, while the sample is its run\'s newest', () => {
+      const { buffer, write } = rig(0)
+
+      write(Buffer.concat([
+        prft({ mediaTime: 0n, ntpTime: 0xEE9F800000000000n, trackId: TIER_STREAM_PICTURE }),
+        tierStreamFragment({
+          picture: [
+            {
+              ...tierPicture({ keyframe: true }),
+              duration: 4500,
+            },
+          ],
+          pictureTime: 0n,
+        }),
+      ]), 2500)
+
+      const [stated] = buffer.samples
+
+      expect([
+        stated.duration,
+        Object.hasOwn(stated, 'wallClock'),
+      ]).toEqual([4500, true])
+    })
+
+    it('reads the wall clock its stream states for a kept sample, and for one it states none the wall clock less the steady clock\'s time since it '
+      + 'arrived, rounded to a whole millisecond', () => {
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-12T00:00:10.000Z'))
+      vi.spyOn(performance, 'now').mockReturnValue(10000.6)
+
+      const { buffer, write } = rig(0)
+
+      // The box states 2026-11-12T00:00:00.000Z at the keyframe's decode time, an NTP time the producer reference time writer's vectors hold.
+      write(Buffer.concat([
+        prft({ mediaTime: 0n, ntpTime: 0xEE9F800000000000n, trackId: TIER_STREAM_PICTURE }),
+        tierStreamFragment({
+          picture: [
+            tierPicture({ keyframe: true }),
+          ],
+          pictureTime: 0n,
+        }),
+      ]), 2500.2)
+      write(tierStreamFragment({
+        picture: [
+          tierPicture(),
+        ],
+        pictureTime: 3000n,
+      }), 7499.9)
+
+      const [stated, arrived] = buffer.samples
+
+      expect([stated, arrived].map(sample => Object.hasOwn(sample, 'wallClock'))).toEqual([true, false])
+      expect([
+        takenAt(stated),
+        takenAt(arrived),
+      ]).toEqual([
+        Date.parse('2026-11-12T00:00:00.000Z'),
+        Date.parse('2026-11-12T00:00:07.499Z'),
+      ])
     })
   })
 })

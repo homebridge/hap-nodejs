@@ -23,7 +23,9 @@ import { Accessory, CameraController, CameraSensorIntent, CameraVideoQuality, Ca
 const PINCODE = '031-45-154'
 
 // The arguments of one tier's encoder: ffmpeg's test pattern at the tier's size and frame rate and its tone, encoded to HEVC with a keyframe each second
-// and to Opus, and written as fragmented MP4 one frame to a fragment, which keeps the delay a viewer sees to one frame.
+// and to Opus, and written as fragmented MP4 one frame to a fragment, which keeps the delay a viewer sees to one frame. Each fragment carries a prft box
+// stating the wall clock it was written at, which a recording is stamped from: `-write_prft wallclock` writes the computer's clock, where
+// `-write_prft pts` would state the stream's own times as a date in 1970.
 function encoderArguments(tier: TierStream['tier']): string[] {
   const fragment = Math.round(1000000 / tier.frameRate)
   const rate = tier.frameRate
@@ -34,7 +36,7 @@ function encoderArguments(tier: TierStream['tier']): string[] {
     `-map 0:v:0 -c:v libx265 -preset ultrafast -tune zerolatency -forced-idr 1 -x265-params keyint=${rate}:min-keyint=${rate}:scenecut=0:log-level=error`,
     `-b:v ${tier.bitrate}k -maxrate ${tier.peakBitrate}k -bufsize ${tier.peakBitrate}k`,
     '-map 1:a:0 -c:a libopus -application lowdelay -frame_duration 20 -ar 48000 -ac 1 -b:a 24000',
-    `-f mp4 -movflags empty_moov+default_base_moof -frag_duration ${fragment} pipe:1`,
+    `-f mp4 -movflags empty_moov+default_base_moof -frag_duration ${fragment} -write_prft wallclock pipe:1`,
   ].join(' ').split(' ')
 }
 
