@@ -11,7 +11,7 @@ Moving a camera to the modern form means writing less code, not more. The librar
 **What you provide:**
 
 - **A description of the camera**: the video sizes and bitrates it offers.
-- **A video stream for each of those**: fragmented MP4, with HEVC video and Opus audio, handed to the library as it arrives. `ffmpeg` writes it with two options.
+- **A video stream for each of those**: fragmented MP4, with HEVC video and Opus audio, handed to the library as it arrives. `ffmpeg` writes it with two options, and a third states when each picture was taken.
 - **A snapshot function** that answers a JPEG.
 - **Motion**, reported with one call.
 - **Optionally, somewhere to send a visitor's voice**, if the camera has a speaker.
@@ -163,6 +163,7 @@ const delegate: MultiTierStreamingDelegate = {
 ```
 
 - **The stream is fragmented MP4**: an initialization segment, then fragments in the `default_base_moof` layout. The picture is the first video track, HEVC under `hvc1` or `hev1`. The sound is the first Opus track. From ffmpeg that's `-movflags empty_moov+default_base_moof` with `-frag_duration`. Fragments without `default_base_moof` fail the tier.
+- **State when your pictures were taken, if your source knows.** A `prft` box in front of a fragment states the wall clock of that fragment, and a recording is stamped from it. A stream that states its times carries one in front of every fragment. Without them the library stamps each picture with the moment it arrived, which is right for a live source. From ffmpeg that's `-write_prft wallclock`. Don't use `-write_prft pts`: it states the stream's own times as a date in 1970, and every recording is dated there. The library takes a stated time as it stands. Keeping that clock true is yours.
 - **Short fragments mean a short delay.** The library sends a fragment once its last byte arrives, which makes the fragment's length the delay a viewer sees. One frame per fragment is the shortest.
 - **Register what you start.** `stream.use(value)` takes anything with `[Symbol.dispose]` or `[Symbol.asyncDispose]`, a child process among them, and `stream.defer(fn)` takes a function. The library releases every registration once, when the tier loses its last consumer, and whenever the camera goes out of service. You write no shutdown code.
 - **A start may be asynchronous.** It's handed an abort `signal` as its second argument. Return a promise and hand that signal to what you await. A start that hasn't settled in 30 seconds is withdrawn. A rejection refuses the demand.
@@ -261,6 +262,7 @@ The request carries `keyframe` when a running tier has one: an MP4 holding a sin
 In the modern form you build no recording and no clip. While the user allows recording, the library keeps the recorded tier running, holds its recent video, hands a hub what it asks for, and uploads the clip when the hub says to keep it.
 
 - **`prebuffer`** is how far back each recording reaches, in milliseconds: 5000 by default, 30000 at most.
+- **Each recording is dated by when its video was taken**: the time your stream states, or each picture's arrival. Its clip stands there in the Home app's timeline, lead-up included, however long the upload takes.
 - **`shouldRecord(start)`** lets you decline a recording. It's asked once, and must answer `true` or `false` on the spot.
 - **The recorded tier's stream is what gets uploaded.** It has to be what Apple's guide accepts: HEVC at up to 3840 by 2160 and 24 or 30 frames per second, with Opus audio. The guide asks for recorded sound captured at 16 or 24 kHz. Opus counts time at 48 kHz whatever rate the sound was captured at, and that's what the library advertises. Keep the stream within the guide's bitrates. Apple's service refuses a segment that's too large, and in testing the cap was 10 MB. The library cuts segments at keyframes to stay under that, and can only do it if the stream has keyframes often enough.
 - **`recording-started` and `recording-ended`** tell you of each recording.

@@ -625,6 +625,17 @@ The recording is fragmented MP4, sent as HAP's data stream recordings always hav
 
 A hub takes the clock time of the **first** fragment from its box, and counts forward from there by each fragment's duration. It doesn't use the times in the later boxes.
 
+That time is **not required** to be the moment the video was taken. A recording whose box stated the moment it was sent, over video from several seconds earlier, was judged and kept, and one stamped with the time its first picture was taken was **accepted** the same way. State the true time. Every timestamp a hub writes back counts from it, and it's what lets a clip stand in the timeline where its video happened (section 8).
+
+**In HAP-NodeJS** a recording is stamped with the time its first picture was taken: the time the plugin's own stream states for it in a `prft` box where it carries one, and the moment the picture arrived otherwise.
+
+**A hub waits about 16 seconds for the first fragment.** A camera that answered the open and then sent nothing had its stream closed by the hub with the reason TIMEOUT, between 16 and 17 seconds after the open, on both of my hubs. A first fragment sent 15 seconds after the open was **accepted**, and its clip was kept like any other. One sent at 16 seconds was taken too, once, and I wouldn't count on it.
+
+- Only a fragment answers the wait. An initialization segment sent at once, with no fragment behind it, changed nothing about the close.
+- A fragment can't leave until all of it exists. A camera that only starts its stream when the hub asks has 15 seconds, less the length of one fragment, to produce its first picture. With four-second fragments that's about 11 seconds.
+- A hub that timed out asked once more, 5 seconds after its close, while Motion Detected was still raised. After a second timeout it didn't ask again, and where motion had already cleared it didn't ask a second time at all.
+- A recording that starts late carries no video from before the motion. The hub judged it as usual, and its clip showed in the Home app's timeline and played.
+
 One recording was refused outright. Its samples had been nudged by a tick to keep their decode times apart, which left some composition offsets below zero, and more than one hub closed it at once with the reason UNEXPECTED_FAILURE. The same picture and sound, cut cleanly by duration, was taken. I didn't work out which detail the hubs objected to. Give every sample its true time.
 
 #### The Verdicts
@@ -668,7 +679,7 @@ A camera that won't serve a recording should say so in its answer to the `dataSe
 - **Not Allowed**: every hub in the home asks once for that motion, one after another, and none asks twice.
 - **Busy**: one hub asks once, and no other hub asks.
 - Either way no stream is left open, and the hubs ask again at the next motion. Four refusals in a row changed nothing about the fifth.
-- Don't answer the open with success and then send an empty end of stream. A hub neither acknowledges that nor closes it, and the stream hangs until the camera gives up on it.
+- Don't answer the open with success and then send an empty end of stream. In the 12 seconds I watched, a hub neither acknowledged that nor closed it, and the camera had to give up on the stream itself.
 
 The Home app showed nothing in its timeline for a declined motion. I checked that on the form I've just told you not to use, and not on the two refusals.
 
@@ -700,24 +711,29 @@ Each of these is answered 201.
 
 - **The picture and the sound can share one track file**, as above, or go as a video track and an audio track with a playlist each. Both play.
 - The names aren't fixed. Tracks called `video` and `audio`, and segments numbered from 1, were accepted. So were segments without the `x-extinf-duration` header my uploads carry, and playlists without `#EXT-X-PLAYLIST-TYPE:EVENT`.
+- **The media playlist's target duration can stand well above its segments' length.** Playlists that stated 15 and 40 over four-second segments were **accepted**, as were the playlists before them that stated 4 or 5, and their clips play. State one number, the same in the opening playlist and the closing one.
 - A segment may be the very bytes the camera served the hub: a `prft`, a `moof` and an `mdat`. Segments that open with `styp` and `sidx` boxes are accepted as well.
 - **A camera can upload while the hub is still pulling.** Send the playlists and the initialization segment at the Start, each segment as it's produced, and the closing playlist after the Stop. There's no need to hold a clip until it's whole.
+
+**In HAP-NodeJS** a clip's media playlist states one target duration, in its opening form and its closing form: the longest segment the camera's recording can cut, which is its prebuffer plus ten seconds, 15 at the default.
 
 The playlists are in appendix A.
 
 #### Encryption
 
-Every media segment is sealed, whole, before it's sent. The initialization segment is not.
+Every media segment is sealed, whole, before it's sent. The initialization segment can be sealed the same way: a clip plays with it sealed, and it plays with it in the clear.
 
 - **A sealed segment** is a 16-byte IV, then the AES-256-GCM ciphertext of the entire segment, then the 16-byte tag. There's no additional authenticated data. Each segment gets a fresh random IV.
 - **The key is not the Camera Key itself.** It's a content key derived from it: HKDF-SHA-256 with the Camera Key as the input, an empty salt, the info `HomeKit 1.0 CMAF Content`, and 32 bytes out.
-- **The playlists say which key.** Each media playlist carries `#EXT-X-KEY:METHOD=AES-256-GCM,URI="hksv3:<identifier>.key"` straight after its `#EXT-X-MAP` line, in the opening playlist and the closing one. The multivariant playlist carries the same attributes on an `#EXT-X-SESSION-KEY` line.
+- **The playlists say which key.** Each media playlist carries `#EXT-X-KEY:METHOD=AES-256-GCM,URI="hksv3:<identifier>.key"` beside its `#EXT-X-MAP` line, in the opening playlist and the closing one. The multivariant playlist carries the same attributes on an `#EXT-X-SESSION-KEY` line.
+- **Where the key line stands says what's sealed.** After the map, the initialization segment is in the clear. Before the map, the initialization segment is sealed too. Both were **accepted**. _Untested_: a sealed initialization segment under a key line that follows the map.
+- **The multivariant playlist states when the clip starts, sealed.** One line after the session key line, an `#EXT-X-SESSION-DATA` line with the ID `com.apple.encrypted-datetime.timestamp`, carries the clip's start as text sealed under the same content key. It's what places the clip in the timeline. Appendix A has its layout.
 - **The identifier** is the Camera Key's key number shifted left 16 bits, with `0x4000` set in the low bits, written in hexadecimal with no prefix.
 - No key is ever uploaded. The Home app supplies the key itself, by the identifier the playlist names.
 
 This is the part of the protocol that took longest to find, because the service is no help: it answers 201 to media it can't possibly parse. A clip sealed under the wrong key, or naming its key with the wrong address, uploads perfectly and then refuses to play. Three things told me this form is right. The Home app's own player asks for a key at exactly the address a playlist names. A clip built this way plays, picture and sound, where every other form I tried showed a struck-through play button, a black picture or nothing at all. And it plays in every shape I've sent since: one track file or two, H.264 or HEVC, AAC or Opus, commanded by a hub or not, and from more than one camera's key.
 
-The service also accepts a clip with no encryption at all, and the Home app plays it. Please don't. HomeKit Secure Video promises recordings only your own devices can read, and the hub hands you a key for a reason. **In HAP-NodeJS** there is no unencrypted upload: a camera without a usable key declines the hub's Start and uploads nothing.
+The service also accepts a clip with no encryption at all, and the Home app plays it. Please don't. HomeKit Secure Video promises recordings only your own devices can read, and the hub hands you a key for a reason. **In HAP-NodeJS** there is no unencrypted upload: a camera without a usable key declines the hub's Start and uploads nothing. Every clip's initialization segment is sealed with its media, and every clip carries the date line.
 
 #### What The Service Answers
 
@@ -748,9 +764,10 @@ The service also accepts a clip with no encryption at all, and the Home app play
 
 #### What The Home App Does With A Clip
 
-- **A clip is placed in the timeline at the moment its first object arrives.** Nothing moves it: not the times in its `prft` boxes, not an `#EXT-X-PROGRAM-DATE-TIME` line, not the timestamps of the hub's command. A clip sent ten minutes after its command stood ten minutes late.
-- The Home app ties a hub's event to an uploaded recording that starts within 5.0 seconds of where it expects one. Since a clip is dated by its arrival, it sits later than the hub's own reckoning of where the recording began, and one event whose expected start fell eight seconds before the upload arrived was dropped. Start uploading the moment the Start comes.
-- Clips that overlap in time show as one clip.
+- **A clip is placed in the timeline at the time its sealed date line states**, to the second. Clips whose lines stated times ten, fifteen and twenty minutes before they were sent stood at those times, and a camera's own clips stood at the start of their video, lead-up included. _Inferred_: it's the Home app that reads the line. The service takes a clip that carries it as it takes any other.
+- **Without that line, a clip is placed at the moment its first object arrives**, and nothing else moves it: not the times in its `prft` boxes, not an `#EXT-X-PROGRAM-DATE-TIME` line, not the timestamps of the hub's command. A clip sent ten minutes after its command stood ten minutes late.
+- The Home app ties a hub's event to an uploaded recording that starts within 5.0 seconds of where it expects one. A clip with no date line is dated by its arrival, which puts it later than the hub's own reckoning of where the recording began, and one event whose expected start fell eight seconds before the upload arrived was dropped. State the clip's start, and start uploading the moment the Start comes.
+- Clips that overlap in time show as one clip, and so do two clips that meet end to end, as a hub's own cut at 300 seconds leaves them. Either way the one clip played with a brief stutter where its second clip begins.
 - **A clip needs nothing from the camera to play.** It plays while the camera is switched off.
 - The timeline shows the clips of whichever recording path the camera's current services belong to. A camera that moves from HAP's older recording to HKSV3 seems to lose its old clips, and gets them back if it returns. They're hidden, not deleted.
 - **Before you doubt an upload, restart things.** More than once the Home app showed a fresh clip's event and played nothing until the app was restarted. Once a single phone showed a clip as a black picture, while another device played it, until that phone was restarted.
@@ -830,6 +847,7 @@ These are the questions whose answers would change what you build, or explain so
 - _Untested_: what a hub's analysis counts as worth keeping. A person walking into view turns the verdict, and so does a moving shape. One still, dark picture was also judged worth recording, and I can't say why.
 - _Untested_: the exact segment size limit, somewhere between 9.10 and 11.92 MB.
 - _Untested_: why some clips open late. Two clips of a camera's own stream, passed through at more than twice the guide's highest bitrate for its size, opened at their second segment, though they play whole when you seek back. One ordinary 60-second clip opened 24 seconds in. Clips at the guide's bitrates otherwise open at their start.
+- _Untested_: what makes the join of two clips rough. A pair that met exactly and a pair that shared four seconds each played with a brief stutter at the join.
 - _Untested_: the StartAndStop command and the Pause stop action, which no hub has written.
 - _Untested_: whether a doorbell press over a perfectly still picture makes a hub keep a clip. Mine had something moving in view.
 
@@ -889,28 +907,40 @@ A multivariant playlist, for one track file that holds picture and sound:
 #EXT-X-VERSION:7
 #EXT-X-INDEPENDENT-SEGMENTS
 #EXT-X-SESSION-KEY:METHOD=AES-256-GCM,URI="hksv3:3a94c1f07be24000.key"
+#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="<the clip's start, sealed>"
 
 #EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.b0,Opus"
 high/index.m3u8
 ```
 
-Its media playlist, as it reads when the clip closes. The opening one is the same down to the `#EXT-X-KEY` line, and stops there.
+Its media playlist, as it reads when the clip closes, with the initialization segment sealed. The opening one is the same down to the `#EXT-X-MAP` line, and stops there. With the initialization segment in the clear, the `#EXT-X-KEY` line follows the map.
 
 ```text
 #EXTM3U
 #EXT-X-VERSION:7
-#EXT-X-TARGETDURATION:4
+#EXT-X-TARGETDURATION:15
 #EXT-X-MEDIA-SEQUENCE:1001
 #EXT-X-PLAYLIST-TYPE:EVENT
 #EXT-X-INDEPENDENT-SEGMENTS
-#EXT-X-MAP:URI="high.init"
 #EXT-X-KEY:METHOD=AES-256-GCM,URI="hksv3:3a94c1f07be24000.key"
+#EXT-X-MAP:URI="high.init"
 #EXTINF:4.000000,
 segment_1001.m4s
 #EXTINF:4.000000,
 segment_1002.m4s
 #EXT-X-ENDLIST
 ```
+
+The value of the date line is the base64, with padding, of this JSON, its fields in this order:
+
+```text
+{"method":"AES-256-GCM","iv":"<base64>","ciphertext":"<base64>","tag":"<base64>","kid":"<key identifier>"}
+```
+
+- The plaintext is the clip's start as ISO 8601 text in UTC, such as `2026-01-15T18:30:05.321Z`. Whole seconds and milliseconds were both **accepted**.
+- It's sealed as a segment is: AES-256-GCM under the clip's content key, with a fresh 16-byte IV, a 16-byte tag and no additional authenticated data. Here the IV, the ciphertext and the tag travel apart, each in base64.
+- The `kid` is the key identifier as the key's address spells it, in lowercase hexadecimal, without `hksv3:` and `.key`.
+- _Untested_: a start later than the clip's arrival, and how far back a start may reach. Twenty minutes back was placed.
 
 A clip may name the sensor it came from with one more line in the multivariant playlist, after `#EXT-X-INDEPENDENT-SEGMENTS`:
 
@@ -1021,6 +1051,8 @@ All from my home, my network and my hubs. They show the pace of things and promi
 | A fragment sent                       | Its verdict                                                       | 0.26 to 0.92 seconds, most often about 0.3                |
 | A Should Record verdict               | The Start command                                                 | 5 to 11 milliseconds                                      |
 | Motion Detected                       | The Start command                                                 | Typically 2 to 4 seconds                                  |
+| The hub's request for a recording     | Its TIMEOUT close, when no fragment comes                         | 16 to 17 seconds                                          |
+| A recording that timed out            | The hub's second request, with motion still raised                | 5 seconds                                                 |
 | The hub closing a recording           | The Stop command                                                  | 5 to 38 milliseconds                                      |
 | A clip's Start                        | A forced cut to a new clip                                        | 300 seconds                                               |
 | A viewer at home reading the database | Its Setup Endpoints write                                         | 50 to 70 milliseconds                                     |
