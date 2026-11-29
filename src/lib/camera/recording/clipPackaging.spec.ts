@@ -19,8 +19,12 @@ import { ProducerReferenceTimeWriter } from './ProducerReferenceTimeWriter.js'
 
 const KEY = 'METHOD=AES-256-GCM,URI="hksv3:10004000.key"'
 
+// A sealed start as the packaging takes it, base64 text it writes as given.
+const SEALED_START = 'c2VhbGVkIHN0YXJ0'
+
 describe('clipPackaging', () => {
-  it('writes the multivariant playlist with its session key line, naming the one rendition with its bit rates, picture and codecs, leaving out any it lacks', () => {
+  it('writes the multivariant playlist with its session key line and its date line after it, naming the one rendition with its bit rates, picture and '
+    + 'codecs, leaving out any it lacks', () => {
     const [named, partial] = [
       multivariantPlaylist({
         average: 400000,
@@ -28,14 +32,21 @@ describe('clipPackaging', () => {
         keyAttributes: KEY,
         peak: 450000,
         resolution: { height: 1080, width: 1920 },
+        sealedStart: SEALED_START,
       }),
-      multivariantPlaylist({ average: 1, keyAttributes: KEY, peak: 2 }),
+      multivariantPlaylist({
+        average: 1,
+        keyAttributes: KEY,
+        peak: 2,
+        sealedStart: SEALED_START,
+      }),
     ]
     const header = [
       '#EXTM3U',
       '#EXT-X-VERSION:7',
       '#EXT-X-INDEPENDENT-SEGMENTS',
       `#EXT-X-SESSION-KEY:${KEY}`,
+      `#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="${SEALED_START}"`,
       '',
     ]
 
@@ -181,6 +192,7 @@ describe('clipPackaging', () => {
       codecs: codecsOf(initialization!.sampleEntries.values()),
       keyAttributes: KEY,
       peak: 450000,
+      sealedStart: SEALED_START,
     })).toContain('#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=400000,CODECS="hvc1.1.6.L120.90,mp4a.40.2"\n')
   })
 

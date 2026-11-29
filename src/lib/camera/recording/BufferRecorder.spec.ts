@@ -1158,6 +1158,54 @@ describe('bufferRecorder', () => {
       ])
     })
 
+    // Each NTP time is the writer's vector for 2026-11-12T00:00:00.000Z, the moment the row's first picture arrives, or five minutes before it.
+    it.each([
+      [
+        'that opens on its prebuffer with the wall clock its first picture arrived at, and not the moment its first segment is written',
+        0xEE9F800000000000n,
+        {},
+      ],
+      [
+        'whose stream states its pictures\' wall clock with the wall clock it states',
+        0xEE9F800000000000n - (300n << 32n),
+        { clock: 0xEE9F800000000000n - (300n << 32n) },
+      ],
+    ] as const)('stamps a recording %s', async (_name, stamped, options) => {
+      vi.useFakeTimers({
+        now: Date.parse('2026-11-12T00:00:00.000Z'),
+        toFake: [
+          'setTimeout',
+          'clearTimeout',
+          'performance',
+          'Date',
+        ],
+      })
+
+      const opened = rig({ prebuffer: 2000 })
+      const { camera } = opened
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 30, options)
+      vi.advanceTimersByTime(1000)
+      frames(stream, 30, 61, options)
+      // The hub opens the recording a second and a half after its prebuffer's newest picture, and the first segment leaves once the keyframe at the segment
+      // target from its first picture arrives.
+      vi.advanceTimersByTime(1500)
+
+      const client = await DataStreamClient.connect(camera.recordingManagement!.dataStreamManagement)
+
+      openRecording(client, 1)
+      await settle()
+      frames(stream, 61, 121, options)
+      await settle()
+
+      const [, first] = client.events(Protocols.DATA_SEND, Topics.DATA).map(({ packets: [{ data }] }) => data as Buffer)
+      const prft = walkBoxes(first).boxes.find(({ type }) => type === 'prft')!
+
+      expect(first.readBigUInt64BE(prft.start + 16)).toBe(stamped)
+    })
+
     it('records each sample of a stream stating 0 or half a step at the step to its track\'s next decode time, picture and sound, a run\'s newest sample '
       + 'keeping its stated duration and one stating 0 the duration of the sample before it, a run\'s last sound ending no later than its last picture', async () => {
       const opened = rig()

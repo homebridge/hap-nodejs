@@ -8,7 +8,8 @@ import { decodable } from '../rtp/FrameCutter.js'
 
 /* The camera buffer: the recent samples of each running tier, kept as the stream reader hands them over and never copied, since a chunk a plugin writes
  * belongs to the library. Every comparison of times is made on the stream's own times, each track's decode times converted from its timescale to
- * microseconds: picture and sound are compared on one scale and the arrival of a sample decides nothing but a jump.
+ * microseconds: picture and sound are compared on one scale and the arrival of a sample decides nothing but a jump. A sample's arrival also gives the
+ * wall clock a recording is stamped with, where the stream states none for it.
  */
 
 // The keyframe allowance, which a buffer may reach back beyond its span for one late keyframe, and the rate a buffer's octets are bounded at over its
@@ -62,6 +63,11 @@ export interface BufferedSample {
    * The moment the sample arrived, in milliseconds of the steady clock.
    */
   readonly arrival: number
+  /**
+   * The wall clock the sample was taken at, in whole milliseconds since the Unix epoch, as its stream states it: present only where the stream reader
+   * handed the sample one.
+   */
+  readonly wallClock?: number
   /**
    * The sample's decode time in whole microseconds, which the buffer compares its tracks on.
    */
@@ -694,24 +700,51 @@ export class TierBuffer {
   }
 }
 
-// A sample as the buffer keeps it: its own octets and times, with its decode time in microseconds, the moment it arrived, the fragment it arrived in and its
-// place in the delivery order.
-function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order: number): KeptSample {
-  const { compositionOffset, data, decodeTime, duration, sync, track } = sample
+/**
+ * The wall clock a kept sample was taken at, in whole milliseconds since the Unix epoch: the one its stream states, or the wall clock less the steady
+ * clock's time since the sample arrived, each clock read at the call, which keeps the answer true across a step of the wall clock since the arrival.
+ * @param sample - The sample.
+ * @returns The wall clock.
+ */
+export function takenAt(sample: BufferedSample): number {
+  return sample.wallClock ?? (Date.now() - Math.round(performance.now() - sample.arrival))
+}
 
-  return {
-    arrival: moment,
-    compositionOffset,
-    data,
-    decodeTime,
-    duration,
-    fragment,
-    order,
-    settled: false,
-    sync,
-    time: Number(decodeTime * MICROSECONDS / BigInt(track.timescale)),
-    track,
-  }
+// A sample as the buffer keeps it: its own octets and times, with its decode time in microseconds, the moment it arrived, the fragment it arrived in, its
+// place in the delivery order and the wall clock its stream states for it, where it states one. Each shape is a literal of its own, which builds a kept
+// sample once and leaves out a wall clock its stream does not state rather than holding it undefined.
+function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order: number): KeptSample {
+  const { compositionOffset, data, decodeTime, duration, sync, track, wallClock } = sample
+  const time = Number(decodeTime * MICROSECONDS / BigInt(track.timescale))
+
+  return wallClock === undefined
+    ? {
+        arrival: moment,
+        compositionOffset,
+        data,
+        decodeTime,
+        duration,
+        fragment,
+        order,
+        settled: false,
+        sync,
+        time,
+        track,
+      }
+    : {
+        arrival: moment,
+        compositionOffset,
+        data,
+        decodeTime,
+        duration,
+        fragment,
+        order,
+        settled: false,
+        sync,
+        time,
+        track,
+        wallClock,
+      }
 }
 
 // Whether a sample jumps from its track's run: timed more than the limit ahead of the sample before it and the time since that one arrived.

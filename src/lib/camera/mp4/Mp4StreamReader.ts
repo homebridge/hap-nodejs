@@ -1,14 +1,16 @@
 import type { TierFrame } from '../StreamingOptions.js'
-import type { Mp4Box, Mp4BoxHeader, Mp4Sample, Mp4SampleDefaults, Mp4TrackBox } from './mp4Boxes.js'
+import type { Mp4Box, Mp4BoxHeader, Mp4ProducerReferenceTime, Mp4Sample, Mp4SampleDefaults, Mp4TrackBox } from './mp4Boxes.js'
 
 import { Buffer } from 'node:buffer'
 
 import { counted } from '../../util/counted.js'
+import { ntpSpan, wallClockOf } from '../../util/ntp.js'
 import { HEVC_PARAMETER_SETS, parameterSetsIn } from '../rtp/FrameCutter.js'
 import { FRAME_LENGTH_SIZE, HEVC_HEADER_LENGTH, HEVC_TYPE_MASK } from '../StreamingOptions.js'
 import {
   LARGE_HEADER_SIZE,
   readBoxHeader,
+  readProducerReferenceTime,
   readSampleDefaults,
   readTrackBoxEntry,
   readTrackBoxEntryBytes,
@@ -121,6 +123,11 @@ export interface Mp4StreamSample {
    * Whether the sample is a sync sample, one decoded with nothing before it.
    */
   readonly sync: boolean
+  /**
+   * The wall clock the sample was taken at, in whole milliseconds since the Unix epoch, as the `prft` box in front of its fragment states it: present only
+   * where that box states its fragment's clock.
+   */
+  readonly wallClock?: number
 }
 
 /**
@@ -175,11 +182,12 @@ interface ReaderMovie {
   readonly defaults: ReadonlyMap<number, Mp4SampleDefaults>
 }
 
-// A moof waiting for its mdat, read in place, with the offset from its first octet at which the next box starts.
+// A moof waiting for its mdat, read in place, with the offset from its first octet at which the next box starts, and the prft box read in front of it.
 interface PendingFragment {
   data: Buffer
   moof: Mp4Box
   end: number
+  readonly stated?: Mp4ProducerReferenceTime
 }
 
 // One track's samples a fragment places in its mdat, each checked to lie inside it, and the next to hand on.
@@ -189,10 +197,19 @@ interface ArrivingRun {
   next: number
 }
 
-// A fragment's media as its mdat's octets arrive: each track's run of samples, and the offset of the mdat's first octet from the moof's.
+// The clock a fragment's prft box states: the NTP time at its tracks' time zero, and the wall clock read as its media started, which settles the NTP era
+// each of its samples' wall clocks is read in.
+interface FragmentClock {
+  readonly origin: bigint
+  readonly near: number
+}
+
+// A fragment's media as its mdat's octets arrive: each track's run of samples, the offset of the mdat's first octet from the moof's, and the clock the
+// fragment's box states, absent where it states none.
 interface ArrivingMedia {
   readonly runs: readonly ArrivingRun[]
   readonly base: number
+  readonly clock?: FragmentClock
 }
 
 // What one step of the reading hands on, in the stream's order, once the step is done.
@@ -215,6 +232,14 @@ const FRAGMENT_END: ReaderEvent = { kind: 'end' }
  * value: one that falls from the counter's upper half to its lower by more than half its range is read as that wrap, and its track's decode times run on
  * past it. The reader refuses no stream for a track it lacks: it hands on the tracks it finds, and its consumer refuses a stream that lacks one it needs.
  * What the reader cannot read fails the stream once, through the consumer's `fail` with a reason saying what was wrong, after which every chunk is ignored.
+ *
+ * A `prft` box states the clock of the next `moof` in the stream's order, wherever it stands, and of no other fragment: a later box replaces it, a `moof`
+ * that replaces a waiting one takes only the box read since that one, and a later initialization segment or a discontinuity drops a box waiting for its
+ * fragment. The box's NTP time stands at its media time, a presentation time on the track it names, read at its distance from that track's first sample
+ * in the fragment modulo 2^32, the short way round, which reads a 32-bit media time or decode time true past its wrap. Each sample of the fragment,
+ * picture and sound alike, then states the wall clock at its own presentation time, each track on its own timescale, in the NTP era nearest the moment
+ * the fragment's media started. A box naming a track the reader does not read, or one whose track has no sample in the fragment, states nothing, as no
+ * box does, and a box of a version the reader does not know or too short for its fields states nothing and fails nothing.
  */
 export class Mp4StreamReader {
   private readonly consumer: Mp4StreamConsumer
@@ -234,6 +259,8 @@ export class Mp4StreamReader {
   private type = ''
   private movie?: ReaderMovie
   private pending?: PendingFragment
+  // The prft box read since the last moof, whose clock the next moof takes.
+  private stated?: Mp4ProducerReferenceTime
   private media?: ArrivingMedia
   private failed = false
 
@@ -288,14 +315,15 @@ export class Mp4StreamReader {
   }
 
   /**
-   * Marks the source's restart, at a reconnect: the octets of a box read so far and a fragment waiting for its media data are dropped, the tracks read stay,
-   * and each track's next sample opens a new run of decode times, a fragment with no decode time of its own counting from zero. Inside a fragment's media
-   * data, the samples already handed on stand and the rest of the box is dropped, with no end told for it, and the next chunk is read from a box's first
-   * octet.
+   * Marks the source's restart, at a reconnect: the octets of a box read so far, a fragment waiting for its media data and a `prft` box waiting for its
+   * fragment are dropped, the tracks read stay, and each track's next sample opens a new run of decode times, a fragment with no decode time of its own
+   * counting from zero. Inside a fragment's media data, the samples already handed on stand and the rest of the box is dropped, with no end told for it,
+   * and the next chunk is read from a box's first octet.
    */
   discontinuity(): void {
     this.release()
     this.pending = undefined
+    this.stated = undefined
 
     for (const track of this.movie?.tracks ?? []) {
       track.decodeTime = 0n
@@ -317,6 +345,7 @@ export class Mp4StreamReader {
     this.failed = true
     this.release()
     this.pending = undefined
+    this.stated = undefined
     this.events.length = 0
     this.consumer.fail(reason)
   }
@@ -442,7 +471,8 @@ export class Mp4StreamReader {
     return end
   }
 
-  // Reads a whole box by its type: a moov for its tracks and a moof held for its mdat. An mdat read whole is one no moof describes, which is passed over.
+  // Reads a whole box by its type: a moov for its tracks, a moof held for its mdat and a prft held for the next moof. An mdat read whole is one no moof
+  // describes, which is passed over.
   private readWhole(box: Buffer, type: string, headerLength: number): void {
     switch (type) {
       case 'moov':
@@ -459,7 +489,8 @@ export class Mp4StreamReader {
           throw new RangeError('The stream holds a fragment before any initialization segment.')
         }
 
-        // A moof arriving while another waits for its mdat replaces it.
+        // A moof arriving while another waits for its mdat replaces it, the replaced fragment's prft box going with it, and takes the prft box read since the
+        // moof before it.
         this.pending = {
           data: box,
           end: box.length,
@@ -469,14 +500,26 @@ export class Mp4StreamReader {
             start: 0,
             type,
           },
+          stated: this.stated,
         }
+        this.stated = undefined
         break
 
       case 'mdat':
         break
 
       default:
-        // Every other box is passed over, and one between a moof and its mdat moves the mdat away from the moof.
+        // Every other box is passed over, and one between a moof and its mdat moves the mdat away from the moof. A prft is held besides for the next moof,
+        // a later one replacing it, and one the box reader cannot read holds no clock.
+        if (type === 'prft') {
+          this.stated = readProducerReferenceTime(box, {
+            end: box.length,
+            payload: headerLength,
+            start: 0,
+            type,
+          })
+        }
+
         if (this.pending !== undefined) {
           this.pending.end += box.length
         }
@@ -524,12 +567,14 @@ export class Mp4StreamReader {
 
     this.movie = { defaults, tracks: read }
     this.pending = undefined
+    this.stated = undefined
     this.events.push({ kind: 'tracks', tracks })
   }
 
   /* Reads each track's samples the waiting moof places in the mdat whose header is read, each checked to lie inside the extent the mdat's header announces
-   * and to rise past the decode time before it in its track's run before any sample is handed on. A fragment the reader cannot read whole hands on
-   * nothing, however its octets arrive, and no consumer reads a sample timed at or before the one before it. An mdat no moof describes is passed over.
+   * and to rise past the decode time before it in its track's run before any sample is handed on, and fixes the clock the moof's prft box states, which
+   * the media carries until its end. A fragment the reader cannot read whole hands on nothing, however its octets arrive, and no consumer reads a sample
+   * timed at or before the one before it. An mdat no moof describes is passed over.
    */
   private startMedia(): void {
     const { headerLength, movie, pending } = this
@@ -570,6 +615,7 @@ export class Mp4StreamReader {
 
     this.media = {
       base: pending.end,
+      clock: clockOf(pending.stated, read),
       runs: read.map(({ samples, track }) => ({ next: 0, samples, track })),
     }
   }
@@ -577,7 +623,7 @@ export class Mp4StreamReader {
   /* Hands on each sample of the arriving media whose octets have arrived with those of every sample before it, taking at each step the track whose next
    * sample the mdat places first: the samples go out in the mdat's order across the tracks and in each track's own order within it.
    */
-  private readArrived({ base, runs }: ArrivingMedia): void {
+  private readArrived({ base, clock, runs }: ArrivingMedia): void {
     for (let run = nextRun(runs); run !== undefined; run = nextRun(runs)) {
       const sample = run.samples[run.next]
       const start = sample.offset - base
@@ -590,7 +636,7 @@ export class Mp4StreamReader {
       run.next++
       this.events.push({
         kind: 'sample',
-        sample: sampleOf(this.octets(start, end), sample, run.track),
+        sample: sampleOf(this.octets(start, end), sample, run.track, clock),
       })
     }
   }
@@ -731,8 +777,57 @@ function rises(samples: readonly Mp4Sample[], last: bigint | undefined): boolean
   return true
 }
 
-// A sample as the consumer takes it, beside its track's description, stating a duration only where the stream states one.
-function sampleOf(data: Buffer, { compositionOffset, decodeTime, duration, sync }: Mp4Sample, { description }: ReaderTrack): Mp4StreamSample {
+/* The clock a fragment's prft box states, fixed as its media starts: the box's NTP time stands at its media time on the track it names, a presentation time,
+ * read at its distance from the presentation time of that track's first sample in the fragment modulo 2^32, the short way round. A box fronts the fragment
+ * it times, and a fragment spans far less than half that range: a 32-bit media time, or a 32-bit decode time the reader carries past its wrap, reads true.
+ * A box naming a track the reader does not read, or one whose track has no sample in the fragment, states nothing, as no box does.
+ */
+function clockOf(stated: Mp4ProducerReferenceTime | undefined, read: readonly { samples: readonly Mp4Sample[], track: ReaderTrack }[]): FragmentClock | undefined {
+  if (stated === undefined) {
+    return undefined
+  }
+
+  const named = read.find(({ track }) => track.description.id === stated.trackId)
+  const first = named?.samples[0]
+
+  if ((named === undefined) || (first === undefined)) {
+    return undefined
+  }
+
+  const presentation = first.decodeTime + BigInt(first.compositionOffset)
+  const mediaTime = presentation - BigInt.asIntN(32, presentation - stated.mediaTime)
+
+  return {
+    near: Date.now(),
+    origin: stated.ntpTime - ntpSpan(mediaTime, BigInt(named.track.description.timescale)),
+  }
+}
+
+// A sample as the consumer takes it, beside its track's description, stating a duration only where the stream states one, and the wall clock at its
+// presentation time only where its fragment's box states a clock. Each shape is a literal of its own, which builds a sample once and leaves out a member
+// it does not state rather than holding it undefined.
+function sampleOf(data: Buffer, { compositionOffset, decodeTime, duration, sync }: Mp4Sample, { description }: ReaderTrack, clock?: FragmentClock): Mp4StreamSample {
+  if (clock === undefined) {
+    return duration === undefined
+      ? {
+          compositionOffset,
+          data,
+          decodeTime,
+          sync,
+          track: description,
+        }
+      : {
+          compositionOffset,
+          data,
+          decodeTime,
+          duration,
+          sync,
+          track: description,
+        }
+  }
+
+  const wallClock = wallClockOf(clock.origin + ntpSpan(decodeTime + BigInt(compositionOffset), BigInt(description.timescale)), clock.near)
+
   return duration === undefined
     ? {
         compositionOffset,
@@ -740,6 +835,7 @@ function sampleOf(data: Buffer, { compositionOffset, decodeTime, duration, sync 
         decodeTime,
         sync,
         track: description,
+        wallClock,
       }
     : {
         compositionOffset,
@@ -748,6 +844,7 @@ function sampleOf(data: Buffer, { compositionOffset, decodeTime, duration, sync 
         duration,
         sync,
         track: description,
+        wallClock,
       }
 }
 

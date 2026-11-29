@@ -112,6 +112,28 @@ export interface Mp4TrackFragment {
 }
 
 /**
+ * A producer reference time box, `prft`, as the box reader reads it: the NTP time that stands at a media time of one track.
+ */
+export interface Mp4ProducerReferenceTime {
+  /**
+   * The identifier of the track whose timescale the media time counts in.
+   */
+  readonly trackId: number
+  /**
+   * The NTP time, a 64-bit value in 32.32 fixed point.
+   */
+  readonly ntpTime: bigint
+  /**
+   * The media time the NTP time stands at, in the track's timescale: 32 bits in version 0 and 64 bits in version 1.
+   */
+  readonly mediaTime: bigint
+  /**
+   * The box's version, which decides the width of its media time.
+   */
+  readonly version: 0 | 1
+}
+
+/**
  * A track's first sample entry, as its `stsd` box describes it.
  */
 export interface Mp4SampleEntry {
@@ -407,23 +429,35 @@ function childOf(data: Buffer, box: Mp4Box, type: string, children = childrenOf(
   return child
 }
 
-// A full box's version, refused past 1, and the offset of its fields, refused when the payload is shorter than the fields a version holds.
-function fieldsOf(data: Buffer, box: Mp4Box, lengths: readonly [number, number]): { offset: number, version: 0 | 1 } {
+// A full box's version and the offset of its fields, or why they cannot be read: a payload too short for its version, a version past 1, or a payload
+// shorter than the fields its version holds.
+function readFields(data: Buffer, box: Mp4Box, lengths: readonly [number, number]): { offset: number, version: 0 | 1 } | { refusal: string } {
   if (box.end - box.payload < 4) {
-    throw new RangeError(`An MP4 ${box.type} box is too short for its version.`)
+    return { refusal: `An MP4 ${box.type} box is too short for its version.` }
   }
 
   const version = data.readUInt8(box.payload)
 
   if (version !== 0 && version !== 1) {
-    throw new RangeError(`An MP4 ${box.type} box has version ${version}, which the library does not read.`)
+    return { refusal: `An MP4 ${box.type} box has version ${version}, which the library does not read.` }
   }
 
   if (box.end - box.payload - 4 < lengths[version]) {
-    throw new RangeError(`An MP4 ${box.type} box is too short for its fields.`)
+    return { refusal: `An MP4 ${box.type} box is too short for its fields.` }
   }
 
   return { offset: box.payload + 4, version }
+}
+
+// A full box's version, refused past 1, and the offset of its fields, refused when the payload is shorter than the fields a version holds.
+function fieldsOf(data: Buffer, box: Mp4Box, lengths: readonly [number, number]): { offset: number, version: 0 | 1 } {
+  const fields = readFields(data, box, lengths)
+
+  if ('refusal' in fields) {
+    throw new RangeError(fields.refusal)
+  }
+
+  return fields
 }
 
 // The 24 bits of flags after a full box's version, read once the box is known to hold them.
@@ -1072,6 +1106,32 @@ export function readTrackFragments(data: Buffer, moof: Mp4Box, trackDefaults?: R
 
     return run
   })
+}
+
+/**
+ * Reads a `prft` box by its own version: a track identifier and a 64-bit NTP time, then a media time of 32 bits in version 0 and of 64 bits in version 1.
+ * The reading answers and never throws, which is why a box the stream reader meets never fails the stream it reads.
+ * @param data - The buffer holding the box.
+ * @param prft - The `prft` box.
+ * @returns The box's track, NTP time, media time and version, or `undefined` for a version past 1 or a box too short for its version's fields.
+ */
+export function readProducerReferenceTime(data: Buffer, prft: Mp4Box): Mp4ProducerReferenceTime | undefined {
+  const fields = readFields(data, prft, [16, 20])
+
+  if ('refusal' in fields) {
+    return undefined
+  }
+
+  const { offset, version } = fields
+
+  return {
+    mediaTime: version === 1
+      ? data.readBigUInt64BE(offset + 12)
+      : BigInt(data.readUInt32BE(offset + 12)),
+    ntpTime: data.readBigUInt64BE(offset + 4),
+    trackId: data.readUInt32BE(offset),
+    version,
+  }
 }
 
 /**

@@ -454,6 +454,20 @@ function body(camera: Pick<ClipCamera, 'mock'>, path: string, cameraKey: CameraK
   ])
 }
 
+// The start a clip's multivariant playlist states in its date line, opened under the content key of the Camera Key given, as the text it seals.
+function startOf(camera: Pick<ClipCamera, 'mock'>, path: string, cameraKey: CameraKeyPayload = CAMERA_KEY): string {
+  const value = /^#EXT-X-SESSION-DATA:DATA-ID="com\.apple\.encrypted-datetime\.timestamp",VALUE="([^"]+)"$/m.exec(body(camera, path).toString())![1]
+  const { ciphertext, iv, tag } = JSON.parse(Buffer.from(value, 'base64').toString('utf8')) as Record<string, string>
+  const decipher = createDecipheriv('aes-256-gcm', contentKeyOf(cameraKey).key, Buffer.from(iv, 'base64'), { authTagLength: 16 })
+
+  decipher.setAuthTag(Buffer.from(tag, 'base64'))
+
+  return Buffer.concat([
+    decipher.update(Buffer.from(ciphertext, 'base64')),
+    decipher.final(),
+  ]).toString('utf8')
+}
+
 // A mock's answers by path: each path's sends answered in turn from its list, and 201 once a list runs out.
 function answers(script: Readonly<Record<string, MockIngestAnswer[]>>): (request: MockIngestRequest) => MockIngestAnswer {
   const sends = new Map<string, number>()
@@ -1371,6 +1385,90 @@ describe('cMAFRecordingManagement', () => {
       expect(body(camera, 'session_1/index.m3u8').toString()).toContain(`#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-SESSION-KEY:${attributes}\n`)
       expect(camera.mock.requests[1].body.toString()).toContain(`#EXT-X-MAP:URI="high.init"\n#EXT-X-KEY:${attributes}\n`)
       expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+    })
+
+    it('states each clip\'s start, sealed, in its multivariant playlist\'s date line after the session key line: the wall clock that placed the recording '
+      + 'for a clip from its first fragment, and that wall clock and the durations before it for a clip from a later fragment', async () => {
+      await using camera = await clipCamera()
+
+      serve(camera, 3)
+      await judge(camera, 0)
+
+      const first = await startAt(camera, placeOf(camera, 0))
+
+      await stopAt(camera, endOf(camera, 0))
+
+      expect((await ended(camera, first)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+
+      await judge(camera, 1)
+      await judge(camera, 2)
+
+      const later = await startAt(camera, placeOf(camera, 2), SESSION + 1n)
+
+      await stopAt(camera, endOf(camera, 2), BufferUploadStopAction.FINALIZE, SESSION + 1n)
+
+      expect((await ended(camera, later)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      expect(body(camera, `session_${first}/index.m3u8`).toString())
+        .toMatch(/\n#EXT-X-SESSION-KEY:[^\n]+\n#EXT-X-SESSION-DATA:DATA-ID="com\.apple\.encrypted-datetime\.timestamp",VALUE="[^"\n]+"\n\n#EXT-X-STREAM-INF:/)
+      // The later clip starts at fragment 2, past every fragment before it, each lasting its samples' durations at 90 kHz, ninety ticks a millisecond.
+      expect([
+        startOf(camera, `session_${first}/index.m3u8`),
+        startOf(camera, `session_${later}/index.m3u8`),
+      ]).toEqual([
+        new Date(WALL_CLOCK).toISOString(),
+        new Date(WALL_CLOCK + 2 * SAMPLES * SAMPLE_DURATION / 90).toISOString(),
+      ])
+    })
+
+    it('states the clip\'s first fragment\'s wall clock in a multivariant playlist it sends again after a 208, later fragments read by then, as in the '
+      + 'playlist the 208 answered', async () => {
+      // The 208 arrives once the later fragments are read, which makes the playlist the clip sends again one sent with those fragments read.
+      await using camera = await clipCamera({
+        answer: answers({
+          'session_1/index.m3u8': [
+            { delay: 300, status: 208 },
+          ],
+        }),
+      })
+
+      serve(camera, 3)
+      await judge(camera, 0)
+
+      const clipID = await startAt(camera, placeOf(camera, 0))
+
+      await judge(camera, 1)
+      await judge(camera, 2)
+      await stopAt(camera, endOf(camera, 2))
+
+      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(2n, 3))
+      expect([
+        startOf(camera, 'session_1/index.m3u8'),
+        startOf(camera, 'session_2/index.m3u8'),
+      ]).toEqual([
+        new Date(WALL_CLOCK).toISOString(),
+        new Date(WALL_CLOCK).toISOString(),
+      ])
+    })
+
+    it('states the wall clock past the NTP era\'s wrap that placed a clip\'s recording as the clip\'s start, the wall clock now in that era', async () => {
+      // 2040-01-01T00:00:00.000Z, past the wrap on 2036-02-07. The clock is set there only once the camera's certificate is issued, because the mock
+      // publishing point's TLS reads the certificate's dates against the system's own clock.
+      const pastWrap = Date.parse('2040-01-01T00:00:00.000Z')
+
+      await using camera = await clipCamera()
+
+      vi.spyOn(Date, 'now').mockReturnValue(pastWrap)
+      begin(camera, pastWrap)
+      serve(camera)
+      await judge(camera, 0)
+
+      const clipID = await startAt(camera, placeOf(camera, 0))
+
+      await stopAt(camera, endOf(camera, 0))
+
+      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      expect(startOf(camera, `session_${clipID}/index.m3u8`)).toBe(new Date(pastWrap).toISOString())
     })
 
     it.each([

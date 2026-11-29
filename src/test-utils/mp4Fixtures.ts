@@ -567,9 +567,17 @@ export function writeTierFrame(stream: TierStream, medium: StreamTierMedium, fra
       }))
 }
 
-// A producer reference time box as a plugin or a muxer writes one.
-export function prft(trackId = 1): Buffer {
-  return fullBox('prft', 1, 24, uint32(trackId), uint64(0xE000000000000000n), uint64(1234n))
+// A producer reference time box as a plugin or a muxer writes one, the NTP time given standing at the media time given on the track given: a version 1 box
+// writes its media time in 64 bits, and a version 0 box in 32 bits, which takes the media time modulo 2^32.
+export function prft({ mediaTime = 1234n, ntpTime = 0xE000000000000000n, trackId = 1, version = 1 }: {
+  mediaTime?: bigint
+  ntpTime?: bigint
+  trackId?: number
+  version?: 0 | 1
+} = {}): Buffer {
+  return fullBox('prft', version, 24, uint32(trackId), uint64(ntpTime), version === 1
+    ? uint64(mediaTime)
+    : uint32(Number(BigInt.asUintN(32, mediaTime))))
 }
 
 export const STYP = box('styp', Buffer.from('msdh', 'latin1'), uint32(0), Buffer.from('msdhmsix', 'latin1'))
