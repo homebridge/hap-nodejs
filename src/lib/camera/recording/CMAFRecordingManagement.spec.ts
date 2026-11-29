@@ -435,12 +435,13 @@ function sent(camera: Pick<ClipCamera, 'mock'>, path: string): Buffer {
   return camera.mock.requests.findLast(request => request.path === `${POINT_PATH}${path}`)!.body
 }
 
-// The body of the last request the mock read at a path, a media segment's body opened under the content key of the Camera Key given, which throws for a
-// segment that does not open under it. A row reads a segment's media through this one reader.
+// The body of the last request the mock read at a path, a segment's body, an initialization segment's or a media segment's, opened under the content key
+// of the Camera Key given, which throws for a segment that does not open under it, and a playlist's as it was sent. A row reads a segment's bytes through
+// this one reader.
 function body(camera: Pick<ClipCamera, 'mock'>, path: string, cameraKey: CameraKeyPayload = CAMERA_KEY): Buffer {
   const bytes = sent(camera, path)
 
-  if (!path.endsWith('.m4s')) {
+  if (path.endsWith('.m3u8')) {
     return bytes
   }
 
@@ -1360,7 +1361,8 @@ describe('cMAFRecordingManagement', () => {
       expect(() => body(camera, 'session_1/high/segment_1002.m4s', renewedKey)).toThrow()
     })
 
-    it('seals every media segment under the content key of the Camera Key held, the playlists carrying the key lines', async () => {
+    it('seals every media segment and the initialization segment under the content key of the Camera Key held, the playlists carrying the key lines, '
+      + 'each before its map', async () => {
       await using camera = await clipCamera()
 
       serve(camera, 2)
@@ -1381,10 +1383,53 @@ describe('cMAFRecordingManagement', () => {
         expect(body(camera, path)).toEqual(camera.served[index])
       }
 
+      expect(sent(camera, 'session_1/high/high.init')).toHaveLength(camera.recording.run!.initialization.length + 32)
       expect(body(camera, 'session_1/high/high.init')).toEqual(camera.recording.run?.initialization)
       expect(body(camera, 'session_1/index.m3u8').toString()).toContain(`#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-SESSION-KEY:${attributes}\n`)
-      expect(camera.mock.requests[1].body.toString()).toContain(`#EXT-X-MAP:URI="high.init"\n#EXT-X-KEY:${attributes}\n`)
+      expect(camera.mock.requests[1].body.toString()).toContain(`#EXT-X-KEY:${attributes}\n#EXT-X-MAP:URI="high.init"\n`)
       expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+    })
+
+    it('seals a later recording\'s initialization segment, sent after a discontinuity as a paused clip resumes on that recording, under the content key '
+      + 'the clip opened with, the closing playlist\'s key line before its map', async () => {
+      await using camera = await clipCamera()
+
+      serve(camera, 2)
+      await judge(camera, 0)
+      await judge(camera, 1)
+
+      const clipID = await startAt(camera, placeOf(camera, 0))
+      const older = camera.recording
+
+      expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
+      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      older.end()
+      begin(camera, WALL_CLOCK + 60 * 1000)
+      serve(camera, 2)
+      await judge(camera, 0)
+      await judge(camera, 1)
+
+      expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
+      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      await stopAt(camera, endOf(camera, 1))
+
+      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+
+      const attributes = keyAttributes(contentKeyOf(CAMERA_KEY))
+
+      expect(paths(camera).filter(path => path.endsWith('.init'))).toEqual(['session_1/high/high.init', 'session_1/high/high_2.init'])
+
+      for (const [path, recording] of [
+        ['session_1/high/high.init', older],
+        ['session_1/high/high_2.init', camera.recording],
+      ] as const) {
+        expect(sent(camera, path)).toHaveLength(recording.run!.initialization.length + 32)
+        expect(sent(camera, path).subarray(16, -16)).not.toEqual(recording.run!.initialization)
+        expect(body(camera, path)).toEqual(recording.run!.initialization)
+      }
+
+      expect(body(camera, 'session_1/high/index.m3u8').toString()).toContain(`segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:${attributes}\n`
+        + '#EXT-X-MAP:URI="high_2.init"\n')
     })
 
     it('states each clip\'s start, sealed, in its multivariant playlist\'s date line after the session key line: the wall clock that placed the recording '
@@ -3747,7 +3792,7 @@ describe('cMAFRecordingManagement', () => {
 
       const playlist = body(clip, `session_${clipID}/high/index.m3u8`).toString()
 
-      expect(playlist).toContain('segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="high_2.init"\n')
+      expect(playlist).toContain(`segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:${keyAttributes(contentKeyOf(CAMERA_KEY))}\n#EXT-X-MAP:URI="high_2.init"\n`)
       expect(playlist).toBe(closingMediaPlaylist({
         keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
         segments: [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 })),
