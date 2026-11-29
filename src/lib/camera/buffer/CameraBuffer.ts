@@ -554,8 +554,9 @@ export class TierBuffer {
    * says the buffer holds less than its prebuffer only for a span that has one.
    */
   private bound(): void {
-    const reachLimit = (this.spanTime + KEYFRAME_ALLOWANCE) * 1000
-    const octetLimit = (this.spanTime + KEYFRAME_ALLOWANCE) * OCTETS_PER_MILLISECOND
+    const longest = longestReach(this.spanTime)
+    const reachLimit = longest * 1000
+    const octetLimit = longest * OCTETS_PER_MILLISECOND
     let passed: 'octets' | 'reach' | undefined
 
     for (;;) {
@@ -698,6 +699,16 @@ export class TierBuffer {
     this.newest = undefined
     this.octetCount = 0
   }
+}
+
+/**
+ * How far back a tier's buffer of a span may reach from its newest picture: its span and the keyframe allowance. A buffer reaching back further drops its
+ * head keyframe, which means no stretch from a keyframe it keeps to its newest picture reaches back further.
+ * @param span - The buffer's span, in milliseconds.
+ * @returns The reach, in milliseconds.
+ */
+export function longestReach(span: number): number {
+  return span + KEYFRAME_ALLOWANCE
 }
 
 /**

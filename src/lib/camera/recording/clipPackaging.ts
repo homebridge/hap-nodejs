@@ -204,7 +204,7 @@ export function multivariantPlaylist({ average, codecs, keyAttributes, peak, res
  * The media playlist's opening form, sent before any segment: its header and its first initialization segment's key line and map.
  * @param options - The playlist's attributes.
  * @param options.keyAttributes - The key's attributes, which the key line before the map carries.
- * @param options.targetDuration - The longest segment the clip expects, in whole seconds.
+ * @param options.targetDuration - The longest segment the camera's recording can cut, in whole seconds, which the closing form states too.
  * @returns The playlist, every line ending in a newline.
  */
 export function openingMediaPlaylist({ keyAttributes, targetDuration }: { keyAttributes: string, targetDuration: number }): string {
@@ -217,9 +217,14 @@ export function openingMediaPlaylist({ keyAttributes, targetDuration }: { keyAtt
  * @param options - The playlist's attributes.
  * @param options.keyAttributes - The key's attributes, which the key line before each map carries.
  * @param options.segments - Each segment the clip sent, in order.
+ * @param options.targetDuration - The longest segment the camera's recording can cut, in whole seconds, which the opening form states too.
  * @returns The playlist, every line ending in a newline.
  */
-export function closingMediaPlaylist({ keyAttributes, segments }: { keyAttributes: string, segments: readonly PlaylistSegment[] }): string {
+export function closingMediaPlaylist({ keyAttributes, segments, targetDuration }: {
+  keyAttributes: string
+  segments: readonly PlaylistSegment[]
+  targetDuration: number
+}): string {
   const body: string[] = []
   let initialization = 1
 
@@ -233,7 +238,7 @@ export function closingMediaPlaylist({ keyAttributes, segments }: { keyAttribute
   }
 
   return lines([
-    ...mediaHeader(Math.ceil(Math.max(0, ...segments.map(({ seconds }) => seconds))), keyAttributes),
+    ...mediaHeader(targetDuration, keyAttributes),
     ...body,
     '#EXT-X-ENDLIST',
   ])

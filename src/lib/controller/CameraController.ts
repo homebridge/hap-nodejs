@@ -55,7 +55,7 @@ import { EventEmitter } from 'node:events'
 
 import createDebug from 'debug'
 
-import { TierBuffer } from '../camera/buffer/CameraBuffer.js'
+import { longestReach, TierBuffer } from '../camera/buffer/CameraBuffer.js'
 import { TierKeeper } from '../camera/buffer/TierKeeper.js'
 import { CAPABILITY_KEY_PREFIX } from '../camera/capabilityKeys.js'
 import { accessoryNameOf, CameraReporter } from '../camera/diagnostics/CameraReporter.js'
@@ -2310,10 +2310,17 @@ export class CameraController extends EventEmitter implements SerializableContro
     return management
   }
 
-  // The HKSV3 recording management takes the policy that gates its clips, the feed they upload from and this configuration's reporter, and the accessory's
-  // context once one is held.
+  /* The HKSV3 recording management takes the policy that gates its clips, the feed they upload from, this configuration's reporter and the longest segment
+   * the recording can cut, and the accessory's context once one is held. That segment is the camera buffer's longest reach at the recording's prebuffer,
+   * in whole seconds rounded up, since the recorder cuts none longer, at a keyframe or as it stands.
+   */
   private createCMAFRecordingManagement(services: Partial<CMAFRecordingServices>): CMAFRecordingManagement {
-    const management = new CMAFRecordingManagement({ feed: this.servedRecordings!, policy: this.operatingMode, reporter: this.reporter! }, services)
+    const management = new CMAFRecordingManagement({
+      feed: this.servedRecordings!,
+      policy: this.operatingMode,
+      reporter: this.reporter!,
+      targetDuration: Math.ceil(longestReach(this.bufferRecording!.prebuffer) / 1000),
+    }, services)
     this.cmafRecordingManagement = this.ownership.adopt(management, cmafRecordingManagement => void cmafRecordingManagement.destroy())
 
     if (this.accessoryContext) {

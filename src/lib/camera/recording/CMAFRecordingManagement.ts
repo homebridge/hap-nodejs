@@ -162,6 +162,11 @@ export interface CMAFRecordingManagementOptions {
    * recording provisioning record are the camera's problems.
    */
   reporter: CameraReporter
+  /**
+   * The longest segment the camera's recording can cut, in whole seconds, which each clip's media playlist states as its target duration in its opening
+   * form and its closing form alike.
+   */
+  targetDuration: number
 }
 
 // The identity a context names, which the management holds the package of.
@@ -217,8 +222,8 @@ function readinessOf({ cameraKey, credential, publishingPoint }: RecordingProvis
 }
 
 // What a clip asks of its management: the next clip number saved as the mark, an event queued, its end reported, the failure that ended its upload
-// reported as the camera's problem, and the camera's reporter, which its ingest session reports through, with its debug events on the management's
-// debug name.
+// reported as the camera's problem, the camera's reporter, which its ingest session reports through, with its debug events on the management's debug
+// name, and the target duration its media playlist states in its opening and its closing form.
 interface ClipContext {
   readonly allocate: () => bigint
   readonly debug: DebugWriter
@@ -226,6 +231,7 @@ interface ClipContext {
   readonly ended: (clip: ClipSession) => void
   readonly fail: (failure: string) => void
   readonly reporter: CameraReporter
+  readonly targetDuration: number
 }
 
 // One fragment a clip read, with the reader and recording it came from, its run and its duration in seconds.
@@ -861,10 +867,7 @@ class ClipSession {
         return {
           body: new TextEncoder().encode(openingMediaPlaylist({
             keyAttributes: keyAttributes(contentKey),
-            targetDuration: Math.ceil(Math.max(...[
-              ...this.requested,
-              ...this.pending,
-            ].map(({ seconds }) => seconds))),
+            targetDuration: this.context.targetDuration,
           })),
           contentType: CONTENT_TYPES.playlist,
           path: MEDIA_PLAYLIST,
@@ -892,6 +895,7 @@ class ClipSession {
           body: new TextEncoder().encode(closingMediaPlaylist({
             keyAttributes: keyAttributes(contentKey),
             segments: this.segments,
+            targetDuration: this.context.targetDuration,
           })),
           contentType: CONTENT_TYPES.playlist,
           path: MEDIA_PLAYLIST,
@@ -1114,7 +1118,7 @@ export class CMAFRecordingManagement {
   /**
    * Adopts the saved services or builds them, binds their characteristics, and ends every clip once recording is disallowed or its accessory is
    * unpublished.
-   * @param options - The camera's served recordings, its operating-mode policy and its reporter.
+   * @param options - The camera's served recordings, its operating-mode policy, its reporter and the longest segment its recording can cut.
    * @param services - The saved services to adopt, each built new when absent.
    */
   constructor(options: CMAFRecordingManagementOptions, services: Partial<CMAFRecordingServices> = {}) {
@@ -1129,6 +1133,7 @@ export class CMAFRecordingManagement {
       ended: clip => this.clipEnded(clip),
       fail: failure => this.reporter.problem({ kind: 'upload-failed', level: 'warning', sentence: `A clip's upload failed. ${failure}` }),
       reporter: options.reporter,
+      targetDuration: options.targetDuration,
     }
     this.services = {
       buffer: services.buffer ?? new Service.CameraBufferManagement('', ''),

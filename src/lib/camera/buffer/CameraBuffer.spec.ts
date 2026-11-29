@@ -20,7 +20,7 @@ import {
 } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, problemsOf, REPORTER_ACCESSORY_UUID } from '../../../test-utils/reporterFixtures.js'
 import { Mp4StreamReader } from '../mp4/Mp4StreamReader.js'
-import { takenAt, TierBuffer } from './CameraBuffer.js'
+import { longestReach, takenAt, TierBuffer } from './CameraBuffer.js'
 
 const SENSOR_UUID = 'a1b2c3d4-0000-4000-8000-000000000001'
 
@@ -307,6 +307,10 @@ describe('cameraBuffer', () => {
   })
 
   describe('the ceilings', () => {
+    it('answers how far back a buffer may reach as its span and the keyframe allowance, over a span of nothing and a prebuffer', () => {
+      expect([0, 5000].map(span => longestReach(span))).toEqual([10000, 15000])
+    })
+
     it('drops to its next keyframe once it reaches back past its span and the keyframe allowance, telling its places once an episode, and holds nothing '
       + 'with no later keyframe', () => {
       const { at, buffer, trims } = rig(5000)
@@ -343,6 +347,31 @@ describe('cameraBuffer', () => {
       short.at(13, { keyframe: true })
 
       expect(times(short.buffer, 'video')).toEqual([13])
+    })
+
+    it('keeps its head keyframe with its newest picture exactly its span and the keyframe allowance from it, and drops to its next keyframe at a picture '
+      + 'one tick of the picture\'s clock further', () => {
+      const { at, buffer, trims, write } = rig(5000)
+
+      for (let seconds = 0; seconds <= 15; seconds++) {
+        at(seconds, {
+          keyframe: [0, 12].includes(seconds),
+        })
+      }
+
+      expect([times(buffer, 'video')[0], trims.length]).toEqual([0, 0])
+
+      // A picture one tick past the newest, written at a picture time of its own where the rig's pictures stand whole seconds apart.
+      write(tierStreamFragment({
+        picture: [
+          tierPicture({}),
+        ],
+        pictureTime: BigInt(15 * PICTURE_RATE) + 1n,
+        sound: [],
+        soundTime: BigInt(15 * SOUND_RATE),
+      }), 15000)
+
+      expect([times(buffer, 'video')[0], trims.length]).toEqual([12, 1])
     })
 
     it('drops to its next keyframe once its octets pass its reach at the segment rate, telling its places once for an episode of several drops, and holds '

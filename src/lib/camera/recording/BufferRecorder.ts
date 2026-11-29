@@ -19,7 +19,7 @@ import { Buffer } from 'node:buffer'
 
 import { HDSProtocolError, HDSProtocolSpecificErrorReason } from '../../datastream/DataStreamServer.js'
 import { counted } from '../../util/counted.js'
-import { takenAt } from '../buffer/CameraBuffer.js'
+import { longestReach, takenAt } from '../buffer/CameraBuffer.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
 import { readSampleEntryBoxes } from '../mp4/mp4Boxes.js'
 import { segmentLength, writeKeyframeInitializationSegment, writeSegment } from '../mp4/mp4Writer.js'
@@ -173,11 +173,12 @@ interface RecordingRoutes {
   readonly end: (outcome: CameraRecordingOutcome) => void
 }
 
-// One segment as an open recording cuts it: its pictures from its opening keyframe, its sound, the keyframe the next segment opens on, absent for a
-// segment closed as it stands, whether it reached the cap, and for a segment closed as it stands the end of its sound on the stream's sound ticks, which
-// its last sound ends no later than.
+// One segment as an open recording cuts it: its pictures from its opening keyframe and the duration it writes for each, its sound, the keyframe the next
+// segment opens on, absent for a segment closed as it stands, whether it reached the cap, and for a segment closed as it stands the end of its sound on
+// the stream's sound ticks, which its last sound ends no later than.
 interface Segment {
   readonly pictures: readonly BufferedSample[]
+  readonly durations: readonly number[]
   readonly sounds: readonly BufferedSample[]
   readonly next?: BufferedSample
   readonly overCap: boolean
@@ -252,10 +253,13 @@ function matches(carried: Mp4StreamTrack, track: Mp4StreamTrack | undefined): bo
  * The end of a run closes the segment in progress as it stands, and so does an end the stream caused before the recording ends: the camera's source
  * stated away, a long gap or a new description that does not match. The segment's sound ends at the least decode time the next run's first sound can take
  * on the recording, the picture's end on the sound's timescale: a sound standing there or after is left out, and the last sound carried ends no later,
- * since no later sample of the run follows it. A segment whose pictures span no time, a run's lone picture of no length before any picture's length is
- * known, is not sent, and the next run's first picture takes the decode time it would have held. After a run's end the recording carries on from the next
- * keyframe the buffer keeps. Its packets wait in a queue its iterable reads, the initialization segment first, each segment's packet carrying the wall
- * clock its first picture was taken at.
+ * since no later sample of the run follows it. Such a segment spans no more than the camera buffer's longest reach at the recording's prebuffer, which a
+ * segment cut at a keyframe keeps within already, the buffer dropping a keyframe its newest picture reaches back past: its newest picture's stand-in is
+ * cut to the time that reach leaves it, and a newest picture it leaves none is left out and counted as dropped. A segment under the reach is written as
+ * it stands. A segment whose pictures span no time, a run's lone picture of no length before any picture's length is known, is not sent, and the next
+ * run's first picture takes the decode time it would have held. After a run's end the recording carries on from the next keyframe the buffer keeps. Its
+ * packets wait in a queue its iterable reads, the initialization segment first, each segment's packet carrying the wall clock its first picture was
+ * taken at.
  */
 class OpenRecording implements BufferPlace {
   keyframe?: BufferedSample
@@ -281,11 +285,14 @@ class OpenRecording implements BufferPlace {
   // The stream's time in microseconds the last segment sent closed at, before which sound arriving later is dropped, and the samples the recording dropped.
   private sentUpTo?: number
   private droppedSamples = 0
+  // The longest a segment closed as it stands spans, in the picture's ticks rounded down: the camera buffer's longest reach at the recording's prebuffer.
+  private readonly longest: bigint
 
   // Opens the recording at the keyframe the buffer opens on, its initialization segment queued first and written from that keyframe, which carries the
   // parameter sets of a stream whose header holds none, as the buffer's readiness found in its head.
-  constructor(buffer: TierBuffer, video: Mp4StreamVideoTrack, head: BufferedSample, { audio, routes, streamId }: {
+  constructor(buffer: TierBuffer, video: Mp4StreamVideoTrack, head: BufferedSample, { audio, prebuffer, routes, streamId }: {
     readonly audio?: Mp4StreamAudioTrack
+    readonly prebuffer: number
     readonly routes: RecordingRoutes
     readonly streamId: number
   }) {
@@ -294,6 +301,7 @@ class OpenRecording implements BufferPlace {
     this.audio = audio
     this.routes = routes
     this.streamId = streamId
+    this.longest = BigInt(longestReach(prebuffer)) * BigInt(video.timescale) / 1000n
     this.keyframe = head
     this.queue.push({
       data: writeKeyframeInitializationSegment({ audio, keyframe: head.data, video }),
@@ -351,9 +359,10 @@ class OpenRecording implements BufferPlace {
     this.closeAsItStands()
   }
 
-  /* Closes the segment in progress as it stands, from the place's keyframe to the newest picture the buffer took, the sound that would stand at or past
-   * the end of its sound dropped, which is why its last sound ends no later than its picture's end. The call does nothing for a place that holds no keyframe. A segment
-   * whose pictures span no time is dropped whole, since a later run's first picture would take its picture's decode time.
+  /* Closes the segment in progress as it stands, from the place's keyframe to the newest picture the buffer took, bounded at the longest reach, the sound
+   * that would stand at or past the end of its sound dropped, which is why its last sound ends no later than its picture's end. The call does nothing for
+   * a place that holds no keyframe. A segment whose pictures span no time is dropped whole, since a later run's first picture would take its picture's
+   * decode time.
    */
   closeAsItStands(): void {
     const open = this.keyframe
@@ -362,11 +371,12 @@ class OpenRecording implements BufferPlace {
       return
     }
 
-    const { pictures, sounds } = this.stretch(open)
-    const span = this.pictureDurations(pictures).reduce((total, duration) => total + BigInt(duration), 0n)
+    const { pictures: walked, sounds } = this.stretch(open)
+    const { durations, pictures } = this.standing(walked)
+    const span = durations.reduce((total, duration) => total + BigInt(duration), 0n)
 
     if (span === 0n) {
-      this.droppedSamples += pictures.length + sounds.length
+      this.droppedSamples += walked.length + sounds.length
       this.keyframe = undefined
       this.sentUpTo = undefined
       return
@@ -375,8 +385,9 @@ class OpenRecording implements BufferPlace {
     const end = this.soundEnd(open, this.pictureTime + span)
     const carried = sounds.filter(({ decodeTime }) => decodeTime < end)
 
-    this.droppedSamples += sounds.length - carried.length
+    this.droppedSamples += walked.length - pictures.length + sounds.length - carried.length
     this.send({
+      durations,
       end,
       overCap: this.length(pictures, pictures.length, carried, carried.length) >= SEGMENT_CAP,
       pictures,
@@ -501,15 +512,37 @@ class OpenRecording implements BufferPlace {
       : walked
   }
 
-  // The segment of the pictures before a closing keyframe and the sound timed before it.
+  // The segment of the pictures before a closing keyframe, each at the duration the buffer settled, and the sound timed before it.
   private segment(pictures: readonly BufferedSample[], sounds: readonly BufferedSample[], close: number, overCap: boolean): Segment {
     const next = pictures[close]
+    const cut = pictures.slice(0, close)
 
     return {
+      durations: this.pictureDurations(cut),
       next,
       overCap,
-      pictures: pictures.slice(0, close),
+      pictures: cut,
       sounds: sounds.filter(({ time }) => time < next.time),
+    }
+  }
+
+  /* The pictures a segment closed as it stands carries and the duration it writes for each, which its span sums: each picture from its opening keyframe
+   * at the duration the recording writes for it but the newest, whose stand-in is cut to the time the longest reach leaves it past the pictures before
+   * it, and which is left out where the reach leaves it none. Every picture before the newest starts within the reach as the buffer compares times, since
+   * it keeps no keyframe its newest picture reaches back past.
+   */
+  private standing(walked: readonly BufferedSample[]): Pick<Segment, 'durations' | 'pictures'> {
+    const durations = this.pictureDurations(walked)
+    const newest = durations.pop()
+    const left = this.longest - durations.reduce((total, duration) => total + BigInt(duration), 0n)
+
+    if ((newest !== undefined) && (left > 0n)) {
+      durations.push(Math.min(newest, Number(left)))
+    }
+
+    return {
+      durations,
+      pictures: walked.slice(0, durations.length),
     }
   }
 
@@ -578,18 +611,18 @@ class OpenRecording implements BufferPlace {
     ])
   }
 
-  /* Writes a segment and queues it with the wall clock its first picture was taken at: its picture from the recording's own decode time on, each sample's
-   * duration the one the buffer settled, the distance to its track's next decode time, or for a run's lone sample that states none the last its track
-   * sent, and its sound placed against its opening keyframe on the stream's times, an unsettled sound lasting as its packet states and the last sound of a
-   * segment closed as it stands ending no later than the segment's end. A run's lone sound whose length nothing tells, neither the stream, its packet nor
-   * a sound sent before it, is dropped: every sound the recording writes lasts some time. The place moves to the next segment's keyframe, or waits for
-   * the next keyframe after a segment a run's end closed as it stands, and the recording ends after a segment any other end closes as it stands.
+  /* Writes a segment and queues it with the wall clock its first picture was taken at: its picture from the recording's own decode time on at the
+   * durations the segment carries, each sound's duration the one the buffer settled, the distance to its track's next decode time, or for a run's lone
+   * sound that states none the last its track sent, and its sound placed against its opening keyframe on the stream's times, an unsettled sound lasting as
+   * its packet states and the last sound of a segment closed as it stands ending no later than the segment's end. A run's lone sound whose length nothing
+   * tells, neither the stream, its packet nor a sound sent before it, is dropped: every sound the recording writes lasts some time. The place moves to the
+   * next segment's keyframe, or waits for the next keyframe after a segment a run's end closed as it stands, and the recording ends after a segment any
+   * other end closes as it stands.
    */
-  private send({ end, next, overCap, pictures, sounds }: Segment): void {
+  private send({ durations, end, next, overCap, pictures, sounds }: Segment): void {
     const [open] = pictures
     const pictureTime = this.pictureTime
     const offset = this.soundOffset(open)
-    const durations = this.pictureDurations(pictures)
     const timed = sounds.map(sound => ({
       own: this.durationOf(sound),
       sound,
@@ -809,12 +842,13 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
 
   // Serves an admitted recording: it opens at the keyframe the admission read at the buffer's head, takes its place on the tier, is told of and begins.
   private serve({ head, start, tier, video }: AdmittedRecording, signal?: AbortSignal): AsyncIterable<RecorderPacket> {
-    const { policy, reporter, sensorUUID, started, tierId } = this.options
+    const { policy, prebuffer, reporter, sensorUUID, started, tierId } = this.options
     const { streamId } = start
     const recording: OpenRecording = new OpenRecording(tier, video, head, {
       audio: policy.recordingAudioActive
         ? tier.tracks?.audio
         : undefined,
+      prebuffer,
       routes: {
         capped: () => {
           reporter.problem({
