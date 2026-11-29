@@ -1581,6 +1581,161 @@ describe('bufferRecorder', () => {
     })
   })
 
+  describe('its longest segment', () => {
+    // A keyframe every this many frames, further apart than any row's stretch: a stretch written with it holds the one keyframe it opens on.
+    const SPARSE = 600
+
+    // The duration a segment writes for each of its pictures, in the picture's ticks, and their sum.
+    function durationsOf({ video }: ReadSegment): number[] {
+      return video.map(({ duration }) => duration!)
+    }
+
+    function spanOf(segment: ReadSegment): number {
+      return durationsOf(segment).reduce((total, duration) => total + duration, 0)
+    }
+
+    // A rig of the prebuffer given recording no sound, its buffer ready on two seconds of frames and its recording opened from their keyframe.
+    function opened(prebuffer: number, options: FrameOptions): Rig & { reading: Reading } {
+      const made = rig({ audio: false, prebuffer })
+
+      initialize(made.stream())
+      frames(made.stream(), 0, 61, options)
+
+      return {
+        ...made,
+        reading: read(made.recorder.handleRecordingStreamRequest(1)),
+      }
+    }
+
+    it.each([
+      [0, 10],
+      [2000, 12],
+    ])('sends a stretch between keyframes just under the reach of a buffer of a prebuffer of %i milliseconds, %i seconds, as one segment within it, and '
+      + 'sends none for a stretch past it, the trim ending its recording as failed', async (prebuffer, seconds) => {
+      // The frames the buffer's reach holds.
+      const reach = seconds * 30
+      const under = opened(prebuffer, { gop: reach - 1 })
+      const past = opened(prebuffer, { gop: reach + 1 })
+
+      frames(under.stream(), 61, reach, { gop: reach - 1 })
+      frames(past.stream(), 61, reach + 2, { gop: reach + 1 })
+      await settle()
+
+      expect(segmentsOf(under.reading).map(spanOf)).toEqual([(reach - 1) * FRAME_TICKS])
+      expect(under.ends).toEqual([])
+      expect(segmentsOf(past.reading)).toEqual([])
+      expect(past.ends.map(({ outcome }) => outcome)).toEqual(['failed'])
+    })
+
+    it.each([
+      [
+        'a restart',
+        async ({ stream }: Rig): Promise<void> => {
+          stream().discontinuity()
+          frames(stream(), 0, 1)
+        },
+      ],
+      [
+        'a long gap',
+        async (): Promise<void> => {
+          vi.advanceTimersByTime(10000)
+        },
+      ],
+    ] as const)('closes a segment as it stands at %s at its limit where its stretch reaches back exactly that far, its newest picture left out and '
+      + 'counted as dropped', async (_cut, cut) => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const recording = opened(0, { gop: SPARSE })
+
+      // The newest picture stands 10 seconds from the keyframe, as far back as a buffer of no prebuffer reaches.
+      frames(recording.stream(), 61, 301, { gop: SPARSE })
+      await cut(recording)
+      recording.recorder.acknowledgeStream(1)
+      await settle()
+
+      const segments = segmentsOf(recording.reading)
+
+      expect(segments.map(({ video }) => video.length)).toEqual([300])
+      expect(segments.map(spanOf)).toEqual([10 * 30 * FRAME_TICKS])
+      expect(events.filter(({ kind }) => kind === 'recording-ended').map(({ dropped }) => dropped)).toEqual([1])
+    })
+
+    it('ends the sound of a segment closed as it stands at its limit where its bounded pictures end, the next run\'s sound starting there, its newest '
+      + 'picture and the sound past that end counted as dropped', async () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const options: FrameOptions = {
+        gop: SPARSE,
+        readable: true,
+      }
+      const recording = rig()
+
+      initialize(recording.stream())
+      frames(recording.stream(), 0, 61, options)
+
+      const reading = read(recording.recorder.handleRecordingStreamRequest(1))
+
+      // The newest picture stands 10 seconds from the keyframe, where the bounded segment ends, and a run of its own follows each restart.
+      frames(recording.stream(), 61, 301, options)
+      recording.stream().discontinuity()
+      frames(recording.stream(), 0, 150, options)
+      recording.stream().discontinuity()
+      frames(recording.stream(), 0, 1, options)
+      recording.recorder.acknowledgeStream(1)
+      await settle()
+
+      const [closed, after] = segmentsOf(reading)
+      // The end of the bounded segment's pictures on the sound's timescale.
+      const end = BigInt(10 * 30 * FRAME_TICKS) * 48000n / 90000n
+      const last = closed.audio.at(-1)!
+
+      expect(spanOf(closed)).toBe(10 * 30 * FRAME_TICKS)
+      expect(last.decodeTime + BigInt(last.duration!)).toBe(end)
+      expect(after.audio[0].decodeTime).toBe(end)
+      expect(events.filter(({ kind }) => kind === 'recording-ended').map(({ dropped }) => dropped)).toEqual([3])
+    })
+
+    it.each([
+      [0, 10],
+      [2000, 12],
+    ])('cuts the stand-in of the newest picture of a segment closed as it stands to the time the limit of a prebuffer of %i milliseconds, %i seconds, '
+      + 'leaves it, and writes a stand-in under that limit whole', async (prebuffer, seconds) => {
+      // The frames the limit holds, and the duration the newest picture states in place of its frame's step.
+      const limit = seconds * 30
+      const stated = 15 * FRAME_TICKS
+      const closed = async (newest: number): Promise<number[][]> => {
+        const options: FrameOptions = {
+          gop: SPARSE,
+          stated: (step, index) => index === newest
+            ? stated
+            : step,
+        }
+        const recording = opened(prebuffer, options)
+
+        frames(recording.stream(), 61, newest + 1, options)
+        recording.stream().discontinuity()
+        frames(recording.stream(), 0, 1)
+        await settle()
+
+        return segmentsOf(recording.reading).map(durationsOf)
+      }
+      const frame = (count: number): number[] => Array.from<number>({ length: count }).fill(FRAME_TICKS)
+
+      // The newest picture of the first stands a frame before the limit, and the second's half the limit from its keyframe.
+      expect(await closed(limit - 1)).toEqual([
+        frame(limit),
+      ])
+      expect(await closed(limit / 2)).toEqual([
+        [
+          ...frame(limit / 2),
+          stated,
+        ],
+      ])
+    })
+  })
+
   describe('its end', () => {
     // A ready recording of one whole segment, its segment in progress opening at the keyframe of 4 seconds and holding later keyframes: its place holds
     // the buffer past its span.

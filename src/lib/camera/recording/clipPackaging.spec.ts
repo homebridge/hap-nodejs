@@ -22,6 +22,9 @@ const KEY = 'METHOD=AES-256-GCM,URI="hksv3:10004000.key"'
 // A sealed start as the packaging takes it, base64 text it writes as given.
 const SEALED_START = 'c2VhbGVkIHN0YXJ0'
 
+// The longest segment a camera's recording can cut, which a media playlist states as its target duration in its opening and its closing form.
+const TARGET_DURATION = 15
+
 describe('clipPackaging', () => {
   it('writes the multivariant playlist with its session key line and its date line after it, naming the one rendition with its bit rates, picture and '
     + 'codecs, leaving out any it lacks', () => {
@@ -65,10 +68,10 @@ describe('clipPackaging', () => {
   })
 
   it('writes the opening media playlist as an event from segment 1001 with its key line, and its first map after the key line', () => {
-    expect(openingMediaPlaylist({ keyAttributes: KEY, targetDuration: 4 })).toBe([
+    expect(openingMediaPlaylist({ keyAttributes: KEY, targetDuration: TARGET_DURATION })).toBe([
       '#EXTM3U',
       '#EXT-X-VERSION:7',
-      '#EXT-X-TARGETDURATION:4',
+      '#EXT-X-TARGETDURATION:15',
       '#EXT-X-MEDIA-SEQUENCE:1001',
       '#EXT-X-PLAYLIST-TYPE:EVENT',
       '#EXT-X-INDEPENDENT-SEGMENTS',
@@ -78,7 +81,7 @@ describe('clipPackaging', () => {
     ].join('\n'))
   })
 
-  it('writes the closing media playlist listing every segment at six decimals, its target the longest rounded up, and its end', () => {
+  it('writes the closing media playlist listing every segment at six decimals, stating the target it is given whatever its segments last, and its end', () => {
     expect(closingMediaPlaylist({
       keyAttributes: KEY,
       segments: [
@@ -86,10 +89,11 @@ describe('clipPackaging', () => {
         { initialization: 1, seconds: 3.9666666 },
         { initialization: 1, seconds: 4.1 },
       ],
+      targetDuration: TARGET_DURATION,
     })).toBe([
       '#EXTM3U',
       '#EXT-X-VERSION:7',
-      '#EXT-X-TARGETDURATION:5',
+      '#EXT-X-TARGETDURATION:15',
       '#EXT-X-MEDIA-SEQUENCE:1001',
       '#EXT-X-PLAYLIST-TYPE:EVENT',
       '#EXT-X-INDEPENDENT-SEGMENTS',
@@ -114,10 +118,11 @@ describe('clipPackaging', () => {
         { initialization: 2, seconds: 4 },
         { initialization: 2, seconds: 2.5 },
       ],
+      targetDuration: TARGET_DURATION,
     })).toBe([
       '#EXTM3U',
       '#EXT-X-VERSION:7',
-      '#EXT-X-TARGETDURATION:4',
+      '#EXT-X-TARGETDURATION:15',
       '#EXT-X-MEDIA-SEQUENCE:1001',
       '#EXT-X-PLAYLIST-TYPE:EVENT',
       '#EXT-X-INDEPENDENT-SEGMENTS',

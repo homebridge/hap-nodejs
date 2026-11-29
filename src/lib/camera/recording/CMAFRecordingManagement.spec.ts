@@ -100,6 +100,10 @@ const USERNAME = '0E:AE:FC:45:7B:93'
 const OTHER_USERNAME = '0E:AE:FC:45:7B:94'
 const CAMERA = 'b1b2c3d4-0000-4000-8000-000000000001'
 
+// The longest segment a management's camera can cut in these rows, in whole seconds, which each clip's media playlist states in its opening and its
+// closing form.
+const TARGET_DURATION = 15
+
 // The options of a feed whose problems no row here reads, its reporter of no camera and its recorded sensor a synthetic one.
 const QUIET_FEED: ServedRecordingsOptions = {
   reporter: detachedReporter(),
@@ -140,13 +144,14 @@ function context(username?: string, accessoryUUID = CAMERA): ControllerAccessory
   }
 }
 
-// The served recordings, the policy and the reporter a management takes, the policy bound to no service and allowing no recording, and the reporter one
-// of no camera, which means each problem prints its bare sentence.
+// The served recordings, the policy, the reporter and the target duration a management takes, the policy bound to no service and allowing no recording,
+// and the reporter one of no camera, which means each problem prints its bare sentence.
 function options(): CMAFRecordingManagementOptions {
   return {
     feed: new ServedRecordings(QUIET_FEED),
     policy: new OperatingModePolicy(),
     reporter: detachedReporter(),
+    targetDuration: TARGET_DURATION,
   }
 }
 
@@ -280,7 +285,12 @@ async function clipCamera(
   operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, true)
 
   const mock = await MockIngestServer.start({ clientCAs: authority.pem, ...mockOptions })
-  const management = new CMAFRecordingManagement({ feed, policy, reporter })
+  const management = new CMAFRecordingManagement({
+    feed,
+    policy,
+    reporter,
+    targetDuration: TARGET_DURATION,
+  })
 
   management.handleAccessoryContext({
     accessoryInformation: information,
@@ -489,11 +499,12 @@ function segmentsOf(clip: bigint, count: number): string[] {
 }
 
 // The closing playlist of a clip whose segments each last one fragment and follow its first initialization segment, its key lines naming the clip
-// camera's content key.
+// camera's content key and its target the one the clip camera's management is made with.
 function closing(count: number): string {
   return closingMediaPlaylist({
     keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
     segments: Array.from({ length: count }, () => ({ initialization: 1, seconds: 4 })),
+    targetDuration: TARGET_DURATION,
   })
 }
 
@@ -1160,6 +1171,51 @@ describe('cMAFRecordingManagement', () => {
       ])
     })
 
+    it('states the target duration its management is made with in the opening and the closing form of a clip\'s media playlist, its later segment lasting '
+      + 'longer than that target', async () => {
+      await using camera = await clipCamera()
+
+      serve(camera)
+      await judge(camera, 0)
+
+      const clipID = await startAt(camera, placeOf(camera, 0))
+
+      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+
+      // A later fragment that outlasts the target, its decode time counting on from the first's.
+      const written = camera.writer.writePacket(mediaFragment({
+        decodeTime: FRAGMENT_TICKS,
+        defaultDuration: SAMPLE_DURATION,
+        samples: SAMPLES * 4,
+        trackId: 1,
+      }), camera.wallClock)
+
+      camera.recording.add(written)
+      await judge(camera, 1)
+
+      const later = camera.recording.fragment(1)!
+
+      await stopAt(camera, BigInt.asUintN(64, later.place + later.duration))
+
+      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+
+      // The opening form and the closing form, in the order the clip sent them.
+      const playlists = camera.mock.requests.filter(({ path }) => path === `${POINT_PATH}session_1/high/index.m3u8`).map(({ body }) => body.toString())
+
+      expect(playlists.map(playlist => /^#EXT-X-TARGETDURATION:(\d+)$/m.exec(playlist)?.[1])).toEqual([
+        String(TARGET_DURATION),
+        String(TARGET_DURATION),
+      ])
+      expect(playlists[1]).toBe(closingMediaPlaylist({
+        keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
+        segments: [
+          { initialization: 1, seconds: 4 },
+          { initialization: 1, seconds: 16 },
+        ],
+        targetDuration: TARGET_DURATION,
+      }))
+    })
+
     it('saves each Clip ID as the clip mark before answering it, one with no mark, and a restarted camera\'s first passing the restored mark by seventeen', async () => {
       await using camera = await clipCamera()
 
@@ -1181,6 +1237,7 @@ describe('cMAFRecordingManagement', () => {
         feed: camera.feed,
         policy: camera.policy,
         reporter: detachedReporter(),
+        targetDuration: TARGET_DURATION,
       })
 
       restarted.handleAccessoryContext(context(USERNAME))
@@ -2561,6 +2618,7 @@ describe('cMAFRecordingManagement', () => {
         feed,
         policy: new OperatingModePolicy(),
         reporter: detachedReporter(),
+        targetDuration: TARGET_DURATION,
       })
 
       management.handleAccessoryContext(context(USERNAME))
@@ -3098,6 +3156,10 @@ describe('cMAFRecordingManagement', () => {
     // The frames of a segment the recorder cuts from the recorded tier's stream of a keyframe every second, at its target of 4 seconds.
     const SEGMENT_FRAMES = 120
 
+    // The target duration a wired camera's media playlist states in its opening and its closing form: the longest segment its recording can cut at a
+    // prebuffer of nothing, the camera buffer's keyframe allowance.
+    const WIRED_TARGET_DURATION = 10
+
     // The accessories and cameras a row builds, destroyed and removed after it. No clip, session or policy outlives its row.
     const accessories: Accessory[] = []
     const cameras: CameraController[] = []
@@ -3144,10 +3206,10 @@ describe('cMAFRecordingManagement', () => {
       }
     }
 
-    // A camera with the capabilities block over the fixtures' video sensors that records from its camera buffer with no prebuffer, and the stream its
-    // recorded tier's demand handed out, which a row writes as fragmented MP4.
-    function wiredCamera(): { camera: CameraController, tier: () => TierStream } {
-      const { options, stream } = bufferCamera({ prebuffer: 0 })
+    // A camera with the capabilities block over the fixtures' video sensors that records from its camera buffer with the prebuffer given, none by default,
+    // and the stream its recorded tier's demand handed out, which a row writes as fragmented MP4.
+    function wiredCamera(prebuffer = 0): { camera: CameraController, tier: () => TierStream } {
+      const { options, stream } = bufferCamera({ prebuffer })
       const camera = new CameraController(options)
 
       cameras.push(camera)
@@ -3315,6 +3377,18 @@ describe('cMAFRecordingManagement', () => {
 
       expect(prefixedKeys(restored).slice(-3)).toEqual([KEYS.buffer, KEYS.key, KEYS.certificate])
       expect(restored[KEYS.key]!.UUID).toBe(Service.CameraKeyManagement.UUID)
+    })
+
+    it('makes its management with the longest segment the camera\'s recording can cut as each clip\'s target duration, the camera buffer\'s longest reach '
+      + 'at its prebuffer in whole seconds rounded up', () => {
+      expect([0, 2400, 5000, 30000].map((prebuffer) => {
+        const { camera } = wiredCamera(prebuffer)
+
+        camera.constructServices()
+
+        // @ts-expect-error: private access
+        return managementOf(camera).clipContext.targetDuration as number
+      })).toEqual([10, 13, 15, 40])
     })
 
     it('writes the producer reference time box into a capability camera\'s recording and serves it to the feed, and a legacy camera\'s goes out as yielded', async () => {
@@ -3548,6 +3622,7 @@ describe('cMAFRecordingManagement', () => {
         expect(body(clip, `session_${clipID}/high/index.m3u8`).toString()).toBe(closingMediaPlaylist({
           keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
           segments: Array.from({ length: SERVED }, () => ({ initialization: 1, seconds: 4 })),
+          targetDuration: WIRED_TARGET_DURATION,
         }))
       })
 
@@ -3796,6 +3871,7 @@ describe('cMAFRecordingManagement', () => {
       expect(playlist).toBe(closingMediaPlaylist({
         keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
         segments: [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 })),
+        targetDuration: WIRED_TARGET_DURATION,
       }))
     })
 
