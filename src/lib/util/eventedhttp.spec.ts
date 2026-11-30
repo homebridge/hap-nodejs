@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
 import { HAPHTTPCode } from '../HAPServer.js'
-import { EventedHTTPServer, EventedHTTPServerEvent, HAPConnection, HAPConnectionEvent } from './eventedhttp.js'
+import { EventedHTTPServer, EventedHTTPServerEvent, HAPConnection, HAPConnectionEvent, HAPConnectionState } from './eventedhttp.js'
 import { awaitEventOnce, PromiseTimeout } from './promise-utils.js'
 
 describe('eventedhttp', () => {
@@ -650,5 +650,21 @@ describe('HAPConnection', () => {
 
     expect(HAPConnection.prototype.disableEventNotificationsForAccessory.call(connection, 2)).toEqual([9, 10])
     expect([...registeredEvents]).toEqual(['12.9', '1.9'])
+  })
+
+  it.each([
+    { alive: true, authenticated: false, state: 'CONNECTING' as const },
+    { alive: true, authenticated: false, state: 'FULLY_SET_UP' as const },
+    { alive: true, authenticated: true, state: 'AUTHENTICATED' as const },
+    { alive: false, authenticated: false, state: 'TO_BE_TEARED_DOWN' as const },
+    { alive: false, authenticated: false, state: 'CLOSING' as const },
+    { alive: false, authenticated: false, state: 'CLOSED' as const },
+  ])('isAlive answers $alive and isAuthenticated $authenticated for a connection in the state $state', ({ alive, authenticated, state }) => {
+    const connection = { state: HAPConnectionState[state] } as unknown as HAPConnection
+
+    expect([
+      HAPConnection.prototype.isAlive.call(connection),
+      HAPConnection.prototype.isAuthenticated.call(connection),
+    ]).toEqual([alive, authenticated])
   })
 })

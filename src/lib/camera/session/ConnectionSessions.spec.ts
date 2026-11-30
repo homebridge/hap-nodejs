@@ -176,7 +176,7 @@ describe('connectionSessions', () => {
     expect(second.listenerCount('closed')).toBe(0)
   })
 
-  it('serves an authenticated connection until the table is marked destroyed, and never a connection that is not authenticated', () => {
+  it('serves a connection that is alive until the table is marked destroyed, and never a connection that closed', () => {
     const { sessions } = table()
     const connection = buildEmitterConnection()
     const closed = buildEmitterConnection()
@@ -191,25 +191,33 @@ describe('connectionSessions', () => {
     expect(sessions.serves(connection)).toBe(false)
   })
 
-  it('answers a session to its opener alone, and to nobody once its opener is not authenticated or the table is marked destroyed', () => {
+  // An unpaired opener is one a server in insecure mode lets through: alive, and never authenticated.
+  it.each([
+    { kind: 'a paired', paired: true },
+    { kind: 'an unpaired', paired: false },
+  ])('serves $kind opener that is alive and answers it its session alone, and serves nobody and answers nobody once its opener is not alive or the '
+    + 'table is marked destroyed', ({ paired }) => {
     const { sessions } = table()
-    const opener = buildEmitterConnection()
+    const opener = buildEmitterConnection('IPv6', { paired })
     const other = buildEmitterConnection()
     const a = session('a', opener)
 
     sessions.add(a)
 
+    expect(sessions.serves(opener)).toBe(true)
     expect(sessions.liveSession('a', opener)).toBe(a)
     expect(sessions.liveSession('a', other)).toBeUndefined()
     expect(sessions.liveSession('b', opener)).toBeUndefined()
 
-    const authenticated = vi.spyOn(opener, 'isAuthenticated').mockReturnValue(false)
+    const alive = vi.spyOn(opener, 'isAlive').mockReturnValue(false)
 
+    expect(sessions.serves(opener)).toBe(false)
     expect(sessions.liveSession('a', opener)).toBeUndefined()
 
-    authenticated.mockRestore()
+    alive.mockRestore()
     sessions.markDestroyed()
 
+    expect(sessions.serves(opener)).toBe(false)
     expect(sessions.liveSession('a', opener)).toBeUndefined()
     expect(sessions.get('a')).toBe(a)
   })

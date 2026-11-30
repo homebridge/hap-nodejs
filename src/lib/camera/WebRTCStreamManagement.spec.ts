@@ -610,6 +610,15 @@ describe('webRTCStreamManagement', () => {
         sdpAnswer: SDP_ANSWER,
       })
     })
+
+    // An unpaired connection is one a server in insecure mode lets through: alive, and never authenticated. The row reads no further than the first check.
+    it('passes a solicit from an unpaired connection that is alive through its first check, the engine asked for an offer', async () => {
+      const { engine, service } = harness()
+
+      await solicit(service, buildEmitterConnection('IPv6', { paired: false }))
+
+      expect(engine.createOffer).toHaveBeenCalledTimes(1)
+    })
   })
 
   describe('session commands', () => {

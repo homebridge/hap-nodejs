@@ -644,6 +644,7 @@ export function buildMockConnection(): HAPConnection {
     getLocalAddress: vi.fn().mockReturnValue('127.0.0.1'),
     setMaxListeners: vi.fn(),
     getMaxListeners: vi.fn().mockReturnValue(10),
+    isAlive: vi.fn().mockReturnValue(true),
     isAuthenticated: vi.fn().mockReturnValue(true),
     on: vi.fn(),
     removeListener: vi.fn(),

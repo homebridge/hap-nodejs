@@ -3227,6 +3227,44 @@ describe('transient characteristics', () => {
     await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
   })
 
+  // An unpaired writer is one a server in insecure mode lets through: alive until its close, and never authenticated.
+  it.each([
+    {
+      before: (): void => undefined,
+      held: ['AQEB', '', 1],
+      writer: 'that is alive',
+    },
+    {
+      before: (writer: HAPConnection): void => {
+        writer.emit(HAPConnectionEvent.CLOSED)
+      },
+      held: ['', '', 0],
+      writer: 'that closed before its write',
+    },
+  ])('holds a write\'s answer for an unpaired writer $writer as for a paired one, for its read alone and until its close', async ({ before, held }) => {
+    const characteristic = createTransientCharacteristic()
+    const unpaired = buildEmitterConnection('IPv6', { paired: false })
+    const other = buildEmitterConnection()
+    characteristic.onSet(() => 'AQEB')
+
+    before(unpaired)
+    await expect(characteristic.handleSetRequest('AQEC', unpaired)).resolves.toBe('AQEB')
+
+    const kept = [
+      await characteristic.handleGetRequest(unpaired),
+      await characteristic.handleGetRequest(other),
+      unpaired.listenerCount(HAPConnectionEvent.CLOSED),
+    ]
+
+    unpaired.emit(HAPConnectionEvent.CLOSED)
+
+    expect([
+      kept,
+      await characteristic.handleGetRequest(unpaired),
+      unpaired.listenerCount(HAPConnectionEvent.CLOSED),
+    ]).toEqual([held, '', 0])
+  })
+
   it('serves a held answer ahead of an onGet handler, which the writer\'s read does not call and another connection\'s read does', async () => {
     const characteristic = createTransientCharacteristic()
     const other = buildEmitterConnection()

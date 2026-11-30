@@ -2991,9 +2991,9 @@ export class Characteristic extends EventEmitter {
       return
     }
 
-    // A connection that no longer reads as authenticated is closing or closed, and a closed one would never release an answer, because its close
-    // listeners have run and been removed: it holds nothing.
-    if (!connection.isAuthenticated()) {
+    // A connection that is not alive is closing or closed, and a closed one would never release an answer, because its close listeners have run and been
+    // removed: it holds nothing.
+    if (!connection.isAlive()) {
       this.releaseTransientAnswers(connection)
       return
     }
