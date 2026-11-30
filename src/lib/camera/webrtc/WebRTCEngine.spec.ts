@@ -405,8 +405,8 @@ function streamOf(delegate: ScriptedDelegate, tierId: number): TierStream {
   return call[0]
 }
 
-// The fixture's sensor with its audio shared and the tier of the identifier given marked recorded, its tier set built by the options boundary, which
-// chooses its sound tier.
+// The fixture's sensor with its audio shared, recorded on the tier of the identifier given through the recording option, its tier set built by the
+// options boundary, which chooses its sound tier.
 function sharedTiers(recordedTierId: number): SensorStreamTiers {
   const sensor: CameraVideoSensor = {
     audio: { bitrate: 32, source: 'shared' },
@@ -418,7 +418,6 @@ function sharedTiers(recordedTierId: number): SensorStreamTiers {
       height,
       id: identifier,
       quality,
-      recorded: identifier === recordedTierId,
       width,
     })),
     uuid: SENSOR_UUID,
@@ -430,7 +429,7 @@ function sharedTiers(recordedTierId: number): SensorStreamTiers {
     },
   }
 
-  return validateVideoSensors([sensor], streaming, false).tierSets[0]
+  return validateVideoSensors([sensor], streaming, false, { tierId: recordedTierId }).tierSets[0]
 }
 
 // Each frame the picture stream of a video tier was handed, in the order handed: its time in milliseconds and the timestamp it was handed at, whole, read
@@ -1531,7 +1530,7 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it('takes a view\'s sound from the sound tier of a shared sensor marked recorded on a tier that is not its best, and none from the best tier\'s Opus, '
+    it('takes a view\'s sound from the sound tier of a shared sensor recorded on a tier that is not its best, and none from the best tier\'s Opus, '
       + 'which the best tier\'s stream reads as none', async () => {
       const tiers = sharedTiers(2)
       const { delegate, end, offer, offerRequest, peer, sent, ssrcs, table } = await sending({ tiers })

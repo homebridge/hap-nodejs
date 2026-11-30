@@ -1,4 +1,4 @@
-import type { CameraCapabilitiesOptions, CameraControllerOptions } from '../controller/index.js'
+import type { CameraBufferRecordingOptions, CameraCapabilitiesOptions, CameraControllerOptions } from '../controller/index.js'
 import type { CameraVideoSensor, CameraVideoTier, MultiTierStreamingOptions } from './StreamingOptions.js'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -51,28 +51,22 @@ function sourced(sensor: CameraVideoSensor, source: CameraVideoSensor['audio']['
   }
 }
 
-// A sensor marked recorded on the tier of the identifier given.
-function recordedOn(sensor: CameraVideoSensor, tierId: number): CameraVideoSensor {
-  return {
-    ...sensor,
-    tiers: sensor.tiers.map(tier => ({ ...tier, recorded: tier.id === tierId })),
-  }
-}
-
 // The second sensor advertising its tiers smallest first, its identifiers reversed: its best tier is its last, tier 3.
 const SMALLEST_FIRST: CameraVideoSensor = {
   ...SENSOR_B,
   tiers: SENSOR_B.tiers.map(tier => ({ ...tier, id: 4 - tier.id })).reverse(),
 }
 
-/* The cases of a sensor's sound, each named short enough to print whole in a title: the sensors a camera states, the one whose tier set a row reads, by its
- * index, the source and the sound tier the options boundary settles on that set, and the tiers whose settled entry reads that their stream must carry the
- * sensor's sound. A lesser tier is one that is not its sensor's best. The case of a sensor that is not the recorded sensor marks the first sensor recorded
- * on its tier 2, which means the second sensor's best tier is neither its first nor the one whose identifier the recorded tier carries.
+/* The cases of a sensor's sound, each named short enough to print whole in a title: the sensors a camera states, the recording option naming its recorded
+ * tier, if any, the one whose tier set a row reads, by its index, the source and the sound tier the options boundary settles on that set, and the tiers
+ * whose settled entry reads that their stream must carry the sensor's sound. A lesser tier is one that is not its sensor's best. The case of a sensor that
+ * is not the recorded sensor records the first sensor's tier 2, which means the second sensor's best tier is neither its first nor the one whose
+ * identifier the recorded tier carries.
  */
 const SOUND_CASES: {
   readonly name: string
   readonly sensors: CameraVideoSensor[]
+  readonly recording?: CameraBufferRecordingOptions
   readonly read: number
   readonly audioSource: 'shared' | 'tier'
   readonly soundTierId: number
@@ -98,7 +92,7 @@ const SOUND_CASES: {
   },
   {
     audioSource: 'shared',
-    name: 'is shared and recorded, none marked',
+    name: 'is shared and recorded by default',
     read: 0,
     sensors: [
       sourced(SENSOR_A, 'shared'),
@@ -108,10 +102,11 @@ const SOUND_CASES: {
   },
   {
     audioSource: 'shared',
-    name: 'is shared and marked on a lesser tier',
+    name: 'is shared and recorded on a lesser tier',
     read: 0,
+    recording: { tierId: 2 },
     sensors: [
-      recordedOn(sourced(SENSOR_A, 'shared'), 2),
+      sourced(SENSOR_A, 'shared'),
     ],
     soundTierId: 2,
     sounding: [2],
@@ -120,8 +115,9 @@ const SOUND_CASES: {
     audioSource: 'shared',
     name: 'is shared and not the recorded sensor',
     read: 1,
+    recording: { sensorUUID: SENSOR_A.uuid, tierId: 2 },
     sensors: [
-      recordedOn(SENSOR_A, 2),
+      SENSOR_A,
       sourced(SMALLEST_FIRST, 'shared'),
     ],
     soundTierId: 3,
@@ -129,10 +125,11 @@ const SOUND_CASES: {
   },
   {
     audioSource: 'tier',
-    name: 'states \'tier\', marked on a lesser tier',
+    name: 'states \'tier\', recorded on a lesser tier',
     read: 0,
+    recording: { tierId: 2 },
     sensors: [
-      recordedOn(sourced(SENSOR_A, 'tier'), 2),
+      sourced(SENSOR_A, 'tier'),
     ],
     soundTierId: 1,
     sounding: [1, 2, 3],
@@ -425,11 +422,6 @@ describe('multi-tier streaming options', () => {
   it('refuses each entry the boundary cannot state with a TypeError naming its member, warning nothing, a UUID that is no UUID ahead of every other', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const a = 'a1b2c3d4-0000-4000-8000-000000000001'
-    const b = 'b0000002-0000-4000-8000-000000000002'
-    const recordedFirst = (sensor: CameraVideoSensor): CameraVideoSensor => ({
-      ...sensor,
-      tiers: sensor.tiers.map(tier => ({ ...tier, recorded: tier.id === 1 })),
-    })
     const unencodable = tiersWith(tiers => tiers.map(tier => ({ ...tier, frameRate: 300 })))
     const cases: [CameraVideoSensor[], string][] = [
       [
@@ -455,13 +447,6 @@ describe('multi-tier streaming options', () => {
       ],
       [
         [
-          recordedFirst(SENSOR_A),
-          recordedFirst(SENSOR_B),
-        ],
-        `The tier 1 of the video sensor "${b}" is marked recorded beside the tier 1 of the video sensor "${a}", but a camera records one tier.`,
-      ],
-      [
-        [
           tiersWith(tiers => tiers.map(tier => ({ ...tier, peakBitrate: tier.bitrate - 100 }))),
         ],
         `The peakBitrate of the tier 1 of the video sensor "${a}", 1600 kbps, is below its bitrate of 1700 kbps.`,
@@ -477,12 +462,6 @@ describe('multi-tier streaming options', () => {
           tiersWith(tiers => tiers.map(tier => ({ ...tier, keepRunning: 'yes' as unknown as boolean }))),
         ],
         `The keepRunning of the tier 1 of the video sensor "${a}" is not a boolean.`,
-      ],
-      [
-        [
-          tiersWith(tiers => tiers.map(tier => ({ ...tier, recorded: 1 as unknown as boolean }))),
-        ],
-        `The recorded of the tier 1 of the video sensor "${a}" is not a boolean.`,
       ],
       [
         [
@@ -553,14 +532,36 @@ describe('multi-tier streaming options', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
-  it.each(SOUND_CASES)('settles on its tier set the source and the sound tier of a sensor that $name', ({ audioSource, read, sensors, soundTierId }) => {
-    const { tierSets } = validateVideoSensors(sensors, idleStreaming(), false)
+  it('reads nothing of a recorded member a JavaScript plugin gives its tiers, two marked true and one marked 1, and records the default tier', () => {
+    // An untyped caller can still write the member on its tiers, none of them the first sensor's best.
+    const marked = (sensor: CameraVideoSensor, marks: Record<number, unknown>): CameraVideoSensor => ({
+      ...sensor,
+      tiers: sensor.tiers.map(tier => (tier.id in marks)
+        ? { ...tier, recorded: marks[tier.id] } as CameraVideoTier
+        : tier),
+    })
+    const sensors = [
+      marked(SENSOR_A, { 2: true, 3: true }),
+      marked(SENSOR_B, { 1: 1 }),
+    ]
+
+    expect(() => new CameraController(withCapabilities(sensors))).not.toThrow()
+    expect(validateVideoSensors(sensors, idleStreaming(), false).recorded).toEqual({ sensorUUID: SENSOR_A.uuid, tierId: 1 })
+  })
+
+  it.each(SOUND_CASES)('settles on its tier set the source and the sound tier of a sensor that $name', ({ audioSource, read, recording, sensors, soundTierId }) => {
+    const { tierSets } = validateVideoSensors(sensors, idleStreaming(), false, recording)
 
     expect({ audioSource: tierSets[read].audioSource, soundTierId: tierSets[read].soundTierId }).toEqual({ audioSource, soundTierId })
   })
 
-  it.each(SOUND_CASES)('freezes on each settled entry of a sensor that $name whether its stream must carry the sensor\'s sound', ({ read, sensors, sounding }) => {
-    const { tiers } = validateVideoSensors(sensors, idleStreaming(), false).tierSets[read]
+  it.each(SOUND_CASES)('freezes on each settled entry of a sensor that $name whether its stream must carry the sensor\'s sound', ({
+    read,
+    recording,
+    sensors,
+    sounding,
+  }) => {
+    const { tiers } = validateVideoSensors(sensors, idleStreaming(), false, recording).tierSets[read]
     const entries = Array.from(tiers.values(), entry => ({
       frozen: Object.isFrozen(entry),
       sound: entry.sound,
