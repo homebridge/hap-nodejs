@@ -8,7 +8,7 @@ import type { Mp4Sample } from '../mp4/mp4Boxes.js'
 import type { RecordingPacket } from '../RecordingManagement.js'
 import type { CameraAudioTier, TierStream } from '../StreamingOptions.js'
 import type { TierTable } from '../TierTable.js'
-import type { BufferRecorder, RecordingAdmission } from './BufferRecorder.js'
+import type { BufferRecorder, RecorderPacket, RecordingAdmission } from './BufferRecorder.js'
 
 import { Buffer } from 'node:buffer'
 
@@ -16,11 +16,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   bufferCamera,
+  disposedOf,
   endsOf,
   FIRST_VIDEO_SENSOR,
   FRAME_TICKS,
   frames,
   handPublishedContext,
+  pendingStart,
   SOUND_TICKS,
   streamsOf,
   UNREAD_SOUND,
@@ -38,9 +40,9 @@ import {
   tierStreamInitialization,
 } from '../../../test-utils/mp4Fixtures.js'
 import { problemsOf } from '../../../test-utils/reporterFixtures.js'
-import { settle } from '../../../test-utils/settle.js'
+import { fakeTimeoutSignals, settle } from '../../../test-utils/settle.js'
 import { Characteristic } from '../../Characteristic.js'
-import { CameraController } from '../../controller/index.js'
+import { CameraController, DoorbellController } from '../../controller/index.js'
 import { HDSProtocolError, HDSProtocolSpecificErrorReason, HDSStatus, Protocols, Topics } from '../../datastream/index.js'
 import { Service } from '../../Service.js'
 import * as uuid from '../../util/uuid.js'
@@ -70,6 +72,9 @@ interface Rig {
 interface Reading {
   readonly packets: RecordingPacket[]
   done: boolean
+  // What the recording's iterable threw as it ended, absent for one that ended without: the close naming a reason of an end the recorder made before
+  // any media segment went.
+  thrown?: unknown
 }
 
 // One segment as the box readers read it back: each track's samples with their decode times.
@@ -90,20 +95,31 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-// The fixture's two-sensor camera with the camera capabilities block, recording its first video sensor's best tier from its camera buffer with the
-// prebuffer and the shouldRecord given, that sensor's audio stating the source given or none, its streaming delegate a script, configured, handed a
-// published context of an accessory of its own, whose problems it reads, and its recording allowed unless the row says otherwise.
-function rig({ allowed = true, audio = true, prebuffer = 0, shouldRecord, source }: {
+/* The fixture's two-sensor camera with the camera capabilities block, recording its first video sensor's best tier from its camera buffer with the
+ * shouldRecord given, that sensor's audio stating the source given or none, its streaming delegate a script, configured, handed a published context of an
+ * accessory of its own, whose problems it reads, and its recording allowed unless the row says otherwise. Given a prebuffer, it records in the
+ * prebuffered mode at that prebuffer, its recorded tier held while recording is allowed. Given none, it records on demand, its recorded tier marked
+ * keepRunning unless the row stops it: a running tier whose buffer spans nothing, held while streaming is allowed, which serves each recording at once
+ * from its latest keyframe with no lead-up.
+ */
+function rig({ allowed = true, audio = true, kept = true, prebuffer, shouldRecord, source }: {
   allowed?: boolean
   audio?: boolean
+  kept?: boolean
   prebuffer?: number
   shouldRecord?: CameraBufferRecordingOptions['shouldRecord']
   source?: CameraAudioTier['source']
 } = {}): Rig {
-  const { delegate, options, stream } = bufferCamera({ prebuffer, shouldRecord })
+  const { delegate, options, stream } = bufferCamera((prebuffer === undefined)
+    ? { mode: 'onDemand', shouldRecord }
+    : { prebuffer, shouldRecord })
   const [recordedSensor] = options.cameraCapabilities.videoSensors
 
   recordedSensor.audio = { ...recordedSensor.audio, source }
+
+  if ((prebuffer === undefined) && kept) {
+    recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))
+  }
 
   const camera = new CameraController(options)
   const accessoryUUID = uuid.generate(`buffer recorder spec camera ${cameras.length}`)
@@ -155,9 +171,10 @@ function initialize(stream: TierStream, options: { parameterSets?: readonly Buff
   stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, ...options }))
 }
 
-// A rig as the options given make it, whose recorded tier's buffer is ready, its stream started and a second and a half of its frames written.
+// A rig as the options given make it, by default in the prebuffered mode at a prebuffer of a second, whose recorded tier's buffer is ready, its stream
+// started and a second and a half of its frames written.
 function ready(options: Parameters<typeof rig>[0] = {}): Rig {
-  const made = rig(options)
+  const made = rig({ prebuffer: 1000, ...options })
 
   initialize(made.stream())
   frames(made.stream(), 0, 45)
@@ -202,13 +219,17 @@ function resized(width: number, height: number): Buffer {
   return data
 }
 
-// Reads a recording's packets as they come, in the background, until it ends.
+// Reads a recording's packets as they come, in the background, until it ends, keeping what its iterable throws as it ends.
 function read(recording: AsyncIterable<RecordingPacket>): Reading {
   const reading: Reading = { done: false, packets: [] }
 
   void (async () => {
-    for await (const packet of recording) {
-      reading.packets.push(packet)
+    try {
+      for await (const packet of recording) {
+        reading.packets.push(packet)
+      }
+    } catch (error) {
+      reading.thrown = error
     }
 
     reading.done = true
@@ -230,6 +251,13 @@ function segmentOf(data: Buffer): ReadSegment {
 // The media segments of a recording's packets: each packet after the initialization segment that is not the end marker.
 function segmentsOf(reading: Reading): ReadSegment[] {
   return reading.packets.slice(1).filter(({ data }) => data.length > 1).map(({ data }) => segmentOf(data))
+}
+
+// The reason of the close a recording's iterable threw as it ended, absent for one that ended without.
+function closeOf({ thrown }: Reading): HDSProtocolSpecificErrorReason | undefined {
+  return (thrown instanceof HDSProtocolError)
+    ? thrown.reason
+    : undefined
 }
 
 // The end marker: one zero octet marked last.
@@ -266,7 +294,7 @@ describe('bufferRecorder', () => {
       frames(filling.stream(), 0, 45)
 
       const partFilled = filling.recorder.admit(2)
-      const bare = rig()
+      const bare = rig({ prebuffer: 1000 })
 
       initialize(bare.stream(), { parameterSets: [] })
       frames(bare.stream(), 0, 45)
@@ -360,7 +388,7 @@ describe('bufferRecorder', () => {
 
     it('refuses as busy an open on a tier whose description holds the sequence and picture parameter sets alone and whose keyframes carry none, with one '
       + 'alert naming a keyframe without its parameter sets, after its tier\'s stream fault', async () => {
-      const partial = rig()
+      const partial = rig({ prebuffer: 1000 })
       const [, ...described] = TIER_STREAM_PARAMETER_SETS
 
       initialize(partial.stream(), { parameterSets: described })
@@ -390,7 +418,7 @@ describe('bufferRecorder', () => {
 
     it('refuses as busy an open of a camera out of service, raising no alert and telling of no recording, though its buffer filled while it was in '
       + 'service', async () => {
-      const out = rig()
+      const out = rig({ prebuffer: 1000 })
 
       initialize(out.stream())
       frames(out.stream(), 0, 45)
@@ -678,7 +706,7 @@ describe('bufferRecorder', () => {
       it('publishes one debug event naming its stream and its cause for each open it refuses, out of service, on a buffer not ready, answered false and '
         + 'stopped during its shouldRecord, and none for an open it admits', async () => {
         const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
-        const away = rig()
+        const away = rig({ prebuffer: 1000 })
         const filling = rig({ prebuffer: 2000 })
         const declining = asking(() => false)
         const { asked: stopped } = askedThrough(leaving => leaving.camera.updateSourceState('away'))
@@ -1595,9 +1623,12 @@ describe('bufferRecorder', () => {
       return durationsOf(segment).reduce((total, duration) => total + duration, 0)
     }
 
-    // A rig of the prebuffer given recording no sound, its buffer ready on two seconds of frames and its recording opened from their keyframe.
+    // A rig of the prebuffer given recording no sound, its buffer ready on two seconds of frames and its recording opened from their keyframe. A buffer of
+    // no prebuffer is the on-demand mode's, its recorded tier kept running.
     function opened(prebuffer: number, options: FrameOptions): Rig & { reading: Reading } {
-      const made = rig({ audio: false, prebuffer })
+      const made = rig((prebuffer === 0)
+        ? { audio: false }
+        : { audio: false, prebuffer })
 
       initialize(made.stream())
       frames(made.stream(), 0, 61, options)
@@ -1741,18 +1772,20 @@ describe('bufferRecorder', () => {
     // A recording's rig with the admission that served it, whose route takes the hub's own close, and the reading of its packets.
     type Opened = Rig & { admission: Extract<RecordingAdmission, { admitted: true }>, reading: Reading }
 
-    // A ready recording of one whole segment, its segment in progress opening at the keyframe of 4 seconds and holding later keyframes: its place holds
-    // the buffer past its span.
-    async function recording(options: FrameOptions = {}): Promise<Opened> {
-      const opened = rig()
+    /* A ready recording of one whole segment, its segment in progress opening at the keyframe of 4 seconds and holding later keyframes: its place holds
+     * the buffer past its span. Given a prebuffer, the camera records in the prebuffered mode at that prebuffer, its recorded tier held while recording
+     * is allowed, and its buffer is ready once its second frame stands a prebuffer of 1 millisecond past the keyframe it opens on.
+     */
+    async function recording(options: FrameOptions = {}, prebuffer?: number): Promise<Opened> {
+      const opened = rig({ prebuffer })
 
       initialize(opened.stream())
-      frames(opened.stream(), 0, 1, options)
+      frames(opened.stream(), 0, 2, options)
 
       const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
       const reading = read(admission.serve())
 
-      frames(opened.stream(), 1, 200, options)
+      frames(opened.stream(), 2, 200, options)
       await settle()
 
       return { ...opened, admission, reading }
@@ -2004,7 +2037,8 @@ describe('bufferRecorder', () => {
         ({ camera }: Rig) => camera.handleControllerRemoved(),
       ],
     ] as const)('ends once at %s, %s, with the end marker after its last whole segment, the hold released and the buffer emptied', async (_route, outcome, end) => {
-      const opened = await recording()
+      // The prebuffered mode's hold, which each of these stops releases.
+      const opened = await recording({}, 1)
       // The tier's buffer as the recording found it, which the camera's tier tables do not reach once it is removed.
       const buffer = opened.buffer()!
 
@@ -2431,7 +2465,8 @@ describe('bufferRecorder', () => {
       expect(opened.reading.packets.at(-1)).toEqual(MARKER)
     })
 
-    it('ends once at a ceiling\'s trim past its place, as failed, with the end marker', async () => {
+    it('ends once at a ceiling\'s trim past its place, as failed, before any media segment, closed with the reason UNEXPECTED_FAILURE and no end '
+      + 'marker', async () => {
       const opened = rig()
 
       initialize(opened.stream())
@@ -2453,7 +2488,8 @@ describe('bufferRecorder', () => {
         },
       ])
       expect(opened.alerts.map(({ kind }) => kind)).toEqual(['buffer-trimmed'])
-      expect(reading.packets.at(-1)).toEqual(MARKER)
+      expect(reading.packets.map(({ isLast }) => isLast)).toEqual([false])
+      expect(closeOf(reading)).toBe(HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE)
     })
 
     it('counts no silence on a demand a recording-ended listener ended inside the trim that ended its recording, the tier\'s next silence still told', async () => {
@@ -2482,6 +2518,1304 @@ describe('bufferRecorder', () => {
         'stream-failed',
         'tier-failed',
       ])
+    })
+  })
+
+  describe('the prebuffered mode beside the on-demand one', () => {
+    it('leaves the demand standing at a recording\'s end with motion not raised while recording is allowed', async () => {
+      const opened = rig({ prebuffer: 1 })
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 2)
+      read(opened.recorder.handleRecordingStreamRequest(1))
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect([
+        opened.ends.map(({ outcome }) => outcome),
+        streamsOf(opened.delegate).length,
+        endsOf(opened.delegate),
+      ]).toEqual([
+        ['ended'],
+        1,
+        0,
+      ])
+    })
+
+    it('leaves the demand standing at motion\'s fall with no recording open', async () => {
+      const opened = rig({ prebuffer: 1 })
+
+      opened.camera.updateMotionDetected(true)
+      opened.camera.updateMotionDetected(false)
+      await settle()
+
+      expect([
+        streamsOf(opened.delegate).length,
+        endsOf(opened.delegate),
+      ]).toEqual([1, 0])
+    })
+
+    it.each([
+      { mode: 'the prebuffered mode', prebuffer: 1 },
+      { mode: 'the on-demand mode on a tier marked keepRunning', prebuffer: undefined },
+    ])('carries a recording that has opened across its stream\'s failure in $mode, telling of no end, and resumes it at the next keyframe the keeper\'s '
+      + 'next ask brings', async ({ prebuffer }) => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const opened = rig({ prebuffer })
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 2)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      frames(opened.stream(), 2, 160)
+      await settle()
+
+      const before = segmentsOf(reading).length
+
+      opened.stream().fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(1000)
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 160)
+      await settle()
+
+      expect([
+        before,
+        opened.ends,
+        streamsOf(opened.delegate).length,
+        segmentsOf(reading).length > before + 1,
+      ]).toEqual([1, [], 2, true])
+    })
+
+    /* A recording at a prebuffer of a second that has sent its initialization segment and no media segment, the second and a half of frames the ready
+     * buffer holds closing no segment at the four-second target. The hub's client opened it, and reads what the camera sent.
+     */
+    async function initialized(): Promise<Rig & { client: DataStreamClient }> {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const opened = ready({ prebuffer: 1000 })
+      const client = await DataStreamClient.connect(opened.camera.recordingManagement!.dataStreamManagement)
+
+      openRecording(client, 1)
+      await settle()
+
+      return { ...opened, client }
+    }
+
+    it.each([
+      {
+        closing: 'recording turned off',
+        end: (opened: Rig): void => opened.allow(false),
+        failure: [],
+        outcome: 'cancelled',
+        reason: HDSProtocolSpecificErrorReason.CANCELLED,
+      },
+      {
+        closing: 'a long gap whose close of the segment in progress throws',
+        end: (opened: Rig): void => {
+          vi.spyOn(opened.buffer()!, 'walk').mockImplementation(() => {
+            throw new Error('The walk failed.')
+          })
+          vi.advanceTimersByTime(10000)
+        },
+        failure: ['library-failure'],
+        outcome: 'gap',
+        reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+      },
+      {
+        closing: 'a throw from its own call as a place',
+        end: (opened: Rig): void => {
+          vi.spyOn(opened.buffer()!, 'walk').mockImplementation(() => {
+            throw new Error('The walk failed.')
+          })
+          frames(opened.stream(), 45, 46)
+        },
+        failure: ['library-failure'],
+        outcome: 'failed',
+        reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+      },
+    ])('closes to the hub with a reason, and no end marker, a prebuffered recording that has sent no media segment at $closing', async ({
+      end,
+      failure,
+      outcome,
+      reason,
+    }) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const opened = await initialized()
+
+      end(opened)
+      await settle()
+
+      expect([
+        opened.ends.map(ended => [ended.outcome, ended.segments]),
+        opened.alerts.map(({ kind }) => kind).filter(kind => kind === 'library-failure'),
+        opened.client.events(Protocols.DATA_SEND, Topics.DATA).map(({ endOfStream }) => endOfStream),
+        opened.client.events(Protocols.DATA_SEND, Topics.CLOSE).map(({ reason: named }) => named),
+      ]).toEqual([
+        [
+          [outcome, 0],
+        ],
+        failure,
+        [false],
+        [reason],
+      ])
+    })
+
+    it('sends the segment in progress as it stands and then the end marker at a plain long gap after the initialization segment alone, as a gap of one '
+      + 'segment', async () => {
+      const opened = await initialized()
+
+      vi.advanceTimersByTime(10000)
+      await settle()
+
+      expect([
+        opened.ends.map(ended => [ended.outcome, ended.segments]),
+        opened.client.events(Protocols.DATA_SEND, Topics.DATA).map(({ endOfStream }) => endOfStream),
+        opened.client.events(Protocols.DATA_SEND, Topics.CLOSE),
+      ]).toEqual([
+        [
+          ['gap', 1],
+        ],
+        [false, false, true],
+        [],
+      ])
+    })
+  })
+
+  describe('on demand', () => {
+    // The NTP time of 2026-11-12T00:00:00.000Z, which a stream states for its picture's decode time zero, and that moment as a wall clock.
+    const CLOCK = 0xEE9F800000000000n
+    const MOMENT = Date.parse('2026-11-12T00:00:00.000Z')
+
+    /* An on-demand camera whose recorded tier no reason holds until a hub's open, unless the row marks it kept running, Motion Detected raised where the
+     * row says, the clock faked, and a hub's client connected to its recording management. The start's bound is routed through the faked clock unless
+     * the row leaves it unbounded, on the runtime's own timer, which the faked clock neither runs nor counts: a row that reads the faked clock's count of
+     * timers does.
+     */
+    async function demanding({ bounded = true, kept = false, motion = false, shouldRecord }: {
+      bounded?: boolean
+      kept?: boolean
+      motion?: boolean
+      shouldRecord?: CameraBufferRecordingOptions['shouldRecord']
+    } = {}): Promise<Rig & { client: DataStreamClient }> {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      if (bounded) {
+        fakeTimeoutSignals()
+      }
+
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const made = rig({ kept, shouldRecord })
+
+      if (motion) {
+        made.camera.updateMotionDetected(true)
+      }
+
+      const client = await DataStreamClient.connect(made.camera.recordingManagement!.dataStreamManagement)
+
+      return { ...made, client }
+    }
+
+    // A hub's close of the recording stream given, with the reason given.
+    function hubClose(client: DataStreamClient, streamId: number, reason: HDSProtocolSpecificErrorReason): void {
+      client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason, streamId })
+    }
+
+    // The data events the hub received of a stream, and the reasons of the closes it received.
+    function dataOf(client: DataStreamClient, streamId = 1): Record<string, any>[] {
+      return client.events(Protocols.DATA_SEND, Topics.DATA).filter(event => event.streamId === streamId)
+    }
+
+    function closesOf(client: DataStreamClient): HDSProtocolSpecificErrorReason[] {
+      return client.events(Protocols.DATA_SEND, Topics.CLOSE).map(({ reason }) => reason as HDSProtocolSpecificErrorReason)
+    }
+
+    // The recording management's stream, absent once none stands.
+    function recordingStreamOf({ camera }: Rig): unknown {
+      // @ts-expect-error: private access
+      return camera.recordingManagement?.recordingStream
+    }
+
+    // Writes a stream's initialization segment and a keyframe a decoder can read.
+    function picture(stream: TierStream): void {
+      initialize(stream)
+      frames(stream, 0, 1)
+    }
+
+    // The moments of the delegate's starts from the moment given, each start refused at once and recorded at its moment.
+    function refusing(delegate: ScriptedTierDelegate): () => number[] {
+      const from = performance.now()
+      const moments: number[] = []
+
+      delegate.tierDemandStarted.mockImplementation(async () => {
+        moments.push(performance.now() - from)
+        throw new Error('The camera is busy.')
+      })
+
+      return () => moments
+    }
+
+    /* The faked clock's count of timers a millisecond before a waiting recording's failsafe would fall, 30 seconds after the open made at the moment given,
+     * and the ends told once that moment has passed: an end that left the failsafe standing leaves it among those timers.
+     */
+    async function atFailsafe({ ends }: Rig, open: number): Promise<number[]> {
+      await vi.advanceTimersByTimeAsync(open + 29999 - performance.now())
+
+      const pending = vi.getTimerCount()
+
+      await vi.advanceTimersByTimeAsync(1)
+
+      return [pending, ends.length]
+    }
+
+    it('answers a hub\'s open with success and sends nothing, telling recording-started at once and then calling tierDemandStarted once for the recorded '
+      + 'tier, and refuses as busy an open shouldRecord declines and one out of service, starting nothing', async () => {
+      const answers = [true, false]
+      const opened = await demanding({
+        shouldRecord: () => answers.shift()!,
+      })
+      const told: string[] = []
+      const start = opened.delegate.tierDemandStarted.getMockImplementation()!
+
+      opened.camera.on('recording-started', () => told.push('started'))
+      opened.delegate.tierDemandStarted.mockImplementation(async (stream, signal) => {
+        told.push(`started ${stream.tier.sensorUUID} ${stream.tier.id}`)
+        await start(stream, signal)
+      })
+      await settle()
+
+      const unopened = streamsOf(opened.delegate).length
+      const admitted = openRecording(opened.client, 1)
+
+      await settle()
+
+      const answered = opened.client.answerTo(admitted)?.header.status
+      const sent = dataOf(opened.client).length
+
+      hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      const declined = openRecording(opened.client, 2)
+
+      await settle()
+      opened.camera.updateSourceState('away')
+
+      const away = openRecording(opened.client, 3)
+
+      await settle()
+
+      expect([
+        unopened,
+        answered,
+        sent,
+        told,
+        opened.client.answerTo(declined)?.message,
+        opened.client.answerTo(away)?.message,
+        streamsOf(opened.delegate).length,
+      ]).toEqual([
+        0,
+        HDSStatus.SUCCESS,
+        0,
+        ['started', `started ${SENSOR_UUID} 1`],
+        { status: HDSProtocolSpecificErrorReason.BUSY },
+        { status: HDSProtocolSpecificErrorReason.BUSY },
+        1,
+      ])
+    })
+
+    it('opens a waiting recording at the first decodable keyframe, its stream\'s initialization segment ending nothing and a keyframe a decoder cannot '
+      + 'read passed over, its first segment leaving at the keyframe four seconds on and stamped when its opening keyframe was taken', async () => {
+      const opened = rig({ kept: false })
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
+      const stream = opened.stream()
+
+      // The stream's description holds no parameter sets, its first keyframe carries none, and its keyframe of a second carries them in band.
+      initialize(stream, { parameterSets: [] })
+      frames(stream, 0, 30, { clock: CLOCK })
+      await settle()
+
+      const passed = reading.packets.length
+
+      frames(stream, 30, 150, { clock: CLOCK, inBand: true })
+      await settle()
+
+      const before = reading.packets.length
+
+      frames(stream, 150, 151, { clock: CLOCK, inBand: true })
+      await settle()
+
+      const [initialization, first] = reading.packets as RecorderPacket[]
+      const moov = walkBoxes(initialization.data).boxes.find(({ type }) => type === 'moov')!
+      const [video] = readTrackBoxes(initialization.data, moov)
+
+      expect([
+        passed,
+        before,
+        reading.packets.length,
+        opened.ends,
+        readTrackBoxParameterSets(initialization.data, video, { lengthSize: 4, limit: 16384 })?.units,
+        first.wallClock,
+      ]).toEqual([
+        0,
+        1,
+        2,
+        [],
+        TIER_STREAM_PARAMETER_SETS,
+        MOMENT + 1000,
+      ])
+    })
+
+    it.each([
+      {
+        held: 'under keepRunning',
+        made: (): Rig => rig(),
+      },
+      {
+        held: 'by a viewer',
+        made: (): Rig => {
+          const opened = rig({ kept: false })
+          // @ts-expect-error: private access
+          const table = opened.recorder.options.tierTable(SENSOR_UUID) as TierTable
+
+          table.joinFrames(table.videoTiers.get(1)!, 'video', {
+            tierFailed: () => undefined,
+          }, {
+            take: () => undefined,
+          })
+
+          return opened
+        },
+      },
+    ])('serves an open at once from the latest keyframe of a tier held $held, with no second tierDemandStarted', async ({ made }) => {
+      const opened = made()
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 45, { clock: CLOCK })
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+
+      const atOnce = reading.packets.length
+
+      frames(opened.stream(), 45, 151, { clock: CLOCK })
+      await settle()
+
+      expect([
+        atOnce,
+        (reading.packets[1] as RecorderPacket).wallClock,
+        streamsOf(opened.delegate).length,
+      ]).toEqual([1, MOMENT + 1000, 1])
+    })
+
+    it('ends a waiting recording at a hub\'s normal close as ended with no segment and nothing sent, and with motion not raised ends the demand, leaving '
+      + 'no failsafe standing', async () => {
+      const opened = await demanding({ bounded: false })
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const open = performance.now()
+
+      openRecording(opened.client, 1)
+      await settle()
+      hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      expect([
+        opened.ends,
+        dataOf(opened.client),
+        events.filter(({ kind }) => kind === 'recording-ended').map(({ dropped, seconds }) => ({ dropped, seconds })),
+        endsOf(opened.delegate),
+      ]).toEqual([
+        [
+          {
+            outcome: 'ended',
+            reason: HDSProtocolSpecificErrorReason.NORMAL,
+            segments: 0,
+            sensorUUID: SENSOR_UUID,
+            streamId: 1,
+            tierId: 1,
+          },
+        ],
+        [],
+        [
+          {
+            dropped: 0,
+            seconds: 0,
+          },
+        ],
+        1,
+      ])
+      expect(await atFailsafe(opened, open)).toEqual([0, 1])
+    })
+
+    it.each([
+      { cleared: false, ended: 0, motion: 'raised' },
+      { cleared: true, ended: 1, motion: 'cleared before the close' },
+    ])('ends a waiting recording at a hub\'s TIMEOUT close 16.5 seconds on as failed with one warning, motion $motion, and serves the hub\'s second open '
+      + 'at once from the stream\'s latest keyframe where motion kept it', async ({ cleared, ended }) => {
+      const opened = await demanding({ motion: true })
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+
+      openRecording(opened.client, 1)
+      await settle()
+      await vi.advanceTimersByTimeAsync(16500)
+
+      if (cleared) {
+        opened.camera.updateMotionDetected(false)
+      }
+
+      hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
+      await settle()
+
+      expect([
+        opened.starts.length,
+        opened.ends.map(({ outcome, reason, segments }) => [outcome, reason, segments]),
+        opened.alerts.filter(({ kind }) => kind === 'recording-timed-out').length,
+        events.filter(({ kind }) => kind === 'recording-ended').map(({ dropped, seconds }) => [dropped, seconds]),
+        endsOf(opened.delegate),
+      ]).toEqual([
+        1,
+        [
+          ['failed', HDSProtocolSpecificErrorReason.TIMEOUT, 0],
+        ],
+        1,
+        [
+          [0, 0],
+        ],
+        ended,
+      ])
+
+      if (cleared) {
+        return
+      }
+
+      await vi.advanceTimersByTimeAsync(5000)
+      picture(opened.stream())
+      openRecording(opened.client, 2)
+      await settle()
+
+      expect([
+        dataOf(opened.client, 2).length,
+        streamsOf(opened.delegate).length,
+      ]).toEqual([1, 1])
+    })
+
+    it('ends a waiting recording at its connection\'s close as failed with no reason, and ends the demand, leaving no failsafe standing', async () => {
+      const opened = await demanding({ bounded: false })
+      const open = performance.now()
+
+      openRecording(opened.client, 1)
+      await settle()
+      opened.client.closeSocket()
+      await settle()
+
+      expect([
+        opened.ends,
+        endsOf(opened.delegate),
+      ]).toStrictEqual([
+        [
+          {
+            outcome: 'failed',
+            segments: 0,
+            sensorUUID: SENSOR_UUID,
+            streamId: 1,
+            tierId: 1,
+          },
+        ],
+        1,
+      ])
+      expect(await atFailsafe(opened, open)).toEqual([0, 1])
+    })
+
+    it.each([
+      {
+        closes: [HDSProtocolSpecificErrorReason.CANCELLED],
+        stop: ({ allow }: Rig): void => allow(false),
+        stopping: 'Recording Active off',
+      },
+      {
+        closes: [HDSProtocolSpecificErrorReason.CANCELLED],
+        stop: ({ services }: Rig): void => {
+          services['cameraCapabilities:cameraCapabilities']!.getCharacteristic(Characteristic.ManuallyDisabled).updateValue(1)
+        },
+        stopping: 'Manually Disabled',
+      },
+      {
+        closes: [HDSProtocolSpecificErrorReason.NOT_ALLOWED],
+        stop: ({ camera }: Rig): void => {
+          camera.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive)
+            .updateValue(Characteristic.HomeKitCameraActive.OFF)
+        },
+        stopping: 'HomeKit Camera Active off',
+      },
+      {
+        closes: [HDSProtocolSpecificErrorReason.CANCELLED],
+        stop: ({ camera }: Rig): void => camera.updateSourceState('away'),
+        stopping: 'the source stated away',
+      },
+      {
+        closes: [HDSProtocolSpecificErrorReason.CANCELLED],
+        stop: ({ accessoryUUID, camera }: Rig): void => camera.handleAccessoryContext({
+          accessoryInformation: new Service.AccessoryInformation('Camera') as AccessoryInformation,
+          accessoryUUID,
+          published: false,
+          username: undefined,
+        }),
+        stopping: 'the unpublish',
+      },
+      {
+        closes: [HDSProtocolSpecificErrorReason.CANCELLED],
+        stop: ({ camera }: Rig): void => camera.handleFactoryReset(),
+        stopping: 'a factory reset',
+      },
+      {
+        closes: [],
+        stop: ({ camera }: Rig): void => camera.handleControllerRemoved(),
+        stopping: 'the removal',
+      },
+    ])('ends a waiting recording at $stopping as cancelled once, the demand ended and no recording stream left, the hub sent no data, leaving no '
+      + 'failsafe standing', async ({
+      closes,
+      stop,
+    }) => {
+      const opened = await demanding({ bounded: false })
+      const management = opened.camera.recordingManagement!
+      const open = performance.now()
+
+      openRecording(opened.client, 1)
+      await settle()
+      stop(opened)
+      await settle()
+
+      expect([
+        opened.ends.map(({ outcome }) => outcome),
+        endsOf(opened.delegate),
+        // @ts-expect-error: private access
+        management.recordingStream,
+        dataOf(opened.client),
+        closesOf(opened.client),
+      ]).toEqual([
+        ['cancelled'],
+        1,
+        undefined,
+        [],
+        closes,
+      ])
+      expect(await atFailsafe(opened, open)).toEqual([0, 1])
+    })
+
+    it('closes an opened recording that has sent its initialization segment and no media segment as cancelled at Recording Active off, sending no end '
+      + 'marker', async () => {
+      const opened = await demanding()
+
+      openRecording(opened.client, 1)
+      await settle()
+      picture(opened.stream())
+      await settle()
+      opened.allow(false)
+      await settle()
+
+      expect([
+        opened.ends.map(({ outcome, segments }) => [outcome, segments]),
+        dataOf(opened.client).map(({ endOfStream, packets: [{ metadata }] }) => [metadata.dataType, endOfStream]),
+        closesOf(opened.client),
+        recordingStreamOf(opened),
+      ]).toEqual([
+        [
+          ['cancelled', 0],
+        ],
+        [
+          ['mediaInitialization', false],
+        ],
+        [HDSProtocolSpecificErrorReason.CANCELLED],
+        undefined,
+      ])
+    })
+
+    describe('its failsafe', () => {
+      // The end of a waiting recording the failsafe ends, which carries no reason.
+      const FAILED = {
+        outcome: 'failed',
+        segments: 0,
+        sensorUUID: SENSOR_UUID,
+        streamId: 1,
+        tierId: 1,
+      }
+
+      it('keeps a waiting recording through a refused first start, the keeper\'s ask after its first wait serving it from the next start\'s stream',
+        async () => {
+          const opened = await demanding()
+
+          opened.delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
+          openRecording(opened.client, 1)
+          await settle()
+
+          const refused = [opened.ends.length, streamsOf(opened.delegate).length]
+
+          await vi.advanceTimersByTimeAsync(1000)
+          picture(opened.stream())
+          await settle()
+
+          expect([
+            refused,
+            streamsOf(opened.delegate).length,
+            dataOf(opened.client).map(({ packets: [{ metadata }] }) => metadata.dataType),
+            opened.ends,
+          ]).toEqual([
+            [0, 1],
+            2,
+            ['mediaInitialization'],
+            [],
+          ])
+        })
+
+      it.each([
+        {
+          asked: [
+            0,
+            1000,
+            3000,
+            7000,
+            15000,
+            31000,
+            61000,
+          ],
+          motion: true,
+        },
+        {
+          asked: [0, 1000, 3000, 7000, 15000],
+          motion: false,
+        },
+      ])('ends a waiting recording whose starts keep refusing 30 seconds after its open, still waiting at 29.999 seconds, as failed with no reason and '
+        + 'closed with UNEXPECTED_FAILURE, motion raised $motion', async ({ asked, motion }) => {
+        const opened = await demanding({ motion })
+        const moments = refusing(opened.delegate)
+
+        openRecording(opened.client, 1)
+        await settle()
+        await vi.advanceTimersByTimeAsync(29999)
+
+        const waiting = [opened.ends.length, moments().length]
+
+        await vi.advanceTimersByTimeAsync(1)
+
+        const ended = opened.ends.map(end => ({ ...end }))
+
+        await vi.advanceTimersByTimeAsync(31000)
+
+        expect([
+          waiting,
+          ended,
+          closesOf(opened.client),
+          opened.alerts.filter(({ kind }) => kind === 'plugin-failure').length,
+          opened.alerts.filter(({ kind }) => kind === 'tier-failed').length,
+          moments(),
+        ]).toStrictEqual([
+          [0, 5],
+          [FAILED],
+          [HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+          asked.length,
+          1,
+          asked,
+        ])
+      })
+
+      // The start's cut falls at the failsafe's moment too, and either may run first: the row reads the end and the close alone, which both orders give.
+      it('ends a waiting recording whose start never settles 30 seconds after its open, still waiting at 29.999 seconds, closed with UNEXPECTED_FAILURE',
+        async () => {
+          const opened = await demanding()
+
+          pendingStart(opened.delegate)
+          openRecording(opened.client, 1)
+          await settle()
+          await vi.advanceTimersByTimeAsync(29999)
+
+          const waiting = opened.ends.length
+
+          await vi.advanceTimersByTimeAsync(1)
+
+          expect([
+            waiting,
+            opened.ends,
+            closesOf(opened.client),
+          ]).toStrictEqual([
+            0,
+            [FAILED],
+            [HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+          ])
+        })
+
+      it('ends a waiting recording whose start settled 5 seconds after its open and brought no picture 30 seconds after its open, before that stream\'s '
+        + 'first-sample failure, still waiting at 29.999 seconds', async () => {
+        const opened = await demanding()
+        const pending = pendingStart(opened.delegate)
+
+        openRecording(opened.client, 1)
+        await settle()
+        await vi.advanceTimersByTimeAsync(5000)
+        pending.resolve()
+        await vi.advanceTimersByTimeAsync(24999)
+
+        const waiting = opened.ends.length
+
+        await vi.advanceTimersByTimeAsync(1)
+
+        expect([
+          waiting,
+          opened.ends,
+          closesOf(opened.client),
+        ]).toStrictEqual([
+          0,
+          [FAILED],
+          [HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+        ])
+      })
+
+      it('ends a waiting recording whose stream brings pictures and no decodable keyframe 30 seconds after its open, those pictures moving its clocks on, '
+        + 'still waiting at 29.999 seconds', async () => {
+        const opened = await demanding()
+
+        openRecording(opened.client, 1)
+        await settle()
+
+        const stream = opened.stream()
+
+        // Half a second of frames at each half second of the clock through 29.5 seconds, its keyframes and its description holding no parameter sets.
+        initialize(stream, { parameterSets: [] })
+        frames(stream, 0, 15)
+
+        for (let index = 15; index < 900; index += 15) {
+          await vi.advanceTimersByTimeAsync(500)
+          frames(stream, index, index + 15)
+        }
+
+        await vi.advanceTimersByTimeAsync(499)
+
+        const waiting = opened.ends.length
+
+        await vi.advanceTimersByTimeAsync(1)
+
+        expect([
+          waiting,
+          opened.ends,
+          closesOf(opened.client),
+        ]).toStrictEqual([
+          0,
+          [FAILED],
+          [HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+        ])
+      })
+
+      it('ends a waiting recording whose open joins a failed demand another holder keeps 30 seconds after its open, calling no tierDemandStarted, still '
+        + 'waiting at 29.999 seconds', async () => {
+        const opened = await demanding()
+        // @ts-expect-error: private access
+        const table = opened.recorder.options.tierTable(SENSOR_UUID) as TierTable
+
+        // A hold of the tier table's joins the tier a second before the open, its start settling at once, and keeps the demand once its stream fails:
+        // that second keeps the hold's own start bound and first-sample bound off the failsafe's moment.
+        table.hold(table.videoTiers.get(1)!, {
+          tierFailed: () => undefined,
+        })
+        opened.stream().fail('The camera went away.')
+        await vi.advanceTimersByTimeAsync(1000)
+        openRecording(opened.client, 1)
+        await settle()
+
+        const joined = streamsOf(opened.delegate).length
+
+        await vi.advanceTimersByTimeAsync(29999)
+
+        const waiting = opened.ends.length
+
+        await vi.advanceTimersByTimeAsync(1)
+
+        expect([
+          joined,
+          waiting,
+          opened.ends,
+          closesOf(opened.client),
+        ]).toStrictEqual([
+          1,
+          0,
+          [FAILED],
+          [HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+        ])
+      })
+
+      // Each arm writes what it writes of the stream before the open and after it, and the row then writes half a second of frames at each half second of
+      // the clock until 31 seconds after the open: one recording opens at its first decodable keyframe, its stream started a second after the open, and one
+      // opens inside its serve on a tier kept running, a second of its stream written before the open.
+      it.each([
+        {
+          after: async (opened: Rig): Promise<void> => {
+            await vi.advanceTimersByTimeAsync(1000)
+            initialize(opened.stream())
+          },
+          before: async (): Promise<void> => undefined,
+          kept: false,
+          opening: 'opens at its first decodable keyframe',
+        },
+        {
+          after: async (): Promise<void> => undefined,
+          before: async (opened: Rig, write: () => Promise<void>): Promise<void> => {
+            initialize(opened.stream())
+            await write()
+            await write()
+          },
+          kept: true,
+          opening: 'opens in its serve on a kept tier',
+        },
+      ])('leaves no failsafe standing on a recording that $opening, which tells no end and receives no close through 31 seconds from the open as its '
+        + 'media segments leave', async ({ after, before, kept }) => {
+        const opened = await demanding({ kept })
+        let next = 0
+        // Half a second of frames, and then half a second of the clock.
+        const write = async (): Promise<void> => {
+          frames(opened.stream(), next, next + 15)
+          next += 15
+          await vi.advanceTimersByTimeAsync(500)
+        }
+
+        await before(opened, write)
+
+        const open = performance.now()
+
+        openRecording(opened.client, 1)
+        await settle()
+        await after(opened)
+
+        while (performance.now() - open < 31000) {
+          await write()
+        }
+
+        expect([
+          opened.ends,
+          closesOf(opened.client),
+          dataOf(opened.client).some(({ packets: [{ metadata }] }) => metadata.dataType === 'mediaFragment'),
+        ]).toEqual([
+          [],
+          [],
+          true,
+        ])
+      })
+
+      it('keeps a second open waiting through the cut of a start the first open made, which falls 8.5 seconds into its wait, and serves it from the '
+        + 'keeper\'s next ask', async () => {
+        const opened = await demanding({ motion: true })
+
+        pendingStart(opened.delegate)
+        openRecording(opened.client, 1)
+        await settle()
+        await vi.advanceTimersByTimeAsync(16500)
+        hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
+        await vi.advanceTimersByTimeAsync(5000)
+        openRecording(opened.client, 2)
+        await settle()
+
+        const joined = streamsOf(opened.delegate).length
+
+        await vi.advanceTimersByTimeAsync(9000)
+
+        const cut = opened.ends.length
+
+        await vi.advanceTimersByTimeAsync(500)
+        picture(opened.stream())
+        await settle()
+
+        expect([
+          joined,
+          cut,
+          streamsOf(opened.delegate).length,
+          opened.ends.map(({ outcome, streamId }) => [outcome, streamId]),
+          dataOf(opened.client, 2).length,
+        ]).toEqual([
+          1,
+          1,
+          2,
+          [
+            ['failed', 1],
+          ],
+          1,
+        ])
+      })
+
+      // Each arm makes its failure before the open, and answers how the row settles a start the arm left pending, within the keeper's first wait.
+      it.each([
+        {
+          failure: 'a stream failed inside tierDemandStarted',
+          made: (opened: Rig): (() => void) => {
+            opened.delegate.tierDemandStarted.mockImplementationOnce(async (stream) => {
+              stream.fail('The camera went away.')
+            })
+
+            return () => undefined
+          },
+        },
+        {
+          failure: 'a demand found failed at the join',
+          made: (opened: Rig): (() => void) => {
+            // @ts-expect-error: private access
+            const table = opened.recorder.options.tierTable(SENSOR_UUID) as TierTable
+            const pending = pendingStart(opened.delegate)
+            const hold = table.hold(table.videoTiers.get(1)!, {
+              tierFailed: () => undefined,
+            })
+
+            opened.stream().fail('The camera went away.')
+            hold.release()
+
+            return () => pending.resolve()
+          },
+        },
+      ])('keeps a waiting recording through $failure, telling of its start and of no end, the keeper\'s ask after its first wait serving it', async ({
+        made,
+      }) => {
+        const opened = await demanding()
+        const settleStart = made(opened)
+
+        openRecording(opened.client, 1)
+        await settle()
+
+        const waiting = [opened.starts.length, opened.ends.length]
+
+        await vi.advanceTimersByTimeAsync(500)
+        settleStart()
+        await vi.advanceTimersByTimeAsync(500)
+        picture(opened.stream())
+        await settle()
+
+        expect([
+          waiting,
+          dataOf(opened.client).length,
+          opened.ends,
+        ]).toEqual([
+          [1, 0],
+          1,
+          [],
+        ])
+      })
+
+      it('asks in the serving of a second open while the keeper waits to ask again after refused starts, and again a second on, one tier-failed standing '
+        + 'across both opens', async () => {
+        const opened = await demanding({ motion: true })
+        const moments = refusing(opened.delegate)
+
+        openRecording(opened.client, 1)
+        await settle()
+        await vi.advanceTimersByTimeAsync(16500)
+        hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
+        await vi.advanceTimersByTimeAsync(5000)
+
+        const before = moments().length
+
+        openRecording(opened.client, 2)
+        await settle()
+
+        const inServing = moments().slice(before)
+
+        await vi.advanceTimersByTimeAsync(1000)
+
+        expect([
+          inServing,
+          moments().slice(before),
+          opened.alerts.filter(({ kind }) => kind === 'tier-failed').length,
+        ]).toEqual([
+          [21500],
+          [21500, 22500],
+          1,
+        ])
+      })
+
+      /* Each arm writes its last frames at a moment from the open, the keeper's gap falling 10 seconds after them, and reads the recording a millisecond
+       * before one moment and again at a later one: a gap 12.5 seconds after the open, read before it and a second past it as the keeper asks again,
+       * still waiting, and a gap 28.5 seconds after the open, whose ask a second later raises a second demand, read still waiting before the failsafe's
+       * moment and ended by the failsafe past it.
+       */
+      it.each([
+        {
+          after: 13500,
+          before: 12500,
+          closes: [],
+          ends: [],
+          last: 88,
+          started: 2,
+          waiting: [0, 1],
+          written: 2.5,
+        },
+        {
+          after: 31000,
+          before: 30000,
+          closes: [HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+          ends: [
+            ['failed', 0],
+          ],
+          last: 570,
+          started: 2,
+          waiting: [0, 2],
+          written: 18.5,
+        },
+      ])('takes no long gap of a waiting recording whose stream brings no decodable keyframe, its last pictures written $written seconds after the open, '
+        + 'read a millisecond before $before ms and at $after ms', async ({
+        after,
+        before,
+        closes,
+        ends,
+        last,
+        started,
+        waiting,
+      }) => {
+        const opened = await demanding()
+
+        openRecording(opened.client, 1)
+        await settle()
+
+        const from = performance.now()
+        const stream = opened.stream()
+
+        // Half a second of frames at a time, the clock moving half a second after each, its keyframes and its description holding no parameter sets.
+        initialize(stream, { parameterSets: [] })
+
+        for (let index = 0; index < last; index += 15) {
+          frames(stream, index, Math.min(index + 15, last))
+          await vi.advanceTimersByTimeAsync(500)
+        }
+
+        await vi.advanceTimersByTimeAsync(from + before - 1 - performance.now())
+
+        const early = [opened.ends.length, streamsOf(opened.delegate).length]
+
+        await vi.advanceTimersByTimeAsync(after - before + 1)
+
+        expect([
+          early,
+          opened.ends.map(({ outcome, segments }) => [outcome, segments]),
+          closesOf(opened.client),
+          streamsOf(opened.delegate).length,
+        ]).toEqual([
+          waiting,
+          ends,
+          closes,
+          started,
+        ])
+      })
+    })
+
+    it('raises no demand at motion with no open, keeps the demand at a recording\'s end and through motion\'s fall during a recording, and ends it at '
+      + 'motion\'s fall with none open and at Motion Enabled turning off', async () => {
+      const opened = await demanding()
+      const readings: number[][] = []
+      const note = (): void => {
+        readings.push([
+          streamsOf(opened.delegate).length,
+          endsOf(opened.delegate),
+        ])
+      }
+
+      opened.camera.updateMotionDetected(true)
+      await settle()
+      note()
+      openRecording(opened.client, 1)
+      await settle()
+      hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+      note()
+      opened.camera.updateMotionDetected(false)
+      await settle()
+      note()
+      opened.camera.updateMotionDetected(true)
+      openRecording(opened.client, 2)
+      await settle()
+      opened.camera.updateMotionDetected(false)
+      await settle()
+      note()
+      opened.camera.updateMotionDetected(true)
+      hubClose(opened.client, 2, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+      note()
+      opened.camera.motionService!.getCharacteristic(Characteristic.MotionEnabled).updateValue(false)
+      await settle()
+      note()
+
+      expect(readings).toEqual([
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [2, 1],
+        [2, 1],
+        [2, 2],
+      ])
+    })
+
+    it('keeps the demand for an open a hub writes beside its close of the recording before, with no settle between them, starting the stream once and '
+      + 'telling two recordings started and one ended', async () => {
+      const opened = await demanding()
+
+      openRecording(opened.client, 1)
+      await settle()
+      hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      openRecording(opened.client, 2)
+      await settle()
+
+      expect([
+        streamsOf(opened.delegate).length,
+        endsOf(opened.delegate),
+        opened.starts.length,
+        opened.ends.length,
+      ]).toEqual([1, 0, 2, 1])
+    })
+
+    it('ends the demand motion keeps at recording turned off, and raises nothing at recording turned on again until the next open', async () => {
+      const opened = await demanding({ motion: true })
+
+      openRecording(opened.client, 1)
+      await settle()
+      hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      const kept = endsOf(opened.delegate)
+
+      opened.allow(false)
+      await settle()
+
+      const off = endsOf(opened.delegate)
+
+      opened.allow(true)
+      await settle()
+
+      const on = streamsOf(opened.delegate).length
+
+      openRecording(opened.client, 2)
+      await settle()
+
+      expect([
+        kept,
+        off,
+        on,
+        streamsOf(opened.delegate).length,
+      ]).toEqual([0, 1, 1, 2])
+    })
+
+    it.each([
+      {
+        stop: ({ allow }: Rig): void => allow(false),
+        stopping: 'turns Recording Active off',
+      },
+      {
+        stop: ({ camera }: Rig): void => camera.updateSourceState('away'),
+        stopping: 'states the source away',
+      },
+    ])('raises no demand for a recording whose recording-started listener $stopping, motion raised, and tells it ended as cancelled once', async ({ stop }) => {
+      const opened = await demanding({ motion: true })
+
+      opened.camera.on('recording-started', () => stop(opened))
+      openRecording(opened.client, 1)
+      await settle()
+
+      expect([
+        streamsOf(opened.delegate).length,
+        opened.ends.map(({ outcome }) => outcome),
+      ]).toEqual([
+        0,
+        ['cancelled'],
+      ])
+    })
+
+    it('ends an opened recording whose description changes as failed, releasing its demand in a later turn than the write that carried the new '
+      + 'initialization segment', async () => {
+      const opened = await demanding()
+
+      openRecording(opened.client, 1)
+      await settle()
+
+      const stream = opened.stream()
+
+      picture(stream)
+      await settle()
+      stream.write(resized(1280, 720))
+
+      const inWrite = disposedOf(opened.delegate, stream)
+
+      await settle()
+
+      expect([
+        opened.ends.map(({ outcome }) => outcome),
+        inWrite,
+        disposedOf(opened.delegate, stream),
+      ]).toEqual([
+        ['failed'],
+        0,
+        1,
+      ])
+    })
+
+    it('refuses as busy a second open while one waits, and admits an open made at once after the failsafe closed the waiting recording', async () => {
+      const opened = await demanding()
+
+      pendingStart(opened.delegate)
+      openRecording(opened.client, 1)
+      await settle()
+
+      const busy = openRecording(opened.client, 2)
+
+      await settle()
+      await vi.advanceTimersByTimeAsync(30000)
+      await settle()
+
+      const admitted = openRecording(opened.client, 3)
+
+      await settle()
+
+      expect([
+        opened.client.answerTo(busy)?.message,
+        opened.ends.map(({ outcome, streamId }) => [outcome, streamId]),
+        opened.client.answerTo(admitted)?.header.status,
+      ]).toEqual([
+        { status: HDSProtocolSpecificErrorReason.BUSY },
+        [
+          ['failed', 1],
+        ],
+        HDSStatus.SUCCESS,
+      ])
+    })
+
+    it('raises the demand at an open of a doorbell with the block and no motion sensor, and ends it at the hub\'s normal close', async () => {
+      const { delegate, options } = bufferCamera({ mode: 'onDemand' })
+      const camera = new DoorbellController({
+        ...options,
+        sensors: { occupancy: true },
+      })
+
+      cameras.push(camera)
+      camera.constructServices()
+      camera.configureServices()
+      handPublishedContext(camera)
+      camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+
+      const client = await DataStreamClient.connect(camera.recordingManagement!.dataStreamManagement)
+
+      openRecording(client, 1)
+      await settle()
+
+      const opened = streamsOf(delegate).length
+
+      hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      expect([
+        opened,
+        endsOf(delegate),
+      ]).toEqual([1, 1])
     })
   })
 })

@@ -2137,9 +2137,10 @@ describe('RecordingManagement', () => {
 
     /* A recording camera, handed a published context, its recording switched on and its services kept, whose snapshots are answered with the row's
      * picture, each call a spy. With the capabilities block the block's snapshot function answers them, the camera keeping the legacy delegate its fixture
-     * gives, and it records from its camera buffer, whose recorded tier holds a keyframe so its recorder serves a recording. A legacy camera, when the row
-     * asks for one, answers them through its delegate's handler and records through that delegate, whose recording yields an initialization segment and
-     * then waits on its signal. The delegate is handed to no camera with the block, and the function to no legacy camera.
+     * gives, and it records from its camera buffer on demand, its recorded tier marked keepRunning and holding a keyframe, which its recorder serves a
+     * recording from at once. A legacy camera, when the row asks for one, answers them through its delegate's handler and records through that delegate,
+     * whose recording yields an initialization segment and then waits on its signal. The delegate is handed to no camera with the block, and the function
+     * to no legacy camera.
      */
     function snapshotCamera(capabilities = true, picture = PICTURE): {
       camera: CameraController
@@ -2156,7 +2157,11 @@ describe('RecordingManagement', () => {
         handleSnapshotRequest: vi.fn<SnapshotHandler>((_request, callback) => callback(undefined, picture)),
       })
       const snapshot = vi.fn<SnapshotFunction>(async () => picture)
-      const buffered = bufferCamera({ prebuffer: 0 })
+      const buffered = bufferCamera({ mode: 'onDemand' })
+      const [recordedSensor] = buffered.options.cameraCapabilities.videoSensors
+
+      recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))
+
       const camera = new CameraController(capabilities
         ? {
             ...buffered.options,

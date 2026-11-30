@@ -128,7 +128,7 @@ export type CameraProblem = {
  * - `segment-over-cap`: the stretch from one keyframe to the next alone reached the cap on an uploaded segment, and the segment left as it stood.
  * - `store-full`: the camera's served recordings passed their ceiling of 100 MB and released their oldest bytes, whoever needed them, naming the recorded
  *   sensor.
- * - `recording-declined`: a hub's recording was declined, the camera buffer not being ready to serve it.
+ * - `recording-declined`: a hub's recording was declined by a camera that records with a prebuffer, the camera buffer not being ready to serve it.
  * - `recording-timed-out`: a hub closed a recording with the reason TIMEOUT, which a hub gives when no segment of the recording reached it in time.
  * - `plugin-failure`: a function of the plugin's threw, rejected, did not settle within its bound, or answered a value the library cannot use.
  * - `stream-failed`: a tier's stream failed, by the plugin's own `fail`, by the library refusing its bytes or by a silence, whoever holds the tier, and

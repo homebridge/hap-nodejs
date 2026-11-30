@@ -636,6 +636,9 @@ That time is **not required** to be the moment the video was taken. A recording 
 - A hub that timed out asked once more, 5 seconds after its close, while Motion Detected was still raised. After a second timeout it didn't ask again, and where motion had already cleared it didn't ask a second time at all.
 - A recording that starts late carries no video from before the motion. The hub judged it as usual, and its clip showed in the Home app's timeline and played.
 
+**In HAP-NodeJS** a camera that can't keep its stream open states the recording mode `'onDemand'`. The library asks for its stream at the hub's open, and the recording
+opens at the stream's first decodable keyframe, with nothing from before the motion.
+
 One recording was refused outright. Its samples had been nudged by a tick to keep their decode times apart, which left some composition offsets below zero, and more than one hub closed it at once with the reason UNEXPECTED_FAILURE. The same picture and sound, cut cleanly by duration, was taken. I didn't work out which detail the hubs objected to. Give every sample its true time.
 
 #### The Verdicts
@@ -715,7 +718,7 @@ Each of these is answered 201.
 - A segment may be the very bytes the camera served the hub: a `prft`, a `moof` and an `mdat`. Segments that open with `styp` and `sidx` boxes are accepted as well.
 - **A camera can upload while the hub is still pulling.** Send the playlists and the initialization segment at the Start, each segment as it's produced, and the closing playlist after the Stop. There's no need to hold a clip until it's whole.
 
-**In HAP-NodeJS** a clip's media playlist states one target duration, in its opening form and its closing form: the longest segment the camera's recording can cut, which is its prebuffer plus ten seconds, 15 at the default.
+**In HAP-NodeJS** a clip's media playlist states one target duration, in its opening form and its closing form: the longest segment the camera's recording can cut, which is its prebuffer plus ten seconds: 15 at the default prebuffer, and 10 for a camera that records on demand.
 
 The playlists are in appendix A.
 

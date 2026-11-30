@@ -14,8 +14,9 @@ const FIRST_WAIT = 1000
 const LONGEST_WAIT = 30 * 1000
 
 /**
- * Why the library holds a tier: it is the recorded tier and the user's switch allows recording, or it is marked `keepRunning` and the user's switch
- * allows streaming, each while the camera is in service, its accessory published and its source not stated away.
+ * Why the library holds a tier: it is the recorded tier, held while the user's switch allows recording in the prebuffered mode and while a recording is
+ * open or motion is detected in the on-demand mode, or it is marked `keepRunning` and the user's switch allows streaming, each while the camera is in
+ * service, its accessory published and its source not stated away.
  */
 export type TierKeeperReason = 'kept-running' | 'recording'
 
@@ -152,7 +153,8 @@ class KeptHold implements BufferPlace, TierHolder {
  *
  * An outage ends at the tier's next picture and raises at most one `tier-stalled` and one `tier-failed`, and one `tier-resumed` as it ends: a camera
  * that stays down is told of once however many asks it takes, as its demands tell its silence once. Each ask is a fresh join after a wait that doubles
- * from a second to its longest and stays there, and the waits start over once the tier hands over a keyframe. An ask that finds the tier's demand failed
+ * from a second to its longest and stays there, and the waits start over once the tier hands over a keyframe and at each {@link TierKeeper.raiseNow},
+ * the entry a recording's open makes, which clears an ask the keeper has armed and joins at once. An ask that finds the tier's demand failed
  * while other holders keep it releases its join, waits for that demand to leave the tier, its registrations released first and not awaited, and joins
  * again, with no problem and no wait doubled. A release ends an outage with no problem, cancels every timer, and arms no ask, a wait for a failed
  * demand's end among them.
@@ -209,6 +211,36 @@ export class TierKeeper implements Disposable {
     this.target = { table, tier }
     tier.buffer.span = this.span
     this.join()
+  }
+
+  /**
+   * Adds a reason to hold the tier as {@link raise} does, and asks for the tier now where the keeper waits to ask again: a recording's open, which must
+   * not wait on a retry the hub's own wait outlasts. A closed keeper does nothing. In every state the waits start over at the first, which gives every
+   * open the same retries. Where the keeper is raised with its ask armed, the ask's timer is cleared and the keeper joins at once, and in every other state
+   * the call is {@link raise}: a keeper not raised joins, and a hold that stands, its start pending, its stream running or its wait on a failed demand
+   * other holders keep, is left as it stands.
+   * @param reason - The reason added.
+   */
+  raiseNow(reason: TierKeeperReason): void {
+    if (this.closed) {
+      return
+    }
+
+    /* The armed ask is read and the wait set back before the reason is added: a fresh raise whose join is lost in its own turn, a stream failed inside
+     * the start or a failed demand no other holder keeps, arms an ask of its own and doubles the wait before raise returns, and that ask is left to its
+     * timer. The armed ask's timer is cleared and never left to fire, since its callback joins, which would set a second hold over the first, and the
+     * field is set back with it, since a later open reads the field and a cleared timer's callback never runs to unset it.
+     */
+    const armed = (this.target !== undefined) && (this.askTimer !== undefined)
+
+    this.wait = FIRST_WAIT
+    this.raise(reason)
+
+    if (armed) {
+      clearTimeout(this.askTimer)
+      this.askTimer = undefined
+      this.join()
+    }
   }
 
   /**

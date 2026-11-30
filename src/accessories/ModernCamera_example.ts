@@ -8,7 +8,7 @@
  * removing `persist` lets the camera be added afresh.
  *
  * It leaves out what a camera adds only where it needs it: talkback, a doorbell, a second sensor, motion zones, shared sound, a tier marked `keepRunning`,
- * and `strict`.
+ * recording on demand and `strict`.
  */
 import type { CameraSnapshotRequest, TierStream } from '../index.js'
 

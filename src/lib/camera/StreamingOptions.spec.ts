@@ -679,19 +679,24 @@ describe('multi-tier streaming options', () => {
     + 'and writes no minimum', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const construct = (strict: boolean) => (): CameraController => new CameraController(capabilitiesCameraOptions({
-      recording: { prebuffer: -1 },
+    const construct = (strict: boolean, prebuffer: number | null = -1) => (): CameraController => new CameraController(capabilitiesCameraOptions({
+      // An untyped caller alone can state a prebuffer of null.
+      recording: { prebuffer: prebuffer as number },
       streaming: idleStreaming(),
       strict,
       videoSensors: [
         tiersWith(tiers => tiers.slice(0, 2)),
       ],
     }))
-    const refusal = new TypeError('The prebuffer of the camera capabilities block\'s recording option, -1, is not a whole number of milliseconds from 0 to '
+    const refusal = new TypeError('The prebuffer of the camera capabilities block\'s recording option, -1, is not a whole number of milliseconds from 1 to '
       + '30000.')
+    const nullRefusal = new TypeError('The prebuffer of the camera capabilities block\'s recording option, null, is not a whole number of milliseconds from 1 '
+      + 'to 30000.')
 
     expect(construct(false)).toThrow(refusal)
     expect(construct(true)).toThrow(refusal)
+    expect(construct(false, null)).toThrow(nullRefusal)
+    expect(construct(true, null)).toThrow(nullRefusal)
     expect(lines).toEqual([])
     expect(warn).not.toHaveBeenCalled()
   })
