@@ -10,7 +10,13 @@ import type { MultiTierStreamingDelegate, TalkbackSink, TierStream } from '../ca
 import type { CharacteristicChange, CharacteristicProps } from '../Characteristic.js'
 import type { RecordingProvisioningEntry } from '../model/RecordingProvisioning.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
-import type { CameraBufferRecordingOptions, CameraControllerOptions, CameraControllerServiceMap, CameraControllerState } from './index.js'
+import type {
+  CameraBufferRecordingOptions,
+  CameraControllerOptions,
+  CameraControllerServiceMap,
+  CameraControllerState,
+  CameraSnapshotRefusal,
+} from './index.js'
 
 import { Buffer } from 'node:buffer'
 import { generateKeyPairSync } from 'node:crypto'
@@ -850,6 +856,26 @@ describe('CameraController', () => {
           controller.handleSnapshotRequest(100, 100, 'SomeAccessory', reason),
         ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       }
+    })
+
+    it('should answer each snapshot the legacy gate refuses as it does with no listener, and tell a listener of the snapshot-refused event nothing', async () => {
+      const listener = vi.fn()
+      controller.on(CameraControllerEvents.SNAPSHOT_REFUSED, listener)
+      controller.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.EventSnapshotsActive, false)
+
+      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined)).rejects.toEqual(HAPStatus.INSUFFICIENT_PRIVILEGES)
+      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+
+      controller.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.HomeKitCameraActive, false)
+
+      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+
+      for (const management of controller.streamManagements) {
+        management.service.setCharacteristic(Characteristic.Active, false)
+      }
+
+      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      expect(listener).not.toHaveBeenCalled()
     })
   })
 
@@ -3925,6 +3951,204 @@ describe('CameraController', () => {
         made.handleControllerRemoved()
 
         expect(signal.aborted).toBe(false)
+      })
+
+      // A data stream open of a snapshot under each stream ID from 2, its metadata given, and the reason and status each answer carries once the opens settle.
+      async function opensAnswered(client: DataStreamClient, metadata: readonly Record<string, unknown>[]): Promise<{ reason?: number, status?: number }[]> {
+        const ids = metadata.map((entry, index) => client.request(Protocols.DATA_SEND, Topics.OPEN, {
+          metadata: entry,
+          reason: 'snapshot',
+          streamId: index + 2,
+          target: 'controller',
+          type: 'ipcamera.snapshot',
+        }))
+
+        await settle()
+
+        return ids.map(id => client.answerTo(id)).map(written => ({ reason: written?.message.status, status: written?.header.status }))
+      }
+
+      it.each([
+        {
+          cause: 'not-allowed',
+          open: HDSProtocolSpecificErrorReason.NOT_ALLOWED,
+          status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+        },
+        {
+          cause: 'switched-off',
+          open: HDSProtocolSpecificErrorReason.NOT_ALLOWED,
+          status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+        },
+        {
+          cause: 'out-of-service',
+          open: HDSProtocolSpecificErrorReason.BUSY,
+          status: HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+        },
+        {
+          cause: 'size-refused',
+          open: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+          status: HAPStatus.INVALID_VALUE_IN_REQUEST,
+        },
+      ] as const)('tells one snapshot-refused event of the cause $cause, with the request\'s reason where it names one, for each resource request and '
+        + 'data stream open it refuses, answering each as it does with no listener and calling no snapshot function', async ({ cause, open, status }) => {
+        const { camera: made, map, snapshot } = snapshotting()
+        const refusals: CameraSnapshotRefusal[] = []
+        const width = (cause === 'size-refused')
+          ? 0
+          : 640
+
+        made.on(CameraControllerEvents.SNAPSHOT_REFUSED, refusal => refusals.push(refusal))
+
+        // Each arm makes its ground, the size's being the width of 0 its requests and opens name.
+        switch (cause) {
+          case 'not-allowed': {
+            map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, false)
+            break
+          }
+
+          case 'switched-off': {
+            made.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.EventSnapshotsActive, false)
+            break
+          }
+
+          case 'out-of-service': {
+            made.updateSourceState('away')
+            break
+          }
+        }
+
+        for (const reason of [ResourceRequestReason.EVENT, undefined]) {
+          await expect(made.handleSnapshotRequest(360, width, 'Front Door', reason)).rejects.toBe(status)
+        }
+
+        const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
+
+        expect(await opensAnswered(client, [
+          { imageHeight: 360, imageWidth: width, reason: ResourceRequestReason.EVENT },
+          { imageHeight: 360, imageWidth: width },
+        ])).toEqual([
+          { reason: open, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+          { reason: open, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+        ])
+        expect(snapshot).not.toHaveBeenCalled()
+        expect(refusals).toStrictEqual([
+          { cause, reason: ResourceRequestReason.EVENT },
+          { cause },
+          { cause, reason: ResourceRequestReason.EVENT },
+          { cause },
+        ])
+      })
+
+      it('tells no snapshot-refused event for a snapshot the gates let through, whether its function rejects, throws, answers or never settles, over a '
+        + 'resource request and the data stream alike', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        })
+        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const { camera: made, snapshot } = snapshotting()
+        const refusals: CameraSnapshotRefusal[] = []
+        const settled: unknown[] = []
+
+        made.on(CameraControllerEvents.SNAPSHOT_REFUSED, refusal => refusals.push(refusal))
+        snapshot.mockRejectedValueOnce(new Error('The camera has no picture.'))
+        snapshot.mockImplementationOnce(() => {
+          throw new Error('The camera is unreachable.')
+        })
+
+        for (const answer of [HAPStatus.SERVICE_COMMUNICATION_FAILURE, HAPStatus.SERVICE_COMMUNICATION_FAILURE]) {
+          await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(answer)
+        }
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).resolves.toBe(MOCK_IMAGE)
+
+        // Over the data stream, an open whose function rejects and one whose function answers.
+        const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
+
+        snapshot.mockRejectedValueOnce(new Error('The camera has no picture.'))
+
+        const opened = await opensAnswered(client, [
+          { imageHeight: 360, imageWidth: 640, reason: ResourceRequestReason.EVENT },
+          { imageHeight: 360, imageWidth: 640, reason: ResourceRequestReason.EVENT },
+        ])
+
+        await settle()
+
+        const closes = client.events(Protocols.DATA_SEND, Topics.CLOSE).map(({ reason, streamId }) => [streamId, reason])
+        const sent = client.events(Protocols.DATA_SEND, Topics.DATA).map(({ streamId }) => streamId)
+
+        // A function that never settles fails its resource request at its bound of 25 seconds.
+        snapshot.mockImplementationOnce(async () => await deferred<Buffer>().promise)
+        outcomes(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT), settled)
+        await vi.advanceTimersByTimeAsync(25000)
+
+        expect([
+          opened,
+          closes,
+          sent,
+          settled,
+          refusals,
+        ]).toEqual([
+          [
+            { reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS },
+            { reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS },
+          ],
+          [
+            [2, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+          ],
+          [3],
+          [HAPStatus.OPERATION_TIMED_OUT],
+          [],
+        ])
+        expect(snapshot).toHaveBeenCalledTimes(6)
+      })
+
+      it('calls every listener of the snapshot-refused event in turn through the guard, a throw and a rejection each a plugin-failure problem of the '
+        + 'camera\'s, and answers each refusal as it does with no listener', async () => {
+        const { problems } = problemsOf(NUMBERED_ACCESSORY_UUID)
+        const { camera: made, map, snapshot } = snapshotting()
+        const heard: string[] = []
+
+        made.on(CameraControllerEvents.SNAPSHOT_REFUSED, () => {
+          throw new Error('The listener failed.')
+        })
+        made.on(CameraControllerEvents.SNAPSHOT_REFUSED, async () => {
+          throw new Error('The listener rejected.')
+        })
+        made.on(CameraControllerEvents.SNAPSHOT_REFUSED, ({ cause }: CameraSnapshotRefusal) => heard.push(cause))
+        map['cameraCapabilities:globalOperatingMode']!.updateCharacteristic(Characteristic.StreamingEnabled, false)
+
+        await expect(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+
+        const client = await DataStreamClient.connect(made.recordingManagement!.dataStreamManagement)
+        const opened = await opensAnswered(client, [
+          { imageHeight: 360, imageWidth: 640, reason: ResourceRequestReason.EVENT },
+        ])
+
+        await settle()
+
+        expect([
+          opened,
+          heard,
+          problems.map(({ kind, sentence }) => [
+            kind,
+            sentence.startsWith('A listener of the camera controller\'s snapshot-refused event failed'),
+          ]),
+          snapshot.mock.calls.length,
+        ]).toEqual([
+          [
+            { reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR },
+          ],
+          ['not-allowed', 'not-allowed'],
+          [
+            ['plugin-failure', true],
+            ['plugin-failure', true],
+            ['plugin-failure', true],
+            ['plugin-failure', true],
+          ],
+          0,
+        ])
       })
     })
 
