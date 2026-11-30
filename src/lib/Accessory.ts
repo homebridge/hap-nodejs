@@ -88,7 +88,12 @@ import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { once } from './util/once.js'
 import { callDelegate } from './util/promise-utils.js'
-import { extractHAPStatusFromError, formatOutgoingCharacteristicValue } from './util/request-util.js'
+import {
+  CHARACTERISTIC_TIMEOUT_AFTER_WARNING,
+  CHARACTERISTIC_TIMEOUT_WARNING,
+  extractHAPStatusFromError,
+  formatOutgoingCharacteristicValue,
+} from './util/request-util.js'
 import * as uuid from './util/uuid.js'
 import { toShortForm } from './util/uuid.js'
 
@@ -441,9 +446,9 @@ function loggableValue(characteristic: Characteristic, value: unknown): unknown 
  */
 export class Accessory extends EventEmitter {
   // Timeout in milliseconds until a characteristic warning is issued
-  private static readonly TIMEOUT_WARNING = 3000
+  private static readonly TIMEOUT_WARNING = CHARACTERISTIC_TIMEOUT_WARNING
   // Timeout in milliseconds after `TIMEOUT_WARNING` until the operation on the characteristic is considered timed out.
-  private static readonly TIMEOUT_AFTER_WARNING = 6000
+  private static readonly TIMEOUT_AFTER_WARNING = CHARACTERISTIC_TIMEOUT_AFTER_WARNING
 
   // NOTICE: when adding/changing properties, remember to possibly adjust the serialize/deserialize functions
   aid: Nullable<number> = null // assigned by us in assignIDs() or by a Bridge
@@ -1909,7 +1914,7 @@ export class Accessory extends EventEmitter {
     let timeout: NodeJS.Timeout | undefined = setTimeout(() => {
       warnMissing(true)
 
-      // after a total of 10s we no longer wait for a request to appear and just return status code timeout
+      // after a total of TIMEOUT_WARNING plus TIMEOUT_AFTER_WARNING we no longer wait for a request to appear and just return status code timeout
       timeout = setTimeout(() => {
         timeout = undefined
 

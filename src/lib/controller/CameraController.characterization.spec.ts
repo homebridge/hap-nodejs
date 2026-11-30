@@ -1790,7 +1790,7 @@ describe('camera controller characterization', () => {
       expect(error.mock.calls).toEqual([])
     })
 
-    it('logs a delegate that rejects at a stream preparation', async () => {
+    it('answers and logs a delegate that rejects at a stream preparation', async () => {
       const delegate = new MockDelegate()
       delegate.prepareStream = rejectsWith('The delegate failed to prepare the stream.')
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1807,17 +1807,22 @@ describe('camera controller characterization', () => {
           expect.stringContaining('CameraStreamingDelegate failed to prepare a stream: Error: The delegate failed to prepare the stream.'),
         ],
       ])
-      expect(callback).not.toHaveBeenCalled()
+      expect(callback).toHaveBeenCalledTimes(1)
+      expect(callback.mock.calls[0][0]).toEqual(new Error('The delegate failed to prepare the stream.'))
+      // The stream is free again, its status 0 being StreamingStatus.AVAILABLE.
+      expect(stream.streamStatus).toBe(0)
     })
 
-    it('logs a delegate that rejects at a stream request that ends a session', async () => {
+    it('answers and logs a delegate that rejects at a stream request that ends a session', async () => {
       const delegate = new MockDelegate()
       delegate.handleStreamRequest = rejectsWith('The delegate failed to stop the stream.')
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const stream = configured(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate)).streamManagements[0]
       stream.sessionIdentifier = SESSION_ID
 
-      void stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleSetRequest(END_SESSION)
+      await expect(stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleSetRequest(END_SESSION))
+        .rejects
+        .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       await settle()
 
       expect(unhandled).toEqual([])
@@ -1840,7 +1845,11 @@ describe('camera controller characterization', () => {
       await settle()
 
       expect(unhandled).toEqual([])
-      expect(error.mock.calls).toEqual([])
+      expect(error.mock.calls).toEqual([
+        [
+          expect.stringContaining('CameraStreamingDelegate failed to handle a stop stream request: Error: Unsupported!'),
+        ],
+      ])
       expect(stream.sessionIdentifier).toBeUndefined()
     })
 

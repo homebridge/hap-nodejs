@@ -639,7 +639,27 @@ export interface CameraStreamingDelegate {
    */
   handleSnapshotRequest(request: SnapshotRequest, callback: SnapshotRequestCallback): void
 
+  /**
+   * This method is called when a HomeKit controller asks the camera to prepare a stream. The handler answers through the callback with its stream's
+   * ports, SSRCs and keys, or with an error.
+   *
+   * HAP-NodeJS waits for the callback until the controller's write has timed out, 9 seconds after the write, and then ends the session and calls
+   * {@link handleStreamRequest} with a STOP for it. A callback after that is still accepted, and a success is followed by a STOP for its session. A
+   * handler that throws, or an async handler whose returned promise rejects before it calls back, fails its prepare at once.
+   *
+   * @param request - Request containing the controller's addresses, ports and keys.
+   * @param callback - Callback supplied with the prepared stream, or with an error.
+   */
   prepareStream(request: PrepareStreamRequest, callback: PrepareStreamCallback): void
+  /**
+   * This method is called when a HomeKit controller starts, reconfigures or ends a prepared stream, and with a STOP whenever HAP-NodeJS ends a session.
+   *
+   * A handler that throws, or an async handler whose returned promise rejects before it calls back, fails its request at once. At a start or a
+   * reconfigure, HAP-NodeJS then ends the session with a STOP.
+   *
+   * @param request - The start, reconfigure or stop request.
+   * @param callback - Callback answering the request, with an error where it failed.
+   */
   handleStreamRequest(request: StreamingRequest, callback: StreamRequestCallback): void
 
 }
