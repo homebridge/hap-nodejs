@@ -3612,6 +3612,14 @@ describe('tierPacer', () => {
     // The problems a row's table raised, each by its kind and its sentence.
     const told = (problems: readonly CameraProblem[]): string[][] => problems.map(({ kind, sentence }) => [kind, sentence])
 
+    // The problems a row's table raised, each by its kind and the cause a stream-failed problem names.
+    const caused = (problems: readonly CameraProblem[]): (string | undefined)[][] => problems.map(problem => [
+      problem.kind,
+      (problem.kind === 'stream-failed')
+        ? problem.cause
+        : undefined,
+    ])
+
     it.each([
       { written: 'after its start settled' },
       { written: 'while its start is pending' },
@@ -3979,6 +3987,59 @@ describe('tierPacer', () => {
           ['stream-failed', LONG_GAP],
         ],
         1,
+      ])
+    })
+
+    it.each([
+      { cause: 'plugin' },
+      { cause: 'refused' },
+      { cause: 'silent-start' },
+      { cause: 'silent-gap' },
+      { cause: 'silent-reconnect' },
+    ] as const)('names the cause $cause on the one stream-failed problem of a demand a viewer alone holds', async ({ cause }) => {
+      const { problems, reporter } = problemsOf()
+      const { at, stream, table, view } = rig(scriptedTierDelegate(), TIERS, reporter)
+
+      view()
+      await settle()
+
+      switch (cause) {
+        case 'plugin': {
+          stream().fail('a synthetic failure')
+          break
+        }
+
+        case 'refused': {
+          // A box whose size is under its header's, which the stream reader refuses.
+          stream().write(tierStreamInitialization())
+          stream().write(Buffer.from('0000000466726565', 'hex'))
+          break
+        }
+
+        case 'silent-start': {
+          await at(30000)
+          break
+        }
+
+        default: {
+          stream().write(tierStreamInitialization())
+          stream().write(fragment({
+            keyframe: true,
+            pictures: [100 / 3],
+          }))
+
+          if (cause === 'silent-reconnect') {
+            table.sourceRecovering()
+          }
+
+          await at((cause === 'silent-gap')
+            ? 10000
+            : 30000)
+        }
+      }
+
+      expect(caused(problems)).toEqual([
+        ['stream-failed', cause],
       ])
     })
   })

@@ -283,6 +283,13 @@ function thrownBy(call: () => unknown): unknown {
   return undefined
 }
 
+// The cause each recording-timed-out problem of a rig's camera names, read once its kind narrows it, in the order raised.
+function timedOut({ alerts }: Rig): (string | undefined)[] {
+  return alerts.flatMap(problem => (problem.kind === 'recording-timed-out')
+    ? [problem.cause]
+    : [])
+}
+
 describe('bufferRecorder', () => {
   describe('an open', () => {
     it('refuses as busy an open on an empty buffer, a part-filled one and a tier that carries its parameter sets nowhere, each with one alert, the last '
@@ -321,24 +328,28 @@ describe('bufferRecorder', () => {
       expect([
         ...filling.alerts,
         ...bare.alerts,
-      ].map(({ kind, sentence, tierId }: Partial<Record<string, unknown>>) => ({ kind, sentence, tierId }))).toEqual([
+      ].map(({ cause, kind, sentence, tierId }: Partial<Record<string, unknown>>) => ({ cause, kind, sentence, tierId }))).toEqual([
         {
+          cause: 'buffer-filling',
           kind: 'recording-declined',
           sentence: `The library declined a hub's recording of ${tierName}, because its camera buffer does not yet hold the prebuffer of 2000 milliseconds.`,
           tierId: 1,
         },
         {
+          cause: 'buffer-filling',
           kind: 'recording-declined',
           sentence: `The library declined a hub's recording of ${tierName}, because its camera buffer does not yet hold the prebuffer of 2000 milliseconds.`,
           tierId: 1,
         },
         {
+          cause: undefined,
           kind: 'stream-fault',
           sentence: `The stream of ${tierName} carries a keyframe without its video, sequence and picture parameter sets, in its sample or its `
             + 'initialization segment, which a viewer needs to decode it, and the keyframe is sent as it stands.',
           tierId: 1,
         },
         {
+          cause: 'undecodable-keyframe',
           kind: 'recording-declined',
           sentence: `The library declined a hub's recording of ${tierName}, because its stream carries a keyframe without its video, sequence and picture `
             + 'parameter sets, in its sample or its initialization segment.',
@@ -1913,6 +1924,33 @@ describe('bufferRecorder', () => {
           tierId: 1,
         },
       ])
+      // A recording that sent a media segment names no cause, the key absent rather than undefined.
+      expect(opened.alerts[0]).not.toHaveProperty('cause')
+    })
+
+    it('names no-segment on the recording-timed-out warning of a prebuffered recording a hub closes with the reason TIMEOUT before a media segment '
+      + 'leaves', async () => {
+      const opened = rig({ prebuffer: 2000 })
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 61)
+
+      const client = await DataStreamClient.connect(opened.camera.recordingManagement!.dataStreamManagement)
+
+      openRecording(client, 1)
+      await settle()
+      client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.TIMEOUT, streamId: 1 })
+      await settle()
+
+      expect([
+        opened.ends.map(({ outcome, segments }) => [outcome, segments]),
+        timedOut(opened),
+      ]).toEqual([
+        [
+          ['failed', 0],
+        ],
+        ['no-segment'],
+      ])
     })
 
     it.each([
@@ -2980,7 +3018,7 @@ describe('bufferRecorder', () => {
       expect([
         opened.starts.length,
         opened.ends.map(({ outcome, reason, segments }) => [outcome, reason, segments]),
-        opened.alerts.filter(({ kind }) => kind === 'recording-timed-out').length,
+        timedOut(opened),
         events.filter(({ kind }) => kind === 'recording-ended').map(({ dropped, seconds }) => [dropped, seconds]),
         endsOf(opened.delegate),
       ]).toEqual([
@@ -2988,7 +3026,7 @@ describe('bufferRecorder', () => {
         [
           ['failed', HDSProtocolSpecificErrorReason.TIMEOUT, 0],
         ],
-        1,
+        ['no-picture'],
         [
           [0, 0],
         ],
@@ -3008,6 +3046,39 @@ describe('bufferRecorder', () => {
         dataOf(opened.client, 2).length,
         streamsOf(opened.delegate).length,
       ]).toEqual([1, 1])
+    })
+
+    it('names no-keyframe on the recording-timed-out warning of a waiting recording whose stream brings pictures and no decodable keyframe until a '
+      + 'hub\'s TIMEOUT close 16.5 seconds on', async () => {
+      const opened = await demanding()
+
+      openRecording(opened.client, 1)
+      await settle()
+
+      const stream = opened.stream()
+
+      // Half a second of frames at each half second of the clock through 16 seconds, its keyframes and its description holding no parameter sets.
+      initialize(stream, { parameterSets: [] })
+      frames(stream, 0, 15)
+
+      for (let index = 15; index < 495; index += 15) {
+        await vi.advanceTimersByTimeAsync(500)
+        frames(stream, index, index + 15)
+      }
+
+      await vi.advanceTimersByTimeAsync(500)
+      hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
+      await settle()
+
+      expect([
+        opened.ends.map(({ outcome, reason, segments }) => [outcome, reason, segments]),
+        timedOut(opened),
+      ]).toEqual([
+        [
+          ['failed', HDSProtocolSpecificErrorReason.TIMEOUT, 0],
+        ],
+        ['no-keyframe'],
+      ])
     })
 
     it('ends a waiting recording at its connection\'s close as failed with no reason, and ends the demand, leaving no failsafe standing', async () => {

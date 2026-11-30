@@ -2,6 +2,7 @@ import type { HAPConnection } from '../util/eventedhttp.js'
 import type { BufferedSample, TierBuffer, TierBufferOptions } from './buffer/CameraBuffer.js'
 import type { AudioStreamTier, VideoStreamTier } from './capabilities/streamTiers.js'
 import type { CameraReporter } from './diagnostics/CameraReporter.js'
+import type { CameraProblem } from './diagnostics/problems.js'
 import type { Mp4StreamSample, Mp4StreamTracks, Mp4StreamVideoTrack } from './mp4/Mp4StreamReader.js'
 import type {
   CameraKeyframe,
@@ -64,15 +65,22 @@ export const RECOVERING_GAP_TIME = 30 * 1000
 // The most time from a start's settling to its demand's first picture.
 const FIRST_SAMPLE_BOUND = 30 * 1000
 
-// What a demand's silence clock counts, its time and the silence the stream-failed problem of its end names: the first-sample bound from the start's
-// settling to the first picture, the long-gap time from each picture, and the recovering gap time from a reconnect's statement to the next picture.
+// What a demand's silence clock counts, its time and the cause and silence the stream-failed problem of its end names: the first-sample bound from the
+// start's settling to the first picture, the long-gap time from each picture, and the recovering gap time from a reconnect's statement to the next picture.
 const SILENCE_CLOCKS = {
-  first: { silence: `no picture within ${FIRST_SAMPLE_BOUND / 1000} seconds of its start's settling`, time: FIRST_SAMPLE_BOUND },
-  gap: { silence: `no picture for ${LONG_GAP_TIME / 1000} seconds`, time: LONG_GAP_TIME },
-  recovering: { silence: `no picture within ${RECOVERING_GAP_TIME / 1000} seconds of its source being stated reconnecting`, time: RECOVERING_GAP_TIME },
+  first: { cause: 'silent-start', silence: `no picture within ${FIRST_SAMPLE_BOUND / 1000} seconds of its start's settling`, time: FIRST_SAMPLE_BOUND },
+  gap: { cause: 'silent-gap', silence: `no picture for ${LONG_GAP_TIME / 1000} seconds`, time: LONG_GAP_TIME },
+  recovering: {
+    cause: 'silent-reconnect',
+    silence: `no picture within ${RECOVERING_GAP_TIME / 1000} seconds of its source being stated reconnecting`,
+    time: RECOVERING_GAP_TIME,
+  },
 } as const
 
 type SilenceClock = keyof typeof SILENCE_CLOCKS
+
+// The cause a stream-failed problem names, as its arm of the problem states it.
+type StreamFailedCause = Extract<CameraProblem, { readonly kind: 'stream-failed' }>['cause']
 
 /* The movie of each keyframe a lookup answered, kept against the buffer's own sample. A keyframe's movie is written once and handed again while that
  * keyframe is the newest, and nothing has to forget it: a kept movie goes when the buffer lets its sample go, as the buffer's span passes the sample, as
@@ -895,7 +903,7 @@ export class TierDemand implements TierStream {
     // that track's can fail the tier.
     this.reader = new Mp4StreamReader({
       fail: (reason) => {
-        this.failWith('The library refused', reason)
+        this.failWith('refused', 'The library refused', reason)
       },
       fragmentEnd: () => {
         this.endFragment()
@@ -1016,7 +1024,7 @@ export class TierDemand implements TierStream {
   // The plugin's failure of the stream, from which on the demand releases nothing, its pacer letting go what waits unsent, and ignores every chunk the
   // plugin writes, as it does once it has ended.
   fail(reason: string): void {
-    this.failWith('The plugin failed', reason)
+    this.failWith('plugin', 'The plugin failed', reason)
   }
 
   // A join's hold keeps the demand, and takes one whose joins all released while its start was pending back to starting.
@@ -1321,10 +1329,11 @@ export class TierDemand implements TierStream {
   private silenced(clock: SilenceClock): void {
     const { videoTier } = this
     const told = videoTier.toldSilence
+    const { cause, silence } = SILENCE_CLOCKS[clock]
 
     this.silence = undefined
     videoTier.toldSilence = true
-    this.failWith('The library ended', SILENCE_CLOCKS[clock].silence, told)
+    this.failWith(cause, 'The library ended', silence, told)
   }
 
   private endFragment(): void {
@@ -1333,18 +1342,19 @@ export class TierDemand implements TierStream {
     }
   }
 
-  // A failed stream raises one stream-failed problem with the failure's own sentence, and one whose failure its tier has told of already raises none.
-  private failWith(who: string, reason: string, told = false): void {
+  // A failed stream raises one stream-failed problem naming its cause, with the failure's own sentence, and one whose failure its tier has told of
+  // already raises none.
+  private failWith(cause: StreamFailedCause, who: string, reason: string, told = false): void {
     this.failHolds(told
       ? undefined
-      : `${who} the stream of ${this.tierName} (${reason}), and every session on the tier ends.`)
+      : { cause, sentence: `${who} the stream of ${this.tierName} (${reason}), and every session on the tier ends.` })
   }
 
   /* A failed tier calls the route of every join's holder, one waiting on the tier's start among them, which ends it, and the demand ends as the last of
    * them releases. A hold's answer reads a failed demand as refused, which means a join waiting on it, and one made later, is answered as refused. A failed
    * demand releases nothing and counts no silence: its pacer and its silence clock stop before any route is called.
    */
-  private failHolds(warning: string | undefined): void {
+  private failHolds(failure: { readonly cause: StreamFailedCause, readonly sentence: string } | undefined): void {
     if (this.failed || this.state === 'ended') {
       return
     }
@@ -1354,12 +1364,13 @@ export class TierDemand implements TierStream {
     this.pacer.halt()
     this.settle()
 
-    if (warning !== undefined) {
+    if (failure !== undefined) {
       this.reporter.problem({
         ...this.fields,
+        cause: failure.cause,
         kind: 'stream-failed',
         level: 'warning',
-        sentence: warning,
+        sentence: failure.sentence,
       })
     }
 
