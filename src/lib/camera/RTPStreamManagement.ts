@@ -22,7 +22,8 @@ import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { once } from '../util/once.js'
-import { callDelegate, logDelegateRejection } from '../util/promise-utils.js'
+import { callDelegate, logDelegateFailure } from '../util/promise-utils.js'
+import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../util/request-util.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
 import {
@@ -528,6 +529,9 @@ export class RTPStreamManagement {
   private activeConnection?: HAPConnection
   private readonly activeConnectionClosedListener: (callback?: CharacteristicSetCallback) => void
   sessionIdentifier?: StreamSessionIdentifier = undefined
+  // The cut of the current session's prepare, which a session's end clears through here. A prepare's own answer clears its cut through the handle its setup
+  // holds instead, which is why the late answer of an ended session leaves the cut of the session after it armed.
+  private prepareCut?: ReturnType<typeof setTimeout>
   /**
    * @private
    */
@@ -746,6 +750,10 @@ export class RTPStreamManagement {
   }
 
   private handleSessionClosed(): void { // called when the streaming was ended or aborted and needs to be cleaned up
+    // Every end of a session reaches here, and the cut goes first, ahead of the characteristic updates whose change listeners are a plugin's own.
+    clearTimeout(this.prepareCut)
+    this.prepareCut = undefined
+
     this.resetSelectedStreamConfiguration()
     // The class runs one session at a time. Every answer it holds names this session or a Busy this session caused, and none outlives it.
     this.releaseSetupEndpointsAnswers()
@@ -787,12 +795,22 @@ export class RTPStreamManagement {
       return
     }
 
-    const data = Buffer.from(value as string, 'base64')
-    const objects = tlv.decode(data)
+    // A value that does not decode is the hub's invalid request, answered as one rather than thrown to the characteristic. Each command's parameters are
+    // decoded inside its own handler's try, which answers through the stream's callback and ends the session a malformed command names.
+    let objects: Record<number, Buffer>
+    let sessionIdentifier: StreamSessionIdentifier
+    let requestType: SessionControlCommand
+    try {
+      objects = tlv.decode(Buffer.from(value as string, 'base64'))
 
-    const sessionControl = tlv.decode(objects[SelectedRTPStreamConfigurationTypes.SESSION_CONTROL])
-    const sessionIdentifier = uuid.unparse(sessionControl[SessionControlTypes.SESSION_IDENTIFIER])
-    const requestType: SessionControlCommand = sessionControl[SessionControlTypes.COMMAND][0]
+      const sessionControl = tlv.decode(objects[SelectedRTPStreamConfigurationTypes.SESSION_CONTROL])
+      sessionIdentifier = uuid.unparse(sessionControl[SessionControlTypes.SESSION_IDENTIFIER])
+      requestType = sessionControl[SessionControlTypes.COMMAND][0]
+    } catch (error) {
+      debug('Failed to parse the selected stream configuration: %s', errorMessage(error))
+      callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      return
+    }
 
     if (sessionIdentifier !== this.sessionIdentifier) {
       debug(`Received unknown session Identifier with request to ${SessionControlCommand[requestType]}`)
@@ -805,36 +823,30 @@ export class RTPStreamManagement {
     // intercept the callback chain to check if an error occurred.
     const streamCallback: CharacteristicSetCallback = (error, writeResponse) => {
       callback(error, writeResponse) // does not support writeResponse, but who knows what comes in the future.
-      // a late answer for a session which already ended must leave the session which came after it alone
+      // A late answer for a session which already ended must leave the session which came after it alone. An END_SESSION's session was closed before its
+      // stop was forwarded, which is why a failed start or reconfigure of the current session is the only failure that reaches the stop below.
       if (error && this.sessionIdentifier === sessionIdentifier) {
-        if (requestType !== SessionControlCommand.END_SESSION) {
-          // The session is given up, but the delegate may still be streaming for it (it does after a failed
-          // reconfigure). The controller's END_SESSION won't reach it anymore, so it is told to stop here.
-          try {
-            this._handleStopStream()
-          } catch (stopError) {
-            debug('Failed to stop the stream after a failed request: %s', errorMessage(stopError))
-          }
-        } else {
-          this.handleSessionClosed()
+        // The session is given up, but the delegate may still be streaming for it (it does after a failed
+        // reconfigure). The controller's END_SESSION won't reach it anymore, so it is told to stop here.
+        try {
+          this._handleStopStream()
+        } catch (stopError) {
+          debug('Failed to stop the stream after a failed request: %s', errorMessage(stopError))
         }
       }
     }
 
     switch (requestType) {
-      case SessionControlCommand.START_SESSION: {
-        const selectedVideoParameters = tlv.decode(objects[SelectedRTPStreamConfigurationTypes.SELECTED_VIDEO_PARAMETERS])
-        const selectedAudioParameters = tlv.decode(objects[SelectedRTPStreamConfigurationTypes.SELECTED_AUDIO_PARAMETERS])
-
-        this._handleStartStream(selectedVideoParameters, selectedAudioParameters, streamCallback)
+      case SessionControlCommand.START_SESSION:
+        this._handleStartStream(
+          objects[SelectedRTPStreamConfigurationTypes.SELECTED_VIDEO_PARAMETERS],
+          objects[SelectedRTPStreamConfigurationTypes.SELECTED_AUDIO_PARAMETERS],
+          streamCallback,
+        )
         break
-      }
-      case SessionControlCommand.RECONFIGURE_SESSION: {
-        const reconfiguredVideoParameters = tlv.decode(objects[SelectedRTPStreamConfigurationTypes.SELECTED_VIDEO_PARAMETERS])
-
-        this.handleReconfigureStream(reconfiguredVideoParameters, streamCallback)
+      case SessionControlCommand.RECONFIGURE_SESSION:
+        this.handleReconfigureStream(objects[SelectedRTPStreamConfigurationTypes.SELECTED_VIDEO_PARAMETERS], streamCallback)
         break
-      }
       case SessionControlCommand.END_SESSION:
         this._handleStopStream(streamCallback)
         break
@@ -846,24 +858,21 @@ export class RTPStreamManagement {
     }
   }
 
-  private _handleStartStream(
-    videoConfiguration: Record<number, Buffer>,
-    audioConfiguration: Record<number, Buffer>,
-    callback: CharacteristicSetCallback,
-  ): void {
+  // The parameters are decoded and parsed inside the try, and the request is forwarded after it, which leaves a delegate's failure to the forward's own answer.
+  private _handleStartStream(videoParameters: Buffer, audioParameters: Buffer, callback: CharacteristicSetCallback): void {
+    let request: StartStreamRequest
     try {
-      this._handleStartStreamInner(videoConfiguration, audioConfiguration, callback)
+      request = this._handleStartStreamInner(tlv.decode(videoParameters), tlv.decode(audioParameters))
     } catch (error) {
       debug('Failed to parse stream start request: %s', errorMessage(error))
       callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      return
     }
+
+    this.forwardStreamRequest(request, callback)
   }
 
-  private _handleStartStreamInner(
-    videoConfiguration: Record<number, Buffer>,
-    audioConfiguration: Record<number, Buffer>,
-    callback: CharacteristicSetCallback,
-  ): void {
+  private _handleStartStreamInner(videoConfiguration: Record<number, Buffer>, audioConfiguration: Record<number, Buffer>): StartStreamRequest {
     // selected video configuration
     // noinspection JSUnusedLocalSymbols
     const videoCodec = videoConfiguration[SelectedVideoParametersTypes.CODEC_TYPE] // always 0x00 for h264
@@ -1007,17 +1016,29 @@ export class RTPStreamManagement {
       comfortNoiseEnabled: comfortNoise,
     }
 
-    const request: StartStreamRequest = {
+    return {
       sessionID: this.sessionIdentifier!,
       type: StreamRequestTypes.START,
       video: videoInfo,
       audio: audioInfo,
     }
+  }
+
+  // As a start's: the parameters are decoded and parsed inside the try, and the request is forwarded after it.
+  private handleReconfigureStream(videoParameters: Buffer, callback: CharacteristicSetCallback): void {
+    let request: ReconfigureStreamRequest
+    try {
+      request = this.parseReconfigureStream(tlv.decode(videoParameters))
+    } catch (error) {
+      debug('Failed to parse stream reconfigure request: %s', errorMessage(error))
+      callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      return
+    }
 
     this.forwardStreamRequest(request, callback)
   }
 
-  private handleReconfigureStream(videoConfiguration: Record<number, Buffer>, callback: CharacteristicSetCallback): void {
+  private parseReconfigureStream(videoConfiguration: Record<number, Buffer>): ReconfigureStreamRequest {
     // selected video configuration
     const videoAttributesTLV = videoConfiguration[SelectedVideoParametersTypes.ATTRIBUTES]
     const videoRTPParametersTLV = videoConfiguration[SelectedVideoParametersTypes.RTP_PARAMETERS]
@@ -1043,13 +1064,11 @@ export class RTPStreamManagement {
       rtcp_interval: videoRTCPInterval,
     }
 
-    const request: ReconfigureStreamRequest = {
+    return {
       sessionID: this.sessionIdentifier!,
       type: StreamRequestTypes.RECONFIGURE,
       video: reconfiguredVideoInfo,
     }
-
-    this.forwardStreamRequest(request, callback)
   }
 
   private _handleStopStream(callback?: CharacteristicSetCallback): void {
@@ -1063,15 +1082,31 @@ export class RTPStreamManagement {
     this.forwardStreamRequest(request, callback)
   }
 
-  // A stream request that answers a write leaves a synchronous throw to the write's handler, which answers HomeKit with the failure, and logs a rejection,
-  // which nothing awaits. A stop at a closed connection or a teardown answers no write, and callDelegate takes its throw as well.
+  /* A stream request that answers a write answers it once, through a local answer, whichever comes first of the delegate's callback and its failure. A
+   * throw, or the rejection of a promise the delegate returns before it calls back, is logged and answers the write with a communication failure, and the
+   * write's handler then ends a failed start or reconfigure with a STOP. A failure after the delegate's answer is logged alone, and the answer stands. The
+   * delegate's callback keeps its own once, which throws at a second call as the write's callback does. A stop at a closed connection or a teardown
+   * answers no write, and callDelegate logs its failure alone.
+   */
   private forwardStreamRequest(request: StreamingRequest, callback?: CharacteristicSetCallback): void {
     const failure = `CameraStreamingDelegate failed to handle a ${request.type} stream request`
-    if (callback) {
-      logDelegateRejection(this.delegate.handleStreamRequest(request, error => callback(error)), failure)
-    } else {
+    if (!callback) {
       callDelegate(() => this.delegate.handleStreamRequest(request, () => undefined), failure)
+      return
     }
+
+    let answered = false
+    const answer = (error?: Error | HAPStatus): void => {
+      if (!answered) {
+        answered = true
+        callback(error)
+      }
+    }
+
+    callDelegate(() => this.delegate.handleStreamRequest(request, once((error?: Error) => answer(error))), failure, (failed, error) => {
+      logDelegateFailure(failed, error)
+      answer(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    })
   }
 
   private handleSetupEndpoints(value: CharacteristicValue, callback: CharacteristicSetCallback, connection: HAPConnection): void {
@@ -1199,14 +1234,43 @@ export class RTPStreamManagement {
         prepareRequest.audio.proxy_rtcp = audioProxy.incomingRTCPPort()
       }
 
-      // A throw from the delegate reaches the catch below, which answers the write, and the rejection of the promise an async delegate returns, which nothing
-      // awaits, is logged.
-      logDelegateRejection(this.delegate.prepareStream(prepareRequest, once((error?: Error, response?: PrepareStreamResponse) => {
+      // The write is answered once, through this local answer alone, whichever comes first of the delegate's callback and its failure. The write's own
+      // callback throws at a second call, which would land in the delegate's callback.
+      let answered = false
+      const answer: CharacteristicSetCallback = (...answerArguments) => {
+        if (!answered) {
+          answered = true
+          callback(...answerArguments)
+        }
+      }
+
+      /* The cut ends a session whose delegate has not answered its prepare once Accessory has answered the hub's write as timed out: it closes the session
+       * and tells the delegate STOP. It never answers the write, which Accessory's own timer answers with its timeout warning, and it fires only while the
+       * write is unanswered and its session current. Each of its clears removes a cut whose check would read false: the prepare's answer and failure clear
+       * it through this handle, and a session's end through the stream's field.
+       */
+      const cut = setTimeout(() => {
+        if (!answered && (this.sessionIdentifier === sessionIdentifier)) {
+          debug('The delegate did not prepare the stream of session %s before the write timed out, and the session ends.', sessionIdentifier)
+          this._handleStopStream()
+        }
+      }, CHARACTERISTIC_TIMEOUT_WARNING + CHARACTERISTIC_TIMEOUT_AFTER_WARNING).unref()
+      this.prepareCut = cut
+
+      const prepared = (error?: Error, response?: PrepareStreamResponse): void => {
+        clearTimeout(cut)
+
         if (this.sessionIdentifier !== sessionIdentifier) {
-          // The session ended while the delegate was preparing it (e.g. the connection closed), and another one
-          // may have started since. This answer must not touch that one.
+          // The session ended while the delegate was preparing it (the connection closed, or the cut ended it), and another one may have started since.
+          // This answer must not touch that one. A success leaves the delegate streaming for the ended session, which it is told to stop once this
+          // callback has returned.
           debug('Ignoring the PrepareStream response for session %s which is not the current session anymore', sessionIdentifier)
-          callback(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+          answer(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+
+          if (!error && response) {
+            queueMicrotask(() => this.forwardStreamRequest({ sessionID: sessionIdentifier, type: StreamRequestTypes.STOP }))
+          }
+
           return
         }
 
@@ -1215,21 +1279,41 @@ export class RTPStreamManagement {
 
           this.handleSessionClosed()
           // an answer with neither an error nor a response must not tell the controller that the setup worked
-          callback(error ?? HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+          answer(error ?? HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         } else {
           try {
-            this.generateSetupEndpointResponse(connection, sessionIdentifier, prepareRequest, response, callback)
+            this.generateSetupEndpointResponse(connection, sessionIdentifier, prepareRequest, response, answer)
           } catch (error) {
             // the delegate usually calls back asynchronously, so nothing up the stack would catch this
             debug(`Failed to build the SetupEndpoints response from the PrepareStreamResponse: ${errorMessage(error)}`)
 
             this.handleSessionClosed()
-            callback(error instanceof Error
+            answer(error instanceof Error
               ? error
               : new Error(String(error)))
           }
         }
-      })), 'CameraStreamingDelegate failed to prepare a stream')
+      }
+
+      // A throw from the delegate, or the rejection of a promise it returns before it calls back, fails the prepare at once: the session closes with no
+      // STOP and the write is answered with the failure. A failure after the delegate's answer is logged alone, and the session stays as the answer left it.
+      callDelegate(() => this.delegate.prepareStream(prepareRequest, once(prepared)), 'CameraStreamingDelegate failed to prepare a stream', (failure, error) => {
+        logDelegateFailure(failure, error)
+
+        if (answered) {
+          return
+        }
+
+        clearTimeout(cut)
+
+        if (this.sessionIdentifier === sessionIdentifier) {
+          this.handleSessionClosed()
+        }
+
+        answer(error instanceof Error
+          ? error
+          : new Error(String(error)))
+      })
     }).catch((error: Error | undefined) => {
       debug(`RTP proxy setup failed: ${errorMessage(error)}`)
 
