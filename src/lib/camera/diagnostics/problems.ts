@@ -33,8 +33,71 @@ export type CameraProblem = {
   /**
    * A problem of one video tier of a video sensor.
    */
-  readonly kind: 'buffer-trimmed' | 'recording-declined' | 'recording-timed-out' | 'segment-over-cap' | 'stream-failed' | 'stream-fault' | 'tier-failed'
-    | 'tier-resumed' | 'tier-stalled'
+  readonly kind: 'buffer-trimmed' | 'segment-over-cap' | 'stream-fault' | 'tier-failed' | 'tier-resumed' | 'tier-stalled'
+  /**
+   * The video sensor the problem concerns, in lowercase.
+   */
+  readonly sensorUUID: string
+  /**
+   * The video tier the problem concerns.
+   */
+  readonly tierId: number
+} | {
+  /**
+   * A video tier's stream failed, and every session on the tier ends.
+   */
+  readonly kind: 'stream-failed'
+  /**
+   * Why the stream failed:
+   *
+   * - `plugin`: the plugin called the stream's `fail`.
+   * - `refused`: the library refused the stream's bytes.
+   * - `silent-start`: the stream handed over no first picture within 30 seconds of its start's settling.
+   * - `silent-gap`: the stream handed over no picture for 10 seconds.
+   * - `silent-reconnect`: the stream handed over no picture within 30 seconds of its source being stated reconnecting.
+   */
+  readonly cause: 'plugin' | 'refused' | 'silent-gap' | 'silent-reconnect' | 'silent-start'
+  /**
+   * The video sensor the problem concerns, in lowercase.
+   */
+  readonly sensorUUID: string
+  /**
+   * The video tier the problem concerns.
+   */
+  readonly tierId: number
+} | {
+  /**
+   * A hub's recording declined by a camera that records with a prebuffer, its camera buffer not being ready to serve it.
+   */
+  readonly kind: 'recording-declined'
+  /**
+   * Why the camera buffer was not ready:
+   *
+   * - `buffer-filling`: the camera buffer does not yet hold the prebuffer.
+   * - `undecodable-keyframe`: the stream carries a keyframe without its parameter sets.
+   */
+  readonly cause: 'buffer-filling' | 'undecodable-keyframe'
+  /**
+   * The video sensor the problem concerns, in lowercase.
+   */
+  readonly sensorUUID: string
+  /**
+   * The video tier the problem concerns.
+   */
+  readonly tierId: number
+} | {
+  /**
+   * A hub's close of a recording with the reason TIMEOUT.
+   */
+  readonly kind: 'recording-timed-out'
+  /**
+   * What the recording had not sent as the hub gave up, absent where a media segment had left, the library then not knowing why the hub gave up:
+   *
+   * - `no-picture`: the recording still waited, its stream having handed over no picture since the hub's open.
+   * - `no-keyframe`: the recording still waited, its stream having handed over pictures and no keyframe a decoder can read.
+   * - `no-segment`: the recording opened at a keyframe and had sent no media segment.
+   */
+  readonly cause?: 'no-keyframe' | 'no-picture' | 'no-segment'
   /**
    * The video sensor the problem concerns, in lowercase.
    */
@@ -128,13 +191,18 @@ export type CameraProblem = {
  * - `segment-over-cap`: the stretch from one keyframe to the next alone reached the cap on an uploaded segment, and the segment left as it stood.
  * - `store-full`: the camera's served recordings passed their ceiling of 100 MB and released their oldest bytes, whoever needed them, naming the recorded
  *   sensor.
- * - `recording-declined`: a hub's recording was declined by a camera that records with a prebuffer, the camera buffer not being ready to serve it.
- * - `recording-timed-out`: a hub closed a recording with the reason TIMEOUT, which a hub gives when no segment of the recording reached it in time.
+ * - `recording-declined`: a hub's recording was declined by a camera that records with a prebuffer, the camera buffer not being ready to serve it, its
+ *   `cause` naming why: `buffer-filling` while the buffer does not yet hold the prebuffer, or `undecodable-keyframe` for a stream that carries a keyframe
+ *   without its parameter sets.
+ * - `recording-timed-out`: a hub closed a recording with the reason TIMEOUT, which a hub gives when no segment of the recording reached it in time, its
+ *   `cause` naming what the recording had not sent: `no-picture` for one still waiting whose stream handed over no picture, `no-keyframe` for one still
+ *   waiting whose stream handed over no keyframe a decoder can read, or `no-segment` for one that opened and sent no media segment, and absent once a
+ *   media segment had left.
  * - `plugin-failure`: a function of the plugin's threw, rejected, did not settle within its bound, or answered a value the library cannot use.
  * - `stream-failed`: a tier's stream failed, by the plugin's own `fail`, by the library refusing its bytes or by a silence, whoever holds the tier, and
  *   every session on the tier ends. A silence is a stream that hands over no first picture within 30 seconds of its start's settling, or no picture for 10 seconds
  *   after one or for 30 seconds from its source being stated reconnecting, sound counting for nothing, and it is told once until the tier hands over a
- *   picture again.
+ *   picture again. Its `cause` names the failure: `plugin`, `refused`, or the silence, `silent-start`, `silent-gap` or `silent-reconnect`.
  * - `stream-fault`: a tier's stream carries a fault the library sends on as it stands: a keyframe without its parameter sets, under `strict` a rate past
  *   twice the tier's peak, or no Opus track in the stream of the sound tier of a sensor whose audio states its source `'shared'`.
  * - `view-failed`: a view from away ended on a failure, or never started: no answer accepted, a lost connection, a failed DTLS transport, no connection

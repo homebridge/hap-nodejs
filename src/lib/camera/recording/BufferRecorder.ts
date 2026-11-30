@@ -8,6 +8,7 @@ import type {
 import type { BufferedSample, BufferPlace, BufferWalk, TierBuffer } from '../buffer/CameraBuffer.js'
 import type { TierKeeper } from '../buffer/TierKeeper.js'
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
+import type { CameraProblem } from '../diagnostics/problems.js'
 import type { Mp4StreamAudioTrack, Mp4StreamTrack, Mp4StreamTracks, Mp4StreamVideoTrack } from '../mp4/Mp4StreamReader.js'
 import type { SegmentSample } from '../mp4/mp4Writer.js'
 import type { OperatingModePolicy } from '../OperatingModePolicy.js'
@@ -198,6 +199,10 @@ export type RecordingAdmission = {
 // The one refusal the recorder gives, as busy, whatever it declined the open for.
 const REFUSED: RecordingAdmission = { admitted: false, reason: HDSProtocolSpecificErrorReason.BUSY }
 
+// The cause a recording-declined problem names and the one a recording-timed-out problem names, as their arms of the problem state them.
+type DeclinedCause = Extract<CameraProblem, { readonly kind: 'recording-declined' }>['cause']
+type TimedOutCause = Extract<CameraProblem, { readonly kind: 'recording-timed-out' }>['cause']
+
 /* What an admission read, which the admitted recording opens on: the recorded tier's buffer and the start the recording events carry, and in the
  * prebuffered mode the keyframe at the buffer's head with its picture's description. The on-demand mode reads neither: its recording reads the buffer as
  * it is served, opening at once on a ready buffer and otherwise at the stream's first decodable keyframe.
@@ -346,6 +351,8 @@ class OpenRecording implements BufferPlace {
   // The stream's time in microseconds the last segment sent closed at, before which sound arriving later is dropped, and the samples the recording dropped.
   private sentUpTo?: number
   private droppedSamples = 0
+  // Whether the recording's stream has handed it a picture since it took its place at the hub's open, which a hub's TIMEOUT close reads.
+  private pictured = false
 
   // Makes a recording that waits until it opens, its place not yet taken.
   constructor(buffer: TierBuffer, { prebuffer, routes, sound, streamId }: {
@@ -405,6 +412,24 @@ class OpenRecording implements BufferPlace {
     return this.opened === undefined
   }
 
+  /* What a hub's TIMEOUT close had not received of the recording: no media segment from one that opened, no keyframe a decoder can read from one still
+   * waiting whose stream handed it a picture, and no picture from one still waiting whose stream handed it none. A recording that sent a media segment
+   * names nothing, since the library cannot tell why the hub gave up.
+   */
+  get timeoutCause(): TimedOutCause {
+    if (this.segments > 0) {
+      return undefined
+    }
+
+    if (!this.waiting) {
+      return 'no-segment'
+    }
+
+    return this.pictured
+      ? 'no-keyframe'
+      : 'no-picture'
+  }
+
   // The samples the recording dropped, which its end reports.
   get dropped(): number {
     return this.droppedSamples
@@ -424,6 +449,8 @@ class OpenRecording implements BufferPlace {
    */
   taken(sample: BufferedSample): void {
     if (sample.track.medium === 'video') {
+      this.pictured = true
+
       if ((this.keyframe === undefined) && (sample === this.buffer.head)) {
         const video = this.buffer.tracks?.video
 
@@ -947,11 +974,14 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       const head = tier?.head
 
       if ((tier?.ready !== true) || (video === undefined) || (head === undefined)) {
+        const cause = this.declinedCause(tier)
+
         reporter.problem({
+          cause,
           kind: 'recording-declined',
           level: 'warning',
           sensorUUID,
-          sentence: this.declinedSentence(tier),
+          sentence: this.declinedSentence(cause),
           tierId,
         })
 
@@ -1202,7 +1232,13 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
     }))
 
     if (reason === HDSProtocolSpecificErrorReason.TIMEOUT) {
+      const cause = recording.timeoutCause
+      const caused = (cause === undefined)
+        ? {}
+        : { cause }
+
       reporter.problem({
+        ...caused,
         kind: 'recording-timed-out',
         level: 'warning',
         sensorUUID,
@@ -1288,12 +1324,19 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
     return true
   }
 
-  // Why an open is declined: a stream whose head keyframe a decoder cannot read, named in the words of the demand's own stream-fault problem, or a buffer
-  // still filling.
-  private declinedSentence(tier: TierBuffer | undefined): string {
+  // Why an open is declined: a stream whose head keyframe a decoder cannot read, or a buffer still filling.
+  private declinedCause(tier: TierBuffer | undefined): DeclinedCause {
     const video = tier?.tracks?.video
     const head = tier?.head
-    const why = (video !== undefined) && (head !== undefined) && !decodable(head.data, video.parameterSets)
+
+    return (video !== undefined) && (head !== undefined) && !decodable(head.data, video.parameterSets)
+      ? 'undecodable-keyframe'
+      : 'buffer-filling'
+  }
+
+  // The sentence of a declined open, read from its cause: a keyframe a decoder cannot read is named in the words of the demand's own stream-fault problem.
+  private declinedSentence(cause: DeclinedCause): string {
+    const why = (cause === 'undecodable-keyframe')
       ? 'its stream carries a keyframe without its video, sequence and picture parameter sets, in its sample or its initialization segment'
       : `its camera buffer does not yet hold the prebuffer of ${counted(this.options.prebuffer, 'millisecond')}`
 

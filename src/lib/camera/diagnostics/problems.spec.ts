@@ -178,3 +178,59 @@ describe('onCameraProblem', () => {
     ])
   })
 })
+
+describe('the cause a problem carries', () => {
+  // The members every tier problem the rows type shares beside its kind and its cause.
+  const TIER = {
+    level: 'warning',
+    sensorUUID: SENSOR,
+    sentence: 'The synthetic tier has a problem.',
+    tierId: 1,
+  } as const
+
+  // A problem's cause, read once its kind narrows it to an arm that states one.
+  function causeOf(problem: CameraProblemReport): string | undefined {
+    switch (problem.kind) {
+      case 'recording-declined':
+      case 'recording-timed-out':
+      case 'stream-failed':
+        return problem.cause
+
+      default:
+        return undefined
+    }
+  }
+
+  it('types a cause of its own kind on each kind that states one, absent alone on recording-timed-out, and refuses another kind\'s cause, a missing '
+    + 'one and one on a kind that states none', () => {
+    const accepted: CameraProblemReport[] = [
+      { ...TIER, cause: 'silent-gap', kind: 'stream-failed' },
+      { ...TIER, cause: 'undecodable-keyframe', kind: 'recording-declined' },
+      { ...TIER, cause: 'no-segment', kind: 'recording-timed-out' },
+      { ...TIER, kind: 'recording-timed-out' },
+    ]
+    const refused: CameraProblemReport[] = [
+      // @ts-expect-error: a stream-failed problem names a stream's cause, never a declined recording's.
+      { ...TIER, cause: 'undecodable-keyframe', kind: 'stream-failed' },
+      // @ts-expect-error: a stream-failed problem always names its cause.
+      { ...TIER, kind: 'stream-failed' },
+      // @ts-expect-error: a recording-timed-out problem names what the recording had not sent, never a stream's cause.
+      { ...TIER, cause: 'silent-gap', kind: 'recording-timed-out' },
+      // @ts-expect-error: a tier-stalled problem names no cause.
+      { ...TIER, cause: 'silent-gap', kind: 'tier-stalled' },
+    ]
+
+    expect(accepted.map(causeOf)).toEqual([
+      'silent-gap',
+      'undecodable-keyframe',
+      'no-segment',
+      undefined,
+    ])
+    expect(refused.map(({ kind }) => kind)).toEqual([
+      'stream-failed',
+      'stream-failed',
+      'recording-timed-out',
+      'tier-stalled',
+    ])
+  })
+})
