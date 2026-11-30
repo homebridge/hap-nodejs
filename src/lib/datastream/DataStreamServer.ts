@@ -22,6 +22,10 @@ const debug = createDebug('HAP-NodeJS:DataStream:Server')
 // A destroyed server answers every prepare it still holds, and every later one, with this message.
 const SERVER_DESTROYED_MESSAGE = 'The data stream server was destroyed.'
 
+// A prepare still waiting for the TCP server's port is answered with the message of the drop that ended its session.
+const SESSION_TIMED_OUT_MESSAGE = 'The data stream session timed out before its controller connected.'
+const SESSION_CONNECTION_CLOSED_MESSAGE = 'The HAP connection of the data stream session closed before its controller connected.'
+
 /**
  * @group HomeKit Data Streams (HDS)
  */
@@ -307,11 +311,14 @@ export class DataStreamServer extends EventEmitter {
   private tcpServer?: net.Server
   private tcpPort?: number
   /**
-   * The prepared sessions which wait for the TCP server to start listening.
+   * The prepared sessions which wait for a TCP server to start listening: the one that binds, or the one that starts once the closing one closed.
    */
   private readonly pendingBinds: { preparedSession: PreparedDataStreamSession, callback: (error?: Error) => void }[] = []
 
   preparedSessions: PreparedDataStreamSession[] = []
+  // What each prepared session releases at its drop: its HAP connection's close listener with the listener allowance made for it. The stacks are held here
+  // rather than on the session, which is an exported shape a plugin's callback receives.
+  private readonly preparedSessionStacks = new Map<PreparedDataStreamSession, DisposableStack>()
   private readonly connections: DataStreamConnection[] = []
 
   private readonly internalEventEmitter: EventEmitter = new EventEmitter() // used for message event and message request handlers
@@ -401,6 +408,23 @@ export class DataStreamServer extends EventEmitter {
     }
     this.preparedSessions.push(preparedSession)
 
+    // The HAP connection's close drops the session, which is how an unpublish, closing every HAP connection, drops every prepared session. Its listener and
+    // the allowance made for it are released from the session's stack at the drop.
+    const stack = new DisposableStack()
+    const hapConnectionClosed = (): void => {
+      debug('The HAP connection of a prepared HDS session closed before its controller connected (%s)', connection.sessionID)
+      this.dropPreparedSession(preparedSession, new Error(SESSION_CONNECTION_CLOSED_MESSAGE))
+      this.checkCloseable()
+    }
+
+    connection.setMaxListeners(connection.getMaxListeners() + 1)
+    connection.on(HAPConnectionEvent.CLOSED, hapConnectionClosed)
+    stack.defer(() => {
+      connection.removeListener(HAPConnectionEvent.CLOSED, hapConnectionClosed)
+      connection.setMaxListeners(connection.getMaxListeners() - 1)
+    })
+    this.preparedSessionStacks.set(preparedSession, stack)
+
     this.checkTCPServerEstablished(preparedSession, (error) => {
       if (error) {
         callback(error)
@@ -412,36 +436,46 @@ export class DataStreamServer extends EventEmitter {
 
   private timeoutPreparedSession(preparedSession: PreparedDataStreamSession) {
     debug('Prepared HDS session timed out since no connection was opened for 10 seconds (%s)', preparedSession.connection.sessionID)
-    this.dropPreparedSession(preparedSession)
+    this.dropPreparedSession(preparedSession, new Error(SESSION_TIMED_OUT_MESSAGE))
 
     this.checkCloseable()
   }
 
-  // Forgets a prepared session and stops its connect timer: it neither identifies a later connection nor times out into checkCloseable.
-  private dropPreparedSession(preparedSession: PreparedDataStreamSession): void {
+  /* Forgets a prepared session, stops its connect timer and releases its HAP connection's close listener: it neither identifies a later connection nor
+   * times out into checkCloseable. Every end of a session takes this one path. A session that ends before its controller connected hands the error its
+   * prepare is answered with, which reaches the prepare only while it still waits for a TCP server's port...one the listening server already answered is
+   * answered nothing more. An identified session hands none, since a controller connects only to a listening server, whose `listening` answered every
+   * waiting prepare, and so does a prepare a destroyed server refuses before it waits.
+   */
+  private dropPreparedSession(preparedSession: PreparedDataStreamSession, error?: Error): void {
     clearTimeout(preparedSession.connectTimeout)
     preparedSession.connectTimeout = undefined
+
+    // A session the server did not prepare itself holds no stack, and its drop releases nothing.
+    this.preparedSessionStacks.get(preparedSession)?.dispose()
+    this.preparedSessionStacks.delete(preparedSession)
 
     const index = this.preparedSessions.indexOf(preparedSession)
     if (index >= 0) {
       this.preparedSessions.splice(index, 1)
+
+      if (this.preparedSessions.length === 0) {
+        this.closeUnidentifiedConnections()
+      }
+    }
+
+    const waiting = this.pendingBinds.findIndex(pendingBind => pendingBind.preparedSession === preparedSession)
+    if (error && waiting >= 0) {
+      const [{ callback }] = this.pendingBinds.splice(waiting, 1)
+      callback(error)
     }
   }
 
   private checkTCPServerEstablished(preparedSession: PreparedDataStreamSession, callback: (error?: Error) => void) {
     switch (this.state) {
       case ServerState.UNINITIALIZED:
-        debug('Starting up TCP server.')
-        this.tcpServer = net.createServer()
-
-        this.tcpServer.once('listening', this.listening.bind(this))
-        this.tcpServer.on('connection', this.onConnection.bind(this))
-        this.tcpServer.on('close', this.closed.bind(this))
-        this.tcpServer.on('error', this.onServerError.bind(this, this.tcpServer))
-
         this.pendingBinds.push({ preparedSession, callback })
-        this.tcpServer.listen()
-        this.state = ServerState.BINDING
+        this.startTCPServer()
         break
       case ServerState.BINDING:
         debug('TCP server already running. Waiting for it to bind.')
@@ -453,8 +487,10 @@ export class DataStreamServer extends EventEmitter {
         callback()
         break
       case ServerState.CLOSING:
-        debug('TCP socket is currently closing. Trying again when server is fully closed and opening a new one then.')
-        this.tcpServer!.once('close', () => setTimeout(() => this.checkTCPServerEstablished(preparedSession, callback), 10))
+        // The prepare waits on the list a binding server answers: the closing server's close restarts a server for it, and a drop of its session in the
+        // meantime takes it off the list, which leaves no server to start.
+        debug('TCP socket is currently closing. Waiting for it to close and starting a new one then.')
+        this.pendingBinds.push({ preparedSession, callback })
         break
       case ServerState.DESTROYED:
         debug('Refusing to prepare a data stream session on a destroyed server (%s)', preparedSession.connection.sessionID)
@@ -462,6 +498,20 @@ export class DataStreamServer extends EventEmitter {
         callback(new Error(SERVER_DESTROYED_MESSAGE))
         break
     }
+  }
+
+  // Starts a TCP server for the prepares waiting on the list.
+  private startTCPServer(): void {
+    debug('Starting up TCP server.')
+    this.tcpServer = net.createServer()
+
+    this.tcpServer.once('listening', this.listening.bind(this))
+    this.tcpServer.on('connection', this.onConnection.bind(this))
+    this.tcpServer.on('close', this.closed.bind(this))
+    this.tcpServer.on('error', this.onServerError.bind(this, this.tcpServer))
+
+    this.tcpServer.listen()
+    this.state = ServerState.BINDING
   }
 
   private listening() {
@@ -507,9 +557,8 @@ export class DataStreamServer extends EventEmitter {
    * Answers everybody who waits for the TCP server to start listening with the given error, each of them once.
    */
   private failPendingBinds(error: Error) {
-    for (const { preparedSession, callback } of this.pendingBinds.splice(0)) {
-      this.dropPreparedSession(preparedSession)
-      callback(error)
+    for (const { preparedSession } of [...this.pendingBinds]) {
+      this.dropPreparedSession(preparedSession, error)
     }
   }
 
@@ -525,6 +574,21 @@ export class DataStreamServer extends EventEmitter {
     this.connections.push(connection)
 
     this.emit(DataStreamServerEvent.CONNECTION_OPENED, connection)
+
+    // A controller learns the port and the accessory's key salt only from a Setup Data Stream Transport write's answer, which prepares a session first.
+    // A connection that arrives while no session is prepared can never be identified, and it is closed at once rather than at its hello timer.
+    if (this.preparedSessions.length === 0) {
+      connection.close()
+    }
+  }
+
+  // Closes every connection still unidentified once no session is left to identify it, which handleSessionIdentification matches against alone.
+  private closeUnidentifiedConnections(): void {
+    for (const connection of [...this.connections]) {
+      if (connection.isUnidentified()) {
+        connection.close()
+      }
+    }
   }
 
   private handleSessionIdentification(connection: DataStreamConnection, firstFrame: HDSFrame, callback: IdentificationCallback) {
@@ -616,7 +680,7 @@ export class DataStreamServer extends EventEmitter {
    */
   public destroy(): void {
     if (this.tcpServer && this.state < ServerState.CLOSING) {
-      // Only a running TCP server is closed. The closing state holds while the waiting prepares are answered below, and the destroyed state follows.
+      // Only a running TCP server is closed, and the closing state holds while its connections close.
       this.state = ServerState.CLOSING
       this.tcpServer.close()
       for (const connection of this.connections) {
@@ -624,14 +688,16 @@ export class DataStreamServer extends EventEmitter {
       }
     }
 
-    // A prepare still waiting for the TCP server's port is answered here whatever state the destroy finds, since a destroyed server never listens again.
+    // The server reads destroyed before it answers any prepare: a prepare made from inside an answer is refused at once, where a closing server would
+    // leave it on a list no server answers once the destroy is done. A prepare still waiting for the TCP server's port is answered here whatever state the
+    // destroy finds, since a destroyed server never listens again.
+    this.state = ServerState.DESTROYED
     this.failPendingBinds(new Error(SERVER_DESTROYED_MESSAGE))
 
     for (const preparedSession of [...this.preparedSessions]) {
       this.dropPreparedSession(preparedSession)
     }
 
-    this.state = ServerState.DESTROYED
     this.internalEventEmitter.removeAllListeners()
     this.releaseListenersOnceDestroyed()
   }
@@ -640,8 +706,22 @@ export class DataStreamServer extends EventEmitter {
     this.tcpServer = undefined
     this.tcpPort = undefined
 
-    if (this.state !== ServerState.DESTROYED) {
-      this.state = ServerState.UNINITIALIZED
+    if (this.state === ServerState.DESTROYED) {
+      return
+    }
+
+    this.state = ServerState.UNINITIALIZED
+
+    // A prepare made while the server closed waits on the list, and a new server starts for it once the restart below comes due. Until then a drop of its
+    // session leaves the list empty, and a prepare made meanwhile starts a server at once, which answers every waiting prepare, so the restart starts one
+    // only where the list still holds a prepare and no server was started since. Nothing clears it: a destroy in the meantime leaves it a destroyed server
+    // and an empty list.
+    if (this.pendingBinds.length > 0) {
+      setTimeout(() => {
+        if (this.state === ServerState.UNINITIALIZED && this.pendingBinds.length > 0) {
+          this.startTCPServer()
+        }
+      }, 10)
     }
   }
 }
@@ -1310,7 +1390,16 @@ export class DataStreamConnection extends EventEmitter {
       return // connection is already closing/closed
     }
 
+    const unidentified = this.state === ConnectionState.UNIDENTIFIED
     this.state = ConnectionState.CLOSING
+
+    // The half-close lets an encrypted session end cleanly, which an unidentified connection never began, so its socket is destroyed at once and nothing
+    // waits on its remote.
+    if (unidentified) {
+      this.socket.destroy()
+      return
+    }
+
     this.socket.end()
 
     // a remote which never closes its side would otherwise keep the half-closed socket (and this connection) around forever
@@ -1325,6 +1414,15 @@ export class DataStreamConnection extends EventEmitter {
 
   isConsideredClosed(): boolean {
     return this.state >= ConnectionState.CLOSING
+  }
+
+  /**
+   * Whether the connection still waits for the first frame that identifies its prepared session.
+   *
+   * @private
+   */
+  isUnidentified(): boolean {
+    return this.state === ConnectionState.UNIDENTIFIED
   }
 
   private onHAPSessionClosed() {
