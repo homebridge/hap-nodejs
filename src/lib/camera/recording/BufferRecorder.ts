@@ -145,13 +145,14 @@ export interface RecorderPacket extends RecordingPacket {
 /**
  * The recorder's answer to a hub's recording open, decided once before the recording management answers the open: a refusal, carrying the reason the
  * open's answer names, or an admission, carrying the function that serves the recording from what the decision read, called once the open is answered
- * with the stream's signal, which a close aborts.
+ * with the stream's signal, which a close aborts, and the route of the hub's own close of that stream, which hands the recorder the reason the hub named.
  */
 export type RecordingAdmission = {
   readonly admitted: false
   readonly reason: HDSProtocolSpecificErrorReason
 } | {
   readonly admitted: true
+  readonly hubClosed: (reason: HDSProtocolSpecificErrorReason | undefined) => void
   readonly serve: (signal?: AbortSignal) => AsyncIterable<RecorderPacket>
 }
 
@@ -701,11 +702,12 @@ class OpenRecording implements BufferPlace {
  * removed. An open it admits begins a recording once it is answered, told of through `recording-started` with that same start, which yields an
  * initialization segment of the picture and, unless Recording Audio Active reads off at the open, the sound, and then segments, those the buffer holds
  * whole at once and each later one as the fragment holding its closing keyframe ends. A recording ends once, after its last whole segment, its
- * `recording-ended` emitted as the end is decided: at the hub's acknowledgement or close, and at an end the recorder makes itself, which yields the end
- * marker, at recording no longer allowed or the camera going out of service, a reset or a removal, a long gap, a change of a carried track's
- * description, a ceiling's trim past its place, and a throw from its own reading of the buffer, which takes its place off. An end the stream caused, the
- * camera's source stated away while recording is still allowed and the accessory published, a long gap or a change of a carried track's description,
- * comes after the segment in progress closed as it stands, as a run's end closes it, and every other end the recorder makes drops that segment.
+ * `recording-ended` emitted as the end is decided: at the hub's acknowledgement or close, a close telling the reason the hub named and a close with the
+ * reason TIMEOUT raising one `recording-timed-out` problem, and at an end the recorder makes itself, which yields the end marker, at recording no longer
+ * allowed or the camera going out of service, a reset or a removal, a long gap, a change of a carried track's description, a ceiling's trim past its
+ * place, and a throw from its own reading of the buffer, which takes its place off. An end the stream caused, the camera's source stated away while
+ * recording is still allowed and the accessory published, a long gap or a change of a carried track's description, comes after the segment in progress
+ * closed as it stands, as a run's end closes it, and every other end the recorder makes drops that segment.
  */
 export class BufferRecorder implements CameraRecordingDelegate, Disposable {
   private readonly options: BufferRecorderOptions
@@ -775,9 +777,10 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
   /**
    * Decides a hub's recording open, which the recording management asks before it answers the open: refused as busy while the camera is out of service,
    * while the buffer is not ready, or where the plugin's shouldRecord answers false or its call stopped the recorder, and otherwise admitted with the
-   * function that serves the recording from what the decision read. The decision is made once and the recorder holds nothing until it is served.
+   * function that serves the recording from what the decision read and the route of the hub's own close of the stream. The decision is made once and the
+   * recorder holds nothing until it is served.
    * @param streamId - The hub's recording stream.
-   * @returns The refusal, or the admission and its serving function.
+   * @returns The refusal, or the admission, its serving function and its route of the hub's close.
    */
   admit(streamId: number): RecordingAdmission {
     const { policy, reporter, sensorUUID, tierId, tierTable } = this.options
@@ -818,6 +821,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
 
     return {
       admitted: true,
+      hubClosed: reason => this.closed(streamId, outcomeOf(reason), reason),
       serve: signal => this.serve({ head, start, tier, video }, signal),
     }
   }
@@ -884,7 +888,9 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
   }
 
   /**
-   * Ends the recording the hub or its connection closed, by the close's reason, and does nothing for one already ended.
+   * Ends the recording a close names, by the close's reason, and does nothing for one already ended. The library's own closes and the connection's reach
+   * the recorder here, and the end they make carries no reason, while a hub's own close of an admitted stream takes the admission's route, whose end
+   * carries the reason the hub named.
    * @param streamId - The hub's recording stream.
    * @param reason - The close's reason, absent for the connection's close.
    */
@@ -950,28 +956,36 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       `The recording of ${this.tierName} failed to close its segment in progress and ends without that segment`, { sensorUUID, tierId })
   }
 
-  private closed(streamId: number, outcome: CameraRecordingOutcome): void {
+  // Ends the open recording a close names, with the reason a hub's own close named, and does nothing for a stream that names no open recording.
+  private closed(streamId: number, outcome: CameraRecordingOutcome, reason?: HDSProtocolSpecificErrorReason): void {
     const { recording } = this
 
     if (recording?.streamId === streamId) {
-      this.end(recording, outcome, false)
+      this.end(recording, outcome, false, reason)
     }
   }
 
-  // Ends a recording once, while it is the open one: its packets finish, its place is given up in the same turn, and its end is told as it is decided.
-  private end(recording: OpenRecording | undefined, outcome: CameraRecordingOutcome, marked: boolean): void {
+  /* Ends a recording once, while it is the open one: its packets finish, its place is given up in the same turn, and its end is told as it is decided. The
+   * reason a hub's own close named is carried on the debug event and the event alike, and every other end carries no reason. A hub's close with the reason
+   * TIMEOUT raises one recording-timed-out problem before the end is told, and a close of a recording already ended raises none, since it ends nothing.
+   */
+  private end(recording: OpenRecording | undefined, outcome: CameraRecordingOutcome, marked: boolean, reason?: HDSProtocolSpecificErrorReason): void {
     if ((recording === undefined) || (recording !== this.recording)) {
       return
     }
 
     const { ended, reporter, sensorUUID, tierId } = this.options
     const { dropped, seconds, segments, streamId } = recording
+    const named = (reason === undefined)
+      ? {}
+      : { reason }
 
     this.recording = undefined
     recording.finish(marked)
     reporter.debug(BUFFER_RECORDER_DEBUG, 'recording-ended', () => ({
       dropped,
       outcome,
+      ...named,
       seconds,
       segments,
       sensorUUID,
@@ -980,8 +994,20 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       streamId,
       tierId,
     }))
+
+    if (reason === HDSProtocolSpecificErrorReason.TIMEOUT) {
+      reporter.problem({
+        kind: 'recording-timed-out',
+        level: 'warning',
+        sensorUUID,
+        sentence: `A hub closed the recording of stream ${streamId} of ${this.tierName} with the reason TIMEOUT after ${counted(segments, 'segment')}.`,
+        tierId,
+      })
+    }
+
     ended({
       outcome,
+      ...named,
       segments,
       sensorUUID,
       streamId,

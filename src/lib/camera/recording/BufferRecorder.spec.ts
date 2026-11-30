@@ -8,7 +8,7 @@ import type { Mp4Sample } from '../mp4/mp4Boxes.js'
 import type { RecordingPacket } from '../RecordingManagement.js'
 import type { CameraAudioTier, TierStream } from '../StreamingOptions.js'
 import type { TierTable } from '../TierTable.js'
-import type { BufferRecorder } from './BufferRecorder.js'
+import type { BufferRecorder, RecordingAdmission } from './BufferRecorder.js'
 
 import { Buffer } from 'node:buffer'
 
@@ -657,6 +657,7 @@ describe('bufferRecorder', () => {
 
         expect(admission).toEqual({
           admitted: true,
+          hubClosed: expect.any(Function),
           serve: expect.any(Function),
         })
 
@@ -1737,20 +1738,53 @@ describe('bufferRecorder', () => {
   })
 
   describe('its end', () => {
+    // A recording's rig with the admission that served it, whose route takes the hub's own close, and the reading of its packets.
+    type Opened = Rig & { admission: Extract<RecordingAdmission, { admitted: true }>, reading: Reading }
+
     // A ready recording of one whole segment, its segment in progress opening at the keyframe of 4 seconds and holding later keyframes: its place holds
     // the buffer past its span.
-    async function recording(options: FrameOptions = {}): Promise<Rig & { reading: Reading }> {
+    async function recording(options: FrameOptions = {}): Promise<Opened> {
       const opened = rig()
 
       initialize(opened.stream())
       frames(opened.stream(), 0, 1, options)
 
-      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
 
       frames(opened.stream(), 1, 200, options)
       await settle()
 
-      return { ...opened, reading }
+      return { ...opened, admission, reading }
+    }
+
+    // A prebuffered recording a hub opened over its data stream connection, which has sent its first segment, and the hub's client.
+    async function hubRecording(): Promise<Rig & { client: DataStreamClient }> {
+      const opened = rig({ prebuffer: 2000 })
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 61)
+
+      const client = await DataStreamClient.connect(opened.camera.recordingManagement!.dataStreamManagement)
+
+      openRecording(client, 1)
+      await settle()
+      frames(stream, 61, 200)
+      await settle()
+
+      return { ...opened, client }
+    }
+
+    // The problems a row's camera raised, each as its kind, level, sentence and tier name it.
+    function alertsOf({ alerts }: Rig): Partial<Record<string, unknown>>[] {
+      return alerts.map(({ kind, level, sentence, sensorUUID, tierId }: Partial<Record<string, unknown>>) => ({
+        kind,
+        level,
+        sensorUUID,
+        sentence,
+        tierId,
+      }))
     }
 
     // The times in seconds of the keyframes the buffer holds.
@@ -1762,29 +1796,34 @@ describe('bufferRecorder', () => {
       [
         'the hub\'s acknowledgement',
         'ended',
-        ({ recorder }: Rig) => recorder.acknowledgeStream(1),
+        undefined,
+        ({ recorder }: Opened) => recorder.acknowledgeStream(1),
       ],
       [
         'the hub\'s normal close',
         'ended',
-        ({ recorder }: Rig) => recorder.closeRecordingStream(1, HDSProtocolSpecificErrorReason.NORMAL),
+        HDSProtocolSpecificErrorReason.NORMAL,
+        ({ admission }: Opened) => admission.hubClosed(HDSProtocolSpecificErrorReason.NORMAL),
       ],
       [
         'the hub\'s close as not allowed',
         'cancelled',
-        ({ recorder }: Rig) => recorder.closeRecordingStream(1, HDSProtocolSpecificErrorReason.NOT_ALLOWED),
+        HDSProtocolSpecificErrorReason.NOT_ALLOWED,
+        ({ admission }: Opened) => admission.hubClosed(HDSProtocolSpecificErrorReason.NOT_ALLOWED),
       ],
       [
         'the hub\'s close for another reason',
         'failed',
-        ({ recorder }: Rig) => recorder.closeRecordingStream(1, HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE),
+        HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+        ({ admission }: Opened) => admission.hubClosed(HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE),
       ],
       [
         'its connection\'s close',
         'failed',
-        ({ recorder }: Rig) => recorder.closeRecordingStream(1, undefined),
+        undefined,
+        ({ recorder }: Opened) => recorder.closeRecordingStream(1, undefined),
       ],
-    ] as const)('ends once at %s, %s, its place given up so the buffer falls back to its span', async (_route, outcome, end) => {
+    ] as const)('ends once at %s, %s, its place given up so the buffer falls back to its span', async (_route, outcome, reason, end) => {
       const opened = await recording()
 
       expect(keyframeTimes(opened.buffer())).toEqual([4, 5, 6])
@@ -1796,6 +1835,7 @@ describe('bufferRecorder', () => {
       expect(opened.ends).toEqual([
         {
           outcome,
+          reason,
           segments: 1,
           sensorUUID: SENSOR_UUID,
           streamId: 1,
@@ -1805,6 +1845,136 @@ describe('bufferRecorder', () => {
       expect(keyframeTimes(opened.buffer())).toEqual([6])
       expect(opened.reading.done).toBe(true)
       expect(opened.reading.packets.at(-1)!.isLast).toBe(false)
+    })
+
+    it('ends once at a hub\'s close with the reason TIMEOUT, as failed, carrying the reason on its end and its debug event and raising one '
+      + 'recording-timed-out warning', async () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const opened = await hubRecording()
+
+      opened.client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.TIMEOUT, streamId: 1 })
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'failed',
+          reason: HDSProtocolSpecificErrorReason.TIMEOUT,
+          segments: 1,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(events.filter(({ kind }) => kind === 'recording-ended').map(({ outcome, reason }) => ({ outcome, reason }))).toEqual([
+        {
+          outcome: 'failed',
+          reason: HDSProtocolSpecificErrorReason.TIMEOUT,
+        },
+      ])
+      expect(alertsOf(opened)).toEqual([
+        {
+          kind: 'recording-timed-out',
+          level: 'warning',
+          sensorUUID: SENSOR_UUID,
+          sentence: `A hub closed the recording of stream 1 of the video tier 1 of the video sensor "${SENSOR_UUID}" with the reason TIMEOUT after 1 segment.`,
+          tierId: 1,
+        },
+      ])
+    })
+
+    it.each([
+      { name: 'NORMAL', outcome: 'ended', reason: HDSProtocolSpecificErrorReason.NORMAL },
+      { name: 'NOT_ALLOWED', outcome: 'cancelled', reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED },
+      { name: 'UNEXPECTED_FAILURE', outcome: 'failed', reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE },
+    ] as const)('ends once at a hub\'s close with the reason $name, as $outcome, carrying the reason and raising no problem', async ({ outcome, reason }) => {
+      const opened = await hubRecording()
+
+      opened.client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason, streamId: 1 })
+      await settle()
+
+      expect(opened.ends).toEqual([
+        {
+          outcome,
+          reason,
+          segments: 1,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(alertsOf(opened)).toEqual([])
+    })
+
+    it.each([
+      {
+        end: ({ client }: Rig & { client: DataStreamClient }) => client.closeSocket(),
+        outcome: 'failed',
+        segments: 1,
+        why: 'its connection\'s close',
+      },
+      {
+        end: ({ camera }: Rig) => camera.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive)
+          .updateValue(Characteristic.HomeKitCameraActive.OFF),
+        outcome: 'cancelled',
+        segments: 1,
+        why: 'HomeKit Camera Active turning off',
+      },
+      {
+        end: ({ allow }: Rig) => allow(false),
+        outcome: 'cancelled',
+        segments: 1,
+        why: 'recording turned off',
+      },
+      {
+        end: ({ camera }: Rig) => camera.updateSourceState('away'),
+        outcome: 'cancelled',
+        segments: 2,
+        why: 'the camera\'s source stated away',
+      },
+      {
+        end: ({ camera }: Rig) => camera.handleFactoryReset(),
+        outcome: 'cancelled',
+        segments: 1,
+        why: 'a factory reset',
+      },
+    ] as const)('ends once at $why, $outcome, carrying no reason and raising no problem', async ({ end, outcome, segments }) => {
+      const opened = await hubRecording()
+
+      end(opened)
+      await settle()
+
+      expect(opened.ends).toStrictEqual([
+        {
+          outcome,
+          segments,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierId: 1,
+        },
+      ])
+      expect(alertsOf(opened)).toEqual([])
+    })
+
+    it('raises no recording-timed-out and tells no second end at a hub\'s close with the reason TIMEOUT of a recording a long gap ended with the end '
+      + 'marker', async () => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const opened = await recording()
+
+      vi.advanceTimersByTime(10000)
+      opened.admission.hubClosed(HDSProtocolSpecificErrorReason.TIMEOUT)
+      await settle()
+
+      expect(opened.ends.map(({ outcome, reason }) => ({ outcome, reason }))).toEqual([
+        {
+          outcome: 'gap',
+          reason: undefined,
+        },
+      ])
+      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+      expect(alertsOf(opened).filter(({ kind }) => kind === 'recording-timed-out')).toEqual([])
     })
 
     it.each([

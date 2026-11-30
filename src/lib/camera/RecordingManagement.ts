@@ -393,8 +393,9 @@ export interface RecordingManagementServices {
 interface RecordingManagementCapabilities {
   /**
    * The recorder's decision on a recording open, asked once the open passes the management's own checks and before the open is answered: a refusal is
-   * the open's answer with its reason, and an admission's serving function serves the stream in place of the delegate's request. Without it, an open
-   * passing those checks is answered success and the stream asks the delegate.
+   * the open's answer with its reason, and an admission's serving function serves the stream in place of the delegate's request, its route of the hub's
+   * close taking the hub's own close of the stream in place of the delegate's closeRecordingStream. Without it, an open passing those checks is answered
+   * success and the stream asks the delegate.
    */
   readonly admit?: (streamId: number) => RecordingAdmission
   /**
@@ -534,7 +535,8 @@ export class RecordingManagement {
   // The recordings a camera with the capabilities block serves. Each recording stream adds to them what its writer read.
   private readonly feed?: ServedRecordings
 
-  // The recorder's decision a camera with the capabilities block asks before it answers a recording open, which carries the stream's serving function.
+  // The recorder's decision a camera with the capabilities block asks before it answers a recording open, which carries the stream's serving function and
+  // its route of the hub's close.
   private readonly admit?: RecordingManagementCapabilities['admit']
 
   // Where every guarded call of the delegate reports its failure, its stream's close among them: the camera's reporter on a camera with the capabilities
@@ -849,7 +851,7 @@ export class RecordingManagement {
 
     const route = this.routeOf(connection)
     // eslint-disable-next-line ts/no-use-before-define
-    const stream = new CameraRecordingStream(connection, this.delegate, id, streamId, this.producerReferenceTime, this.report, this.feed, admission?.serve)
+    const stream = new CameraRecordingStream(connection, this.delegate, id, streamId, this.producerReferenceTime, this.report, this.feed, admission)
 
     // The stream joins its route and becomes the camera's recording before it starts: a close during its start, such as one a delegate's synchronous
     // throw causes, clears both.
@@ -1513,8 +1515,9 @@ class CameraRecordingStream extends EventEmitter {
   // Where the guarded call of the delegate at the stream's close reports its failure, its management's.
   private readonly report: DelegateFailureReport
 
-  // The serving function of the recorder's admission on a camera with the capabilities block, which the stream calls in place of the delegate's request.
-  private readonly serve?: Extract<RecordingAdmission, { admitted: true }>['serve']
+  // The recorder's admission on a camera with the capabilities block: its serving function, which the stream calls in place of the delegate's request, and
+  // its route of the hub's close, which takes the hub's own close in place of the delegate's closeRecordingStream.
+  private readonly admission?: Extract<RecordingAdmission, { admitted: true }>
 
   constructor(
     connection: DataStreamConnection,
@@ -1524,7 +1527,7 @@ class CameraRecordingStream extends EventEmitter {
     producerReferenceTime: boolean,
     report: DelegateFailureReport,
     feed?: ServedRecordings,
-    serve?: Extract<RecordingAdmission, { admitted: true }>['serve'],
+    admission?: Extract<RecordingAdmission, { admitted: true }>,
   ) {
     super()
     this.connection = connection
@@ -1532,7 +1535,7 @@ class CameraRecordingStream extends EventEmitter {
     this.hdsRequestId = requestId
     this.streamId = streamId
     this.report = report
-    this.serve = serve
+    this.admission = admission
 
     if (producerReferenceTime) {
       this.writer = new ProducerReferenceTimeWriter()
@@ -1583,15 +1586,15 @@ class CameraRecordingStream extends EventEmitter {
       this.loop = new AbortController()
       this.stack.defer(() => this.loop?.abort())
 
-      const recording = holdRecording(this.serve
-        ? this.serve(this.loop.signal)
+      const recording = holdRecording(this.admission
+        ? this.admission.serve(this.loop.signal)
         : this.delegate.handleRecordingStreamRequest(this.streamId, this.loop.signal))
 
       this.iterator = recording.iterator
 
       // The wall clock each packet's first picture is stamped at, which the writer anchors the recording at: on the serve path the time the recorder's own
       // packet says its first picture was taken, and the moment a delegate's packet is written, whatever members a plugin's own object carries.
-      const clockOf: (packet: RecorderPacket) => number = this.serve === undefined
+      const clockOf: (packet: RecorderPacket) => number = this.admission === undefined
         ? () => Date.now()
         : packet => packet.wallClock ?? Date.now()
 
@@ -1745,7 +1748,13 @@ class CameraRecordingStream extends EventEmitter {
         ? HDSProtocolSpecificErrorReason[reason]
         : reason)
 
-    this.handleClosed(() => this.delegate.closeRecordingStream(this.streamId, reason))
+    // On the serve path the hub's own close takes the admission's route, which tells the recording's end the reason the hub named, while the library's own
+    // closes and the connection's reach the delegate's closeRecordingStream as on every other path.
+    const { admission } = this
+
+    this.handleClosed(admission === undefined
+      ? () => this.delegate.closeRecordingStream(this.streamId, reason)
+      : () => admission.hubClosed(reason))
   }
 
   // The close of the stream's connection, which its route hands each stream it holds.
