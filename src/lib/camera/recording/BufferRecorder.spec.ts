@@ -917,14 +917,15 @@ describe('bufferRecorder', () => {
   })
 
   describe('its segments', () => {
-    it('cuts at the first keyframe 4 seconds from each opening, the segments held whole leaving at the open and each later one at the end of the fragment '
-      + 'holding its closing keyframe, with the sound timed inside it that arrives after that keyframe', async () => {
+    it('cuts at the first keyframe 4 seconds from each opening, the segments held whole leaving at the open and each later one, on a stream whose sound '
+      + 'is a frame behind, held at the end of the fragment holding its closing keyframe and sent at the end of the next, with the sound timed inside it '
+      + 'that arrives after that keyframe', async () => {
       const opened = rig({ prebuffer: 5000 })
       const { recorder } = opened
       const stream = opened.stream()
 
       initialize(stream)
-      frames(stream, 0, 166, { lag: true })
+      frames(stream, 0, 166, { lag: 1 })
 
       const reading = read(recorder.handleRecordingStreamRequest(1))
 
@@ -932,12 +933,18 @@ describe('bufferRecorder', () => {
 
       expect(segmentsOf(reading).length).toBe(1)
 
-      frames(stream, 166, 240, { lag: true })
+      frames(stream, 166, 240, { lag: 1 })
       await settle()
 
       expect(segmentsOf(reading).length).toBe(1)
 
-      frames(stream, 240, 241, { lag: true })
+      // The fragment of the keyframe of 8 seconds carries the sound of the frame before it, and the next fragment the sound timed at that keyframe.
+      frames(stream, 240, 241, { lag: 1 })
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(1)
+
+      frames(stream, 241, 242, { lag: 1 })
       await settle()
 
       const segments = segmentsOf(reading)
@@ -1300,11 +1307,12 @@ describe('bufferRecorder', () => {
 
     it('joins each segment\'s sound to the next segment\'s at zero ticks, every sound at its stream\'s own time against its picture, over streams whose sound '
       + 'is in step or a fragment behind, falls on the keyframes or straddles each that closes a segment, and states half or twice its step at each '
-      + 'fragment\'s last', async () => {
+      + 'fragment\'s last, a segment whose sound is a fragment behind held at the end of the fragment holding its closing keyframe and sent at the end of '
+      + 'the next', async () => {
       // Half a sound later than the frames' own times, a sound straddles each keyframe, every one standing on a whole second.
       const straddle = (_index: number, time: number): number => time + SOUND_TICKS / 2
 
-      for (const lag of [false, true]) {
+      for (const lag of [0, 1]) {
         for (const retimeSound of [undefined, straddle]) {
           for (const stated of [
             (step: number) => step / 2,
@@ -1324,8 +1332,14 @@ describe('bufferRecorder', () => {
 
             const reading = read(opened.recorder.handleRecordingStreamRequest(1))
 
-            // Segments each closed at the keyframe 4 seconds after its opening one, the last at 20 seconds.
+            // Segments each closed at the keyframe 4 seconds after its opening one, the last at 20 seconds, still held at the end of that keyframe's
+            // fragment where the sound is a fragment behind.
             frames(stream, 1, 601, options)
+            await settle()
+
+            const held = segmentsOf(reading).length
+
+            frames(stream, 601, 602, options)
             await settle()
 
             const segments = segmentsOf(reading)
@@ -1334,6 +1348,7 @@ describe('bufferRecorder', () => {
             const sounds = Array.from({ length: 1000 }, (_, index) => BigInt(first + index * SOUND_TICKS))
             const pictures = Array.from({ length: 600 }, (_, index) => BigInt(index * FRAME_TICKS))
 
+            expect(held).toBe(5 - lag)
             expect(segments).toHaveLength(5)
             expect(segments.flatMap(({ audio }) => audio.map(({ decodeTime }) => decodeTime))).toEqual(sounds)
             expect(segments.flatMap(({ audio }) => audio.map(({ duration }) => duration))).toEqual(sounds.map(() => SOUND_TICKS))
@@ -1341,6 +1356,257 @@ describe('bufferRecorder', () => {
           }
         }
       }
+    })
+
+    it('holds each segment cut at the target, on a stream whose sound is timed three frames behind, until the end of the first fragment that brings a sound '
+      + 'timed at or after its closing keyframe, and sends it there with every sound timed inside it, its sound joined to the next segment\'s at zero '
+      + 'ticks', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+      const options: FrameOptions = { lag: 3 }
+
+      initialize(stream)
+      frames(stream, 0, 1, options)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      // The fragment of the keyframe of 4 seconds and the two after it carry the sound timed before that keyframe, and the third the sound timed at it.
+      frames(stream, 1, 123, options)
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(0)
+
+      frames(stream, 123, 124, options)
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(1)
+
+      frames(stream, 124, 243, options)
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(1)
+
+      frames(stream, 243, 244, options)
+      await settle()
+
+      const segments = segmentsOf(reading)
+      // The stream's own sounds, each 20 ms on from the one before, those timed before 8 seconds.
+      const sounds = Array.from({ length: 400 }, (_, index) => BigInt(index * SOUND_TICKS))
+
+      expect(segments.map(({ audio, video }) => {
+        const last = audio.at(-1)!
+
+        return {
+          pictures: video.length,
+          soundEnd: last.decodeTime + BigInt(last.duration!),
+          soundTime: audio[0].decodeTime,
+        }
+      })).toEqual([
+        {
+          pictures: 120,
+          soundEnd: 4n * 48000n,
+          soundTime: 0n,
+        },
+        {
+          pictures: 120,
+          soundEnd: 8n * 48000n,
+          soundTime: 4n * 48000n,
+        },
+      ])
+      expect(segments.flatMap(({ audio }) => audio.map(({ decodeTime }) => decodeTime))).toEqual(sounds)
+    })
+
+    it('holds a stretch that alone reaches the cap, on a stream whose sound is timed three frames behind, until the end of the first fragment that brings a '
+      + 'sound timed at or after its closing keyframe, and sends it there with every sound timed inside it and its one alert, its sound joined to the next '
+      + 'segment\'s at zero ticks', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+      const options: FrameOptions = {
+        gop: 90,
+        lag: 3,
+        octets: 120000,
+      }
+
+      initialize(stream)
+      frames(stream, 0, 1, options)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      // The fragment of the keyframe of 3 seconds and the two after it carry the sound timed before that keyframe, and the third the sound timed at it.
+      frames(stream, 1, 93, options)
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(0)
+      expect(opened.alerts).toEqual([])
+
+      frames(stream, 93, 94, options)
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(1)
+      expect(opened.alerts.map(({ kind }) => kind)).toEqual(['segment-over-cap'])
+
+      frames(stream, 94, 184, options)
+      await settle()
+
+      const segments = segmentsOf(reading)
+      // The stream's own sounds, each 20 ms on from the one before, those timed before 6 seconds.
+      const sounds = Array.from({ length: 300 }, (_, index) => BigInt(index * SOUND_TICKS))
+
+      expect(segments.map(({ audio, video }) => {
+        const last = audio.at(-1)!
+
+        return {
+          pictures: video.length,
+          soundEnd: last.decodeTime + BigInt(last.duration!),
+          soundTime: audio[0].decodeTime,
+        }
+      })).toEqual([
+        {
+          pictures: 90,
+          soundEnd: 3n * 48000n,
+          soundTime: 0n,
+        },
+        {
+          pictures: 90,
+          soundEnd: 6n * 48000n,
+          soundTime: 3n * 48000n,
+        },
+      ])
+      expect(segments.flatMap(({ audio }) => audio.map(({ decodeTime }) => decodeTime))).toEqual(sounds)
+    })
+
+    it('holds a segment the cap closes at its last keyframe, on a stream whose sound is timed three frames behind, until the end of the first fragment that '
+      + 'brings a sound timed at or after that keyframe, whatever later keyframe the cut was found at, and sends it there with every sound timed inside '
+      + 'it', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+      // A keyframe every other frame, and pictures of a size that takes the segment to the cap long before the target.
+      const options: FrameOptions = {
+        gop: 2,
+        lag: 3,
+        octets: 300000,
+      }
+
+      initialize(stream)
+      frames(stream, 0, 1, options)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      // The cap closes the segment at the keyframe of frame 32, found once the keyframe of frame 34 would take it to the cap, and the sound timed at frame
+      // 32 arrives with the fragment of frame 35.
+      frames(stream, 1, 35, options)
+      await settle()
+
+      expect(segmentsOf(reading)).toEqual([])
+
+      frames(stream, 35, 36, options)
+      await settle()
+
+      // The sounds whose 20 ms start falls inside the frames before 32.
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [32, 54],
+      ])
+      expect(opened.alerts).toEqual([])
+    })
+
+    it('sends a segment whose sound stops ahead of its closing keyframe at the end of the fragment whose picture stands half a second past that keyframe, '
+      + 'holding it at the end of the fragment a frame before, with the sound that arrived', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 1)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      // The sound stops at the frame of 110, ahead of the keyframe of 4 seconds, and the picture of frame 135 stands half a second past that keyframe.
+      frames(stream, 1, 110)
+      frames(stream, 110, 135, { sound: false })
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(0)
+
+      frames(stream, 135, 136, { sound: false })
+      await settle()
+
+      // The sounds whose 20 ms start falls inside the frames before 110.
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 184],
+      ])
+    })
+
+    it.each([
+      [
+        'whose Recording Audio Active reads off at the open',
+        { audio: false },
+        {},
+      ],
+      [
+        'on a stream that describes no sound',
+        {},
+        { sound: false },
+      ],
+    ] as const)('sends each segment of a recording %s at the end of the fragment holding its closing keyframe, on a stream whose sound is timed three '
+      + 'frames behind', async (_recording, made, described) => {
+      const opened = rig(made)
+      const stream = opened.stream()
+      const options: FrameOptions = { lag: 3 }
+
+      initialize(stream, described)
+      frames(stream, 0, 1, options)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      frames(stream, 1, 120, options)
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(0)
+
+      frames(stream, 120, 121, options)
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(1)
+
+      frames(stream, 121, 240, options)
+      await settle()
+
+      expect(segmentsOf(reading).length).toBe(1)
+
+      frames(stream, 240, 241, options)
+      await settle()
+
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 0],
+        [120, 0],
+      ])
+    })
+
+    it('closes a segment held for its sound as it stands at a discontinuity, its pictures and the keyframe that closed it in the one segment the run\'s end '
+      + 'sends, with every sound that has arrived', async () => {
+      const opened = rig()
+      const stream = opened.stream()
+      const options: FrameOptions = { lag: 1 }
+
+      initialize(stream)
+      frames(stream, 0, 1, options)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      // The fragment of the keyframe of 4 seconds carries the sound of the frame before it, which leaves the segment held at that fragment's end.
+      frames(stream, 1, 121, options)
+      await settle()
+
+      expect(segmentsOf(reading)).toEqual([])
+
+      // The buffer reads a mark at the stream's next sample, which means the next run's keyframe ends the run.
+      stream.discontinuity()
+      frames(stream, 0, 1, options)
+      await settle()
+
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [121, 200],
+      ])
+      expect(opened.ends).toEqual([])
     })
 
     it.each([
@@ -1668,6 +1934,86 @@ describe('bufferRecorder', () => {
       expect(under.ends).toEqual([])
       expect(segmentsOf(past.reading)).toEqual([])
       expect(past.ends.map(({ outcome }) => outcome)).toEqual(['failed'])
+    })
+
+    it('sends a stretch between keyframes that spans the reach of an on-demand recording\'s buffer, its sound a frame behind, at the end of the fragment '
+      + 'holding its closing keyframe, where the picture after it would carry a place still held into the trim, and goes on with no trim', async () => {
+      // The frames the buffer's reach of 10 seconds holds.
+      const reach = 10 * 30
+      const options: FrameOptions = {
+        gop: reach,
+        lag: 1,
+      }
+      const recording = rig()
+
+      initialize(recording.stream())
+      frames(recording.stream(), 0, 61, options)
+
+      const reading = read(recording.recorder.handleRecordingStreamRequest(1))
+
+      // The keyframe that closes the stretch stands at the reach exactly, which the buffer keeps, and its fragment brings no sound timed at it.
+      frames(recording.stream(), 61, reach + 1, options)
+      await settle()
+
+      expect(segmentsOf(reading).map(spanOf)).toEqual([reach * FRAME_TICKS])
+
+      // The pictures after that keyframe stand past the reach from the stretch's opening keyframe.
+      frames(recording.stream(), reach + 1, reach + 3, options)
+      await settle()
+
+      expect(recording.ends).toEqual([])
+      expect(recording.alerts).toEqual([])
+    })
+
+    it('sends a segment held for its sound before the pictures of a fragment seconds long carry its place into the trim, on a stream cut off its keyframes '
+      + 'whose sound is timed three frames behind, with the sound that has arrived, and goes on', async () => {
+      const recording = rig()
+      const stream = recording.stream()
+      // One fragment of the frames from one index up to another, a keyframe every 90 frames, carrying the sound timed three frames behind its own.
+      const fragment = (from: number, to: number): void => {
+        const first = Math.max(Math.ceil((from - 3) * 5 / 3), 0)
+        const last = Math.max(Math.ceil((to - 3) * 5 / 3), 0)
+
+        stream.write(tierStreamFragment({
+          picture: Array.from({ length: to - from }, (_, index) => tierPicture({ keyframe: (from + index) % 90 === 0 })),
+          pictureTime: BigInt(from * FRAME_TICKS),
+          sound: Array.from({ length: last - first }, () => soundSample(UNREAD_SOUND)),
+          soundTime: BigInt(first * SOUND_TICKS),
+        }))
+      }
+
+      initialize(stream)
+      frames(stream, 0, 1, {
+        gop: 90,
+        lag: 3,
+      })
+
+      const reading = read(recording.recorder.handleRecordingStreamRequest(1))
+
+      // The keyframe of 6 seconds closes the first segment as the last picture of its fragment, which brings no sound timed at it.
+      fragment(1, 61)
+      fragment(61, 181)
+      await settle()
+
+      expect(segmentsOf(reading)).toEqual([])
+
+      // The next fragment's pictures run past 10 seconds from the opening keyframe, the buffer's reach, before the fragment ends and brings its sound.
+      fragment(181, 302)
+      await settle()
+
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [180, 297],
+      ])
+      expect([recording.ends, recording.alerts]).toEqual([[], []])
+
+      fragment(302, 422)
+      await settle()
+
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [180, 297],
+        [180, 300],
+      ])
+      expect([recording.ends, recording.alerts]).toEqual([[], []])
     })
 
     it.each([
@@ -2425,7 +2771,7 @@ describe('bufferRecorder', () => {
     })
 
     it('sends a segment whose closing keyframe arrived before an open only once that keyframe\'s fragment ends, with the sound the fragment carries after '
-      + 'its keyframe', async () => {
+      + 'its keyframe, holding it at that end for the sound timed at its keyframe, a fragment behind, and sending it at the end of the next', async () => {
       const opened = rig({ prebuffer: 4000 })
       const stream = opened.stream()
       // The fragment of the keyframe 4 seconds in, which closes the first segment, carrying the sound of the frame before it, as a fragment behind.
@@ -2444,7 +2790,7 @@ describe('bufferRecorder', () => {
       const split = mdat.payload + tierPicture({ keyframe: true }).data.length
 
       initialize(stream)
-      frames(stream, 0, 120, { lag: true })
+      frames(stream, 0, 120, { lag: 1 })
       stream.write(closing.subarray(0, split))
 
       const reading = read(opened.recorder.handleRecordingStreamRequest(1))
@@ -2454,6 +2800,11 @@ describe('bufferRecorder', () => {
       expect(segmentsOf(reading)).toEqual([])
 
       stream.write(closing.subarray(split))
+      await settle()
+
+      expect(segmentsOf(reading)).toEqual([])
+
+      frames(stream, 121, 122, { lag: 1 })
       await settle()
 
       expect(segmentsOf(reading).map(({ audio, video }) => ({
