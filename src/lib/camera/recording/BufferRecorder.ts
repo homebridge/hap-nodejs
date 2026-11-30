@@ -40,6 +40,11 @@ const LONGEST_PREBUFFER = 30 * 1000
 const SEGMENT_TARGET = 4 * 1000000
 const SEGMENT_CAP = 10000000
 
+// How far the stream's picture runs past a segment's closing keyframe before the segment stops waiting for its sound, in microseconds of the stream's
+// times: half a second, which waits out a sound that arrives frames behind its picture. A segment leaves only at a fragment's end, which means one whose
+// sound has stopped leaves at the first fragment's end at or past this.
+const SOUND_WAIT = 1000000 / 2
+
 // The codec box of each medium's sample entry, which a description is compared by.
 const CODEC_BOXES = { audio: 'dOps', video: 'hvcC' } as const
 
@@ -303,13 +308,17 @@ interface OpenedTracks {
  *
  * It cuts each segment at a keyframe, from the place on: at the first keyframe at or past the segment target from the opening one, or earlier at the last
  * keyframe once the segment would reach the cap, and a stretch between two keyframes that alone reaches the cap at the keyframe that closes it, with one
- * `segment-over-cap` problem. A segment leaves once the fragment holding its closing keyframe has ended, which is why the sound that fragment brings after the
- * keyframe goes with it. Each segment's sound is the sound timed from its opening keyframe up to its closing one. Sound timed inside a segment
- * already sent is dropped. The picture's decode times start at zero and run on by each sample's duration, across a discontinuity and a short gap alike,
- * which reads as the duration of the picture before it, and each segment's sound is placed against its opening keyframe on the stream's own times. An
- * unsettled sound lasts as long as its own packet says: the next segment's first sound stands where it ends whatever the stream stated for it, and a
- * run's lone sound whose length nothing tells, with no sound sent before it, is not written. Each track's decode times on the recording rise as the
- * stream's own do, which the stream reader holds within a run, and across a run's end.
+ * `segment-over-cap` problem. A segment leaves once the fragment holding its closing keyframe has ended and its sound is whole, at the open where the buffer holds it
+ * so already and at a fragment's end after that: every sound timed inside it has arrived, or the newest picture stands `SOUND_WAIT` past its closing keyframe or
+ * within `SOUND_WAIT` of the recording's longest reach, and a recording without sound waits for none. The sound a later fragment brings for a segment goes with it,
+ * and a stream whose sound has stopped holds its segment back no further than the bound. The reach is read at each picture as well as at a fragment's end,
+ * which keeps a held place out of the buffer's trim whatever a fragment's length. An end that drops the segment in progress drops a held segment with it,
+ * and one that closes the segment in progress as it stands closes a held segment with what follows it. Each segment's sound is the sound timed from its opening
+ * keyframe up to its closing one. Sound timed inside a segment already sent is dropped. The picture's decode times start at zero and run on by each sample's duration,
+ * across a discontinuity and a short gap alike, which reads as the duration of the picture before it, and each segment's sound is placed against its
+ * opening keyframe on the stream's own times. An unsettled sound lasts as long as its own packet says: the next segment's first sound stands where it ends
+ * whatever the stream stated for it, and a run's lone sound whose length nothing tells, with no sound sent before it, is not written. Each track's decode
+ * times on the recording rise as the stream's own do, which the stream reader holds within a run, and across a run's end.
  *
  * The end of a run closes the segment in progress as it stands, and so does an end the stream caused before the recording ends: the camera's source
  * stated away, a long gap or a new description that does not match. The segment's sound ends at the least decode time the next run's first sound can take
@@ -462,6 +471,12 @@ class OpenRecording implements BufferPlace {
         } else if (this.buffer.ready && (video !== undefined)) {
           this.open(sample, video)
         }
+      }
+
+      // A place this picture brings within `SOUND_WAIT` of the reach sends what it can at this picture, with no wait for the fragment's end: the pictures
+      // still to come in a fragment seconds long would otherwise carry a segment held for its sound into the buffer's trim, which ends the recording.
+      if ((this.keyframe !== undefined) && this.pressed(this.keyframe, sample)) {
+        this.cut()
       }
 
       return
@@ -619,7 +634,11 @@ class OpenRecording implements BufferPlace {
 
   /* The segment the place opens that can leave now, if one can: closed at the first keyframe at or past the target, or at the last keyframe before the
    * segment would reach the cap, or, for a stretch that alone reaches the cap, at the keyframe that closes it. A segment whose closing keyframe arrived in a
-   * fragment that has not ended waits for that fragment's end.
+   * fragment that has not ended waits for that fragment's end, and then for its sound: it leaves at the first fragment's end that finds every sound timed
+   * inside it arrived, or the newest picture standing `SOUND_WAIT` past its closing keyframe, which bounds the wait of a stream whose sound has stopped,
+   * or within `SOUND_WAIT` of the recording's longest reach, which `taken` reads at each picture too. The call keeps no state and arms no timer, reading
+   * the buffer's walk again each time, which is why a held segment whose late sound takes it to the cap is cut by the cap's own rule at the next call. An
+   * end that drops the segment in progress drops a held segment with it, and one that closes it as it stands closes a held segment with what follows it.
    */
   private closing(): Segment | undefined {
     const open = this.keyframe
@@ -678,9 +697,15 @@ class OpenRecording implements BufferPlace {
       : walked
   }
 
-  // The segment of the pictures before a closing keyframe, each at the duration the buffer settled, and the sound timed before it.
-  private segment(pictures: readonly BufferedSample[], sounds: readonly BufferedSample[], close: number, overCap: boolean): Segment {
+  // The segment of the pictures before a closing keyframe, each at the duration the buffer settled, and the sound timed before it, once that sound is
+  // whole, and none while the segment waits for it. Every cut at a keyframe returns through here, which is why one check serves each of them.
+  private segment(pictures: readonly BufferedSample[], sounds: readonly BufferedSample[], close: number, overCap: boolean): Segment | undefined {
     const next = pictures[close]
+
+    if (!this.soundWhole(pictures, sounds, next)) {
+      return undefined
+    }
+
     const cut = pictures.slice(0, close)
 
     return {
@@ -690,6 +715,34 @@ class OpenRecording implements BufferPlace {
       pictures: cut,
       sounds: sounds.filter(({ time }) => time < next.time),
     }
+  }
+
+  /* Whether the sound timed inside a segment cut at a keyframe is whole, read from the walk of its place, the segment's opening keyframe first: the
+   * recording carries no sound, or the walk's newest sound is timed at or after the segment's closing keyframe, which means every sound timed before it has
+   * arrived, a run's sound times rising in the order they arrive, or the walk's newest picture stands `SOUND_WAIT` or more past that keyframe, or within
+   * `SOUND_WAIT` of the recording's longest reach from the opening keyframe. The bound sends the segment of a stream whose sound has stopped, or runs
+   * further behind, with the sound that has arrived. The reach's clause keeps a held place out of the buffer's trim, which would end the recording:
+   * `taken` reads it at each picture as well, which means a held segment leaves before pictures less than `SOUND_WAIT` apart can carry its place past
+   * the reach, whatever a fragment's length.
+   */
+  private soundWhole(pictures: readonly BufferedSample[], sounds: readonly BufferedSample[], close: BufferedSample): boolean {
+    if (this.tracks.audio === undefined) {
+      return true
+    }
+
+    const [open] = pictures
+    const newest = pictures.at(-1)!
+    const heard = sounds.at(-1)
+
+    return ((heard !== undefined) && (heard.time >= close.time))
+      || (newest.time - close.time >= SOUND_WAIT)
+      || this.pressed(open, newest)
+  }
+
+  // Whether a picture stands within `SOUND_WAIT` of the recording's longest reach from a place's keyframe, the buffer's own trim limit at the
+  // recording's prebuffer: a place held past it would be lost to the trim before pictures less than `SOUND_WAIT` apart brought the next reading.
+  private pressed(open: BufferedSample, newest: BufferedSample): boolean {
+    return newest.time - open.time >= longestReach(this.prebuffer) * 1000 - SOUND_WAIT
   }
 
   /* The pictures a segment closed as it stands carries and the duration it writes for each, which its span sums: each picture from its opening keyframe
@@ -870,9 +923,12 @@ class OpenRecording implements BufferPlace {
  * whatever it answered: the camera left service, even for a moment, recording was turned off, the camera was switched off or manually disabled, or the
  * camera was reset or removed. An open it admits begins a recording once it is answered, told of through `recording-started` with that same start,
  * which yields an initialization segment of the picture and, unless Recording Audio Active reads off at the open, the sound, and then segments, those the
- * buffer holds whole at once and each later one as the fragment holding its closing keyframe ends. In the on-demand mode a recording on a buffer that is
- * not ready waits through every failure of its stream for the stream's first decodable keyframe, its lead-up's where the stream brings one, and opens on
- * it, and the failsafe ends a recording still waiting `DELEGATE_CALL_TIMEOUT` after the hub's open, whatever its stream does.
+ * buffer holds whole at once and each later one at the end of a fragment, once the fragment holding its closing keyframe has ended and the sound timed
+ * inside the segment has arrived, or its newest picture stands `SOUND_WAIT` past that keyframe, the bound on how long a stream whose sound has stopped
+ * holds a segment back, or within `SOUND_WAIT` of the buffer's longest reach, read at each picture too, which keeps a held segment's place out of the
+ * buffer's trim whatever a fragment's length. In the on-demand mode a recording on a buffer that is not ready waits through every failure of its stream
+ * for the stream's first decodable keyframe, its lead-up's where the stream brings one, and opens on it, and the failsafe ends a recording still waiting
+ * `DELEGATE_CALL_TIMEOUT` after the hub's open, whatever its stream does.
  *
  * A recording ends once, after its last whole segment, its `recording-ended` emitted as the end is decided: at the hub's acknowledgement or close, a close
  * telling the reason the hub named and a close with the reason TIMEOUT raising one `recording-timed-out` problem, and at an end the recorder makes itself,
@@ -880,8 +936,8 @@ class OpenRecording implements BufferPlace {
  * ceiling's trim past its place, a throw from its own reading of the buffer, which takes its place off, and the failsafe's end of a recording still
  * waiting. An end the recorder makes itself yields the end marker after a media segment, and before any, in every mode, a close naming a reason. An end
  * the stream caused, the camera's source stated away while recording is still allowed and the accessory published, a long gap or a change of a carried
- * track's description, comes after the segment in progress closed as it stands, as a run's end closes it, and every other end the recorder makes drops
- * that segment.
+ * track's description, comes after the segment in progress closed as it stands, as a run's end closes it, a segment held for its sound with what
+ * follows it, and every other end, a hub's among them, drops that segment, a held one with it.
  */
 export class BufferRecorder implements CameraRecordingDelegate, Disposable {
   private readonly options: BufferRecorderOptions

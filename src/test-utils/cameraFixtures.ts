@@ -113,8 +113,9 @@ export interface FrameOptions {
   // Each picture's octets, and each keyframe's when it differs.
   octets?: number
   keyframeOctets?: number
-  // Whether each fragment carries the sound timed inside the frame before its own: the sound of a keyframe's frame arrives after the keyframe.
-  lag?: boolean
+  // The count of frames each fragment's sound is timed behind its own, none by default: a fragment carries the sound timed inside the frame that many
+  // frames before its own, which means the sound of a keyframe's frame arrives after the keyframe.
+  lag?: number
   // Whether the stream carries sound.
   sound?: boolean
   // Whether each sound opens with a table-of-contents octet the voice reader reads as its 20 ms, where by default it reads none.
@@ -506,14 +507,14 @@ export function bufferCamera(recording?: CameraBufferRecordingOptions): BufferCa
 }
 
 // Writes a tier stream's frames from one index up to another at 30 a second, one fragment a frame, a keyframe every gop frames, the picture timed at its
-// index and each fragment carrying the 20 ms sounds timed inside its frame, or inside the frame before it when the sound lags, behind a producer reference
-// time box where a clock is given.
+// index and each fragment carrying the 20 ms sounds timed inside its frame, or inside the frame `lag` frames before it when the sound lags, behind a
+// producer reference time box where a clock is given.
 export function frames(stream: TierStream, from: number, to: number, options: FrameOptions = {}): void {
   const {
     gop = FRAMES_PER_SECOND,
     inBand = false,
     keyframeOctets,
-    lag = false,
+    lag = 0,
     octets = 100,
     readable = false,
     clock,
@@ -530,9 +531,7 @@ export function frames(stream: TierStream, from: number, to: number, options: Fr
 
   for (let index = from; index < to; index++) {
     const keyframe = index % gop === 0
-    const timed = lag
-      ? index - 1
-      : index
+    const timed = index - lag
     // The sounds whose 20 ms start falls inside a frame of a thirtieth of a second, five for every three frames.
     const first = Math.ceil(timed * 5 / 3)
     const last = Math.ceil((timed + 1) * 5 / 3)
