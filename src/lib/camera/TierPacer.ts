@@ -96,7 +96,8 @@ function joinFloor(window: Arrival[], at: number, lateness: number): number {
  * One tier demand's pacer, which sends the tier's samples to every viewer at once on one schedule, read from the stream's own times and its arrivals.
  *
  * It hears the tier's buffer through a place that holds no keyframe, which is why it holds no head and no trim displaces it: it is told each sample the buffer
- * takes, kept or passed over, each fragment's end and each run's end. It keeps the samples it was told and has not released by reference, never by copy:
+ * takes, kept or passed over, each fragment's end and each run's end, and keeps none of a recording's lead-up, which no viewer is sent and which opens no
+ * run. It keeps the samples it was told and has not released by reference, never by copy:
  * a run's end, which empties the buffer inside the plugin's call, loses none of them. It releases each to its demand on its one timer, in a turn of
  * its own and never inside a plugin's call of the stream. A sample is released once its due moment passes, sent where a consumer is joined and let go
  * where none is.
@@ -166,8 +167,10 @@ export class TierPacer implements BufferPlace {
     return this.halted
   }
 
+  // A recording's lead-up is no viewer's, which is why the pacer keeps none of it: it is never scheduled, released, placed, counted or sent, and it moves
+  // none of the rule's state.
   taken(sample: BufferedSample): void {
-    if (!this.halted) {
+    if (!this.halted && (sample.leadUp !== true)) {
       this.arriving.push(sample)
     }
   }

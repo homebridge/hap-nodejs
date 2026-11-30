@@ -911,4 +911,112 @@ describe('cameraBuffer', () => {
       ])
     })
   })
+
+  describe('a recording\'s lead-up', () => {
+    // The NTP time of 2026-11-12T00:00:00.000Z, an NTP time the producer reference time writer's vectors hold, which a row's stream states.
+    const STATED = 0xEE9F800000000000n
+
+    /* A buffer at a span of ten seconds fed through a reader of the row's own, built as rig builds one, whose sample callback hands the buffer the mark
+     * the row gives with each chunk it writes, each chunk arriving at the moment given.
+     */
+    function marking(): { readonly buffer: TierBuffer, readonly write: (chunk: Buffer, moment: number, leadUp: boolean) => void } {
+      const buffer = new TierBuffer({
+        reporter: detachedReporter(),
+        sensorUUID: SENSOR_UUID,
+        tierId: 1,
+      })
+      let arrival = 0
+      let marked = false
+      const reader = new Mp4StreamReader({
+        fail: (reason) => {
+          throw new Error(reason)
+        },
+        fragmentEnd: () => buffer.endFragment(),
+        sample: sample => buffer.take(sample, arrival, marked),
+        tracks: tracks => buffer.describe(tracks),
+      })
+
+      buffer.span = 10000
+      reader.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+
+      return {
+        buffer,
+        write: (chunk, moment, leadUp) => {
+          arrival = moment
+          marked = leadUp
+          reader.write(chunk)
+        },
+      }
+    }
+
+    // A fragment of one picture at a time in seconds, a keyframe or not, behind a producer reference time box stating STATED at its decode time where
+    // the row asks.
+    function pictureAt(seconds: number, { keyframe = false, stated = false }: { keyframe?: boolean, stated?: boolean } = {}): Buffer {
+      const fragment = tierStreamFragment({
+        picture: [
+          tierPicture({ keyframe }),
+        ],
+        pictureTime: BigInt(seconds * PICTURE_RATE),
+      })
+
+      return stated
+        ? Buffer.concat([
+            prft({
+              mediaTime: BigInt(seconds * PICTURE_RATE),
+              ntpTime: STATED,
+              trackId: TIER_STREAM_PICTURE,
+            }),
+            fragment,
+          ])
+        : fragment
+    }
+
+    it('marks a sample handed over as lead-up with leadUp true, keeping the wall clock its stream states for it, and leaves the member off every other '
+      + 'sample', () => {
+      const { buffer, write } = marking()
+
+      write(pictureAt(0, { keyframe: true, stated: true }), 0, true)
+      write(tierStreamFragment({
+        sound: [
+          soundSample(Buffer.alloc(40, 0x5A)),
+        ],
+        soundTime: BigInt(0.5 * SOUND_RATE),
+      }), 500, true)
+      write(pictureAt(1, { stated: true }), 1000, false)
+      write(pictureAt(1.5), 1500, false)
+
+      expect(buffer.samples.map(sample => [
+        sample.track.medium,
+        Object.hasOwn(sample, 'leadUp')
+          ? sample.leadUp
+          : 'absent',
+        Object.hasOwn(sample, 'wallClock'),
+      ])).toEqual([
+        ['video', true, true],
+        ['audio', true, false],
+        ['video', 'absent', true],
+        ['video', 'absent', false],
+      ])
+    })
+
+    it('answers no keyframe before a place whose latest keyframe is a recording\'s lead-up, and the live keyframe once one stands', () => {
+      const { buffer, write } = marking()
+
+      write(pictureAt(0, { keyframe: true }), 0, true)
+      write(pictureAt(1), 1000, true)
+      write(pictureAt(2, { keyframe: true }), 2000, true)
+
+      const during = buffer.keyframeBefore(Number.POSITIVE_INFINITY)
+
+      write(pictureAt(3, { keyframe: true }), 3000, false)
+
+      const live = buffer.keyframeBefore(Number.POSITIVE_INFINITY)
+
+      expect([
+        during,
+        live?.time,
+        buffer.keyframeBefore(live!.order),
+      ]).toEqual([undefined, 3000000, undefined])
+    })
+  })
 })

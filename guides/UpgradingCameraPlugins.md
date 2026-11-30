@@ -148,7 +148,7 @@ This is the form every set of named constants takes from 2.4 on. A constant obje
 
 ### Feed Each Tier
 
-`tierDemandStarted` is called when a tier gains its first consumer, whether that's a viewer or the library holding the tier for recording. You start the tier's video, from an encoder or straight from the camera, and write its bytes to the stream you're handed.
+`tierDemandStarted` is called when a tier gains its first consumer, and the stream's `reason` says who asked: `'view'` when a viewer did, `'recording'` when a hub's recording did on a camera that records on demand, and `'keepRunning'` when nobody did and the library keeps the stream running. You start the tier's video, from an encoder or straight from the camera, and write its bytes to the stream you're handed.
 
 ```ts
 const delegate: MultiTierStreamingDelegate = {
@@ -163,7 +163,7 @@ const delegate: MultiTierStreamingDelegate = {
 ```
 
 - **The stream is fragmented MP4**: an initialization segment, then fragments in the `default_base_moof` layout. The picture is the first video track, HEVC under `hvc1` or `hev1`. The sound is the first Opus track. From ffmpeg that's `-movflags empty_moov+default_base_moof` with `-frag_duration`. Fragments without `default_base_moof` fail the tier.
-- **State when your pictures were taken, if your source knows.** A `prft` box in front of a fragment states the wall clock of that fragment, and a recording is stamped from it. A stream that states its times carries one in front of every fragment. Without them the library stamps each picture with the moment it arrived, which is right for a live source. From ffmpeg that's `-write_prft wallclock`. Don't use `-write_prft pts`: it states the stream's own times as a date in 1970, and every recording is dated there. The library takes a stated time as it stands. Keeping that clock true is yours.
+- **State when your pictures were taken, if your source knows.** A `prft` box in front of a fragment states the wall clock of that fragment, and a recording is stamped from it. A stream that states its times carries one in front of every fragment. Without them the library stamps each picture with the moment it arrived, which is right for a live source. From ffmpeg that's `-write_prft wallclock`. Don't use `-write_prft pts`: it states the stream's own times as a date in 1970, and every recording is dated there. The library dates a recording by a stated time as it stands. Keeping that clock true is yours. The library reads a stated time against its own clock for one thing only: to tell an on-demand recording's lead-up from live video, as [Recording](#recording) explains. A stream stated behind the computer's clock holds its live video back from the viewers of an on-demand recording's start for up to 10 seconds, and then until its next keyframe.
 - **Short fragments mean a short delay.** The library sends a fragment once its last byte arrives, which makes the fragment's length the delay a viewer sees. One frame per fragment is the shortest.
 - **Register what you start.** `stream.use(value)` takes anything with `[Symbol.dispose]` or `[Symbol.asyncDispose]`, a child process among them, and `stream.defer(fn)` takes a function. The library releases every registration once, when the tier loses its last consumer, and whenever the camera goes out of service. You write no shutdown code.
 - **A start may be asynchronous.** It's handed an abort `signal` as its second argument. Return a promise and hand that signal to what you await. A start that hasn't settled in 30 seconds is withdrawn. A rejection refuses the demand.
@@ -255,7 +255,7 @@ if (device.hasSpeaker) {
 
 `snapshot(request, signal)` answers a promise of a JPEG at the size asked. The library refuses a snapshot itself, without calling you, while the user has the camera switched off or the camera is out of service, and for a size no picture has. It tells you of each one through the `snapshot-refused` event, with its `cause` and the request's `reason`. The `signal` aborts at 25 seconds, when whoever asked has gone, and when the camera is removed.
 
-The request carries `keyframe` when a running tier has one: an MP4 holding a single HEVC picture, with its `age`. Decoding it is often faster than asking the camera for a picture.
+The request carries `keyframe` when a running tier has one that isn't a recording's lead-up: an MP4 holding a single HEVC picture, with its `age`. Decoding it is often faster than asking the camera for a picture.
 
 ### Recording
 
@@ -263,9 +263,16 @@ In the modern form you build no recording and no clip. The library holds the rec
 
 - **`mode: 'prebuffered'`**, the default, keeps the recorded tier running while the user allows recording and holds its recent video, and each recording reaches back before the event.
 - **`prebuffer`** is how far back each prebuffered recording reaches, in milliseconds: 5000 by default, from 1 to 30000.
-- **`mode: 'onDemand'`** is for a camera that can't keep its stream open, such as a battery or a cloud camera. The library asks for the recorded tier's stream when a hub opens a recording, and keeps it while a recording is open or motion is detected. Each recording opens at the stream's first decodable keyframe and carries nothing from before it. A tier that's already running, for a viewer or under `keepRunning`, serves the recording at once. This mode takes no `prebuffer`.
+- **`mode: 'onDemand'`** is for a camera that can't keep its stream open, such as a battery or a cloud camera. The library asks for the recorded tier's stream when a hub opens a recording, and keeps it while a recording is open or motion is detected. Each recording opens at the stream's first decodable keyframe and carries the lead-up your stream brings, if it brings any. A tier that's already running, for a viewer or under `keepRunning`, serves the recording at once. This mode takes no `prebuffer`.
+- **A camera that keeps its own recent video can hand it over as lead-up.** Write lead-up only when `stream.reason` reads `'recording'`. State when each
+  fragment's pictures were taken in its `prft` box, which ffmpeg's `-write_prft wallclock` doesn't do for older video, because it states the moment each
+  fragment is written. Every fragment of the lead-up states its time, and a sound in a fragment that states no time is kept from viewers until the first
+  live picture if it's handed over within 10 seconds of the stream's first bytes. A recording takes no sound from a fragment before the one that brings
+  the stream's first keyframe, nor any sound timed before that keyframe. Write the lead-up and the live video as one stream whose decode
+  times rise from one into the other with no step past a second. Hand the whole lead-up over within 10 seconds of the stream's first bytes. A recording
+  that opens on a tier that's already running takes no lead-up. Lead-up written at any other start is shown to that start's viewers.
 - **A camera that records on demand has about 11 seconds from a hub's open to its first picture**, as [HomeKit Cameras in iOS 27](HKSV3Protocol.md) explains. A start that can't bring its first picture in that time should fail rather than stay pending, because the library asks for the stream again a second after a failed start, and holds a start that hasn't settled for 30 seconds without asking for anything new. The library gives up a recording still waiting for its first keyframe 30 seconds after the hub's request, and a hub gives up sooner.
-- **Each recording is dated by when its video was taken**: the time your stream states, or each picture's arrival. Its clip stands there in the Home app's timeline, with its lead-up where the camera keeps one, however long the upload takes.
+- **Each recording is dated by when its video was taken**: the time your stream states, or each picture's arrival. Its clip stands there in the Home app's timeline with its lead-up, a prebuffered camera's prebuffer or the lead-up an on-demand stream brings, however long the upload takes.
 - **`shouldRecord(start)`** lets you decline a recording. It's asked once, and must answer `true` or `false` on the spot. On demand it's asked before the stream starts, and a declined recording wakes no camera.
 - **The recorded tier's stream is what gets uploaded.** It has to be what Apple's guide accepts: HEVC at up to 3840 by 2160 and 24 or 30 frames per second, with Opus audio. The guide asks for recorded sound captured at 16 or 24 kHz. Opus counts time at 48 kHz whatever rate the sound was captured at, and that's what the library advertises. Keep the stream within the guide's bitrates. Apple's service refuses a segment that's too large, and in testing the cap was 10 MB. The library cuts segments at keyframes to stay under that, and can only do it if the stream has keyframes often enough.
 - **`recording-started` and `recording-ended`** tell you of each recording. `recording-ended` carries how it ended and, where a hub closed it, the hub's reason.

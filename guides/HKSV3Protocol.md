@@ -304,7 +304,7 @@ The second way has a catch, and it cost me a few days: **the timestamps have to 
 
 How fast you hand the buffered stretch over is yours to choose. At twice the stream's speed the viewer sees a fast-forward. At fifty times it sees nothing but a view that starts at once.
 
-**In HAP-NodeJS** every running tier keeps its video back to the latest keyframe. A view opens from that keyframe, stamped past everything already sent, at up to fifty times the stream's speed, and a plugin is never asked to make a keyframe.
+**In HAP-NodeJS** every running tier keeps its video back to the latest keyframe. A view opens from that keyframe, stamped past everything already sent, at up to fifty times the stream's speed, and a plugin is never asked to make a keyframe. A recording's lead-up is the one exception: no view opens from it, and a view waits for the first live keyframe instead.
 
 #### When A Packet Is Lost
 
@@ -637,7 +637,7 @@ That time is **not required** to be the moment the video was taken. A recording 
 - A recording that starts late carries no video from before the motion. The hub judged it as usual, and its clip showed in the Home app's timeline and played.
 
 **In HAP-NodeJS** a camera that can't keep its stream open states the recording mode `'onDemand'`. The library asks for its stream at the hub's open, and the recording
-opens at the stream's first decodable keyframe, with nothing from before the motion.
+opens at the stream's first decodable keyframe. It carries the lead-up the plugin's stream brings, and nothing from before the open where the stream brings none.
 
 One recording was refused outright. Its samples had been nudged by a tick to keep their decode times apart, which left some composition offsets below zero, and more than one hub closed it at once with the reason UNEXPECTED_FAILURE. The same picture and sound, cut cleanly by duration, was taken. I didn't work out which detail the hubs objected to. Give every sample its true time.
 

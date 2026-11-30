@@ -2957,6 +2957,162 @@ describe('bufferRecorder', () => {
       ]).toEqual([1, MOMENT + 1000, 1])
     })
 
+    // A stream's one clock across its starts, stated three seconds behind the first start's moment: each start's stream hands over at once the video
+    // its camera kept, which that clock states before the start, and then its live video in real time.
+    const BEHIND = CLOCK - (3n << 32n)
+
+    // Writes the frames from one index up to another in real time, the clock moving a frame's length before each.
+    function inRealTime(stream: TierStream, from: number, to: number): void {
+      for (let index = from; index < to; index++) {
+        vi.advanceTimersByTime(100 / 3)
+        frames(stream, index, index + 1, { clock: BEHIND, inBand: true })
+      }
+    }
+
+    it('opens a waiting recording at the first decodable keyframe of the lead-up its stream brings, dated when that keyframe was taken, and ends nothing',
+      async () => {
+        vi.useFakeTimers({
+          now: MOMENT,
+          toFake: [
+            'setTimeout',
+            'clearTimeout',
+            'performance',
+            'Date',
+          ],
+        })
+
+        const opened = rig({ kept: false })
+        const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+        const reading = read(admission.serve())
+        const stream = opened.stream()
+
+        initialize(stream)
+        frames(stream, 0, 90, { clock: BEHIND, inBand: true })
+        inRealTime(stream, 90, 240)
+        await settle()
+
+        const [, first] = reading.packets as RecorderPacket[]
+
+        expect([first.wallClock, opened.ends]).toEqual([MOMENT - 3000, []])
+      })
+
+    it('carries an opened recording across its stream\'s failure from the first keyframe the restart brings, its lead-up\'s, repeating the video the '
+      + 'restart hands over again and leaving out none', async () => {
+      vi.useFakeTimers({
+        now: MOMENT,
+        toFake: [
+          'setTimeout',
+          'clearTimeout',
+          'performance',
+          'Date',
+        ],
+      })
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const opened = rig({ kept: false })
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 90, { clock: BEHIND, inBand: true })
+      inRealTime(opened.stream(), 90, 240)
+      await settle()
+      opened.stream().fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(1000)
+
+      // The keeper's ask a second after the failure raises the restart, whose stream hands over at once the video its camera kept since frame 195.
+      const restart = opened.stream()
+
+      initialize(restart)
+      frames(restart, 195, 285, { clock: BEHIND, inBand: true })
+      inRealTime(restart, 285, 435)
+      await settle()
+
+      const clocks = (reading.packets as RecorderPacket[]).slice(1).filter(({ data }) => data.length > 1).map(({ wallClock }) => wallClock! - MOMENT)
+      const pictures = segmentsOf(reading).map(({ video }) => video.length)
+      // A segment that starts after the one ahead of it ends, read from that segment's wall clock and its pictures at 30 a second, leaves a hole in the
+      // clip. The third segment opens on the restart's first keyframe, which the camera took a second before the second segment's end.
+      const holes = clocks.slice(1).filter((stated, index) => stated > clocks[index] + pictures[index] * 100 / 3)
+
+      expect([
+        restart.reason,
+        clocks.slice(0, 3),
+        holes,
+        opened.ends,
+      ]).toEqual([
+        'recording',
+        [-3000, 1000, 4000],
+        [],
+        [],
+      ])
+    })
+
+    // The reason each start of the recorded tier read, in the order of the starts.
+    function reasonsOf({ delegate }: Rig): string[] {
+      return streamsOf(delegate, 1).filter(({ tier }) => tier.sensorUUID === SENSOR_UUID).map(({ reason }) => reason)
+    }
+
+    it('states recording for the recorded tier at the start a hub\'s open makes and at its join after a failure while the recording is open', async () => {
+      const opened = await demanding()
+
+      openRecording(opened.client, 1)
+      await settle()
+      opened.stream().fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(1000)
+
+      expect([
+        reasonsOf(opened),
+        opened.ends,
+      ]).toEqual([
+        ['recording', 'recording'],
+        [],
+      ])
+    })
+
+    it('states recording for the recorded tier at its join after a failure once the recording has ended while Motion Detected stays raised', async () => {
+      const opened = await demanding({ motion: true })
+
+      openRecording(opened.client, 1)
+      await settle()
+      hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      const ended = opened.ends.map(({ outcome }) => outcome)
+
+      opened.stream().fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(1000)
+
+      expect([
+        ended,
+        reasonsOf(opened),
+      ]).toEqual([
+        ['ended'],
+        ['recording', 'recording'],
+      ])
+    })
+
+    it('states keepRunning for a recorded tier marked keepRunning at the start its context makes, a hub\'s open starting nothing, and recording at its '
+      + 'join after a failure while the recording is open', async () => {
+      const opened = await demanding({ kept: true })
+
+      await settle()
+      openRecording(opened.client, 1)
+      await settle()
+
+      const atOpen = reasonsOf(opened)
+
+      opened.stream().fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(1000)
+
+      expect([
+        atOpen,
+        reasonsOf(opened),
+      ]).toEqual([
+        ['keepRunning'],
+        ['keepRunning', 'recording'],
+      ])
+    })
+
     it('ends a waiting recording at a hub\'s normal close as ended with no segment and nothing sent, and with motion not raised ends the demand, leaving '
       + 'no failsafe standing', async () => {
       const opened = await demanding({ bounded: false })
@@ -3397,7 +3553,7 @@ describe('bufferRecorder', () => {
         // that second keeps the hold's own start bound and first-sample bound off the failsafe's moment.
         table.hold(table.videoTiers.get(1)!, {
           tierFailed: () => undefined,
-        })
+        }, 'recording')
         opened.stream().fail('The camera went away.')
         await vi.advanceTimersByTimeAsync(1000)
         openRecording(opened.client, 1)
@@ -3541,7 +3697,7 @@ describe('bufferRecorder', () => {
             const pending = pendingStart(opened.delegate)
             const hold = table.hold(table.videoTiers.get(1)!, {
               tierFailed: () => undefined,
-            })
+            }, 'recording')
 
             opened.stream().fail('The camera went away.')
             hold.release()

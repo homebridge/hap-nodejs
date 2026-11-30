@@ -1,5 +1,6 @@
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { BufferedSample, TierBuffer, TierBufferOptions } from './buffer/CameraBuffer.js'
+import type { TierKeeperReason } from './buffer/TierKeeper.js'
 import type { AudioStreamTier, VideoStreamTier } from './capabilities/streamTiers.js'
 import type { CameraReporter } from './diagnostics/CameraReporter.js'
 import type { CameraProblem } from './diagnostics/problems.js'
@@ -9,6 +10,7 @@ import type {
   MultiTierStreamingDelegate,
   SensorStreamTiers,
   StreamTierMedium,
+  TierDemandReason,
   TierFrame,
   TierStream,
   TierStreamStatistics,
@@ -64,6 +66,13 @@ export const RECOVERING_GAP_TIME = 30 * 1000
 
 // The most time from a start's settling to its demand's first picture.
 const FIRST_SAMPLE_BOUND = 30 * 1000
+
+/* How long from a recording demand's first sample its stream may hand over video and sound as the recording's lead-up, the figure the
+ * library gives a keyframe's reach past a buffer's span and a stream's longest gap. It bounds what a stream whose clock runs behind the computer's costs:
+ * such a stream holds its live video back from the viewers of an on-demand recording's start for no longer than this, and then until its next keyframe.
+ * It bounds nothing about when a plugin begins to write.
+ */
+const LEAD_UP_WINDOW = 10 * 1000
 
 // What a demand's silence clock counts, its time and the cause and silence the stream-failed problem of its end names: the first-sample bound from the
 // start's settling to the first picture, the long-gap time from each picture, and the recovering gap time from a reconnect's statement to the next picture.
@@ -815,12 +824,18 @@ export class DemandHalf {
  * its stream with a reader of its own, which it calls only from the plugin's own calls of the stream, and those calls only fill the tier's buffer, each
  * initialization segment's tracks, each sample its format check lets through with the moment it arrived, and each fragment's end, and tell the buffer
  * and its pacer of a mark. The demand's pacer hears the buffer through a place of its own, from the demand's making until it leaves its tier, and releases
- * each sample in a turn of its own to the half of its medium, its picture or its sound, each half timing its samples on the demand's one run of the
- * sensor's clock and sending them to the consumers joined for its medium, the sound only while the camera's Microphone is unmuted. The run ends where the
- * pacer releases past a run's end: a mark, which the demand tells the pacer of as the plugin makes it and the buffer reads at the stream's next sample, or
- * an initialization segment or a jump the buffer reads, which means one restart ends the run once in every order its samples arrive in. From its failure on the
- * demand ignores what the plugin writes: it feeds the buffer nothing more and its pacer releases nothing, and the buffer empties as the demand leaves
- * its tier.
+ * each sample but a recording's lead-up in a turn of its own to the half of its medium, its picture or its sound, each half timing its samples on the
+ * demand's one run of the sensor's clock and sending them to the consumers joined for its medium, the sound only while the camera's Microphone is
+ * unmuted. The run ends where the pacer releases past a run's end: a mark, which the demand tells the pacer of as the plugin makes it and the buffer reads
+ * at the stream's next sample, or an initialization segment or a jump the buffer reads, which means one restart ends the run once in every order its
+ * samples arrive in. From its failure on the demand ignores what the plugin writes: it feeds the buffer nothing more and its pacer releases nothing, and
+ * the buffer empties as the demand leaves its tier.
+ *
+ * A demand raised for an on-demand recording, whose reason is `'recording'`, tells that recording's lead-up from its live video at each sample it hands
+ * its buffer, until its first video that is no lead-up latches it live, and marks each sample of the lead-up as it hands it over. The recorder reads the
+ * lead-up, and every viewer reads the stream behind a gate that passes it over: the pacer keeps none of it, which means it is never sent and the run
+ * opens at the live video, and the buffer's keyframe lookup answers none where its latest keyframe is lead-up, which means no opening, keyframe answer
+ * or snapshot reads it. A demand of any other reason is live from its making and classifies nothing.
  *
  * The demand reads every picture its stream hands over, whoever holds it, which is why it holds the stream to its silence bounds with one clock of its own:
  * a started stream's first picture is due within the first-sample bound of the start's settling, one written inside the start counting, and each later
@@ -841,6 +856,9 @@ export class TierDemand implements TierStream {
   readonly pacer: TierPacer
   // The tier's settled entry, the one object every demand of the tier carries.
   readonly tier: TierStream['tier']
+  // Why the demand was raised, which its stream carries: 'view' for a demand a view's join raised, and the reason the keeper states for one its hold
+  // raised. A later join leaves it as it stands.
+  readonly reason: TierDemandReason
   // The camera's reporter, the table's, which the demand and its halves report through, and what each of their problems concerns: the tier's sensor and
   // the tier.
   readonly reporter: CameraReporter
@@ -873,12 +891,21 @@ export class TierDemand implements TierStream {
   private toldNoSound = false
   // The silence clock and what it counts, none before the start settles or the first picture, and none once the demand has failed or left its tier.
   private silence?: { readonly clock: SilenceClock, readonly timer: ReturnType<typeof setTimeout> }
+  /* What the lead-up rule reads, the demand's alone: the wall clock as its start was called, the steady clock's moment it handed its buffer its first
+   * sample, and whether it is live, which a demand of any reason but 'recording' is from its making and a recording's demand becomes at its first video
+   * that is no lead-up. A discontinuity, an initialization segment and a jump leave each as it stands.
+   */
+  private startMoment = 0
+  private firstArrival?: number
+  private live: boolean
 
-  constructor(tier: Tier) {
+  constructor(tier: Tier, reason: TierDemandReason) {
     const { context: { reporter, sensorUUID }, tierId } = tier
 
     this.videoTier = tier
     this.tier = tier.entry
+    this.reason = reason
+    this.live = reason !== 'recording'
     this.reporter = reporter
     this.fields = { sensorUUID, tierId }
     this.scope = new HandleScope(END_FAILURE, reporter, this.fields)
@@ -961,16 +988,18 @@ export class TierDemand implements TierStream {
   }
 
   /* Calls the delegate's tierDemandStarted with the demand as its stream and the signal of the start's own controller, once the joins that raised the
-   * demand are in place. Every field a write reads is set before the call, the raiser's route and its consumers among them: a stream the plugin writes
-   * inside the call reaches the raiser timed and counted once the pacer releases it, and a stream failed inside it ends the raiser. The start is pending
-   * from the call until its settling. The signal is aborted only by an end in that span, and a rejection that follows the abort is not reported. The
-   * start's one bound is counted from this call, whoever waits on the demand, and no join restarts it.
+   * demand are in place. Every field a write reads is set before the call, the raiser's route and its consumers among them, and so is the start's moment,
+   * the wall clock a recording's lead-up is read against: a stream the plugin writes inside the call reaches the raiser timed and counted once the pacer
+   * releases it, which it never does for a recording's lead-up, and a stream failed inside it ends the raiser. The start is pending from the call until its
+   * settling. The signal is aborted only by an end in that span, and a rejection that follows the abort is not reported. The start's one bound is counted
+   * from this call, whoever waits on the demand, and no join restarts it.
    */
   start(): void {
     const { context: { delegate } } = this.videoTier
     const pendingStart = new AbortController()
 
     this.pendingStart = pendingStart
+    this.startMoment = Date.now()
 
     const pending = (async () => delegate.tierDemandStarted(this, pendingStart.signal))()
 
@@ -1269,11 +1298,11 @@ export class TierDemand implements TierStream {
     }
   }
 
-  // Hands a sample its format check lets through to the tier's buffer, with the moment of the steady clock it arrived and any wall clock its stream
-  // states for it, which tells every place in the buffer of it, the pacer's among them: no packet of it is sent before the buffer has it. A picture then
-  // moves the silence clock on, unless the take itself ended or failed the demand: a place reading the sample can run a plugin's code, as a recording's
-  // place does where a trim ends its recording and a plugin's recording-ended listener states the source away, and a demand failed or ended counts no
-  // silence.
+  // Hands a sample its format check lets through to the tier's buffer, with the moment of the steady clock it arrived, any wall clock its stream states
+  // for it and, on a recording's demand not yet live, whether it is lead-up, read from that same moment, which tells every place in the buffer of it, the
+  // pacer's among them: no packet of it is sent before the buffer has it. A picture then moves the silence clock on, lead-up among them, unless the take
+  // itself ended or failed the demand: a place reading the sample can run a plugin's code, as a recording's place does where a trim ends its recording and a
+  // plugin's recording-ended listener states the source away, and a demand failed or ended counts no silence.
   private take(sample: Mp4StreamSample): void {
     if (!this.feeds) {
       return
@@ -1285,11 +1314,38 @@ export class TierDemand implements TierStream {
       return
     }
 
-    this.videoTier.buffer.take(sample, performance.now())
+    const arrival = performance.now()
+
+    this.videoTier.buffer.take(sample, arrival, !this.live && this.leadUp(sample, arrival))
 
     if ((medium === 'video') && this.feeds) {
       this.pictured()
     }
+  }
+
+  /* Whether a sample of a recording's demand not yet live is that recording's lead-up, read once as the demand hands it over: a sample its stream states
+   * as taken before the start's moment, or a sound that states no time, arriving within the lead-up window of the first sample the demand handed its
+   * buffer. A picture that states no time is never lead-up, and the first video that is no lead-up latches the demand live, which means a demand's
+   * lead-up video comes ahead of all its live video, a sound that states no time is lead-up inside the window up to that latch whether or not lead-up
+   * video came before it, and no sample after the latch is read.
+   */
+  private leadUp(sample: Mp4StreamSample, arrival: number): boolean {
+    this.firstArrival ??= arrival
+
+    const { track: { medium }, wallClock } = sample
+    const before = (wallClock === undefined)
+      ? medium === 'audio'
+      : wallClock < this.startMoment
+
+    if (before && ((arrival - this.firstArrival) < LEAD_UP_WINDOW)) {
+      return true
+    }
+
+    if (medium === 'video') {
+      this.live = true
+    }
+
+    return false
   }
 
   /* A picture the tier's buffer took, read once every place in the buffer has read it, the keeper's among them: the tier's silence is over, and the
@@ -1619,10 +1675,10 @@ export class TierHold {
  * One video sensor's tier model, which the camera controller builds for each sensor and hands that sensor's stream management: the sensor's stream tiers
  * in the order they are advertised, each video tier's buffer and its demand from its first join to its last, the sensor's one RTP clock every tier's
  * picture and sound are timed on, and the delegate's demand calls. A viewer's keyframe request goes to the hold its consumer joined with, whose demand
- * answers it from the tier's buffer. A demand reads each sample its stream is written and keeps it in its tier's buffer, and its pacer releases it in a
- * turn of its own, when the demand times it and cuts it into the packets its joined consumers send. A holder joins a tier in one step, through the join
- * of its consumers' kind, naming the medium each packet or frame consumer takes, and the library's own hold joins with no consumer. Only a join that
- * raises a tier's demand runs plugin code, the delegate's tierDemandStarted, and a join into a running demand runs none.
+ * answers it from the tier's buffer. A demand reads each sample its stream is written and keeps it in its tier's buffer, and its pacer releases each but
+ * a recording's lead-up in a turn of its own, when the demand times it and cuts it into the packets its joined consumers send. A holder joins a tier in
+ * one step, through the join of its consumers' kind, naming the medium each packet or frame consumer takes, and the library's own hold joins with no
+ * consumer. Only a join that raises a tier's demand runs plugin code, the delegate's tierDemandStarted, and a join into a running demand runs none.
  */
 export class TierTable {
   /**
@@ -1734,7 +1790,7 @@ export class TierTable {
     media: readonly StreamTierMedium[],
     joining: (medium: StreamTierMedium, packetSize: number) => PacketConsumer,
   ): TierHold {
-    return this.joinDemand(tier, holder, (demand) => {
+    return this.joinDemand(tier, holder, 'view', (demand) => {
       const packetSize = demand.cutFor(connection)
 
       return media.map(medium => ({
@@ -1760,7 +1816,7 @@ export class TierTable {
    * @returns The join's hold.
    */
   joinFrames(tier: Tier, medium: StreamTierMedium, holder: TierHolder, consumer: FrameConsumer): TierHold {
-    return this.joinDemand(tier, holder, () => [
+    return this.joinDemand(tier, holder, 'view', () => [
       {
         kind: 'frames',
         medium,
@@ -1775,10 +1831,12 @@ export class TierTable {
    * counts among the stream's consumers, and calls the delegate for a demand it raised only after, a join into a running demand calling it for nothing.
    * @param tier - The tier.
    * @param holder - The holder, whose route a failed tier calls.
+   * @param reason - Why the library holds the tier, which the stream of a demand the hold raises states. A hold onto a running demand leaves that
+   * demand's reason as it stands.
    * @returns The join's hold.
    */
-  hold(tier: Tier, holder: TierHolder): TierHold {
-    return this.joinDemand(tier, holder, () => [
+  hold(tier: Tier, holder: TierHolder, reason: TierKeeperReason): TierHold {
+    return this.joinDemand(tier, holder, reason, () => [
       {
         kind: 'hold',
       },
@@ -1792,8 +1850,8 @@ export class TierTable {
    * The newest and not the latest released, because a snapshot is held to no viewer's place in the stream, and the newer picture is the fresher one.
    * Nothing is raised for the lookup, and no tierDemandStarted runs for it. A tier whose newest keyframe lacks any of HEVC's video, sequence and picture
    * parameter sets, in the keyframe and in its stream's description alike, answers none, as a tier that keeps no keyframe, and is passed over for the next
-   * tier that serves.
-   * @returns The keyframe, or `undefined` where no tier of the sensor serves with a newest keyframe a decoder can read.
+   * tier that serves, and so is a tier whose newest keyframe is a recording's lead-up, which no snapshot shows.
+   * @returns The keyframe, or `undefined` where no tier of the sensor serves with a newest keyframe a decoder can read that is no recording's lead-up.
    */
   latestKeyframe(): CameraKeyframe | undefined {
     // Each serving tier's newest keyframe a decoder can read, by the stream tier it was advertised from, which bestStreamTier reads.
@@ -1878,10 +1936,11 @@ export class TierTable {
   }
 
   // A join's one step: its hold puts the holder's route in place, its consumers join the demand, and only then is the delegate called for a demand the join
-  // raised, which is why every field a write reads is set before the plugin's code runs.
-  private joinDemand(tier: Tier, holder: TierHolder, joining: (demand: TierDemand) => readonly TierJoin[]): TierHold {
+  // raised, which is why every field a write reads is set before the plugin's code runs. A demand the join raises carries the join's reason, 'view' for a
+  // view's join and the keeper's own for its hold, and a join onto a running demand leaves that demand's reason as it stands.
+  private joinDemand(tier: Tier, holder: TierHolder, reason: TierDemandReason, joining: (demand: TierDemand) => readonly TierJoin[]): TierHold {
     const raised = !tier.demand
-    const demand = tier.demand ?? (tier.demand = new TierDemand(tier))
+    const demand = tier.demand ?? (tier.demand = new TierDemand(tier, reason))
     const joins = joining(demand)
     const hold = new TierHold(demand, holder, joins)
 

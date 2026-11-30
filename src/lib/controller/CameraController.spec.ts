@@ -1814,7 +1814,7 @@ describe('CameraController', () => {
 
       expect(() => new CameraController(bufferCamera({ prebuffer: 0 }).options)).toThrow(new TypeError(
         'The prebuffer of the camera capabilities block\'s recording option is 0, but a prebuffered recording reaches back at least 1 millisecond: a camera '
-        + 'that records with no lead-up states the mode \'onDemand\'.',
+        + 'that keeps no prebuffer states the mode \'onDemand\'.',
       ))
 
       for (const prebuffer of [-1, 1.5, 30001]) {
@@ -1982,7 +1982,7 @@ describe('CameraController', () => {
     it('throws a TypeError naming the rule for a mode that is neither value, a prebuffer beside the mode onDemand and a prebuffer of 0, constructs a camera '
       + 'in either mode, and settles the on-demand mode at a prebuffer of 0', () => {
       const prebuffered = new TypeError('The prebuffer of the camera capabilities block\'s recording option is 0, but a prebuffered recording reaches back '
-        + 'at least 1 millisecond: a camera that records with no lead-up states the mode \'onDemand\'.')
+        + 'at least 1 millisecond: a camera that keeps no prebuffer states the mode \'onDemand\'.')
       const beside = new TypeError('The recording option of the camera capabilities block states a prebuffer beside the mode \'onDemand\', which keeps '
         + 'none.')
 
@@ -3015,11 +3015,83 @@ describe('CameraController', () => {
         expect([held, ends().length, withdraw.mock.calls.length]).toEqual([2, 2, 2])
         expect(release.mock.calls.map(([reason], index) => [reason, release.mock.invocationCallOrder[index] < firstWithdrawal])).toEqual([
           ['recording', true],
-          ['kept-running', true],
-          ['kept-running', true],
-          ['kept-running', true],
+          ['keepRunning', true],
+          ['keepRunning', true],
+          ['keepRunning', true],
         ])
       })
+
+      /* The camera recording the first sensor's tier 1 in the prebuffered mode, at the prebuffer the option gives, that tier marked keepRunning where the
+       * row says, on the fake clock, constructed, configured and handed a published context, recording allowed before that context where the row says: the
+       * reason each start of the recorded tier read, in the order of the starts, the latest start's stream, and the write that allows recording.
+       */
+      function recordedTier(recording: CameraBufferRecordingOptions, { allowFirst = false, marked = false }: { allowFirst?: boolean, marked?: boolean }): {
+        readonly allow: () => void
+        readonly camera: CameraController
+        readonly reasons: () => string[]
+        readonly stream: () => TierStream
+      } {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        })
+        onTestFinished(() => {
+          vi.useRealTimers()
+        })
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const { delegate, options } = bufferCamera(recording)
+        const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+        recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: marked && (tier.id === 1) }))
+
+        const made = camera(options)
+        const starts = (): TierStream[] => streamsOf(delegate, 1).filter(({ tier }) => tier.sensorUUID === SENSOR_UUID)
+        const allow = (): void => {
+          made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+        }
+
+        made.constructServices()
+        made.configureServices()
+
+        if (allowFirst) {
+          allow()
+        }
+
+        handPublishedContext(made)
+
+        return {
+          allow,
+          camera: made,
+          reasons: () => starts().map(({ reason }) => reason),
+          stream: () => starts().at(-1)!,
+        }
+      }
+
+      it('states keepRunning for a prebuffered camera\'s recorded tier marked keepRunning at the start its context makes, at its join after a failure and '
+        + 'at its join after a factory reset', async () => {
+        const held = recordedTier({ prebuffer: 2000 }, { allowFirst: true, marked: true })
+
+        await vi.advanceTimersByTimeAsync(0)
+        held.stream().fail('The camera went away.')
+        await vi.advanceTimersByTimeAsync(1000)
+        held.camera.handleFactoryReset()
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(held.reasons()).toEqual(['keepRunning', 'keepRunning', 'keepRunning'])
+      })
+
+      it('states keepRunning for a prebuffered camera\'s recorded tier left unmarked at the start allowing recording makes and at its join after a failure',
+        async () => {
+          const held = recordedTier({}, {})
+
+          await vi.advanceTimersByTimeAsync(0)
+          held.allow()
+          await vi.advanceTimersByTimeAsync(0)
+          held.stream().fail('The camera went away.')
+          await vi.advanceTimersByTimeAsync(1000)
+
+          expect(held.reasons()).toEqual(['keepRunning', 'keepRunning'])
+        })
     })
 
     it('warns once of a stream past twice its tier\'s peak for a camera given strict, writing no debug line', async () => {
