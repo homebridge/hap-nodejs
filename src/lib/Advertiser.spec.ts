@@ -109,6 +109,28 @@ describe('CiaoAdvertiser destroy', () => {
     expect(destroyService).toHaveBeenCalledTimes(1)
     expect(shutdown).toHaveBeenCalledTimes(1)
   })
+
+  it('should release the shared responder when the destroy of its service rejects, and reject its own destroy with that failure', async () => {
+    const advertiser = new CiaoAdvertiser(accessoryInfo('AA:BB:CC:DD:EE:04', 'Destroy Test Four'))
+    const service = (advertiser as any).advertisedService
+    const failure = new Error('The service could not send its goodbye.')
+    const destroyService = vi.spyOn(service, 'destroy').mockRejectedValue(failure)
+    const shutdown = vi.spyOn((advertiser as any).responder, 'shutdown')
+
+    try {
+      await expect(advertiser.destroy()).rejects.toBe(failure)
+
+      expect(shutdown).toHaveBeenCalledTimes(1)
+
+      await expect(advertiser.destroy()).rejects.toBe(failure)
+
+      expect(destroyService).toHaveBeenCalledTimes(1)
+      expect(shutdown).toHaveBeenCalledTimes(1)
+    } finally {
+      destroyService.mockRestore()
+      await service.destroy()
+    }
+  })
 })
 
 describe('BonjourHAPAdvertiser', () => {
