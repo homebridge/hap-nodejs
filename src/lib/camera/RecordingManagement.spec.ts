@@ -1,6 +1,6 @@
 import type { Mock, MockInstance } from 'vitest'
 
-import type { CameraControllerServiceMap, CameraRecordingDelegate, CameraStreamingDelegate } from '../controller/index.js'
+import type { CameraControllerServiceMap, CameraRecordingDelegate, CameraRecordingEnd, CameraStreamingDelegate } from '../controller/index.js'
 import type { AccessoryInformation } from '../definitions/index.js'
 import type { BufferRecorder, RecordingAdmission } from './recording/BufferRecorder.js'
 import type { CameraRecordingConfiguration, RecordingManagementState, RecordingPacket } from './RecordingManagement.js'
@@ -583,7 +583,11 @@ describe('RecordingManagement', () => {
       const answers: RecordingAdmission[] = [
         { admitted: false, reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED },
         { admitted: false, reason: HDSProtocolSpecificErrorReason.BUSY },
-        { admitted: true, serve },
+        {
+          admitted: true,
+          hubClosed: vi.fn(),
+          serve,
+        },
       ]
       const admit = vi.fn<(streamId: number) => RecordingAdmission>(() => answers.shift()!)
       const delegate = recordingDelegate(async function* () {
@@ -652,6 +656,45 @@ describe('RecordingManagement', () => {
       expect(asked.handleRecordingStreamRequest).toHaveBeenCalledExactlyOnceWith(1, expect.any(AbortSignal))
 
       acknowledge(plainClient)
+    })
+
+    it('hands a hub\'s close of a stream its capabilities\' admit served to the admission\'s route with the reason the hub named, and not to the '
+      + 'delegate\'s closeRecordingStream, while the stream\'s connection\'s close still reaches the delegate', async () => {
+      const { reporter } = problemsOf()
+      const hubClosed = vi.fn<(reason: HDSProtocolSpecificErrorReason | undefined) => void>()
+      const serve = vi.fn(async function* (signal?: AbortSignal): AsyncGenerator<RecordingPacket> {
+        await aborted(signal!)
+      })
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const management = new RecordingManagement(undefined, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, {
+        admit: () => ({ admitted: true, hubClosed, serve }),
+        feed: new ServedRecordings({ reporter, sensorUUID: FIRST_VIDEO_SENSOR.uuid }),
+        reporter,
+      })
+
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).value = Characteristic.Active.ACTIVE
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client, 1)
+      await settle()
+      hubClose(client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
+      await settle()
+
+      expect(hubClosed.mock.calls).toEqual([
+        [HDSProtocolSpecificErrorReason.TIMEOUT],
+      ])
+      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+
+      open(client, 2)
+      await settle()
+      client.closeSocket()
+      await settle()
+
+      expect(hubClosed).toHaveBeenCalledOnce()
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(2, undefined)
     })
 
     it('saves no recording state', () => {
@@ -2589,23 +2632,32 @@ describe('RecordingManagement', () => {
       }
     })
 
-    // An ack ends the recording a later close would name, which is why the ack and the close each reach it in a case of their own.
+    // An ack ends the recording a later close would name, which is why the ack and the close each reach it in a case of their own. The ack reaches the
+    // recorder's acknowledgeStream, and the hub's close the admission's route, which tells the recording's end the reason the hub named.
     it.each([
       {
-        called: 'acknowledgeStream' as const,
         hub: (client: DataStreamClient): void => acknowledge(client),
         kind: 'ack',
-        with: [1],
+        reached: {
+          acknowledgeStream: [
+            [1],
+          ],
+          closeRecordingStream: [],
+        },
+        reason: undefined,
       },
       {
-        called: 'closeRecordingStream' as const,
         hub: (client: DataStreamClient): void => hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL),
         kind: 'close',
-        with: [1, HDSProtocolSpecificErrorReason.NORMAL],
+        reached: { acknowledgeStream: [], closeRecordingStream: [] },
+        reason: HDSProtocolSpecificErrorReason.NORMAL,
       },
-    ])('refuses as busy a snapshot open naming the running recording\'s stream, whose $kind still reaches the recording', async ({ called, hub, with: args }) => {
-      const { management, recording, snapshot } = snapshotCamera()
+    ])('refuses as busy a snapshot open naming the running recording\'s stream, whose $kind still reaches the recording', async ({ hub, reached, reason }) => {
+      const { camera, management, recording, snapshot } = snapshotCamera()
       const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const ends: CameraRecordingEnd[] = []
+
+      camera.on('recording-ended', end => ends.push(end))
 
       open(client)
       await settle()
@@ -2620,7 +2672,17 @@ describe('RecordingManagement', () => {
       hub(client)
       await settle()
 
-      expect(recording[called]).toHaveBeenCalledExactlyOnceWith(...args)
+      expect({
+        acknowledgeStream: recording.acknowledgeStream.mock.calls,
+        closeRecordingStream: recording.closeRecordingStream.mock.calls,
+      }).toEqual(reached)
+      expect(ends.map(({ outcome, reason: named, streamId }) => ({ outcome, reason: named, streamId }))).toEqual([
+        {
+          outcome: 'ended',
+          reason,
+          streamId: 1,
+        },
+      ])
       expect(recordingStreamOf(management)).toBeUndefined()
     })
 

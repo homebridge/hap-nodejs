@@ -33,7 +33,8 @@ export type CameraProblem = {
   /**
    * A problem of one video tier of a video sensor.
    */
-  readonly kind: 'buffer-trimmed' | 'recording-declined' | 'segment-over-cap' | 'stream-failed' | 'stream-fault' | 'tier-failed' | 'tier-resumed' | 'tier-stalled'
+  readonly kind: 'buffer-trimmed' | 'recording-declined' | 'recording-timed-out' | 'segment-over-cap' | 'stream-failed' | 'stream-fault' | 'tier-failed'
+    | 'tier-resumed' | 'tier-stalled'
   /**
    * The video sensor the problem concerns, in lowercase.
    */
@@ -128,6 +129,7 @@ export type CameraProblem = {
  * - `store-full`: the camera's served recordings passed their ceiling of 100 MB and released their oldest bytes, whoever needed them, naming the recorded
  *   sensor.
  * - `recording-declined`: a hub's recording was declined, the camera buffer not being ready to serve it.
+ * - `recording-timed-out`: a hub closed a recording with the reason TIMEOUT, which a hub gives when no segment of the recording reached it in time.
  * - `plugin-failure`: a function of the plugin's threw, rejected, did not settle within its bound, or answered a value the library cannot use.
  * - `stream-failed`: a tier's stream failed, by the plugin's own `fail`, by the library refusing its bytes or by a silence, whoever holds the tier, and
  *   every session on the tier ends. A silence is a stream that hands over no first picture within 30 seconds of its start's settling, or no picture for 10 seconds

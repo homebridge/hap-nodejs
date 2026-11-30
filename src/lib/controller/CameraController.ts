@@ -419,14 +419,14 @@ export interface CameraControllerLegacyOptions {
  * none arrives. Every other line of its own is a debug event on the channel named exactly as its debug name, `HAP-NodeJS:Camera:Tier` among them, which
  * every camera shares: each event carries `accessoryUUID`, absent while the camera holds no accessory, `kind` and `sentence` by promise, and every field of
  * these events is promised too: `recording-ended` on `HAP-NodeJS:Camera:BufferRecorder` carries `dropped`, `outcome`, `seconds`, `segments`, `sensorUUID`,
- * `streamId` and `tierId`, its `seconds` the length of the video in the segments it counts, the prebuffer among them, and `clip-finalized` on
- * `HAP-NodeJS:Camera:CMAFRecording` carries `clipID`, `seconds` and `segments`, its `seconds` the durations its media playlist states for the segments it
- * uploaded, summed. A sentence's wording is never a promise, and every other event's kind and details are free to change in any release. The library prints
- * each event's sentence under the debug name it is published on, where the DEBUG setting named that name as the library loaded. A subscriber on such a
- * channel is called inside the library's own work as each event is published, as {@link cameraProblemsChannel} states of a camera's problems channel: it
- * must not call back into the camera, and a throw from it is an uncaught exception, which ends a Homebridge bridge. The recording management's lines that
- * every camera writes, a recording stream's and those under `HAP-NodeJS:HKSV` among them, reach the console and the debug package as a camera without the
- * block writes them.
+ * `streamId` and `tierId`, its `seconds` the length of the video in the segments it counts, the prebuffer among them, and `reason`, the reason a hub
+ * named as it closed the recording, present only where a hub's close ended it, and `clip-finalized` on `HAP-NodeJS:Camera:CMAFRecording` carries
+ * `clipID`, `seconds` and `segments`, its `seconds` the durations its media playlist states for the segments it uploaded, summed. A sentence's wording is
+ * never a promise, and every other event's kind and details are free to change in any release. The library prints each event's sentence under the debug
+ * name it is published on, where the DEBUG setting named that name as the library loaded. A subscriber on such a channel is called inside the library's
+ * own work as each event is published, as {@link cameraProblemsChannel} states of a camera's problems channel: it must not call back into the camera, and
+ * a throw from it is an uncaught exception, which ends a Homebridge bridge. The recording management's lines that every camera writes, a recording
+ * stream's and those under `HAP-NodeJS:HKSV` among them, reach the console and the debug package as a camera without the block writes them.
  *
  * @group Camera
  */
@@ -957,8 +957,9 @@ export interface CameraRecordingStart {
  *   the recording ending after its segment in progress.
  * - `failed`: a track the recording carries changed its codec description, the recording ending after its segment in progress, a ceiling of the camera
  *   buffer trimmed past the segment in progress, the recording ending after its last whole segment, the recorder failed as it read the camera buffer, or
- *   the hub closed the recording for any other reason or its connection closed. A close of the segment in progress that fails at a changed description
- *   still ends the recording `failed`, without that segment, its failure raised as a `library-failure` problem.
+ *   the hub closed the recording for any other reason, which {@link CameraRecordingEnd.reason} names, or its connection closed. A close of the segment
+ *   in progress that fails at a changed description still ends the recording `failed`, without that segment, its failure raised as a `library-failure`
+ *   problem.
  *
  * @group Camera
  */
@@ -974,6 +975,11 @@ export interface CameraRecordingEnd extends CameraRecordingStart {
    * How the recording ended.
    */
   readonly outcome: CameraRecordingOutcome
+  /**
+   * The reason the hub named as it closed the recording, absent where its connection closed or the library ended it. A hub's close with the reason
+   * TIMEOUT also raises a `recording-timed-out` problem on the camera's channel.
+   */
+  readonly reason?: HDSProtocolSpecificErrorReason
   /**
    * The media segments the recording sent, its initialization segment not counted.
    */

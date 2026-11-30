@@ -265,7 +265,8 @@ In the modern form you build no recording and no clip. While the user allows rec
 - **Each recording is dated by when its video was taken**: the time your stream states, or each picture's arrival. Its clip stands there in the Home app's timeline, lead-up included, however long the upload takes.
 - **`shouldRecord(start)`** lets you decline a recording. It's asked once, and must answer `true` or `false` on the spot.
 - **The recorded tier's stream is what gets uploaded.** It has to be what Apple's guide accepts: HEVC at up to 3840 by 2160 and 24 or 30 frames per second, with Opus audio. The guide asks for recorded sound captured at 16 or 24 kHz. Opus counts time at 48 kHz whatever rate the sound was captured at, and that's what the library advertises. Keep the stream within the guide's bitrates. Apple's service refuses a segment that's too large, and in testing the cap was 10 MB. The library cuts segments at keyframes to stay under that, and can only do it if the stream has keyframes often enough.
-- **`recording-started` and `recording-ended`** tell you of each recording.
+- **`recording-started` and `recording-ended`** tell you of each recording. `recording-ended` carries how it ended and, where a hub closed it, the hub's reason.
+- **A hub's close with the reason TIMEOUT** also raises a `recording-timed-out` problem of its own.
 
 ### Motion
 
