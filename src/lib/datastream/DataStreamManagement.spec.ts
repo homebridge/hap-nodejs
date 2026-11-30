@@ -59,6 +59,22 @@ describe('DataStreamManagement', () => {
     await expect(setupCharacteristic(management).handleSetRequest(value, verifiedConnection())).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
   })
 
+  it('refuses a write whose TLV is cut short as an invalid value, with no characteristic warning and no session prepared', async () => {
+    const management = new DataStreamManagement()
+    const characteristic = setupCharacteristic(management)
+    const warning = vi.fn()
+
+    characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+    // A type and a declared length, and no value after them.
+    await expect(characteristic.handleSetRequest(Buffer.from([0x01, 0x05, 0x00]).toString('base64'), verifiedConnection()))
+      .rejects
+      .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    expect(warning).not.toHaveBeenCalled()
+    // @ts-expect-error: private access
+    expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
+  })
+
   it('refuses a write that comes from no HAP connection as an invalid value', async () => {
     const management = new DataStreamManagement()
 

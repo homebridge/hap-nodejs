@@ -23,7 +23,16 @@ import {
 } from '../../test-utils/dataStreamClient.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import { DataStreamManagement } from './DataStreamManagement.js'
-import { DataStreamServer, DataStreamServerEvent, HDSConnectionError, HDSConnectionErrorType, HDSStatus, Protocols, Topics } from './DataStreamServer.js'
+import {
+  DataStreamServer,
+  DataStreamServerEvent,
+  HDSConnectionError,
+  HDSConnectionErrorType,
+  HDSProtocolSpecificErrorReason,
+  HDSStatus,
+  Protocols,
+  Topics,
+} from './DataStreamServer.js'
 
 interface TestSession {
   server: DataStreamServer
@@ -371,11 +380,18 @@ describe('DataStreamServer', () => {
       const frame = encryptedFrame(session, messagePayload({ protocol: 'test', event: 'event' }, { data }))
       const chunkSize = 64
 
+      // Every byte joined or copied into another buffer counts, whether through Buffer.concat or a buffer's own copy.
       let copiedBytes = 0
       const realConcat = Buffer.concat
+      const realCopy = Buffer.prototype.copy
       const concatSpy = vi.spyOn(Buffer, 'concat').mockImplementation((list, totalLength) => {
         copiedBytes += list.reduce((sum, entry) => sum + entry.length, 0)
         return realConcat.call(Buffer, list, totalLength)
+      })
+      const copySpy = vi.spyOn(Buffer.prototype, 'copy').mockImplementation(function (this: Buffer, ...args: unknown[]) {
+        const copied = Reflect.apply(realCopy, this, args) as number
+        copiedBytes += copied
+        return copied
       })
       try {
         for (let offset = 0; offset < frame.length; offset += chunkSize) {
@@ -383,12 +399,13 @@ describe('DataStreamServer', () => {
         }
       } finally {
         concatSpy.mockRestore()
+        copySpy.mockRestore()
       }
 
       expect(events).toHaveLength(1)
       expect(events[0].data.equals(data)).toBe(true)
-      // More than a thousand chunks: joining what is there on every chunk copies about 500 times the frame.
-      // The frame is joined once now. The rest of the allowance is for the copies of the decryption.
+      // More than a thousand chunks: growing the held bytes to each chunk's exact size, or joining them, copies about 500 times the frame. Grown by
+      // doubling, every byte is copied a few times at most, and the rest of the allowance is for the copies of the decryption.
       expect(copiedBytes).toBeLessThan(4 * frame.length)
     })
   })
@@ -413,6 +430,17 @@ describe('DataStreamServer', () => {
 
       vi.advanceTimersByTime(5000)
       expect(socket.destroy).not.toHaveBeenCalled()
+    })
+
+    it('should leave the server\'s connections alone when a connection it does not hold closes', () => {
+      const { server, connection } = identifiedSession()
+      const stranger = setupSession().connection
+
+      // @ts-expect-error: private method access
+      server.connectionClosed(stranger)
+
+      // @ts-expect-error: private property access
+      expect(server.connections).toEqual([connection])
     })
   })
 
@@ -873,6 +901,49 @@ describe('DataStreamServer', () => {
       expect(hapConnection.getMaxListeners()).toBe(maxListeners)
     })
 
+    it('should list a connection and call every later listener when a connection-opened listener throws, logging the failure once', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const server = new DataStreamServer()
+      const later = vi.fn()
+
+      server.on(DataStreamServerEvent.CONNECTION_OPENED, () => {
+        throw new Error('The listener failed.')
+      })
+      server.on(DataStreamServerEvent.CONNECTION_OPENED, later)
+      prepare(server)
+      tcpServers[0].emit('listening')
+
+      expect(() => tcpServers[0].emit('connection', new FakeSocket())).not.toThrow()
+      expect((server as any).connections).toHaveLength(1)
+      expect(later).toHaveBeenCalledExactlyOnceWith((server as any).connections[0])
+      expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+        'A listener of the data stream server\'s connection-opened event failed: Error: The listener failed.',
+      ])
+    })
+
+    it('should call every later listener, close the TCP server and release the connection when a connection-closed listener throws', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const server = new DataStreamServer()
+      const hapConnection = verifiedConnection()
+      const listeners = hapConnection.listenerCount(HAPConnectionEvent.CLOSED)
+      const { connection, socket } = listeningSession(server, hapConnection)
+      const later = vi.fn()
+
+      server.on(DataStreamServerEvent.CONNECTION_CLOSED, () => {
+        throw new Error('The listener failed.')
+      })
+      server.on(DataStreamServerEvent.CONNECTION_CLOSED, later)
+
+      expect(() => socket.emit('close')).not.toThrow()
+      expect(later).toHaveBeenCalledExactlyOnceWith(connection)
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+      expect((connection as any).stack.disposed).toBe(true)
+      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners)
+      expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+        'A listener of the data stream server\'s connection-closed event failed: Error: The listener failed.',
+      ])
+    })
+
     it('should hand the HAP connection from the identified session to its connection, which returns its close listeners and allowance once its socket closes', () => {
       const server = new DataStreamServer()
       const hapConnection = verifiedConnection()
@@ -1063,7 +1134,14 @@ describe('DataStreamServer', () => {
 
       expect(eventHandler).not.toHaveBeenCalled()
       expect(requestHandler).not.toHaveBeenCalled()
-      expect(session.socket.write).toHaveBeenCalledTimes(1) // only the hello response
+      // the hello response and the request's answer: the request still carries an id, so it is answered with a payload error, and the event is not
+      expect(session.socket.write).toHaveBeenCalledTimes(2)
+      expect(sentFrame(session, 1).header).toEqual({
+        protocol: 'test',
+        response: 'topic',
+        id: 2,
+        status: HDSStatus.PAYLOAD_ERROR,
+      })
       expect(session.socket.end).not.toHaveBeenCalled()
 
       // the connection still works
@@ -1073,28 +1151,73 @@ describe('DataStreamServer', () => {
       expect(requestHandler).toHaveBeenCalledExactlyOnceWith(3, { value: 2 })
     })
 
+    it('should answer a request whose body does not decode with a payload error, and drop an event whose body does not decode', () => {
+      const { session, eventHandler, requestHandler } = sessionWithHandlers()
+      // An empty dictionary is written as its one tag byte, and a zero tag in its place does not decode.
+      const undecodable = (header: Record<string, unknown>): Buffer => Buffer.concat([
+        messagePayload(header).subarray(0, -1),
+        Buffer.from([0x00]),
+      ])
+
+      session.socket.emit('data', encryptedFrame(session, undecodable({ protocol: 'test', event: 'topic' })))
+      session.socket.emit('data', encryptedFrame(session, undecodable({ protocol: 'test', request: 'topic', id: 2 })))
+
+      expect(eventHandler).not.toHaveBeenCalled()
+      expect(requestHandler).not.toHaveBeenCalled()
+      expect(session.socket.write).toHaveBeenCalledTimes(2) // the hello response and the request's answer
+      expect(sentFrame(session, 1).header).toEqual({
+        protocol: 'test',
+        response: 'topic',
+        id: 2,
+        status: HDSStatus.PAYLOAD_ERROR,
+      })
+      expect(session.socket.end).not.toHaveBeenCalled()
+    })
+
+    it('should close a connection whose first frame names the hello with a body that is not a dictionary, answering nothing', () => {
+      const session = setupSession()
+
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'control', request: 'hello', id: 1 }, 5)))
+
+      expect(session.socket.end).toHaveBeenCalledTimes(1)
+      expect(session.socket.write).not.toHaveBeenCalled()
+    })
+
     it.each([
       [
         'a protocol which is not a string',
         { protocol: 5, event: 'topic' },
+        [],
       ],
       [
         'an event name which is not a string',
         { protocol: 'test', event: 5 },
+        [],
       ],
       [
         'a request name which is not a string',
         { protocol: 'test', request: 5, id: 2 },
+        // The request still carries an id, so it is answered with a header error that echoes its header as it came.
+        [
+          {
+            protocol: 'test',
+            response: 5,
+            id: 2,
+            status: HDSStatus.HEADER_ERROR,
+          },
+        ],
       ],
       [
         'a request id which is not a number',
         { protocol: 'test', request: 'topic', id: 'two' },
+        [],
       ],
       [
         'a request without an id',
         { protocol: 'test', request: 'topic' },
+        [],
       ],
-    ])('should drop a message with %s', (_, header) => {
+    ])('should drop a message with %s', (_, header, answers) => {
       const { session, eventHandler, requestHandler } = sessionWithHandlers()
       const globalHandler = vi.fn()
       session.connection.on('handle-message-globally', globalHandler)
@@ -1104,8 +1227,9 @@ describe('DataStreamServer', () => {
       expect(eventHandler).not.toHaveBeenCalled()
       expect(requestHandler).not.toHaveBeenCalled()
       expect(globalHandler).not.toHaveBeenCalled()
-      expect(session.socket.write).toHaveBeenCalledTimes(1) // only the hello response
       expect(session.socket.end).not.toHaveBeenCalled()
+      // every write after the hello response is an answer to the dropped message
+      expect(session.socket.write.mock.calls.slice(1).map((_call, index) => sentFrame(session, index + 1).header)).toEqual(answers)
     })
 
     it('should keep waiting when a response has a status which is not a number', () => {
@@ -1167,6 +1291,17 @@ describe('DataStreamServer', () => {
         id: 7,
         status: HDSStatus.MISSING_PROTOCOL,
       })
+    })
+
+    it('should call a global request handler of the protocol toString for a request of that protocol, writing nothing beyond the hello\'s answer', () => {
+      const session = identifiedSession()
+      const handler = vi.fn()
+
+      session.server.onRequestMessage('toString', 'hello', handler)
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'toString', request: 'hello', id: 7 })))
+
+      expect(handler).toHaveBeenCalledExactlyOnceWith(session.connection, 7, {})
+      expect(session.socket.write).toHaveBeenCalledTimes(1) // only the hello response
     })
 
     it('should not answer an unhandled event or a request without an id', () => {
@@ -1250,8 +1385,71 @@ describe('DataStreamServer', () => {
     })
   })
 
+  describe('listeners of a connection\'s own events', () => {
+    it('should call every later closed listener and release the connection when a listener of its closed event throws', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { connection, socket } = identifiedSession()
+      const later = vi.fn()
+
+      connection.on('closed', () => {
+        throw new Error('The listener failed.')
+      })
+      connection.on('closed', later)
+
+      expect(() => socket.emit('close')).not.toThrow()
+      expect(later).toHaveBeenCalledOnce()
+      expect((connection as any).stack.disposed).toBe(true)
+      expect(connection.listenerCount('closed')).toBe(0)
+      expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+        'A listener of the data stream connection\'s closed event failed: Error: The listener failed.',
+      ])
+    })
+
+    it('should answer a request no handler takes once, and a hello, when a listener of the connection\'s handle-message-globally or identification event throws', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+
+      // The server's own listener, added when the connection was accepted, answers the request before the throwing listener runs.
+      session.connection.on('handle-message-globally', () => {
+        throw new Error('The listener failed.')
+      })
+
+      const request = encryptedFrame(session, messagePayload({ protocol: 'unknownProtocol', request: 'unknownTopic', id: 7 }))
+
+      expect(() => session.socket.emit('data', request)).not.toThrow()
+      expect(session.socket.write).toHaveBeenCalledTimes(2)
+      expect(sentFrame(session, 1).header).toEqual({
+        protocol: 'unknownProtocol',
+        response: 'unknownTopic',
+        id: 7,
+        status: HDSStatus.MISSING_PROTOCOL,
+      })
+      expect((session.connection as any).unansweredRequests.has(7)).toBe(false)
+
+      // A fresh connection whose identification listener throws after the server's own identified it.
+      const fresh = setupSession()
+      fresh.connection.on('identification', () => {
+        throw new Error('The listener failed.')
+      })
+
+      expect(() => fresh.socket.emit('data', encryptedFrame(fresh, messagePayload({ protocol: 'control', request: 'hello', id: 1 })))).not.toThrow()
+      expect(fresh.socket.write).toHaveBeenCalledTimes(1)
+      expect(sentFrame(fresh, 0).header).toEqual({
+        protocol: 'control',
+        response: 'hello',
+        id: 1,
+        status: HDSStatus.SUCCESS,
+      })
+      expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+        'A listener of the data stream connection\'s handle-message-globally event failed: Error: The listener failed.',
+        'A listener of the data stream connection\'s identification event failed: Error: The listener failed.',
+      ])
+    })
+  })
+
   describe('dispatch', () => {
-    it('should leave a request unanswered when its global handler throws', () => {
+    it('should answer a request once with an unexpected failure when its global handler throws', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const session = identifiedSession()
 
       session.server.onRequestMessage('test', 'fail', () => {
@@ -1259,8 +1457,78 @@ describe('DataStreamServer', () => {
       })
       session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'fail', id: 7 })))
 
-      // The one write is the hello response.
-      expect(session.socket.write).toHaveBeenCalledTimes(1)
+      expect(session.socket.write).toHaveBeenCalledTimes(2) // the hello response and the answer
+      expect(sentFrame(session, 1)).toEqual({
+        header: {
+          protocol: 'test',
+          response: 'fail',
+          id: 7,
+          status: HDSStatus.PROTOCOL_SPECIFIC_ERROR,
+        },
+        message: { status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE },
+      })
+      expect(error).toHaveBeenCalledOnce()
+    })
+
+    it('should answer a request once with an unexpected failure when its connection-level handler throws', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+
+      session.connection.addProtocolHandler('test', {
+        requestHandler: {
+          fail: () => {
+            throw new Error('The handler failed.')
+          },
+        },
+      })
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'fail', id: 7 })))
+
+      expect(session.socket.write).toHaveBeenCalledTimes(2) // the hello response and the answer
+      expect(sentFrame(session, 1)).toEqual({
+        header: {
+          protocol: 'test',
+          response: 'fail',
+          id: 7,
+          status: HDSStatus.PROTOCOL_SPECIFIC_ERROR,
+        },
+        message: { status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE },
+      })
+      expect(error).toHaveBeenCalledOnce()
+    })
+
+    it('should answer a request once, with its handler\'s own answer, when a global or a connection-level handler answers and then throws', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+
+      session.server.onRequestMessage('test', 'global', (connection, id) => {
+        connection.sendResponse('test', 'global', id)
+        throw new Error('The handler failed after it answered.')
+      })
+      session.connection.addProtocolHandler('local', {
+        requestHandler: {
+          own: (id) => {
+            session.connection.sendResponse('local', 'own', id)
+            throw new Error('The handler failed after it answered.')
+          },
+        },
+      })
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'global', id: 7 })))
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'local', request: 'own', id: 8 })))
+
+      expect(session.socket.write).toHaveBeenCalledTimes(3) // the hello response and each handler's own answer
+      expect(sentFrame(session, 1).header).toEqual({
+        protocol: 'test',
+        response: 'global',
+        id: 7,
+        status: HDSStatus.SUCCESS,
+      })
+      expect(sentFrame(session, 2).header).toEqual({
+        protocol: 'local',
+        response: 'own',
+        id: 8,
+        status: HDSStatus.SUCCESS,
+      })
+      expect(error).toHaveBeenCalledTimes(2)
     })
 
     it('should keep the first protocol handler when a second is added for its protocol', () => {
@@ -1282,6 +1550,28 @@ describe('DataStreamServer', () => {
       session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', event: 'tick' }, { value: 1 })))
       expect(first.eventHandler.tick).toHaveBeenCalledExactlyOnceWith({ value: 1 })
       expect(second.eventHandler.tick).not.toHaveBeenCalled()
+    })
+
+    it.each(['toString', '__proto__'])('should register a protocol handler for the protocol %s, send it the protocol\'s events and remove it', (protocol) => {
+      const session = identifiedSession()
+      const handler = {
+        eventHandler: {
+          tick: vi.fn(),
+        },
+      }
+      const globalTick = vi.fn()
+
+      session.server.onEventMessage(protocol, 'tick', globalTick)
+
+      expect(session.connection.addProtocolHandler(protocol, handler)).toBe(true)
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, event: 'tick' }, { value: 1 })))
+      expect(handler.eventHandler.tick).toHaveBeenCalledExactlyOnceWith({ value: 1 })
+      expect(globalTick).not.toHaveBeenCalled()
+
+      session.connection.removeProtocolHandler(protocol, handler)
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, event: 'tick' }, { value: 2 })))
+      expect(handler.eventHandler.tick).toHaveBeenCalledTimes(1)
+      expect(globalTick).toHaveBeenCalledExactlyOnceWith(session.connection, { value: 2 })
     })
 
     it('should send a protocol\'s messages to its connection handler alone, refusing a request it cannot take, and to the global handlers once removed', async () => {
@@ -1331,6 +1621,76 @@ describe('DataStreamServer', () => {
 
       client.closeSocket()
       expect(closed).toHaveBeenCalledExactlyOnceWith(client.connection)
+    })
+
+    it('should call the next global handler of a request when the first throws, and log that throw and a global event handler\'s rejection', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+      const second = vi.fn()
+
+      session.server.onRequestMessage('test', 'fail', () => {
+        throw new Error('The handler failed.')
+      })
+      session.server.onRequestMessage('test', 'fail', second)
+      session.server.onEventMessage('test', 'tick', async () => {
+        throw new Error('The handler rejected.')
+      })
+
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'fail', id: 7 })))
+      expect(second).toHaveBeenCalledExactlyOnceWith(session.connection, 7, {})
+
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', event: 'tick' })))
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+        'A handler of the data stream\'s test fail request failed: Error: The handler failed.',
+        'A handler of the data stream\'s test tick event failed: Error: The handler rejected.',
+      ])
+    })
+
+    it('should log the rejection of a connection-level event handler and of a response handler', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+
+      session.connection.addProtocolHandler('test', {
+        eventHandler: {
+          tick: async () => {
+            throw new Error('The event handler rejected.')
+          },
+        },
+      })
+      session.connection.sendRequest('test', 'ping', {}, async () => {
+        throw new Error('The response handler rejected.')
+      })
+      const { header } = sentFrame(session, 1)
+
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', event: 'tick' })))
+      session.socket.emit('data', encryptedFrame(session, messagePayload({
+        protocol: 'test',
+        response: 'ping',
+        id: header.id,
+        status: HDSStatus.SUCCESS,
+      })))
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+        'A handler of the data stream\'s test tick event failed: Error: The event handler rejected.',
+        'A response handler of a data stream request failed: Error: The response handler rejected.',
+      ])
+    })
+
+    it('should not call a global handler of the protocol p-e-q and the event r for the event q-e-r of the protocol p', () => {
+      const session = identifiedSession()
+      const handler = vi.fn()
+
+      session.server.onEventMessage('p-e-q', 'r', handler)
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'p', event: 'q-e-r' })))
+      expect(handler).not.toHaveBeenCalled()
+
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'p-e-q', event: 'r' })))
+      expect(handler).toHaveBeenCalledExactlyOnceWith(session.connection, {})
     })
   })
 })

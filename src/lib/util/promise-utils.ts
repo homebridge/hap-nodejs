@@ -116,12 +116,41 @@ export function logDelegateRejection(result: unknown, failure: string, signal?: 
  * failure stays the delegate's where nothing above the call answers for it. Each is reported through `report`, which logs it where the call site hands
  * none.
  *
+ * @returns Whether the call threw synchronously, for a call site that answers for that failure besides reporting it. A rejection, which settles later,
+ * answers false.
  * @group Utils
  */
-export function callDelegate(call: () => unknown, failure: string, report: DelegateFailureReport = logDelegateFailure): void {
+export function callDelegate(call: () => unknown, failure: string, report: DelegateFailureReport = logDelegateFailure): boolean {
   try {
     logDelegateRejection(call(), failure, undefined, report)
+    return false
   } catch (error) {
     report(failure, error)
+    return true
   }
+}
+
+/**
+ * Calls each listener of an emitter's event in turn, in the order it was added, through {@link callDelegate}: nothing is awaited, a listener's throw or
+ * the rejection of a promise it returns is reported under the sentence its call site names, and the next listener is still called. A listener added with
+ * `once` is heard once, since its wrapper takes it off before it runs. Each failure is reported through `report`, which logs it where the call site hands
+ * none.
+ *
+ * @returns Whether a listener threw synchronously.
+ * @group Utils
+ */
+export function callListeners(
+  emitter: EventEmitter,
+  event: string,
+  args: readonly unknown[],
+  failure: string,
+  report: DelegateFailureReport = logDelegateFailure,
+): boolean {
+  let threw = false
+
+  for (const listener of emitter.rawListeners(event)) {
+    threw = callDelegate(() => Reflect.apply(listener, emitter, args), failure, report) || threw
+  }
+
+  return threw
 }

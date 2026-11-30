@@ -2,13 +2,13 @@ import type { EventEmitter } from 'node:events'
 
 import type { CameraReporter } from '../camera/diagnostics/CameraReporter.js'
 
-import { callDelegate } from '../util/promise-utils.js'
+import { callListeners } from '../util/promise-utils.js'
 
 /**
  * Dispatches one of a camera controller's guarded events: nothing is awaited, and each listener is called in turn, in the order it was added, through the guard, which
  * means a throw or the rejection of a promise it returns is the listener's failure and the next listener is still called. A camera with the camera
  * capabilities block hands its reporter, through which each failure is the plugin's on the camera's channel, and a camera without the block hands none:
- * `callDelegate` logs it. A listener added with `once` is heard once, since its wrapper takes it off before it runs. The library's own work never waits on
+ * `callListeners` logs it. A listener added with `once` is heard once, since its wrapper takes it off before it runs. The library's own work never waits on
  * a plugin's listener, and a listener's failure stops nothing.
  * @param emitter - The controller.
  * @param event - The event's name.
@@ -16,14 +16,5 @@ import { callDelegate } from '../util/promise-utils.js'
  * @param args - The event's arguments.
  */
 export function dispatchEvent(emitter: EventEmitter, event: string, reporter: CameraReporter | undefined, ...args: readonly unknown[]): void {
-  for (const listener of emitter.rawListeners(event)) {
-    const call = (): unknown => Reflect.apply(listener, emitter, args)
-    const failure = `A listener of the camera controller's ${event} event failed`
-
-    if (reporter) {
-      reporter.guard('plugin-failure', call, failure)
-    } else {
-      callDelegate(call, failure)
-    }
-  }
+  callListeners(emitter, event, args, `A listener of the camera controller's ${event} event failed`, reporter?.sink('plugin-failure'))
 }
