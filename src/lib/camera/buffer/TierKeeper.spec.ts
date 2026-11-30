@@ -1974,5 +1974,289 @@ describe('tierKeeper', () => {
         },
       )
     })
+
+    describe('an open\'s ask', () => {
+      // The moment of each start the delegate was handed, on the faked clock, which a row's script records as each start is called.
+      let started: number[] = []
+
+      // The moments of the starts a row's script recorded, each from the moment given.
+      function startsFrom(from: number): number[] {
+        return started.map(moment => moment - from)
+      }
+
+      // Refuses every start of the delegate at once, each recorded at its moment.
+      function refusing(delegate: ScriptedTierDelegate): void {
+        started = []
+        delegate.tierDemandStarted.mockImplementation(async () => {
+          started.push(performance.now())
+          throw new Error('The camera is busy.')
+        })
+      }
+
+      // Whether the keeper has armed an ask.
+      function asking(keeper: TierKeeper): boolean {
+        // @ts-expect-error: private access
+        return keeper.askTimer !== undefined
+      }
+
+      it('joins at once as raise does on a keeper not raised, its span set, and starts nothing on a closed keeper whose ask is armed, that ask joining at '
+        + 'its own time', async () => {
+        fakeClock()
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const fresh = rig(2000)
+
+        fresh.keeper.raiseNow('recording')
+
+        expect([
+          fresh.delegate.tierDemandStarted.mock.calls.length,
+          fresh.buffer().span,
+        ]).toEqual([1, 2000])
+
+        const closed = rig()
+
+        closed.delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
+        closed.keeper.raise('recording')
+        await vi.advanceTimersByTimeAsync(0)
+        closed.keeper.close()
+        closed.keeper.raiseNow('recording')
+
+        const calls = [closed.delegate.tierDemandStarted.mock.calls.length]
+
+        await vi.advanceTimersByTimeAsync(999)
+        calls.push(closed.delegate.tierDemandStarted.mock.calls.length)
+        await vi.advanceTimersByTimeAsync(1)
+        calls.push(closed.delegate.tierDemandStarted.mock.calls.length)
+
+        expect(calls).toEqual([1, 1, 2])
+      })
+
+      it.each([
+        { reason: 'recording' as const },
+        { reason: 'kept-running' as const },
+      ])('asks in its own turn on a keeper raised for $reason whose ask is armed after a refused start, and none at the old ask\'s moment, the next '
+        + 'start after a refusal of that one a second on and one tier-failed standing across the call', async ({ reason }) => {
+        fakeClock()
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const { alerts, delegate, keeper } = rig()
+        const from = performance.now()
+
+        refusing(delegate)
+        keeper.raise(reason)
+        await vi.advanceTimersByTimeAsync(500)
+        keeper.raiseNow('recording')
+
+        const inTurn = startsFrom(from)
+
+        await vi.advanceTimersByTimeAsync(2500)
+
+        expect([
+          inTurn,
+          startsFrom(from),
+          kinds(alerts),
+        ]).toEqual([
+          [0, 500],
+          [0, 500, 1500],
+          ['tier-failed'],
+        ])
+      })
+
+      it.each([
+        {
+          hold: 'a start pending',
+          raised: async ({ delegate, keeper }: Rig): Promise<void> => {
+            pendingStart(delegate)
+            keeper.raise('kept-running')
+            await settle()
+          },
+        },
+        {
+          hold: 'a stream running',
+          raised: async ({ delegate, keeper }: Rig): Promise<void> => {
+            keeper.raise('kept-running')
+            await settle()
+            streamOf(delegate).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+            streamOf(delegate).write(fragmentAt(0, true))
+          },
+        },
+        {
+          hold: 'the wait on a failed demand another holder keeps',
+          raised: async ({ delegate, keeper, table }: Rig): Promise<void> => {
+            keeper.raise('kept-running')
+            await settle()
+            streamOf(delegate).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+            streamOf(delegate).write(fragmentAt(0, true))
+            table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), keepingConsumer())
+            streamOf(delegate).fail('The camera went away.')
+            await vi.advanceTimersByTimeAsync(1000)
+          },
+        },
+      ])('leaves a hold that stands as it stands on a keeper with $hold, calling no tierDemandStarted, joining no second hold and setting the span',
+        async ({ raised }) => {
+          fakeClock()
+          vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+          const kept = rig(2000)
+
+          await raised(kept)
+
+          const before = kept.delegate.tierDemandStarted.mock.calls.length
+          const consumers = streamOf(kept.delegate).statistics().consumers
+
+          kept.keeper.raiseNow('recording')
+          await settle()
+
+          expect([
+            kept.delegate.tierDemandStarted.mock.calls.length - before,
+            streamOf(kept.delegate).statistics().consumers - consumers,
+            kept.buffer().span,
+          ]).toEqual([0, 0, 2000])
+        })
+
+      // The open's own turn cannot show a second hold over the wait on a failed demand, which forms only once that demand leaves the tier: the row reads
+      // on until the other holder's release ends it.
+      it('leaves the wait on a failed demand another holder keeps as it stands, starting nothing in its turn, and joins one hold once that demand leaves '
+        + 'the tier', async () => {
+        fakeClock()
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const { delegate, keeper, table } = rig(2000)
+
+        keeper.raise('kept-running')
+        await settle()
+        streamOf(delegate).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+        streamOf(delegate).write(fragmentAt(0, true))
+
+        const view = table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), keepingConsumer())
+
+        streamOf(delegate).fail('The camera went away.')
+        await vi.advanceTimersByTimeAsync(1000)
+
+        const before = delegate.tierDemandStarted.mock.calls.length
+
+        keeper.raiseNow('recording')
+        await settle()
+
+        const inTurn = delegate.tierDemandStarted.mock.calls.length - before
+
+        view.release()
+        await settle()
+        await vi.advanceTimersByTimeAsync(0)
+        await settle()
+
+        expect([
+          inTurn,
+          delegate.tierDemandStarted.mock.calls.length - before,
+          streamOf(delegate).statistics().consumers,
+        ]).toEqual([0, 1, 1])
+      })
+
+      it('starts nothing on a keeper whose wait has doubled past the first and whose latest ask\'s start pends, and asks a second after that start\'s '
+        + 'refusal', async () => {
+        fakeClock()
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const { delegate, keeper } = rig()
+        const from = performance.now()
+
+        refusing(delegate)
+        keeper.raise('recording')
+        await vi.advanceTimersByTimeAsync(1000)
+
+        // The third start, at 3 seconds after refusals at 0 and 1, pends until the row refuses it.
+        const pending = deferred()
+
+        delegate.tierDemandStarted.mockImplementationOnce(async () => {
+          started.push(performance.now())
+          await pending.promise
+        })
+        await vi.advanceTimersByTimeAsync(2500)
+        keeper.raiseNow('recording')
+
+        const inTurn = startsFrom(from)
+
+        await vi.advanceTimersByTimeAsync(500)
+        pending.reject(new Error('The camera is busy.'))
+        await vi.advanceTimersByTimeAsync(2000)
+
+        expect([
+          inTurn,
+          startsFrom(from),
+        ]).toEqual([
+          [0, 1000, 3000],
+          [0, 1000, 3000, 5000],
+        ])
+      })
+
+      it('leaves the ask a fresh join lost in its own turn armed, the stream failed inside its start, the next start a second on and the one after a '
+        + 'refusal of that one two seconds on', async () => {
+        fakeClock()
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const { delegate, keeper } = rig()
+        const from = performance.now()
+
+        refusing(delegate)
+        delegate.tierDemandStarted.mockImplementationOnce((stream) => {
+          started.push(performance.now())
+          stream.fail('The camera went away.')
+
+          return Promise.resolve()
+        })
+        keeper.raiseNow('recording')
+
+        const inTurn = [
+          startsFrom(from),
+          asking(keeper),
+        ]
+
+        await vi.advanceTimersByTimeAsync(4000)
+
+        expect([
+          inTurn,
+          startsFrom(from),
+        ]).toEqual([
+          [
+            [0],
+            true,
+          ],
+          [0, 1000, 3000],
+        ])
+      })
+
+      it('joins one hold at once on a keeper whose ask is armed and none at a second call while that join\'s start pends, its demand ending once the '
+        + 'start settles and the reason is released', async () => {
+        fakeClock()
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const { delegate, keeper } = rig()
+
+        delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
+        keeper.raise('recording')
+        await vi.advanceTimersByTimeAsync(0)
+
+        const pending = pendingStart(delegate)
+
+        keeper.raiseNow('recording')
+        keeper.raiseNow('recording')
+
+        const stream = streamOf(delegate)
+        const joined = [delegate.tierDemandStarted.mock.calls.length, stream.statistics().consumers]
+
+        pending.resolve()
+        await settle()
+        keeper.release('recording')
+        await settle()
+
+        expect([
+          joined,
+          endsOf(delegate),
+        ]).toEqual([
+          [2, 1],
+          1,
+        ])
+      })
+    })
   })
 })

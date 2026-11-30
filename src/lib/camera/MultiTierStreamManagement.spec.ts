@@ -83,6 +83,7 @@ import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from '../A
 import { Bridge } from '../Bridge.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { CameraController, CameraControllerEvents } from '../controller/index.js'
+import { HDSProtocolError, HDSProtocolSpecificErrorReason } from '../datastream/index.js'
 import { HAPStatus } from '../HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from '../model/AccessoryInfo.js'
 import { Service, ServiceEventTypes } from '../Service.js'
@@ -6456,18 +6457,13 @@ describe('multiTierStreamManagement', () => {
       const KEPT_TIER = 3
       const RECORDED_TIER = 1
 
-      // What every row reads once the camera has left service: each of its tiers ended, its recording cancelled with the end marker, its view at home
-      // ended while each Status Active stays on, since the user's switches alone move it, and the kept tier's pending start withdrawn with a debug line,
-      // its signal aborted, and no warning.
+      /* What every row reads once the camera has left service: each of its tiers ended, its recording cancelled, its view at home ended while each Status
+       * Active stays on, since the user's switches alone move it, and the kept tier's pending start withdrawn with a debug line, its signal aborted, and no
+       * warning. The recording has sent its initialization segment alone, under the four-second target: a camera that leaves service by its accessory's
+       * path closes it to the hub as cancelled, and one whose source is stated away sends its segment in progress as it stands and then the end marker.
+       */
       const ENDED = {
         alerts: [],
-        recording: [
-          ['cancelled'],
-          {
-            data: Buffer.alloc(1),
-            isLast: true,
-          },
-        ],
         registrations: [1, 1],
         session: RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER,
         signal: true,
@@ -6478,6 +6474,19 @@ describe('multiTierStreamManagement', () => {
           + 'out of service: every join waiting on it is refused.',
         ],
       }
+
+      // How the recording ends, as its outcomes and what its packets end with: the close the recorder threw, naming its reason, or the last packet.
+      const CLOSED = [
+        ['cancelled'],
+        HDSProtocolSpecificErrorReason.CANCELLED,
+      ]
+      const MARKED = [
+        ['cancelled'],
+        {
+          data: Buffer.alloc(1),
+          isLast: true,
+        },
+      ]
 
       // The accessories a row publishes or bridges, destroyed after it. No server, record or context outlives its row.
       const accessories: Accessory[] = []
@@ -6501,6 +6510,8 @@ describe('multiTierStreamManagement', () => {
         readonly alerts: CameraProblem[]
         readonly answer: Prepared
         readonly base: number
+        // The reason of the close the recording's iterable threw as it ended, absent for one that ended without.
+        readonly closed: () => HDSProtocolSpecificErrorReason | undefined
         readonly connection: HAPConnection
         readonly delegate: ScriptedTierDelegate
         readonly ends: CameraRecordingEnd[]
@@ -6571,12 +6582,12 @@ describe('multiTierStreamManagement', () => {
       }
 
       // A camera on an accessory of its own, configured there: its first sensor's tier 3 marked keepRunning, whose first start, that tier's, stays
-      // pending, and its first sensor's tier 1 recorded with no prebuffer.
+      // pending, and its first sensor's tier 1 recorded in the prebuffered mode at a prebuffer of 1 millisecond.
       function keptCamera(): { accessory: Accessory, camera: CameraController, delegate: ScriptedTierDelegate, pending: Deferred } {
         const delegate = scriptedTierDelegate()
         const pending = pendingStart(delegate)
         const camera = new CameraController(capabilitiesCameraOptions({
-          recording: { prebuffer: 0 },
+          recording: { prebuffer: 1 },
           streaming: { delegate },
           videoSensors: [
             {
@@ -6605,6 +6616,7 @@ describe('multiTierStreamManagement', () => {
         const { problems: alerts } = problemsOf(accessory.UUID)
         const ends: CameraRecordingEnd[] = []
         const packets: RecordingPacket[] = []
+        let thrown: unknown
 
         camera.on(CameraControllerEvents.RECORDING_ENDED, end => ends.push(end))
         recordingManagement.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
@@ -6612,17 +6624,22 @@ describe('multiTierStreamManagement', () => {
         const path = await enter(accessory, camera)
         const recorded = streamOf(delegate, RECORDED_TIER)
 
+        // The buffer is ready once its second frame stands its prebuffer past the keyframe it opens on.
         recorded.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
-        frames(recorded, 0, 1)
+        frames(recorded, 0, 2)
 
         const recording = recordingManagement.delegate.handleRecordingStreamRequest(1)
 
         void (async () => {
-          for await (const packet of recording) {
-            packets.push(packet)
+          try {
+            for await (const packet of recording) {
+              packets.push(packet)
+            }
+          } catch (error) {
+            thrown = error
           }
         })()
-        frames(recorded, 1, 45)
+        frames(recorded, 2, 45)
 
         const services = accessory.services.filter(service => service.UUID === Service.CameraMultiTierRTPStreamManagement.UUID)
         const from = await endpoint()
@@ -6635,6 +6652,9 @@ describe('multiTierStreamManagement', () => {
           alerts,
           answer,
           base,
+          closed: () => (thrown instanceof HDSProtocolError)
+            ? thrown.reason
+            : undefined,
           connection,
           delegate,
           ends,
@@ -6654,7 +6674,7 @@ describe('multiTierStreamManagement', () => {
       }
 
       // What the camera ended once it left service and the view's exit has settled, in the shape of the readings every row expects.
-      async function endedBy(served: Serving): Promise<Record<keyof typeof ENDED, unknown>> {
+      async function endedBy(served: Serving): Promise<Record<keyof typeof ENDED | 'recording', unknown>> {
         await settle()
         await until(() => udpSockets() === served.base)
         await settle()
@@ -6663,7 +6683,7 @@ describe('multiTierStreamManagement', () => {
           alerts: served.alerts,
           recording: [
             served.ends.map(({ outcome }) => outcome),
-            served.packets.at(-1),
+            served.closed() ?? served.packets.at(-1),
           ],
           registrations: [served.kept, served.recorded].map(stream => disposedOf(served.delegate, stream)),
           session: await end(served.services[0], served.connection, served.answer.sessionIdentifier),
@@ -6675,16 +6695,16 @@ describe('multiTierStreamManagement', () => {
       }
 
       it.each([
-        ['its accessory is unpublished and published again', alone],
-        ['its accessory is taken off its published bridge and put back', bridged],
-        ['its source is stated away and then available', stated],
+        ['its accessory is unpublished and published again', alone, CLOSED],
+        ['its accessory is taken off its published bridge and put back', bridged, CLOSED],
+        ['its source is stated away and then available', stated, MARKED],
       ] as const)('ends its kept and recorded tiers, its recording and its view at home, withdrawing its kept tier\'s pending start with no warning, as '
-        + '%s, and raises each tier it holds afresh with no alert once back', async (_path, enter) => {
+        + '%s, and raises each tier it holds afresh with no alert once back', async (_path, enter, recording) => {
         const served = await serving(enter)
 
         await served.path.leave()
 
-        expect(await endedBy(served)).toEqual(ENDED)
+        expect(await endedBy(served)).toEqual({ ...ENDED, recording })
 
         const before = streamsOf(served.delegate).length
 
@@ -6713,7 +6733,7 @@ describe('multiTierStreamManagement', () => {
 
         await served.accessory.destroy()
 
-        expect(await endedBy(served)).toEqual(ENDED)
+        expect(await endedBy(served)).toEqual({ ...ENDED, recording: CLOSED })
 
         served.pending.resolve()
       })

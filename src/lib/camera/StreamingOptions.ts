@@ -302,7 +302,8 @@ export interface TalkbackSink {
  *
  * A tier's joiners are the viewers at home and from away, which the tier's one pacer sends the stream to, and the library itself, which holds a tier
  * with no viewer while the camera is in service, its accessory published and its source not stated away: the recorded tier while the user's switch
- * allows recording, and each tier marked {@link CameraVideoTier.keepRunning} while the user's switch allows streaming. An opening needs the tier's stream
+ * allows recording in the prebuffered mode, and from a hub's recording open while a recording is open or motion is detected in the on-demand mode, and
+ * each tier marked {@link CameraVideoTier.keepRunning} while the user's switch allows streaming. An opening needs the tier's stream
  * already running, its frames since its latest keyframe kept in its camera buffer: a view starts at once on a tier the library holds, while the first
  * viewer of any other tier waits for that tier's stream to start and bring its first keyframe. A plugin marks a tier `keepRunning` when its views
  * should start at once, at the cost of that tier's encoding running while nobody watches, and leaves unmarked a tier whose encoding costs too much to run
@@ -486,7 +487,8 @@ export interface CameraVideoTier {
   /**
    * Whether the library holds the tier while the user's switch allows streaming and the camera is in service, its accessory published and its source
    * not stated away, raising its demand through `tierDemandStarted` with no viewer and asking for it again after a failure, as it holds the recorded tier
-   * while the user's switch allows recording and the camera is in service. A tier left unmarked is raised only on demand. `false` by default.
+   * in the prebuffered mode while the user's switch allows recording and the camera is in service. A recorded tier marked in the on-demand mode serves a
+   * hub's recording at once from its latest keyframe. A tier left unmarked is raised only on demand. `false` by default.
    */
   keepRunning?: boolean
 }

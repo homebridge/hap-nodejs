@@ -4,6 +4,7 @@ import type { SerializedAccessory } from '../Accessory.js'
 import type { CameraReporter } from '../camera/diagnostics/CameraReporter.js'
 import type { CameraProblem } from '../camera/diagnostics/problems.js'
 import type { OperatingModeChange, OperatingModePolicy, StreamingEnabledChange } from '../camera/OperatingModePolicy.js'
+import type { BufferRecorder, RecordingAdmission } from '../camera/recording/BufferRecorder.js'
 import type { ServedRecording, ServedRecordings } from '../camera/recording/ServedRecording.js'
 import type { MultiTierStreamingDelegate, TalkbackSink, TierStream } from '../camera/StreamingOptions.js'
 import type { CharacteristicChange, CharacteristicProps } from '../Characteristic.js'
@@ -1771,8 +1772,8 @@ describe('CameraController', () => {
       }
     }
 
-    it('throws a TypeError naming the rule for a top-level recording option beside the block, with the block\'s own and without it, and a prebuffer '
-      + 'that is not a whole number from 0 to 30000', () => {
+    it('throws a TypeError naming the rule for a top-level recording option beside the block, with the block\'s own and without it, a prebuffer of 0 '
+      + 'and a prebuffer that is not a whole number from 1 to 30000', () => {
       const block = bufferCamera().options.cameraCapabilities
       const { recording } = createCameraControllerOptions()
 
@@ -1785,9 +1786,14 @@ describe('CameraController', () => {
         })).toThrow(new TypeError('A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.'))
       }
 
+      expect(() => new CameraController(bufferCamera({ prebuffer: 0 }).options)).toThrow(new TypeError(
+        'The prebuffer of the camera capabilities block\'s recording option is 0, but a prebuffered recording reaches back at least 1 millisecond: a camera '
+        + 'that records with no lead-up states the mode \'onDemand\'.',
+      ))
+
       for (const prebuffer of [-1, 1.5, 30001]) {
         expect(() => new CameraController(bufferCamera({ prebuffer }).options)).toThrow(new TypeError(
-          `The prebuffer of the camera capabilities block's recording option, ${prebuffer}, is not a whole number of milliseconds from 0 to 30000.`,
+          `The prebuffer of the camera capabilities block's recording option, ${prebuffer}, is not a whole number of milliseconds from 1 to 30000.`,
         ))
       }
     })
@@ -1838,13 +1844,17 @@ describe('CameraController', () => {
 
         expect(() => camera(bufferCamera().options)).not.toThrow()
         // @ts-expect-error: private access
-        expect(reordered.bufferRecording).toEqual({ prebuffer: 5000, sensorUUID: SENSOR_UUID, tierId: 1 })
+        expect(reordered.bufferRecording).toEqual({
+          mode: 'prebuffered',
+          prebuffer: 5000,
+          sensorUUID: SENSOR_UUID,
+          tierId: 1,
+        })
       })
 
     it('records the sensor and tier its recording option names, the second sensor named in uppercase and its tier 2, holding that tier while recording '
       + 'is allowed and settling recorded on that tier\'s entry alone', async () => {
       const { delegate, options } = bufferCamera({
-        prebuffer: 0,
         sensorUUID: SECOND_VIDEO_SENSOR.uuid.toUpperCase(),
         tierId: 2,
       })
@@ -1859,7 +1869,8 @@ describe('CameraController', () => {
 
       // @ts-expect-error: private access
       expect(named.bufferRecording).toEqual({
-        prebuffer: 0,
+        mode: 'prebuffered',
+        prebuffer: 5000,
         sensorUUID: second,
         tierId: 2,
       })
@@ -1898,9 +1909,15 @@ describe('CameraController', () => {
       })
 
       // @ts-expect-error: private access
-      expect(camera(bufferCamera({ tierId: 3 }).options).bufferRecording).toEqual({ prebuffer: 5000, sensorUUID: SENSOR_UUID, tierId: 3 })
+      expect(camera(bufferCamera({ tierId: 3 }).options).bufferRecording).toEqual({
+        mode: 'prebuffered',
+        prebuffer: 5000,
+        sensorUUID: SENSOR_UUID,
+        tierId: 3,
+      })
       // @ts-expect-error: private access
       expect(reordered.bufferRecording).toEqual({
+        mode: 'prebuffered',
         prebuffer: 5000,
         sensorUUID: SECOND_VIDEO_SENSOR.uuid.toLowerCase(),
         tierId: 1,
@@ -1935,6 +1952,78 @@ describe('CameraController', () => {
         expect(() => new CameraController(bufferCamera(recording as CameraBufferRecordingOptions).options)).toThrow(new TypeError(sentence))
       }
     })
+
+    it('throws a TypeError naming the rule for a mode that is neither value, a prebuffer beside the mode onDemand and a prebuffer of 0, constructs a camera '
+      + 'in either mode, and settles the on-demand mode at a prebuffer of 0', () => {
+      const prebuffered = new TypeError('The prebuffer of the camera capabilities block\'s recording option is 0, but a prebuffered recording reaches back '
+        + 'at least 1 millisecond: a camera that records with no lead-up states the mode \'onDemand\'.')
+      const beside = new TypeError('The recording option of the camera capabilities block states a prebuffer beside the mode \'onDemand\', which keeps '
+        + 'none.')
+
+      expect(() => camera(bufferCamera({
+        // @ts-expect-error The types refuse a mode that is neither value, which an untyped caller can still give.
+        mode: 'later',
+      }).options)).toThrow(new TypeError('The mode of the camera capabilities block\'s recording option, later, is neither \'prebuffered\' nor '
+        + '\'onDemand\'.'))
+      expect(() => camera(bufferCamera({
+        mode: 'onDemand',
+        // @ts-expect-error The types refuse a prebuffer beside the mode 'onDemand', which an untyped caller can still give.
+        prebuffer: 5000,
+      }).options)).toThrow(beside)
+      expect(() => camera(bufferCamera({
+        mode: 'onDemand',
+        // @ts-expect-error The types refuse a prebuffer beside the mode 'onDemand', which is refused before a prebuffer of 0 is read.
+        prebuffer: 0,
+      }).options)).toThrow(beside)
+      expect(() => camera(bufferCamera({ mode: 'prebuffered', prebuffer: 0 }).options)).toThrow(prebuffered)
+      expect(() => camera(bufferCamera({ mode: 'prebuffered', prebuffer: 30001 }).options)).toThrow(new TypeError('The prebuffer of the camera '
+        + 'capabilities block\'s recording option, 30001, is not a whole number of milliseconds from 1 to 30000.'))
+      expect(() => camera(bufferCamera({ mode: 'prebuffered', prebuffer: 5000 }).options)).not.toThrow()
+      expect(() => camera(bufferCamera({ prebuffer: 5000 }).options)).not.toThrow()
+      expect(() => camera(bufferCamera({
+        mode: 'onDemand',
+        // @ts-expect-error The types refuse a prebuffer beside the mode 'onDemand', even undefined, which an untyped caller reads as none given.
+        prebuffer: undefined,
+      }).options)).not.toThrow()
+      // @ts-expect-error: private access
+      expect(camera(bufferCamera({ mode: 'onDemand' }).options).bufferRecording).toEqual({
+        mode: 'onDemand',
+        prebuffer: 0,
+        sensorUUID: SENSOR_UUID,
+        tierId: 1,
+      })
+    })
+
+    it('hands the snapshot function no keyframe of an on-demand camera before any open, and the keyframe of its recording\'s stream while it runs',
+      async () => {
+        const { delegate, options } = bufferCamera({ mode: 'onDemand' })
+        const made = camera(options)
+        const snapshot = vi.mocked(options.cameraCapabilities.snapshot)
+
+        made.constructServices()
+        made.configureServices()
+        handPublishedContext(made)
+        made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+        await made.handleSnapshotRequest(360, 640, 'Camera')
+
+        const admission = (made.recordingManagement!.delegate as BufferRecorder).admit(1) as Extract<RecordingAdmission, { admitted: true }>
+
+        void admission.serve()
+        await settle()
+
+        const stream = streamsOf(delegate)[0]
+
+        stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+        stream.write(tierStreamFragment({
+          picture: [
+            tierPicture({ keyframe: true }),
+          ],
+          pictureTime: 0n,
+        }))
+        await made.handleSnapshotRequest(360, 640, 'Camera')
+
+        expect(snapshot.mock.calls.map(([request]) => request.keyframe !== undefined)).toEqual([false, true])
+      })
 
     it('reaches nothing a configure advertises, holds or calls from a change to the plugin\'s entries after construction', async () => {
       const zones = motionZonesFunction()
@@ -2119,7 +2208,7 @@ describe('CameraController', () => {
 
       it('raises no kept tier and no recorded tier while its accessory is not published, recording and streaming on, leaving each multi-tier status active '
         + 'on, and raises each once its accessory is published', async () => {
-        const { delegate, options } = bufferCamera({ prebuffer: 0 })
+        const { delegate, options } = bufferCamera({ prebuffer: 1 })
         const made = camera({
           ...options,
           cameraCapabilities: {
@@ -2262,10 +2351,10 @@ describe('CameraController', () => {
     })
 
     describe('its source\'s state', () => {
-      // The two-sensor camera with its first sensor's tier 2 marked keepRunning, recording its first sensor's tier 1 with no prebuffer, and an accessory
-      // for it, which the row configures it on, its delegate's starts read by their tiers.
+      // The two-sensor camera with its first sensor's tier 2 marked keepRunning, recording its first sensor's tier 1 at a prebuffer of 1 millisecond, and
+      // an accessory for it, which the row configures it on, its delegate's starts read by their tiers.
       function keptCamera(): { accessory: Accessory, made: CameraController, starts: () => number[] } {
-        const { delegate, options } = bufferCamera({ prebuffer: 0 })
+        const { delegate, options } = bufferCamera({ prebuffer: 1 })
         const made = camera({
           ...options,
           cameraCapabilities: {
@@ -2497,7 +2586,7 @@ describe('CameraController', () => {
 
       it('raises no kept tier after a start that states its source away, that tier\'s stream ending with no alert and no warning, and raises each kept '
         + 'tier once its source is stated available', async () => {
-        const { delegate, options } = bufferCamera({ prebuffer: 0 })
+        const { delegate, options } = bufferCamera({ prebuffer: 1 })
         const made = camera({
           ...options,
           cameraCapabilities: {

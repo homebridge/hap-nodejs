@@ -35,9 +35,10 @@ export type DebugName = typeof DEBUG_NAMES[number]
  * yet, its kind, its sentence, and the values its sentence names under the names its call site holds them by. `accessoryUUID`, `kind` and `sentence` are
  * promised on every event, and every field of these events is promised too: `recording-ended` on `HAP-NodeJS:Camera:BufferRecorder` carries `dropped`,
  * `outcome`, `seconds`, `segments`, `sensorUUID`, `streamId` and `tierId`, its `seconds` the length of the video in the segments it counts, the prebuffer
- * among them, and `reason`, the reason a hub named as it closed the recording, present only where a hub's close ended it, and `clip-finalized` on
- * `HAP-NodeJS:Camera:CMAFRecording` carries `clipID`, `seconds` and `segments`, its `seconds` the durations its media playlist states for the segments it
- * uploaded, summed. A sentence's wording is never a promise, and every other event's kind and details may change in any release.
+ * among them where the camera keeps one, and `reason`, the reason a hub named as it closed the recording, present only where a hub's close ended it,
+ * and `clip-finalized` on `HAP-NodeJS:Camera:CMAFRecording` carries `clipID`, `seconds` and `segments`, its `seconds` the durations its media playlist
+ * states for the segments it uploaded, summed. A sentence's wording is never a promise, and every other event's kind and details may change in any
+ * release.
  */
 export interface CameraDebugEvent {
   readonly accessoryUUID?: string

@@ -3206,10 +3206,20 @@ describe('cMAFRecordingManagement', () => {
       }
     }
 
-    // A camera with the capabilities block over the fixtures' video sensors that records from its camera buffer with the prebuffer given, none by default,
-    // and the stream its recorded tier's demand handed out, which a row writes as fragmented MP4.
-    function wiredCamera(prebuffer = 0): { camera: CameraController, tier: () => TierStream } {
-      const { options, stream } = bufferCamera({ prebuffer })
+    /* A camera with the capabilities block over the fixtures' video sensors that records from its camera buffer, in the prebuffered mode at the prebuffer
+     * given, and with none given in the on-demand mode, its recorded tier marked keepRunning: a running tier whose buffer spans nothing. Beside it, the
+     * stream its recorded tier's demand handed out, which a row writes as fragmented MP4.
+     */
+    function wiredCamera(prebuffer?: number): { camera: CameraController, tier: () => TierStream } {
+      const { options, stream } = bufferCamera((prebuffer === undefined)
+        ? { mode: 'onDemand' }
+        : { prebuffer })
+      const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+      if (prebuffer === undefined) {
+        recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))
+      }
+
       const camera = new CameraController(options)
 
       cameras.push(camera)
@@ -3381,7 +3391,8 @@ describe('cMAFRecordingManagement', () => {
 
     it('makes its management with the longest segment the camera\'s recording can cut as each clip\'s target duration, the camera buffer\'s longest reach '
       + 'at its prebuffer in whole seconds rounded up', () => {
-      expect([0, 2400, 5000, 30000].map((prebuffer) => {
+      // The on-demand mode's settled prebuffer of 0 first.
+      expect([undefined, 2400, 5000, 30000].map((prebuffer) => {
         const { camera } = wiredCamera(prebuffer)
 
         camera.constructServices()
