@@ -84,7 +84,7 @@ import { Bridge } from '../Bridge.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { CameraController, CameraControllerEvents } from '../controller/index.js'
 import { HDSProtocolError, HDSProtocolSpecificErrorReason } from '../datastream/index.js'
-import { HAPStatus } from '../HAPServer.js'
+import { HAPHTTPCode, HAPStatus } from '../HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from '../model/AccessoryInfo.js'
 import { Service, ServiceEventTypes } from '../Service.js'
 import { awaitEventOnce } from '../util/promise-utils.js'
@@ -648,6 +648,18 @@ describe('multiTierStreamManagement', () => {
       expect(videoSSRC).not.toBe(audioSSRC)
       await expect(readSetupEndpoints(service, buildEmitterConnection())).resolves.toBe('AgEC')
       await expect(readSetupEndpoints(service)).resolves.toBe('AgEC')
+    })
+
+    // An unpaired connection is one a server in insecure mode lets through: alive, and never authenticated.
+    it('serves a write from an unpaired connection that is alive, its read on that connection answering the write', async () => {
+      const { service } = harness()
+      const from = await endpoint()
+      const sessionIdentifier = crypto.randomUUID()
+
+      expect(await prepare(service, buildEmitterConnection('IPv6', { paired: false }), from, sessionIdentifier)).toMatchObject({
+        status: SetupEndpointsStatus.SUCCESS,
+        sessionIdentifier,
+      })
     })
 
     it('answers error naming the session for a refused suite, a short key, status active off and no local address, binding nothing', async () => {
@@ -5685,6 +5697,66 @@ describe('multiTierStreamManagement', () => {
       expect(plain.subarray(12)).toHaveLength(setsAggregated(1000))
       expect(plain.subarray(plain.length - unit.length).equals(unit)).toBe(true)
       expect(await command({ sessionIdentifier, command: RTPStreamingCommand.END })).toEqual({ sessionIdentifier, status: RTPStreamingStatus.SUCCESS })
+    })
+
+    /* A controller in insecure mode writes on a plain connection with the pincode in its Authorization header, as the insecure rows of the HAP server's
+     * suite send it: the server lets the write through, and the connection is alive and never authenticated. A successful write answers No Content, every
+     * status 0, and a successful read answers OK with no status, which is 0.
+     */
+    it('serves a Setup Endpoints write and its read back on a plain connection to an accessory published in insecure mode, the pincode in its '
+      + 'Authorization header', async () => {
+      const { service } = harness()
+      accessory.addService(service)
+      const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(accessory, AccessoryEventTypes.LISTENING)
+      await accessory.publish({
+        username: serverUsername,
+        pincode: accessoryInfo.pincode,
+        category: Categories.IP_CAMERA,
+        advertiser: MDNSAdvertiser.BONJOUR,
+        port: 0,
+      }, true)
+      const [port] = await listening
+
+      const client = new HAPHTTPClient('127.0.0.1', port)
+      await client.connect()
+      clients.push(client)
+
+      const from = await endpoint()
+      const sessionIdentifier = crypto.randomUUID()
+      const aid = accessory.aid!
+      const iid = service.getCharacteristic(Characteristic.SetupEndpoints).iid!
+      const authorized = {
+        headers: {
+          authorization: accessoryInfo.pincode,
+        },
+      }
+      const request = Buffer.from(JSON.stringify({
+        characteristics: [
+          {
+            aid,
+            iid,
+            value: setupRequest(from, sessionIdentifier),
+          },
+        ],
+      }))
+      const written = await client.writeHTTPRequest('PUT', '/characteristics', request, authorized)
+      const read = await client.writeHTTPRequest('GET', `/characteristics?id=${aid}.${iid}`, undefined, authorized)
+      const { characteristics } = JSON.parse(read.body.toString()) as { characteristics: { status?: HAPStatus, value: string }[] }
+
+      expect([
+        written.statusCode,
+        read.statusCode,
+        characteristics.map(({ status = HAPStatus.SUCCESS }) => status),
+        decodeSetupEndpointsResponse(characteristics[0].value),
+      ]).toMatchObject([
+        HAPHTTPCode.NO_CONTENT,
+        HAPHTTPCode.OK,
+        [HAPStatus.SUCCESS],
+        {
+          status: SetupEndpointsStatus.SUCCESS,
+          sessionIdentifier,
+        },
+      ])
     })
   })
 

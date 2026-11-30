@@ -585,6 +585,15 @@ export class HAPConnection extends EventEmitter {
     return this.state === HAPConnectionState.AUTHENTICATED
   }
 
+  /**
+   * Whether the connection is alive: connecting, set up or authenticated, and not yet to be torn down, closing or closed. It decides no access, which
+   * the server's own checks decide: a connection a server in insecure mode lets through is alive and never authenticated.
+   * @returns Whether the connection is alive.
+   */
+  public isAlive(): boolean {
+    return this.state <= HAPConnectionState.AUTHENTICATED
+  }
+
   public close(): void {
     if (this.state >= HAPConnectionState.CLOSING) {
       return // already closed/closing

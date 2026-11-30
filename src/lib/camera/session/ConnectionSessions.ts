@@ -151,12 +151,13 @@ export class ConnectionSessions<Session extends TableSession> {
 
   /**
    * Whether a write's handler serves it. A write waits in the service's queue, which is why its handler serves it only while the service stands and the writer's
-   * connection has not closed meanwhile, and a write it does not serve calls no delegate and registers nothing.
+   * connection has not closed meanwhile, and a write it does not serve calls no delegate and registers nothing. Recording stays out of an unpaired
+   * connection's reach, since the data stream's keys come from a paired session.
    * @param connection - The writer's connection.
-   * @returns Whether the service is not destroyed and the connection is authenticated.
+   * @returns Whether the service is not destroyed and the connection is alive.
    */
   serves(connection: HAPConnection): boolean {
-    return !this.destroyed && connection.isAuthenticated()
+    return !this.destroyed && connection.isAlive()
   }
 
   /**
