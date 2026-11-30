@@ -27,7 +27,7 @@ export const SENSOR_UUID = '7d3e0f9a-1b2c-4d5e-8f60-718293a4b5c6'
 
 // The settled entries of a literal tier set, by identifier, each frozen, carrying the sensor's UUID and marked to carry the sensor's sound, as the options
 // boundary leaves them for a sensor whose audio states its source 'tier'.
-function settled(...tiers: Required<CameraVideoTier>[]): SensorStreamTiers['tiers'] {
+function settled(...tiers: (Required<CameraVideoTier> & { recorded: boolean })[]): SensorStreamTiers['tiers'] {
   return new Map(tiers.map(tier => [
     tier.id,
     Object.freeze({ ...tier, sensorUUID: SENSOR_UUID, sound: true }),

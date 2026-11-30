@@ -85,16 +85,16 @@ Two things decide whether a camera can take the modern form:
 
 ### What Replaces What
 
-| In the legacy form                                                          | In the modern form                                                                                                              |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `delegate.prepareStream` and `handleStreamRequest`                          | `cameraCapabilities.streaming.delegate.tierDemandStarted`. The library owns the sessions, ports, keys and SRTP.                 |
-| `delegate.handleSnapshotRequest(request, callback)`                         | `cameraCapabilities.snapshot(request, signal)`, which answers a promise.                                                        |
-| `streamingOptions`, with its resolutions, codecs and crypto suites          | `cameraCapabilities.videoSensors`, each with its `tiers` and `audio`.                                                           |
-| `cameraStreamCount`                                                         | `streaming.maxSessions`, 5 by default, and `webrtc.maxSessions`, 6 by default.                                                  |
-| `recording.options` and `recording.delegate`                                | `cameraCapabilities.recording`, with `prebuffer` and `shouldRecord`. The library builds every recording and uploads every clip. |
-| `sensors.motion`, optional                                                  | `sensors.motion`, required unless the camera is a doorbell, since a hub starts a recording at motion.                           |
-| Muting your own streams on `microphone-change` and `speaker-change`         | Nothing. The library applies mute itself.                                                                                       |
-| `controller.streamManagements` and `controller.recordingManagement.options` | Empty and `undefined`. A modern camera has no legacy stream or recording options to read.                                       |
+| In the legacy form                                                          | In the modern form                                                                                                                                                                  |
+| --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `delegate.prepareStream` and `handleStreamRequest`                          | `cameraCapabilities.streaming.delegate.tierDemandStarted`. The library owns the sessions, ports, keys and SRTP.                                                                     |
+| `delegate.handleSnapshotRequest(request, callback)`                         | `cameraCapabilities.snapshot(request, signal)`, which answers a promise.                                                                                                            |
+| `streamingOptions`, with its resolutions, codecs and crypto suites          | `cameraCapabilities.videoSensors`, each with its `tiers` and `audio`.                                                                                                               |
+| `cameraStreamCount`                                                         | `streaming.maxSessions`, 5 by default, and `webrtc.maxSessions`, 6 by default.                                                                                                      |
+| `recording.options` and `recording.delegate`                                | `cameraCapabilities.recording`, with `sensorUUID` and `tierId` naming the tier recorded, `prebuffer` and `shouldRecord`. The library builds every recording and uploads every clip. |
+| `sensors.motion`, optional                                                  | `sensors.motion`, required unless the camera is a doorbell, since a hub starts a recording at motion.                                                                               |
+| Muting your own streams on `microphone-change` and `speaker-change`         | Nothing. The library applies mute itself.                                                                                                                                           |
+| `controller.streamManagements` and `controller.recordingManagement.options` | Empty and `undefined`. A modern camera has no legacy stream or recording options to read.                                                                                           |
 
 ### State The Camera
 
@@ -112,7 +112,7 @@ const camera = new hap.CameraController({
       dimensions: { height: 2160, width: 3840 },
       intent: hap.CameraSensorIntent.MAIN,
       tiers: [
-        { bitrate: 4500, frameRate: 30, height: 2160, id: 1, quality: hap.CameraVideoQuality.HIGH, recorded: true, width: 3840 },
+        { bitrate: 4500, frameRate: 30, height: 2160, id: 1, quality: hap.CameraVideoQuality.HIGH, width: 3840 },
         { bitrate: 768, frameRate: 30, height: 720, id: 2, quality: hap.CameraVideoQuality.MEDIUM, width: 1280 },
         { bitrate: 180, frameRate: 15, height: 360, id: 3, quality: hap.CameraVideoQuality.LOW, width: 640 },
       ],
@@ -125,7 +125,7 @@ const camera = new hap.CameraController({
 
 - **A sensor's `uuid`** must be a UUID and must stay the same across restarts. Derive it from something that identifies the device.
 - **A tier** is one encoding of the sensor's picture: `id`, `width`, `height`, `frameRate`, `bitrate` in kbps and `quality`. Apple's guide asks for three, and its highest bitrates are 5000 kbps for 4K, 3000 for 2K, 1800 for 1080p, 800 for 720p and 190 for 360p and 240p. `peakBitrate` defaults to that maximum, or to the tier's `bitrate` when the tier is above it or its size isn't listed.
-- **`recorded: true`** marks the one tier the camera records. With none marked, it's the first sensor's best tier.
+- **The recorded tier** is the one `recording` names by its `sensorUUID` and `tierId`. Leave them out and it's the first sensor's best tier.
 - **A tier runs on demand or all the time, and the choice is yours.** By default the library asks for a tier's stream when its first viewer arrives and ends it when the last one leaves, and the stream runs only while someone is watching. Mark a tier `keepRunning: true` and the library keeps it running whenever streaming is allowed. A view of it then opens at once, from pictures the library already holds, at the cost of a stream that never stops. The recorded tier is kept running whenever recording is allowed, whatever its mark.
 - **Start with tiers on demand.** Leave `keepRunning` off at first. See how quickly views open at home and from away, and only then decide whether any tier is worth keeping on all the time. A tier that never stops puts load on the camera or its controller and on the network around the clock, and on your processor too if you encode it yourself. Most cameras don't need that for every tier.
 - **The order of `videoSensors` matters.** The first is the one a controller shows and the one snapshots are asked for.

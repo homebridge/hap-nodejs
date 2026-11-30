@@ -9,7 +9,7 @@ import type { MultiTierStreamingDelegate, TalkbackSink, TierStream } from '../ca
 import type { CharacteristicChange, CharacteristicProps } from '../Characteristic.js'
 import type { RecordingProvisioningEntry } from '../model/RecordingProvisioning.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
-import type { CameraControllerOptions, CameraControllerServiceMap, CameraControllerState } from './index.js'
+import type { CameraBufferRecordingOptions, CameraControllerOptions, CameraControllerServiceMap, CameraControllerState } from './index.js'
 
 import { Buffer } from 'node:buffer'
 import { generateKeyPairSync } from 'node:crypto'
@@ -1841,40 +1841,99 @@ describe('CameraController', () => {
         expect(reordered.bufferRecording).toEqual({ prebuffer: 5000, sensorUUID: SENSOR_UUID, tierId: 1 })
       })
 
-    it('records the tier its entry marks recorded, the second sensor\'s tier 2, holding that tier while recording is allowed', async () => {
-      const options = bufferCamera({ prebuffer: 0 }).options
-      const { delegate } = options.cameraCapabilities.streaming
-      const marked = camera({
+    it('records the sensor and tier its recording option names, the second sensor named in uppercase and its tier 2, holding that tier while recording '
+      + 'is allowed and settling recorded on that tier\'s entry alone', async () => {
+      const { delegate, options } = bufferCamera({
+        prebuffer: 0,
+        sensorUUID: SECOND_VIDEO_SENSOR.uuid.toUpperCase(),
+        tierId: 2,
+      })
+      const named = camera(options)
+      const second = SECOND_VIDEO_SENSOR.uuid.toLowerCase()
+
+      named.constructServices()
+      named.configureServices()
+      handPublishedContext(named)
+      named.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+      await settle()
+
+      // @ts-expect-error: private access
+      expect(named.bufferRecording).toEqual({
+        prebuffer: 0,
+        sensorUUID: second,
+        tierId: 2,
+      })
+      expect(streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id])).toEqual([
+        [
+          second,
+          2,
+        ],
+      ])
+      // @ts-expect-error: private access
+      const settled: TierStream['tier'][] = named.sensorStreamTiers().flatMap(({ tiers }) => Array.from(tiers.values()))
+
+      expect(settled.filter(({ recorded }) => recorded).map(({ id, sensorUUID }) => [sensorUUID, id])).toEqual([
+        [
+          second,
+          2,
+        ],
+      ])
+    })
+
+    it('records the first sensor\'s tier its option names by tierId alone, and the best tier of the sensor it names by sensorUUID alone, that sensor\'s '
+      + 'tiers stated smallest first', () => {
+      const { options } = bufferCamera({ sensorUUID: SECOND_VIDEO_SENSOR.uuid })
+      const block = options.cameraCapabilities
+      const reordered = camera({
         ...options,
         cameraCapabilities: {
-          ...options.cameraCapabilities,
-          videoSensors: options.cameraCapabilities.videoSensors.map((sensor, index) => index === 1
+          ...block,
+          videoSensors: block.videoSensors.map((sensor, index) => index === 1
             ? {
                 ...sensor,
-                tiers: sensor.tiers.map(tier => ({ ...tier, recorded: tier.id === 2 })),
+                tiers: [...sensor.tiers].reverse(),
               }
             : sensor),
         },
       })
 
-      marked.constructServices()
-      marked.configureServices()
-      handPublishedContext(marked)
-      marked.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
-      await settle()
-
       // @ts-expect-error: private access
-      expect(marked.bufferRecording).toEqual({
-        prebuffer: 0,
+      expect(camera(bufferCamera({ tierId: 3 }).options).bufferRecording).toEqual({ prebuffer: 5000, sensorUUID: SENSOR_UUID, tierId: 3 })
+      // @ts-expect-error: private access
+      expect(reordered.bufferRecording).toEqual({
+        prebuffer: 5000,
         sensorUUID: SECOND_VIDEO_SENSOR.uuid.toLowerCase(),
-        tierId: 2,
+        tierId: 1,
       })
-      expect(streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id])).toEqual([
+    })
+
+    it('throws a TypeError naming the rule for a recording option that is not an object, a sensor the block does not list and a tier that sensor does '
+      + 'not list', () => {
+      const refusals: [unknown, string][] = [
+        [null, 'The recording option of the camera capabilities block is not an object.'],
+        [5000, 'The recording option of the camera capabilities block is not an object.'],
         [
-          SECOND_VIDEO_SENSOR.uuid.toLowerCase(),
-          2,
+          { sensorUUID: 'E3000003-0000-4000-8000-000000000003' },
+          'The recording option of the camera capabilities block names the video sensor "e3000003-0000-4000-8000-000000000003", which the block does not list.',
         ],
-      ])
+        [
+          { sensorUUID: 7 },
+          'The recording option of the camera capabilities block names the video sensor "7", which the block does not list.',
+        ],
+        [
+          { tierId: 9 },
+          `The recording option of the camera capabilities block names the tier 9 of the video sensor "${SENSOR_UUID}", which that sensor does not list.`,
+        ],
+        [
+          { sensorUUID: SECOND_VIDEO_SENSOR.uuid, tierId: '1' },
+          `The recording option of the camera capabilities block names the tier "1" of the video sensor "${SECOND_VIDEO_SENSOR.uuid.toLowerCase()}", `
+          + 'which that sensor does not list.',
+        ],
+      ]
+
+      for (const [recording, sentence] of refusals) {
+        expect(() => new CameraController(bufferCamera(recording as CameraBufferRecordingOptions).options)).toThrow(new TypeError(sentence))
+      }
     })
 
     it('reaches nothing a configure advertises, holds or calls from a change to the plugin\'s entries after construction', async () => {
