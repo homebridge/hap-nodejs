@@ -12,9 +12,10 @@ import net from 'node:net'
 import createDebug from 'debug'
 
 import { DisposableStack } from '../util/disposableStack.js'
-import { errorMessage, errorStack } from '../util/errors.js'
+import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as hapCrypto from '../util/hapCrypto.js'
+import { callDelegate, callListeners } from '../util/promise-utils.js'
 import { DataStreamParser, DataStreamReader, DataStreamWriter, Int64 } from './DataStreamParser.js'
 
 const debug = createDebug('HAP-NodeJS:DataStream:Server')
@@ -25,6 +26,9 @@ const SERVER_DESTROYED_MESSAGE = 'The data stream server was destroyed.'
 // A prepare still waiting for the TCP server's port is answered with the message of the drop that ended its session.
 const SESSION_TIMED_OUT_MESSAGE = 'The data stream session timed out before its controller connected.'
 const SESSION_CONNECTION_CLOSED_MESSAGE = 'The HAP connection of the data stream session closed before its controller connected.'
+
+// The sentence a response handler's failure is logged under, at its response, its request's timeout and its socket's close alike.
+const RESPONSE_HANDLER_FAILURE = 'A response handler of a data stream request failed'
 
 /**
  * @group HomeKit Data Streams (HDS)
@@ -225,6 +229,24 @@ export interface DataStreamMessage {
 }
 
 /**
+ * A request dropped for its shape whose header still names a request and a numeric id, which the controller waits on an answer to: its status says what
+ * failed, a field of the header or the body alone, and its protocol and request are what the header holds, of whatever type.
+ */
+interface DroppedRequest {
+  dropped: HDSStatus.HEADER_ERROR | HDSStatus.PAYLOAD_ERROR
+  id: number
+  protocol: unknown
+  request: unknown
+}
+
+/**
+ * Tells a dropped request from a message a handler can read.
+ */
+function isDroppedRequest(message: DataStreamMessage | DroppedRequest): message is DroppedRequest {
+  return 'dropped' in message
+}
+
+/**
  * Reads the fields of the header of a message.
  *
  * @returns undefined for a header which is neither an event, a request nor a response, or which has a field of the wrong type.
@@ -274,6 +296,19 @@ function parseHeader(header: HDSMessage): Omit<DataStreamMessage, 'message'> | u
 }
 
 /**
+ * The key of the global handlers of one kind, protocol and topic on the server's internal emitter. A JSON array, which distinct triples never share: a
+ * key joined with a separator would let a protocol or a topic that holds the separator meet another pair's handlers.
+ */
+function globalHandlerKey(kind: 'event' | 'request', protocol: string, topic: string): string {
+  return JSON.stringify([kind, protocol, topic])
+}
+
+// The sentence the failure of a handler of a controller's event or request is logged under, a global handler's and a connection's own alike.
+function handlerFailure(kind: 'event' | 'request', message: DataStreamMessage): string {
+  return `A handler of the data stream's ${message.protocol} ${message.topic} ${kind} failed`
+}
+
+/**
  * @group HomeKit Data Streams (HDS)
  */
 export enum DataStreamServerEvent {
@@ -291,6 +326,7 @@ export enum DataStreamServerEvent {
 export declare interface DataStreamServer {
   on(event: 'connection-opened', listener: (connection: DataStreamConnection) => void): this
   on(event: 'connection-closed', listener: (connection: DataStreamConnection) => void): this
+  on(event: DataStreamServerEvent, listener: (connection: DataStreamConnection) => void): this
 
   emit(event: 'connection-opened', connection: DataStreamConnection): boolean
   emit(event: 'connection-closed', connection: DataStreamConnection): boolean
@@ -337,7 +373,7 @@ export class DataStreamServer extends EventEmitter {
    * @param handler - function to be called for every occurring event
    */
   public onEventMessage(protocol: string | Protocols, event: string | Topics, handler: GlobalEventHandler): this {
-    this.internalEventEmitter.on(`${protocol}-e-${event}`, handler)
+    this.internalEventEmitter.on(globalHandlerKey('event', protocol, event), handler)
     return this
   }
 
@@ -349,7 +385,7 @@ export class DataStreamServer extends EventEmitter {
    * @param handler - registered event handler
    */
   public removeEventHandler(protocol: string | Protocols, event: string | Topics, handler: GlobalEventHandler): this {
-    this.internalEventEmitter.removeListener(`${protocol}-e-${event}`, handler)
+    this.internalEventEmitter.removeListener(globalHandlerKey('event', protocol, event), handler)
     return this
   }
 
@@ -363,7 +399,7 @@ export class DataStreamServer extends EventEmitter {
    * @param handler - function to be called for every occurring request
    */
   public onRequestMessage(protocol: string | Protocols, request: string | Topics, handler: GlobalRequestHandler): this {
-    this.internalEventEmitter.on(`${protocol}-r-${request}`, handler)
+    this.internalEventEmitter.on(globalHandlerKey('request', protocol, request), handler)
     return this
   }
 
@@ -375,7 +411,7 @@ export class DataStreamServer extends EventEmitter {
    * @param handler - registered request handler
    */
   public removeRequestHandler(protocol: string | Protocols, request: string | Topics, handler: GlobalRequestHandler): this {
-    this.internalEventEmitter.removeListener(`${protocol}-r-${request}`, handler)
+    this.internalEventEmitter.removeListener(globalHandlerKey('request', protocol, request), handler)
     return this
   }
 
@@ -573,7 +609,8 @@ export class DataStreamServer extends EventEmitter {
 
     this.connections.push(connection)
 
-    this.emit(DataStreamServerEvent.CONNECTION_OPENED, connection)
+    // The connection is listed before any listener runs, and a listener's failure stops nothing.
+    this.emitGuarded(DataStreamServerEvent.CONNECTION_OPENED, connection)
 
     // A controller learns the port and the accessory's key salt only from a Setup Data Stream Transport write's answer, which prepares a session first.
     // A connection that arrives while no session is prepared can never be identified, and it is closed at once rather than at its hello timer.
@@ -621,39 +658,46 @@ export class DataStreamServer extends EventEmitter {
   private handleMessageGlobally(connection: DataStreamConnection, message: DataStreamMessage) {
     assert.notStrictEqual(message.type, MessageType.RESPONSE) // responses can't physically get here
 
-    let separator = ''
-    const args = []
-    if (message.type === MessageType.EVENT) {
-      separator = '-e-'
-    } else if (message.type === MessageType.REQUEST) {
-      separator = '-r-'
-      args.push(message.id)
-    }
-    args.push(message.message)
+    const kind = message.type === MessageType.REQUEST
+      ? 'request'
+      : 'event'
+    const key = globalHandlerKey(kind, message.protocol, message.topic)
 
-    let hadListeners
-    try {
-      hadListeners = this.internalEventEmitter.emit(message.protocol + separator + message.topic, connection, ...args)
-    } catch (error) {
-      hadListeners = true
-      debug('[%s] Error occurred while dispatching handler for HDS message: %o', connection.remoteAddress, message)
-      debug(errorStack(error) ?? errorMessage(error))
-    }
-
-    if (!hadListeners) {
+    if (this.internalEventEmitter.listenerCount(key) === 0) {
       debug('[%s] WARNING no handler was found for message: %o', connection.remoteAddress, message)
       connection.respondToUnhandledRequest(message)
+      return
+    }
+
+    // A handler's throw stops no later handler of its topic, and the rejection of a promise it returns is reported rather than left unhandled.
+    const args = kind === 'request'
+      ? [connection, message.id, message.message]
+      : [connection, message.message]
+
+    // A request whose handler threw before any handler answered it is answered with a failure, which the connection sends only while it stands unanswered.
+    if (callListeners(this.internalEventEmitter, key, args, handlerFailure(kind, message))) {
+      connection.respondToFailedRequest(message)
     }
   }
 
   private connectionClosed(connection: DataStreamConnection) {
     debug('[%s] DataStream connection closed', connection.remoteAddress)
 
-    this.connections.splice(this.connections.indexOf(connection), 1)
-    this.emit(DataStreamServerEvent.CONNECTION_CLOSED, connection)
+    const index = this.connections.indexOf(connection)
+    if (index >= 0) {
+      this.connections.splice(index, 1)
+    }
+
+    // Whatever a listener does, the server still checks whether it can close and releases its own listeners once destroyed.
+    this.emitGuarded(DataStreamServerEvent.CONNECTION_CLOSED, connection)
 
     this.checkCloseable()
     this.releaseListenersOnceDestroyed()
+  }
+
+  // Calls each listener of one of the server's events through the delegate guard, which reports a listener's throw or rejection and stops nothing.
+  private emitGuarded(event: DataStreamServerEvent, connection: DataStreamConnection): void {
+    callListeners(this, event, [connection], `A listener of the data stream server's ${event} event failed`)
   }
 
   // A destroyed server drops its own listeners once it holds no connection: at the destroy itself when it holds none, and otherwise after its last
@@ -821,14 +865,20 @@ export class DataStreamConnection extends EventEmitter {
   private incompleteFrameLength = 0
   private incompleteFrameNeeded = 0 // the total length the bytes need before there is something new to decode
 
-  // What the connection releases once its socket closes: the HAP connection's close listener with the listener allowance made for it, and the socket's
-  // end timer. Each release is deferred as its resource is taken.
+  // What the connection releases once its socket closes: the hello timer, the HAP connection's close listener with the listener allowance made for it, and
+  // the socket's end timer. Each release is deferred as its resource is taken.
   private readonly stack = new DisposableStack()
 
-  private protocolHandlers: Record<string, DataStreamProtocolHandler> = {} // used to store protocolHandlers identified by their protocol name
+  // The protocol handlers by their protocol's name. A map holds a protocol of any name as an entry of its own, where a plain record would find what every
+  // object inherits under a name like "toString" and would set its own prototype under "__proto__".
+  private readonly protocolHandlers = new Map<string, DataStreamProtocolHandler>()
 
   private responseHandlers: Record<number, ResponseHandler> = {} // used to store responseHandlers indexed by their respective requestId
   private responseTimers: Record<number, NodeJS.Timeout> = {} // used to store response timeouts indexed by their respective requestId
+
+  // The ids of the controller's requests whose dispatch is running and which no response has answered yet: a handler that throws leaves its request
+  // answered with a failure only while its id stands here, so a handler that answered and then threw is answered once.
+  private readonly unansweredRequests = new Set<number>()
 
   private helloTimer?: NodeJS.Timeout
 
@@ -855,6 +905,7 @@ export class DataStreamConnection extends EventEmitter {
       debug('[%s] Hello message did not arrive in time. Killing the connection', this.remoteAddress)
       this.close()
     }, 10000)
+    this.stack.defer(() => clearTimeout(this.helloTimer))
 
     this.socket.on('data', this.onSocketData.bind(this))
     this.socket.on('error', this.onSocketError.bind(this))
@@ -888,11 +939,11 @@ export class DataStreamConnection extends EventEmitter {
    * @param protocolHandler - object to be registered as protocol handler
    */
   addProtocolHandler(protocol: string | Protocols, protocolHandler: DataStreamProtocolHandler): boolean {
-    if (this.protocolHandlers[protocol] !== undefined) {
+    if (this.protocolHandlers.has(protocol)) {
       return false
     }
 
-    this.protocolHandlers[protocol] = protocolHandler
+    this.protocolHandlers.set(protocol, protocolHandler)
     return true
   }
 
@@ -903,10 +954,8 @@ export class DataStreamConnection extends EventEmitter {
    * @param protocolHandler - object which will be unregistered
    */
   removeProtocolHandler(protocol: string | Protocols, protocolHandler: DataStreamProtocolHandler): void {
-    const current = this.protocolHandlers[protocol]
-
-    if (current === protocolHandler) {
-      delete this.protocolHandlers[protocol]
+    if (this.protocolHandlers.get(protocol) === protocolHandler) {
+      this.protocolHandlers.delete(protocol)
     }
   }
 
@@ -932,7 +981,8 @@ export class DataStreamConnection extends EventEmitter {
    * Sends a new request message to the connected client.
    *
    * Throws an {@link HDSConnectionError} when the connection is closing or closed, is not identified yet, or the message is
-   * too large. The callback is not called for such a request.
+   * too large, and the encoder's plain error for a message holding `undefined` inside a list. The callback is not called for
+   * such a request.
    *
    * @param protocol - name of the protocol
    * @param request - name of the request (also referred to as topic. See {@link Topics} for some known ones)
@@ -964,12 +1014,7 @@ export class DataStreamConnection extends EventEmitter {
       delete this.responseTimers[requestId]
 
       // handlers should be able to clean up their stuff. Thrown inside a timer, an error would end the process
-      try {
-        handler(new Error('timeout'), undefined, {})
-      } catch (error) {
-        debug('[%s] Error occurred while dispatching the timeout of request %d to its response handler', this.remoteAddress, requestId)
-        debug(errorStack(error) ?? errorMessage(error))
-      }
+      callDelegate(() => handler(new Error('timeout'), undefined, {}), RESPONSE_HANDLER_FAILURE)
     }, 10000) // 10s timer
 
     const header: HDSMessage = {}
@@ -1012,6 +1057,8 @@ export class DataStreamConnection extends EventEmitter {
     header.status = new Int64(status)
 
     this.sendHDSFrame(header, message)
+    // The request is answered once its response is written: a response that could not be written leaves a handler's later throw to answer it.
+    this.unansweredRequests.delete(id)
   }
 
   private onSocketData(data: Buffer) {
@@ -1028,7 +1075,7 @@ export class DataStreamConnection extends EventEmitter {
     if (this.state === ConnectionState.UNIDENTIFIED) {
       // at the beginning we are only interested in trying to decrypt the first frame in order to test decryption keys
       const firstFrame = frames[frameIndex++]
-      this.emit(DataStreamConnectionEvent.IDENTIFICATION, firstFrame, (identifiedSession?: PreparedDataStreamSession) => {
+      this.emitGuarded(DataStreamConnectionEvent.IDENTIFICATION, firstFrame, (identifiedSession?: PreparedDataStreamSession) => {
         if (identifiedSession) {
           // hooray, we found our connection
           this.connection = identifiedSession.connection
@@ -1068,12 +1115,14 @@ export class DataStreamConnection extends EventEmitter {
       }
     }
 
-    const messages: DataStreamMessage[] = this.decodePayloads(frames) // decode contents of payload
+    const messages = this.decodePayloads(frames) // decode contents of payload
 
     if (this.state === ConnectionState.EXPECTING_HELLO) {
       const firstMessage = messages[0]
 
-      if (!firstMessage || firstMessage.protocol !== Protocols.CONTROL || firstMessage.type !== MessageType.REQUEST || firstMessage.topic !== Topics.HELLO) {
+      // A dropped request never counts as the hello, whatever its header names.
+      if (!firstMessage || isDroppedRequest(firstMessage) || firstMessage.protocol !== Protocols.CONTROL || firstMessage.type !== MessageType.REQUEST
+        || firstMessage.topic !== Topics.HELLO) {
         // first message is not the expected hello request
         debug('[%s] First message received was not the expected hello message. Instead got: %o', this.remoteAddress, firstMessage)
         this.close()
@@ -1086,7 +1135,9 @@ export class DataStreamConnection extends EventEmitter {
         return // a handler of an earlier message in this chunk closed the connection: the rest is not for anybody anymore
       }
 
-      if (message.type === MessageType.RESPONSE) {
+      if (isDroppedRequest(message)) {
+        this.respondWithStatus(message.protocol, message.request, message.id, message.dropped)
+      } else if (message.type === MessageType.RESPONSE) {
         // protocol and topic are currently not tested here; just assumed they are correct;
         // probably they are as the requestId is unique per connection no matter what protocol is used
         const responseHandler = this.responseHandlers[message.id!]
@@ -1103,22 +1154,15 @@ export class DataStreamConnection extends EventEmitter {
           return
         }
 
-        try {
-          responseHandler(undefined, message.status, message.message)
-        } catch (error) {
-          debug('[%s] Error occurred while dispatching response handler for HDS message: %o', this.remoteAddress, message)
-          debug(errorStack(error) ?? errorMessage(error))
-        }
+        callDelegate(() => responseHandler(undefined, message.status, message.message), RESPONSE_HANDLER_FAILURE)
         delete this.responseHandlers[message.id!]
       } else {
-        // Object.hasOwn(): the protocol and the topic are picked by the controller, and a name like "toString"
-        // or "constructor" must not find what every object inherits
-        const handler = Object.hasOwn(this.protocolHandlers, message.protocol)
-          ? this.protocolHandlers[message.protocol]
-          : undefined
+        // Object.hasOwn() below: a handler's topic records are a plugin's own objects, and a topic the controller picks, like "toString" or
+        // "constructor", must not find what every object inherits
+        const handler = this.protocolHandlers.get(message.protocol)
         if (handler === undefined) {
           // send message to the server to check if there are some global handlers for it
-          this.emit(DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY, message)
+          this.dispatchMessage(message, () => this.emitGuarded(DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY, message))
           return
         }
 
@@ -1130,12 +1174,7 @@ export class DataStreamConnection extends EventEmitter {
             return
           }
 
-          try {
-            eventHandler(message.message)
-          } catch (error) {
-            debug('[%s] Error occurred while dispatching event handler for HDS message: %o', this.remoteAddress, message)
-            debug(errorStack(error) ?? errorMessage(error))
-          }
+          callDelegate(() => eventHandler(message.message), handlerFailure('event', message))
         } else if (message.type === MessageType.REQUEST) {
           let requestHandler: RequestHandler
           // eslint-disable-next-line no-cond-assign
@@ -1145,12 +1184,7 @@ export class DataStreamConnection extends EventEmitter {
             return
           }
 
-          try {
-            requestHandler(message.id!, message.message)
-          } catch (error) {
-            debug('[%s] Error occurred while dispatching request handler for HDS message: %o', this.remoteAddress, message)
-            debug(errorStack(error) ?? errorMessage(error))
-          }
+          this.dispatchMessage(message, () => callDelegate(() => requestHandler(message.id!, message.message), handlerFailure('request', message)))
         } else {
           debug('[%s] Encountered unknown message type with id %d', this.remoteAddress, message.type)
         }
@@ -1240,14 +1274,59 @@ export class DataStreamConnection extends EventEmitter {
    * @private
    */
   respondToUnhandledRequest(message: DataStreamMessage): void {
-    if (message.type !== MessageType.REQUEST || typeof message.id !== 'number' || this.isConsideredClosed()) {
+    if (message.type === MessageType.REQUEST && typeof message.id === 'number') {
+      this.respondWithStatus(message.protocol, message.topic, message.id, HDSStatus.MISSING_PROTOCOL)
+    }
+  }
+
+  /**
+   * Answers a request whose handler threw before it answered with the protocol-specific status of an unexpected failure, which keeps the controller from
+   * waiting for a response that never comes. A request its handler answered is answered nothing more.
+   *
+   * @private
+   */
+  respondToFailedRequest(message: DataStreamMessage): void {
+    if (message.type === MessageType.REQUEST && typeof message.id === 'number' && this.unansweredRequests.has(message.id)) {
+      this.respondWithStatus(message.protocol, message.topic, message.id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+        status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+      })
+    }
+  }
+
+  /* Answers a request with a status of the connection's own while the connection is open, and a send that fails is logged rather than thrown into the
+   * dispatch. A dropped request's protocol and request are echoed as the controller sent them, whatever their type, which the encoder writes as it writes
+   * any value.
+   */
+  private respondWithStatus(protocol: unknown, request: unknown, id: number, status: HDSStatus, message: HDSMessage = {}): void {
+    if (this.isConsideredClosed()) {
       return
     }
 
     try {
-      this.sendResponse(message.protocol, message.topic, message.id, HDSStatus.MISSING_PROTOCOL)
+      this.sendResponse(protocol as string, request as string, id, status, message)
     } catch (error) {
-      debug('[%s] Failed to answer the unhandled request: %s', this.remoteAddress, errorMessage(error))
+      debug('[%s] Failed to answer the request %d with the status %d: %s', this.remoteAddress, id, status, errorMessage(error))
+    }
+  }
+
+  /* Runs the dispatch of a controller's message to a handler, marking a request's id unanswered while it runs, and answers a request whose handler threw
+   * synchronously before it answered. The mark goes once the dispatch returns, whatever it does.
+   */
+  private dispatchMessage(message: DataStreamMessage, dispatch: () => boolean): void {
+    const request = message.type === MessageType.REQUEST && typeof message.id === 'number'
+
+    if (request) {
+      this.unansweredRequests.add(message.id!)
+    }
+
+    try {
+      if (dispatch()) {
+        this.respondToFailedRequest(message)
+      }
+    } finally {
+      if (request) {
+        this.unansweredRequests.delete(message.id!)
+      }
     }
   }
 
@@ -1269,8 +1348,8 @@ export class DataStreamConnection extends EventEmitter {
     }
   }
 
-  private decodePayloads(frames: HDSFrame[]) {
-    const messages: DataStreamMessage[] = []
+  private decodePayloads(frames: HDSFrame[]): (DataStreamMessage | DroppedRequest)[] {
+    const messages: (DataStreamMessage | DroppedRequest)[] = []
 
     frames.forEach((frame) => {
       const payload = frame.plaintextPayload
@@ -1302,12 +1381,14 @@ export class DataStreamConnection extends EventEmitter {
         return
       }
 
+      // A body that does not decode drops its message as one that decodes to something other than a dictionary does, once the header is read.
+      let bodyDecoded = true
       try {
         messageDictionary = DataStreamParser.decode(messagePayload)
         messagePayload.finished()
       } catch (error) {
         debug('[%s] Failed to decode message payload: %s (header: %o)', this.remoteAddress, errorMessage(error), headerDictionary)
-        return
+        bodyDecoded = false
       }
 
       if (!isHDSMessage(headerDictionary)) {
@@ -1316,15 +1397,32 @@ export class DataStreamConnection extends EventEmitter {
       }
 
       // the payload is sent by the controller, so nothing is known about its shape before it is checked.
-      // a message which is not of the expected shape is dropped, so that no handler is called with something it cannot read
+      // a message which is not of the expected shape is dropped, so that no handler is called with something it cannot read.
+      // A dropped request whose header still names a request and a numeric id is kept in its place, to be answered with what failed.
       const header = parseHeader(headerDictionary)
       if (!header) {
         debug('[%s] Encountered unknown payload header format: %o (message: %o)', this.remoteAddress, headerDictionary, messageDictionary)
+        if (headerDictionary.request !== undefined && typeof headerDictionary.id === 'number') {
+          messages.push({
+            dropped: HDSStatus.HEADER_ERROR,
+            id: headerDictionary.id,
+            protocol: headerDictionary.protocol,
+            request: headerDictionary.request,
+          })
+        }
         return
       }
 
-      if (!isHDSMessage(messageDictionary)) {
+      if (!bodyDecoded || !isHDSMessage(messageDictionary)) {
         debug('[%s] Encountered message which is not a dictionary: %o (header: %o)', this.remoteAddress, messageDictionary, headerDictionary)
+        if (header.type === MessageType.REQUEST) {
+          messages.push({
+            dropped: HDSStatus.PAYLOAD_ERROR,
+            id: header.id!,
+            protocol: header.protocol,
+            request: header.topic,
+          })
+        }
         return
       }
 
@@ -1440,11 +1538,6 @@ export class DataStreamConnection extends EventEmitter {
     // this instance is now considered completely dead
     this.state = ConnectionState.CLOSED
 
-    if (this.helloTimer) {
-      clearTimeout(this.helloTimer)
-      this.helloTimer = undefined
-    }
-
     // no response will arrive anymore: answer the waiting requests now instead of when their timeout runs out
     const pendingHandlers = Object.values(this.responseHandlers)
     for (const timer of Object.values(this.responseTimers)) {
@@ -1453,15 +1546,22 @@ export class DataStreamConnection extends EventEmitter {
     this.responseHandlers = {}
     this.responseTimers = {}
     for (const handler of pendingHandlers) {
-      try {
-        handler(new HDSConnectionError('The connection was closed', HDSConnectionErrorType.CLOSED_SOCKET), undefined, {})
-      } catch (error) {
-        debug('[%s] Response handler failed for a request which was cancelled as the connection closed: %s', this.remoteAddress, error)
-      }
+      callDelegate(() => handler(new HDSConnectionError('The connection was closed', HDSConnectionErrorType.CLOSED_SOCKET), undefined, {}),
+        RESPONSE_HANDLER_FAILURE)
     }
 
-    this.emit(DataStreamConnectionEvent.CLOSED)
-    this.stack.dispose()
-    this.removeAllListeners()
+    // Every listener hears the close whatever an earlier one does, and the connection's releases run whatever the guard itself meets.
+    try {
+      this.emitGuarded(DataStreamConnectionEvent.CLOSED)
+    } finally {
+      this.stack.dispose()
+      this.removeAllListeners()
+    }
+  }
+
+  // Calls each listener of one of the connection's own events through the delegate guard, which reports a listener's throw or rejection and stops nothing,
+  // and answers whether one threw synchronously.
+  private emitGuarded(event: DataStreamConnectionEvent, ...args: unknown[]): boolean {
+    return callListeners(this, event, args, `A listener of the data stream connection's ${event} event failed`)
   }
 }

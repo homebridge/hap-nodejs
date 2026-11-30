@@ -1,9 +1,10 @@
+import { EventEmitter } from 'node:events'
 import { inspect } from 'node:util'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { deferred, settle } from '../../test-utils/settle.js'
-import { callDelegate, logDelegateRejection, renderThrown } from './promise-utils.js'
+import { callDelegate, callListeners, logDelegateRejection, renderThrown } from './promise-utils.js'
 
 // The sentence a call site names for its delegate's failure, which every line the logger writes for that call opens with.
 const FAILURE = 'ExampleDelegate failed to apply a change'
@@ -127,6 +128,58 @@ describe('callDelegate', () => {
       [FAILURE, reason],
     ])
     expect(error).not.toHaveBeenCalled()
+  })
+})
+
+describe('callListeners', () => {
+  it('calls every listener in turn and answers true for a synchronous throw and false for a rejection or none, as callDelegate answers', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const heard: string[] = []
+    const throwing = new EventEmitter()
+    const rejecting = new EventEmitter()
+
+    throwing.on('change', (value: number) => heard.push(`first ${value}`))
+    throwing.on('change', () => {
+      heard.push('throwing')
+      throw new Error('The listener failed.')
+    })
+    throwing.once('change', (value: number) => heard.push(`once ${value}`))
+    rejecting.on('change', async () => {
+      throw new Error('The listener rejected.')
+    })
+
+    expect([
+      callListeners(throwing, 'change', [1], FAILURE),
+      callListeners(throwing, 'change', [2], FAILURE),
+      callListeners(rejecting, 'change', [], FAILURE),
+      callListeners(new EventEmitter(), 'change', [], FAILURE),
+    ]).toEqual([true, true, false, false])
+    expect(heard).toEqual([
+      'first 1',
+      'throwing',
+      'once 1',
+      'first 2',
+      'throwing',
+    ])
+
+    expect([
+      callDelegate(() => {
+        throw new Error('The change could not be applied.')
+      }, FAILURE),
+      callDelegate(async () => {
+        throw new Error('The change was refused.')
+      }, FAILURE),
+      callDelegate(() => undefined, FAILURE),
+    ]).toEqual([true, false, false])
+    await settle()
+
+    expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+      `${FAILURE}: Error: The listener failed.`,
+      `${FAILURE}: Error: The listener failed.`,
+      `${FAILURE}: Error: The change could not be applied.`,
+      `${FAILURE}: Error: The listener rejected.`,
+      `${FAILURE}: Error: The change was refused.`,
+    ])
   })
 })
 

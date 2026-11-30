@@ -4,8 +4,12 @@ import type { DataStreamTransportManagement } from '../definitions/index.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type {
   DataStreamConnection,
+  DataStreamServerEvent,
   GlobalEventHandler,
-  GlobalRequestHandler, Protocols, Topics } from './DataStreamServer.js'
+  GlobalRequestHandler,
+  Protocols,
+  Topics,
+} from './DataStreamServer.js'
 
 import { Buffer } from 'node:buffer'
 
@@ -15,11 +19,9 @@ import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { DisposableStack } from '../util/disposableStack.js'
+import { errorMessage } from '../util/errors.js'
 import * as tlv from '../util/tlv.js'
-import {
-  DataStreamServer,
-  DataStreamServerEvent,
-} from './DataStreamServer.js'
+import { DataStreamServer } from './DataStreamServer.js'
 
 const debug = createDebug('HAP-NodeJS:DataStream:Management')
 
@@ -160,12 +162,7 @@ export class DataStreamManagement {
    * @param listener - the event handler
    */
   onServerEvent(event: DataStreamServerEvent, listener: (connection: DataStreamConnection) => void): this {
-    // the server declares one overload per event, which a union of both events matches only once it is narrowed
-    if (event === DataStreamServerEvent.CONNECTION_OPENED) {
-      this.dataStreamServer.on(event, listener)
-    } else {
-      this.dataStreamServer.on(event, listener)
-    }
+    this.dataStreamServer.on(event, listener)
     return this
   }
 
@@ -175,10 +172,17 @@ export class DataStreamManagement {
       return
     }
 
-    const data = Buffer.from(value, 'base64')
-    const objects = tlv.decode(data)
+    // A value whose TLV does not decode, like a value missing an entry (answered below), is a malformed write answered as an invalid request, not a throw
+    // which is logged as a bug of the plugin.
+    let objects: Record<number, Buffer>
+    try {
+      objects = tlv.decode(Buffer.from(value, 'base64'))
+    } catch (error) {
+      debug('Received a setup write whose TLV does not decode: %s', errorMessage(error))
+      callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      return
+    }
 
-    // a missing entry is a malformed write (answered below), not a TypeError which is logged as a bug of the plugin
     const sessionCommandType = objects[SetupDataStreamSessionTypes.SESSION_COMMAND_TYPE]?.[0]
     const transportType = objects[SetupDataStreamSessionTypes.TRANSPORT_TYPE]?.[0]
     const controllerKeySalt = objects[SetupDataStreamSessionTypes.CONTROLLER_KEY_SALT]
