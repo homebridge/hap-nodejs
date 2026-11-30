@@ -67,15 +67,6 @@ function identifiedSession(): TestSession {
 }
 
 describe('DataStreamServer', () => {
-  function hapConnection(): HAPConnection {
-    return {
-      sessionID: 'test-session',
-      encryption: {
-        sharedSecret: crypto.randomBytes(32),
-      },
-    } as unknown as HAPConnection
-  }
-
   beforeEach(() => {
     vi.useFakeTimers()
   })
@@ -92,8 +83,8 @@ describe('DataStreamServer', () => {
         const server = new DataStreamServer()
         const first = vi.fn()
         const second = vi.fn()
-        server.prepareSession(hapConnection(), crypto.randomBytes(32), first)
-        server.prepareSession(hapConnection(), crypto.randomBytes(32), second)
+        server.prepareSession(verifiedConnection(), crypto.randomBytes(32), first)
+        server.prepareSession(verifiedConnection(), crypto.randomBytes(32), second)
         const tcpServer = (server as any).tcpServer
 
         const error = new Error('listen EMFILE: too many open files')
@@ -116,7 +107,7 @@ describe('DataStreamServer', () => {
       try {
         const server = new DataStreamServer()
         const session = await new Promise<PreparedDataStreamSession | undefined>((resolve, reject) => {
-          server.prepareSession(hapConnection(), crypto.randomBytes(32), (error, prepared) => error
+          server.prepareSession(verifiedConnection(), crypto.randomBytes(32), (error, prepared) => error
             ? reject(error)
             : resolve(prepared))
         })
@@ -142,7 +133,7 @@ describe('DataStreamServer', () => {
       server.destroy()
       expect((server as any).state).toBe(4) // destroyed, although there is no tcp server which could report that it closed
 
-      server.prepareSession(hapConnection(), crypto.randomBytes(32), callback)
+      server.prepareSession(verifiedConnection(), crypto.randomBytes(32), callback)
 
       expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The data stream server was destroyed.'))
       expect((server as any).tcpServer).toBeUndefined()
@@ -174,8 +165,8 @@ describe('DataStreamServer', () => {
       const server = new DataStreamServer()
       const first = vi.fn()
       const second = vi.fn()
-      server.prepareSession(hapConnection(), crypto.randomBytes(32), first)
-      server.prepareSession(hapConnection(), crypto.randomBytes(32), second)
+      server.prepareSession(verifiedConnection(), crypto.randomBytes(32), first)
+      server.prepareSession(verifiedConnection(), crypto.randomBytes(32), second)
       const tcpServer = (server as any).tcpServer
       expect((server as any).state).toBe(1) // binding
       const closed = new Promise(resolve => tcpServer.once('close', resolve))
@@ -196,24 +187,33 @@ describe('DataStreamServer', () => {
 
     it('should answer a prepare still waiting on a closing server once with the destroyed error', async () => {
       const server = new DataStreamServer()
-      const callback = vi.fn()
-      server.prepareSession(hapConnection(), crypto.randomBytes(32), callback)
+      const first = vi.fn()
+      server.prepareSession(verifiedConnection(), crypto.randomBytes(32), first)
       const tcpServer = (server as any).tcpServer
       const closed = new Promise(resolve => tcpServer.once('close', resolve))
 
-      // The server binds (state 1) with the prepare waiting for its port. The prepared session's connect timer runs out before the server listens, and the
-      // server begins to close (state 3) with the prepare still unanswered.
+      // The server binds (state 1) with the first prepare waiting for its port. That session's connect timer runs out before the server listens, which
+      // answers it, and the server begins to close (state 3).
       expect((server as any).state).toBe(1)
       vi.advanceTimersByTime(10000)
       expect((server as any).state).toBe(3)
+      expect(first).toHaveBeenCalledExactlyOnceWith(new Error('The data stream session timed out before its controller connected.'))
+
+      // A prepare made while the server closes waits for the next server, and the destroy answers it once at the destroy itself, before the closing
+      // server's close, and the server reads destroyed (state 4).
+      const callback = vi.fn()
+      server.prepareSession(verifiedConnection(), crypto.randomBytes(32), callback)
       expect(callback).not.toHaveBeenCalled()
 
-      // The destroy answers the waiting prepare once, and the server reads destroyed (state 4).
       server.destroy()
-      await closed
-
       expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The data stream server was destroyed.'))
       expect((server as any).state).toBe(4)
+
+      // Nothing starts once the closing server closed.
+      await closed
+      vi.advanceTimersByTime(10)
+      expect((server as any).tcpServer).toBeUndefined()
+      expect(callback).toHaveBeenCalledTimes(1)
     })
   })
 
@@ -228,7 +228,7 @@ describe('DataStreamServer', () => {
       ])
 
       expect(() => socket.emit('data', junk)).not.toThrow()
-      expect(socket.end).toHaveBeenCalled()
+      expect(socket.destroy).toHaveBeenCalled()
     })
 
     it('should accept a hello request from an identified connection', () => {
@@ -395,7 +395,7 @@ describe('DataStreamServer', () => {
 
   describe('closing', () => {
     it('should destroy a closed socket which the remote never closes', () => {
-      const { socket, connection } = setupSession()
+      const { socket, connection } = identifiedSession()
 
       connection.close()
       expect(socket.end).toHaveBeenCalledTimes(1)
@@ -406,7 +406,7 @@ describe('DataStreamServer', () => {
     })
 
     it('should not destroy a socket which the remote closed in time', () => {
-      const { socket, connection } = setupSession()
+      const { socket, connection } = identifiedSession()
 
       connection.close()
       socket.emit('close')
@@ -421,10 +421,10 @@ describe('DataStreamServer', () => {
       const { socket } = setupSession()
 
       vi.advanceTimersByTime(9999)
-      expect(socket.end).not.toHaveBeenCalled()
+      expect(socket.destroy).not.toHaveBeenCalled()
 
       vi.advanceTimersByTime(1)
-      expect(socket.end).toHaveBeenCalledTimes(1)
+      expect(socket.destroy).toHaveBeenCalledTimes(1)
     })
 
     it('should stop the hello timer of a connection whose socket closed before its hello, which then writes and ends nothing', () => {
@@ -456,24 +456,15 @@ describe('DataStreamServer', () => {
       vi.restoreAllMocks()
     })
 
-    function hapConnection(): HAPConnection {
-      return Object.assign(new EventEmitter(), {
-        encryption: {
-          sharedSecret: crypto.randomBytes(32),
-        },
-        sessionID: crypto.randomUUID(),
-      }) as unknown as HAPConnection
-    }
-
-    function prepare(server: DataStreamServer): Mock<PrepareSessionCallback> {
+    function prepare(server: DataStreamServer, hapConnection: HAPConnection = verifiedConnection()): Mock<PrepareSessionCallback> {
       const callback = vi.fn<PrepareSessionCallback>()
-      server.prepareSession(hapConnection(), crypto.randomBytes(32), callback)
+      server.prepareSession(hapConnection, crypto.randomBytes(32), callback)
       return callback
     }
 
     // Prepares a session on a TCP server that binds, opens the server's one connection on it and identifies that connection by its hello.
-    function listeningSession(server: DataStreamServer): TestSession {
-      const callback = prepare(server)
+    function listeningSession(server: DataStreamServer, hapConnection: HAPConnection = verifiedConnection()): TestSession {
+      const callback = prepare(server, hapConnection)
       const tcpServer = tcpServers.at(-1)!
       tcpServer.emit('listening')
 
@@ -574,7 +565,7 @@ describe('DataStreamServer', () => {
       const created = tcpServers.length
       const callback = vi.fn<PrepareSessionCallback>()
 
-      expect(() => server.prepareSession(hapConnection(), crypto.randomBytes(32), callback)).not.toThrow()
+      expect(() => server.prepareSession(verifiedConnection(), crypto.randomBytes(32), callback)).not.toThrow()
       expect(callback).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
       expect(server.preparedSessions).toHaveLength(0)
       expect(vi.getTimerCount()).toBe(0)
@@ -628,6 +619,276 @@ describe('DataStreamServer', () => {
       tcpServers[1].address.mockReturnValue({ address: '0.0.0.0', family: 'IPv4', port: FAKE_SERVER_PORT + 1 })
       tcpServers[1].emit('listening')
       expect(callback).toHaveBeenCalledExactlyOnceWith(undefined, expect.objectContaining({ port: FAKE_SERVER_PORT + 1 }))
+    })
+
+    it('should answer a prepare whose TCP server never listens once with the timed-out error, and serve the next prepare on the next TCP server alone', () => {
+      const server = new DataStreamServer()
+      const callback = prepare(server)
+
+      vi.advanceTimersByTime(9999)
+      expect(callback).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(1)
+      expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The data stream session timed out before its controller connected.'))
+      expect((server as any).pendingBinds).toHaveLength(0)
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+
+      tcpServers[0].emit('close')
+      const next = prepare(server)
+      tcpServers[1].emit('listening')
+
+      expect(next).toHaveBeenCalledExactlyOnceWith(undefined, expect.objectContaining({ port: FAKE_SERVER_PORT }))
+      expect(callback).toHaveBeenCalledTimes(1)
+    })
+
+    it('should answer a prepare made while the TCP server closes once with the timed-out error, and start no TCP server once the old one closed', () => {
+      const server = new DataStreamServer()
+      const first = listeningSession(server)
+
+      first.socket.emit('close')
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+
+      const callback = prepare(server)
+      vi.advanceTimersByTime(10000)
+      expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The data stream session timed out before its controller connected.'))
+
+      tcpServers[0].emit('close')
+      vi.advanceTimersByTime(10)
+
+      expect(tcpServers).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(callback).toHaveBeenCalledTimes(1)
+    })
+
+    it('should answer a prepare waiting for the restart and one made before it with the port of the one TCP server the later prepare started', () => {
+      const server = new DataStreamServer()
+      const first = listeningSession(server)
+
+      first.socket.emit('close')
+      const waiting = prepare(server)
+      tcpServers[0].emit('close')
+
+      // The first server's close arms the restart, and a prepare before the restart comes due starts a server at once, which the restart then leaves alone.
+      vi.advanceTimersByTime(5)
+      const later = prepare(server)
+      expect(tcpServers).toHaveLength(2)
+
+      vi.advanceTimersByTime(5)
+      expect(tcpServers).toHaveLength(2)
+
+      tcpServers[1].address.mockReturnValue({ address: '0.0.0.0', family: 'IPv4', port: FAKE_SERVER_PORT + 1 })
+      tcpServers[1].emit('listening')
+      expect(waiting).toHaveBeenCalledExactlyOnceWith(undefined, expect.objectContaining({ port: FAKE_SERVER_PORT + 1 }))
+      expect(later).toHaveBeenCalledExactlyOnceWith(undefined, expect.objectContaining({ port: FAKE_SERVER_PORT + 1 }))
+    })
+
+    it('should refuse a prepare made from inside the destroyed answer of a waiting prepare at once, with the destroyed error', () => {
+      const server = new DataStreamServer()
+      const again = vi.fn<PrepareSessionCallback>()
+
+      server.prepareSession(verifiedConnection(), crypto.randomBytes(32), () => {
+        server.prepareSession(verifiedConnection(), crypto.randomBytes(32), again)
+      })
+      server.destroy()
+
+      expect(again).toHaveBeenCalledExactlyOnceWith(new Error('The data stream server was destroyed.'))
+      expect(server.preparedSessions).toHaveLength(0)
+      expect((server as any).pendingBinds).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('should answer a prepare still waiting for the port once with the HAP-closed error when its HAP connection closes, and close the binding TCP server', () => {
+      const server = new DataStreamServer()
+      const hapConnection = verifiedConnection()
+      const listeners = hapConnection.listenerCount(HAPConnectionEvent.CLOSED)
+      const maxListeners = hapConnection.getMaxListeners()
+      const callback = prepare(server, hapConnection)
+
+      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners + 1)
+      expect(hapConnection.getMaxListeners()).toBe(maxListeners + 1)
+
+      hapConnection.emit(HAPConnectionEvent.CLOSED)
+
+      expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The HAP connection of the data stream session closed before its controller connected.'))
+      expect(server.preparedSessions).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+    })
+
+    it('should drop a session answered with its port when its HAP connection closes, answering it nothing more, and close the TCP server', () => {
+      const server = new DataStreamServer()
+      const hapConnection = verifiedConnection()
+      const callback = prepare(server, hapConnection)
+
+      tcpServers[0].emit('listening')
+      expect(callback).toHaveBeenCalledExactlyOnceWith(undefined, expect.objectContaining({ port: FAKE_SERVER_PORT }))
+
+      hapConnection.emit(HAPConnectionEvent.CLOSED)
+
+      expect(callback).toHaveBeenCalledTimes(1)
+      expect(server.preparedSessions).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+    })
+
+    it('should destroy an unidentified connection at once when the last prepared session\'s HAP connection closes, and close the TCP server after its socket', () => {
+      const server = new DataStreamServer()
+      const hapConnection = verifiedConnection()
+      prepare(server, hapConnection)
+      tcpServers[0].emit('listening')
+      const socket = new FakeSocket()
+      tcpServers[0].emit('connection', socket)
+
+      hapConnection.emit(HAPConnectionEvent.CLOSED)
+
+      expect(socket.destroy).toHaveBeenCalledTimes(1)
+      expect(socket.end).not.toHaveBeenCalled()
+      expect(tcpServers[0].close).not.toHaveBeenCalled()
+
+      socket.emit('close')
+
+      expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('should leave an unidentified connection standing when a HAP connection closes while another session is prepared', () => {
+      const server = new DataStreamServer()
+      const hapConnection = verifiedConnection()
+      prepare(server, hapConnection)
+      prepare(server)
+      tcpServers[0].emit('listening')
+      const socket = new FakeSocket()
+      tcpServers[0].emit('connection', socket)
+
+      hapConnection.emit(HAPConnectionEvent.CLOSED)
+
+      expect(server.preparedSessions).toHaveLength(1)
+      expect(socket.destroy).not.toHaveBeenCalled()
+      expect(socket.end).not.toHaveBeenCalled()
+    })
+
+    it('should destroy a connection accepted while no session is prepared at once, which leaves the list at its socket\'s close', () => {
+      const server = new DataStreamServer()
+      const identified = listeningSession(server)
+      expect(server.preparedSessions).toHaveLength(0)
+
+      const socket = new FakeSocket()
+      tcpServers[0].emit('connection', socket)
+
+      expect(socket.destroy).toHaveBeenCalledTimes(1)
+      expect(socket.end).not.toHaveBeenCalled()
+
+      socket.emit('close')
+
+      expect((server as any).connections).toEqual([identified.connection])
+      expect(identified.socket.end).not.toHaveBeenCalled()
+      expect(tcpServers[0].close).not.toHaveBeenCalled()
+    })
+
+    it('should answer a prepare made while the TCP server closes once with the HAP-closed error when its HAP connection closes, and start no TCP server', () => {
+      const server = new DataStreamServer()
+      const first = listeningSession(server)
+      first.socket.emit('close')
+      const hapConnection = verifiedConnection()
+      const callback = prepare(server, hapConnection)
+
+      hapConnection.emit(HAPConnectionEvent.CLOSED)
+      expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The HAP connection of the data stream session closed before its controller connected.'))
+
+      tcpServers[0].emit('close')
+      vi.advanceTimersByTime(10)
+
+      expect(tcpServers).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(callback).toHaveBeenCalledTimes(1)
+    })
+
+    it('should answer a prepare waiting for the restart once with the HAP-closed error when its HAP connection closes within the 10 ms, and start no TCP server', () => {
+      const server = new DataStreamServer()
+      const first = listeningSession(server)
+      first.socket.emit('close')
+      const hapConnection = verifiedConnection()
+      const callback = prepare(server, hapConnection)
+
+      tcpServers[0].emit('close')
+      vi.advanceTimersByTime(5)
+      hapConnection.emit(HAPConnectionEvent.CLOSED)
+      expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The HAP connection of the data stream session closed before its controller connected.'))
+
+      vi.advanceTimersByTime(5)
+
+      expect(tcpServers).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(callback).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      [
+        'its timeout',
+        (server: DataStreamServer, hapConnection: HAPConnection): void => {
+          prepare(server, hapConnection)
+          vi.advanceTimersByTime(10000)
+        },
+      ],
+      [
+        'its HAP connection\'s close',
+        (server: DataStreamServer, hapConnection: HAPConnection): void => {
+          prepare(server, hapConnection)
+          hapConnection.emit(HAPConnectionEvent.CLOSED)
+        },
+      ],
+      [
+        'a failed listen',
+        (server: DataStreamServer, hapConnection: HAPConnection): void => {
+          vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+          prepare(server, hapConnection)
+          tcpServers[0].emit('error', new Error('listen EADDRINUSE: address already in use'))
+        },
+      ],
+      [
+        'a destroy',
+        (server: DataStreamServer, hapConnection: HAPConnection): void => {
+          prepare(server, hapConnection)
+          tcpServers[0].emit('listening')
+          server.destroy()
+        },
+      ],
+      [
+        'a prepare on a server already destroyed',
+        (server: DataStreamServer, hapConnection: HAPConnection): void => {
+          server.destroy()
+          prepare(server, hapConnection)
+        },
+      ],
+    ])('should return the HAP connection\'s close listeners and listener allowance to their values before the prepare when %s drops the session', (_, drop) => {
+      const server = new DataStreamServer()
+      const hapConnection = verifiedConnection()
+      const listeners = hapConnection.listenerCount(HAPConnectionEvent.CLOSED)
+      const maxListeners = hapConnection.getMaxListeners()
+
+      drop(server, hapConnection)
+
+      expect(server.preparedSessions).toHaveLength(0)
+      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners)
+      expect(hapConnection.getMaxListeners()).toBe(maxListeners)
+    })
+
+    it('should hand the HAP connection from the identified session to its connection, which returns its close listeners and allowance once its socket closes', () => {
+      const server = new DataStreamServer()
+      const hapConnection = verifiedConnection()
+      const listeners = hapConnection.listenerCount(HAPConnectionEvent.CLOSED)
+      const maxListeners = hapConnection.getMaxListeners()
+      const { socket } = listeningSession(server, hapConnection)
+
+      // The identification dropped the session, whose listener went with it, and the identified connection holds one of its own.
+      expect(server.preparedSessions).toHaveLength(0)
+      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners + 1)
+      expect(hapConnection.getMaxListeners()).toBe(maxListeners + 1)
+
+      socket.emit('close')
+
+      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners)
+      expect(hapConnection.getMaxListeners()).toBe(maxListeners)
     })
   })
 
