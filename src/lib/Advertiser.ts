@@ -167,9 +167,13 @@ export class CiaoAdvertiser extends EventEmitter implements Advertiser {
   private async destroyService(): Promise<void> {
     // The responder is shared with every other advertiser created with the same options, and its shutdown()
     // only does something for the last one of them. So the service must send its goodbye on its own first.
-    await this.advertisedService.destroy()
-    await this.responder.shutdown()
-    this.removeAllListeners()
+    // A goodbye that fails still releases this advertiser's hold on the responder, and the failure still rejects the destroy.
+    try {
+      await this.advertisedService.destroy()
+    } finally {
+      await this.responder.shutdown()
+      this.removeAllListeners()
+    }
   }
 
   static createTxt(accessoryInfo: AccessoryInfo, setupHash: string): ServiceTxt {
