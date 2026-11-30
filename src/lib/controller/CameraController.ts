@@ -226,8 +226,9 @@ function deserializeSlices<State>(managements: ReadonlyMap<string, { deserialize
  * How a camera with the camera capabilities block records from its camera buffer, the block's `recording` option. The camera records the tier its
  * `sensorUUID` and `tierId` name, by default the first sensor's best tier, in the mode its `mode` states: `'prebuffered'`, the default, which keeps the
  * tier running while recording is allowed and reaches each recording back its `prebuffer`, or `'onDemand'`, for a camera that cannot keep its stream
- * open, which starts the tier's stream at a hub's recording open and keeps no lead-up. A block that leaves the option out, or gives it empty, records
- * that tier in the prebuffered mode with the default prebuffer.
+ * open, which starts the tier's stream at a hub's recording open, each recording opening at the stream's first decodable keyframe, the lead-up's first
+ * where the stream brings one, and carrying that lead-up. A block that leaves the option out, or gives it empty, records that tier in the prebuffered
+ * mode with the default prebuffer.
  *
  * Such a camera uploads each clip a hub commands from its recorded tier's stream, and that stream carries the formats Apple's HomeKit Secure Video guide
  * requires: HEVC video, at up to 3840x2160 and 24 or 30 frames per second, and Opus audio captured at 16 or 24 kHz. The guide also gives target bitrates,
@@ -270,15 +271,16 @@ export type CameraBufferRecordingOptions = {
   /**
    * How far back each recording reaches before a hub asks for it, in milliseconds, 5000 by default, in the prebuffered mode alone. A hub's recording is
    * declined until the camera buffer holds this much of the tier. The camera controller's constructor throws a `TypeError` for a prebuffer of 0, naming
-   * the on-demand mode a camera with no lead-up states, and for a value that is not a whole number from 1 to 30000.
+   * the on-demand mode as the one for a camera that keeps no prebuffer, and for a value that is not a whole number from 1 to 30000.
    */
   prebuffer?: number
 } | {
   /**
    * The on-demand mode, for a camera that cannot keep its stream open: the library starts the recorded tier's stream at a hub's recording open and keeps
-   * it while a recording is open or Motion Detected reads raised, and each recording opens at the stream's first decodable keyframe with no lead-up, the
-   * stream already running serving it at once. A camera has about 11 seconds from a hub's open to its first picture before the hub closes the recording
-   * with the reason TIMEOUT. The camera controller's constructor throws a `TypeError` for a `prebuffer` beside it, which the mode keeps none of.
+   * it while a recording is open or Motion Detected reads raised, and each recording opens at the stream's first decodable keyframe, the first of its
+   * lead-up where the stream brings one, and carries that lead-up, the stream already running serving it at once. A camera has about 11 seconds from a
+   * hub's open to its first picture before the hub closes the recording with the reason TIMEOUT. The camera controller's constructor throws a `TypeError`
+   * for a `prebuffer` beside it, which the mode keeps none of.
    */
   mode: 'onDemand'
 })
@@ -1501,11 +1503,12 @@ export class CameraController extends EventEmitter implements SerializableContro
    * width, height and age, for a snapshot a plugin takes on its own. Nothing is started for it: a tier that is not running keeps no keyframe, and a plugin
    * that wants a keyframe at every call marks a tier `keepRunning`. The movie's bytes are the library's, handed again while that keyframe is the newest.
    * A plugin reads them and never changes them. A tier whose newest keyframe lacks any of HEVC's video, sequence and picture parameter sets, in the
-   * keyframe and in its stream's description alike, answers none, and the next tier that runs answers in its place.
+   * keyframe and in its stream's description alike, answers none, and so does a tier whose newest keyframe is a recording's lead-up, and the next tier
+   * that runs answers in its place.
    *
    * @param sensorUUID - The video sensor's UUID, in any case, or none for the camera's first sensor.
    * @returns The keyframe, or `undefined` for a camera without the block, a sensor the camera does not have, a camera not configured and a sensor none of
-   * whose tiers runs with a newest keyframe a decoder can read.
+   * whose tiers runs with a newest keyframe a decoder can read that is no recording's lead-up.
    */
   public latestKeyframe(sensorUUID?: string): CameraKeyframe | undefined {
     const sensor = sensorUUID?.toLowerCase() ?? this.sensorRegistry?.sensorUUIDs[0]
@@ -2247,7 +2250,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     this.keepRunning()
   }
 
-  /* Raises or releases the kept-running reason of each listed tier's keeper, as streaming is allowed and the camera is in service or not: at a configure,
+  /* Raises or releases the keepRunning reason of each listed tier's keeper, as streaming is allowed and the camera is in service or not: at a configure,
    * at each move of the policy's streamingInService through the subscription on this configuration's policy, which handleControllerRemoved disposes, and
    * once a reset has run. A keeper's raise calls the plugin's tierDemandStarted in the same turn, and a release calls what a start registered, which means the
    * plugin can change whether the camera is in service inside such a call: a start that states its source away has the policy tell every subscriber,
@@ -2257,9 +2260,9 @@ export class CameraController extends EventEmitter implements SerializableContro
   private keepRunning(): void {
     for (const keeper of this.keepers.listed) {
       if (this.operatingMode.streamingInService()) {
-        keeper.raise('kept-running')
+        keeper.raise('keepRunning')
       } else {
-        keeper.release('kept-running')
+        keeper.release('keepRunning')
       }
     }
   }
@@ -2338,7 +2341,7 @@ export class CameraController extends EventEmitter implements SerializableContro
    * decision on each open it asks before it answers the open, and no legacy options. The keepers and the recorder are this configuration's, the keepers
    * and the recorder going on the ownership stack after the management: a removal drops them first. A video tier the library holds has one keeper,
    * whatever reasons stand: the recorded tier, whose recording reason the recorder drives in every mode, and each tier marked keepRunning, whose
-   * kept-running reason the controller drives, a recorded tier marked keepRunning taking the recorded tier's keeper, which means it raises one demand and
+   * keepRunning reason the controller drives, a recorded tier marked keepRunning taking the recorded tier's keeper, which means it raises one demand and
    * one set of problems and spans the prebuffer while its recording reason stands, nothing in the on-demand mode, whose settled prebuffer is 0. Each
    * keeper and the recorder reach a tier's buffer through the sensor's tier table, by a lookup, since the tables are built after the recording
    * reconciler, and the recorded tier's keeper alone tells this configuration's recorder of a long gap, and the recorder reads the Motion Detected the
@@ -2752,11 +2755,11 @@ export class CameraController extends EventEmitter implements SerializableContro
    */
   handleFactoryReset(): void {
     // The recorder ends an open recording, a waiting one among them, as cancelled and releases its keeper's recording reason in every mode, and every
-    // keeper's kept-running reason is released, all first: the sessions' reset below withdraws no demand a keeper still waits on.
+    // keeper's keepRunning reason is released, all first: the sessions' reset below withdraws no demand a keeper still waits on.
     this.bufferRecorder?.reset()
 
     for (const keeper of this.keepers.every) {
-      keeper.release('kept-running')
+      keeper.release('keepRunning')
     }
 
     for (const management of this.streamManagements) {
@@ -2787,7 +2790,7 @@ export class CameraController extends EventEmitter implements SerializableContro
       this.operatingMode.reset()
     }
 
-    /* The reset tells the policy's listeners only of a value it moved. The kept-running reason is read again here, and a listed tier is held again while
+    /* The reset tells the policy's listeners only of a value it moved. The keepRunning reason is read again here, and a listed tier is held again while
      * the user's switch allows streaming and the camera is in service, its accessory published and its source not stated away, as at a configure. The
      * recorded tier stays released, recording's default being off in the prebuffered mode and the on-demand mode raising it at a hub's open alone, and a
      * keeper a removal closed raises nothing.

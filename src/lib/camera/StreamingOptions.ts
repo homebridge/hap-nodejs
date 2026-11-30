@@ -123,6 +123,16 @@ export interface ResourceScope {
 }
 
 /**
+ * Why the library asked for a tier's stream, which the stream's {@link TierStream.reason} carries: `'view'` where a live view at home or from away asked;
+ * `'recording'` where a hub's recording asked, which only a camera that records on demand states; and `'keepRunning'` where nobody asked and the library
+ * keeps the stream running, for a tier the plugin marked {@link CameraVideoTier.keepRunning} or for the recorded tier of a camera that records with a
+ * prebuffer.
+ *
+ * @group Camera
+ */
+export type TierDemandReason = 'keepRunning' | 'recording' | 'view'
+
+/**
  * The handle a plugin writes one video tier's stream through, valid from the tier's `tierDemandStarted` to the demand's end, where the library releases
  * what was registered on it, as {@link ResourceScope} sets out, after which a write is ignored. The stream carries its tier, the video tier its encoding is
  * for, as the camera settled it. The stream is fragmented MP4, fMP4, the form an encoder or a camera's controller delivers: the initialization segment
@@ -137,27 +147,35 @@ export interface ResourceScope {
  * A stream states when its pictures were taken with a `prft` box in front of a `moof`: the box's NTP time stands at its media time, a presentation time
  * on the track it names, and states the wall clock of that fragment's pictures and sound, which a recording of the tier is stamped from. A box states
  * the clock of the fragment it stands in front of and of no other: a stream that states its times carries one in front of every fragment, and a
- * fragment with none in front of it, as every fragment of a stream that carries none, is stamped from the moment each picture arrived. The library takes
- * a stated time as it stands, with no check against its own clock: keeping the stream's clock true is the plugin's. A box the library cannot read states
- * nothing and fails nothing. From ffmpeg, `-write_prft wallclock` writes the box in front of every fragment from the computer's clock, and
- * `-write_prft pts` states the stream's own times as a date in 1970, which dates every recording there.
+ * fragment with none in front of it, as every fragment of a stream that carries none, is stamped from the moment each picture arrived. The library dates
+ * a recording by a stated time as it stands, and keeping the stream's clock true is the plugin's. It reads a stated time against its own clock for one
+ * purpose alone, to tell an on-demand recording's lead-up from live video: on a stream whose {@link TierStream.reason} reads `'recording'`, video and
+ * sound stated before the start and handed over within 10 seconds of the stream's first sample are lead-up, and so is every sound in a fragment that
+ * states no time handed over within those 10 seconds, until the stream's first video that is no lead-up, which means a stream's sound that states no
+ * time, written ahead of its first picture, is kept from the viewers of an on-demand recording's start. A stream stated behind the computer's clock
+ * therefore holds its live video back from those viewers for up to the same 10 seconds, and then until the stream's next keyframe, and a plugin hands its
+ * whole lead-up over within 10 seconds of its stream's first bytes. A box the library cannot read states nothing and fails nothing. From ffmpeg,
+ * `-write_prft wallclock` writes the box in front of every fragment from the computer's clock, and `-write_prft pts` states the stream's own times as a
+ * date in 1970, which dates every recording there.
  *
  * The library reads the stream as it arrives, with nothing decoded, and makes every RTP packet an RTP session is sent: it times the picture and the sound
  * on one run of times, every tier of a video sensor on the sensor's one clock, puts the initialization segment's parameter sets in each picture keyframe
  * it sends that holds fewer than each of HEVC's video, sequence and picture parameter sets, after its access unit delimiter or at its front, sends one
- * that holds each of them as its sample's octets, and cuts each sample into the tier's packets and numbers them. A run opens at its first sample, picture
- * or sound, from that sample's decode time, and places each sample at its presentation time's distance from that decode time, picture and sound each at
- * its own rate, and the distance between them is the stream's own; a sound timed before that decode time is dropped and counted. A run ends at a
- * discontinuity, at an initialization segment and at a sample timed more than a second ahead of where the one before it of its track and the time since
- * that one arrived put it, with no discontinuity marked, and the next sample opens a later run for picture and sound alike. A viewer at home takes its
- * sound from the tier it started where that tier's `sound` reads true, and otherwise from the sensor's sound tier, which it joins for its sound alone,
- * and a viewer from away takes its sound from the sensor's sound tier, as {@link CameraAudioTier.source} sets out.
+ * that holds each of them as its sample's octets, and cuts each sample into the tier's packets and numbers them. A run opens at the first sample the pacer
+ * sends, picture or sound, which a recording's lead-up never is, from that sample's decode time, and places each sample at its presentation time's
+ * distance from that decode time, picture and sound each at its own rate, and the distance between them is the stream's own; a sound timed before that
+ * decode time is dropped and counted. A run ends at a discontinuity, at an initialization segment and at a sample timed more than a second ahead of where
+ * the one before it of its track and the time since that one arrived put it, with no discontinuity marked, and the next sample opens a later run for
+ * picture and sound alike. A viewer at home takes its sound from the tier it started where that tier's `sound` reads true, and otherwise from the
+ * sensor's sound tier, which it joins for its sound alone, and a viewer from away takes its sound from the sensor's sound tier, as
+ * {@link CameraAudioTier.source} sets out.
  *
- * The tier has one pacer for every viewer, at home and from away. The library keeps each sample in the tier's camera buffer as it arrives, and the pacer
- * releases it at the moment it falls due on one schedule, read from the stream's own times and the moments its fragments arrived, as `write` sets out: to
- * every viewer joined then, or to none, a picture to no viewer of the live pictures still waiting for a keyframe, as the paragraph below sets out. A
- * fragment is paced from its last byte: the stream's fragment length sets the delay a viewer sees and how many frames the library holds while it paces
- * them alike, and a plugin that wants a short delay writes short fragments, a frame's length the shortest.
+ * The tier has one pacer for every viewer, at home and from away. The library keeps each sample in the tier's camera buffer as it arrives, a recording's
+ * lead-up among them, which it keeps for the recording and sends to no viewer, and the pacer releases every other sample at the moment it falls due on one
+ * schedule, read from the stream's own times and the moments its fragments arrived, as `write` sets out: to every viewer joined then, or to none, a
+ * picture to no viewer of the live pictures still waiting for a keyframe, as the paragraph below sets out. A fragment is paced from its last byte: the
+ * stream's fragment length sets the delay a viewer sees and how many frames the library holds while it paces them alike, and a plugin that wants a short
+ * delay writes short fragments, a frame's length the shortest.
  *
  * A view opens from the camera buffer. A viewer that joins a tier whose buffer keeps a picture keyframe the pacer has released is handed the pictures
  * from the latest such keyframe on, on timestamps that begin past every timestamp the tier has sent and run at many times the stream's speed, lower for a
@@ -200,20 +218,29 @@ export interface TierStream extends ResourceScope {
    */
   readonly tier: Readonly<Required<CameraVideoTier>> & { readonly recorded: boolean, readonly sensorUUID: string, readonly sound: boolean }
   /**
+   * Why the tier's demand was raised, read once as it was raised and left as it is while other joiners come and go: a stream a view raised reads
+   * `'view'` whoever joins its tier later. A camera that records with a prebuffer has its recorded tier's stream read `'keepRunning'` at every start, and
+   * a camera that records on demand has it read `'recording'` at each start the library makes while it holds the tier for recording, whether or not the
+   * plugin also marked the tier `keepRunning`. A plugin writes a recording's lead-up, video and sound from before the start that its source kept, only on a stream
+   * that reads `'recording'`, as {@link TierStream} sets out: lead-up written on any other stream is live video to its viewers.
+   */
+  readonly reason: TierDemandReason
+  /**
    * Writes the stream's next bytes, which may end anywhere in a box. The library keeps each sample in the tier's camera buffer as the write completes its
    * octets and those of every sample the stream places before it, and the tier's one pacer sends it to every consumer of the tier later, a picture to none
    * still waiting for a keyframe, in a turn of its own and never inside this call: a fragment once its last byte is written, its first picture held to the
    * lateness the stream's recent fragments arrived at, by at most 200 milliseconds, and each later sample at its decode time's distance from that picture.
-   * A plugin writes each fragment as it has it and the library sends every viewer one steady schedule. A chunk belongs to the library once written: the
-   * plugin never changes or reuses it, since the library may keep a view of it. A sample whose octets the library cannot send, a picture whose lengths do
-   * not tile it or a sound of no octets, is dropped and counted and reaches no consumer. A sound too long for one packet is dropped and counted as it is
-   * cut for the sessions at home alone, and still reaches every other consumer. A picture keyframe whose sample and initialization segment lack HEVC's
-   * video, sequence or picture parameter set between them is sent as it stands, with one `stream-fault` problem for such a keyframe. Bytes the library
-   * cannot read, a sample whose decode time does not rise past the one before it in its track since the stream's last initialization segment or
-   * discontinuity, a stream whose initialization segment holds no video track, and a silence, no picture within the bounds
-   * {@link MultiTierStreamingDelegate.tierDemandStarted} sets out whatever sound is written, fail the tier with a `stream-failed` problem saying what was
-   * wrong, as {@link TierStream.fail} does, after which nothing more of the stream is sent and every chunk is ignored. A version 0 `tfdt`'s 32-bit decode
-   * time that wraps to zero past its last value is no step back: the stream's decode times carry on past the wrap.
+   * A recording's lead-up is kept for the recording and sent to no viewer. A plugin writes each fragment as it has it and the library sends every viewer
+   * one steady schedule. A chunk belongs to the library once written: the plugin never changes or reuses it, since the library may keep a view of it. A
+   * sample whose octets the library cannot send, a picture whose lengths do not tile it or a sound of no octets, is dropped and counted and reaches no
+   * consumer. A sound too long for one packet is dropped and counted as it is cut for the sessions at home alone, and still reaches every other
+   * consumer. A picture keyframe whose sample and initialization segment lack HEVC's video, sequence or picture parameter set between them is sent as it
+   * stands, with one `stream-fault` problem for such a keyframe. Bytes the library cannot read, a sample whose decode time does not rise past the one
+   * before it in its track since the stream's last initialization segment or discontinuity, a stream whose initialization segment holds no video track,
+   * and a silence, no picture within the bounds {@link MultiTierStreamingDelegate.tierDemandStarted} sets out whatever sound is written, fail the tier
+   * with a `stream-failed` problem saying what was wrong, as {@link TierStream.fail} does, after which nothing more of the stream is sent and every chunk
+   * is ignored. A version 0 `tfdt`'s 32-bit decode time that wraps to zero past its last value is no step back: the stream's decode times carry on past
+   * the wrap.
    * @param chunk - The bytes.
    */
   write(chunk: Buffer): void
@@ -303,11 +330,12 @@ export interface TalkbackSink {
  * A tier's joiners are the viewers at home and from away, which the tier's one pacer sends the stream to, and the library itself, which holds a tier
  * with no viewer while the camera is in service, its accessory published and its source not stated away: the recorded tier while the user's switch
  * allows recording in the prebuffered mode, and from a hub's recording open while a recording is open or motion is detected in the on-demand mode, and
- * each tier marked {@link CameraVideoTier.keepRunning} while the user's switch allows streaming. An opening needs the tier's stream
- * already running, its frames since its latest keyframe kept in its camera buffer: a view starts at once on a tier the library holds, while the first
- * viewer of any other tier waits for that tier's stream to start and bring its first keyframe. A plugin marks a tier `keepRunning` when its views
- * should start at once, at the cost of that tier's encoding running while nobody watches, and leaves unmarked a tier whose encoding costs too much to run
- * unwatched.
+ * each tier marked {@link CameraVideoTier.keepRunning} while the user's switch allows streaming. A stream's {@link TierStream.reason} names which of them
+ * raised its demand. An opening needs the tier's stream already running, its frames since its latest keyframe kept in its camera buffer: a view starts
+ * at once on a tier the library holds, but where that tier holds a recording's lead-up and no live keyframe yet, the view waits for the first live
+ * keyframe, while the first viewer of any other tier waits for that tier's stream to start and bring its first keyframe. A plugin marks a tier
+ * `keepRunning` when its views should start at once, at the cost of that tier's encoding running while nobody watches, and leaves unmarked a tier whose
+ * encoding costs too much to run unwatched.
  *
  * Each tier's encoding is expected to stay within the bitrates the tier advertises. A heavier stream is accepted and never refused, at the cost
  * {@link TierStream} sets out for the views on it.
@@ -316,14 +344,15 @@ export interface TalkbackSink {
  */
 export interface MultiTierStreamingDelegate {
   /**
-   * Called when a video tier gains its first joiner, its demand carrying the tier's picture and the sound that comes in its stream. A consumer joins a tier
-   * in one step: one of the picture that finds a keyframe the tier's pacer has released in the tier's camera buffer is handed the pictures from the latest
-   * such keyframe on and then each picture the pacer releases, and any other is sent each sample the pacer releases from its join on, a picture from the
-   * next keyframe, as {@link TierStream} sets out. A stream written inside the call reaches every consumer joined by the time it is released, the one
-   * whose join raised the demand among them, an RTP session whose Start raised it too. A rejection of the promise refuses the demand: each join waiting on
-   * it is refused, an RTP session's Start as busy, the stream ignores every write and what the start registered on it is released. A start not settled
-   * within 30 seconds of its call, whoever joined the tier since, is withdrawn: its signal is aborted and every join waiting on it is refused, an RTP
-   * session's Start as busy, as at a rejection.
+   * Called when a video tier gains its first joiner, which the stream's {@link TierStream.reason} names, its demand carrying the tier's picture and the
+   * sound that comes in its stream. A consumer joins a tier in one step: one of the picture that finds a keyframe the tier's pacer has released in the
+   * tier's camera buffer is handed the pictures from the latest such keyframe on and then each picture the pacer releases, and any other is sent each
+   * sample the pacer releases from its join on, a picture from the next keyframe, as {@link TierStream} sets out. A stream written inside the call reaches
+   * every consumer joined by the time it is released, the one whose join raised the demand among them, an RTP session whose Start raised it too, but for
+   * a recording's lead-up, which the recording alone reads. A rejection of the promise refuses the demand: each join waiting on it is refused, an RTP
+   * session's Start as busy, the stream ignores every write and what the start registered on it is released. A start not settled within 30 seconds of
+   * its call, whoever joined the tier since, is withdrawn: its signal is aborted and every join waiting on it is refused, an RTP session's Start as busy,
+   * as at a rejection.
    *
    * A started stream is held to its silence bounds, whoever joined the tier: its first picture within 30 seconds of the start's settling, a picture written
    * inside the call counting, and each later picture within 10 seconds of the one before. Sound counts for neither. A stream that misses a bound fails
@@ -486,9 +515,10 @@ export interface CameraVideoTier {
   peakBitrate?: number
   /**
    * Whether the library holds the tier while the user's switch allows streaming and the camera is in service, its accessory published and its source
-   * not stated away, raising its demand through `tierDemandStarted` with no viewer and asking for it again after a failure, as it holds the recorded tier
-   * in the prebuffered mode while the user's switch allows recording and the camera is in service. A recorded tier marked in the on-demand mode serves a
-   * hub's recording at once from its latest keyframe. A tier left unmarked is raised only on demand. `false` by default.
+   * not stated away, raising its demand through `tierDemandStarted` with no viewer, its stream's {@link TierStream.reason} reading `'keepRunning'` unless
+   * a recording on demand holds the tier too, and asking for it again after a failure, as it holds the recorded tier in the prebuffered mode while the
+   * user's switch allows recording and the camera is in service. A recorded tier marked in the on-demand mode serves a hub's recording at once from its
+   * latest keyframe. A tier left unmarked is raised only on demand. `false` by default.
    */
   keepRunning?: boolean
 }
@@ -713,7 +743,8 @@ export interface CameraSnapshotRequest {
    */
   readonly sensorUUID: string
   /**
-   * The newest keyframe of that sensor's best running tier, as the camera controller's `latestKeyframe` answers it, where the library holds one.
+   * The newest keyframe of that sensor's best running tier, as the camera controller's `latestKeyframe` answers it, where the library holds one: none
+   * from a tier for as long as its newest keyframe is a recording's lead-up, which lasts past the lead-up's end until the tier's first live keyframe.
    */
   readonly keyframe?: CameraKeyframe
 }

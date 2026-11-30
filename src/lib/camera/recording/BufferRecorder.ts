@@ -75,7 +75,7 @@ export function validateBufferRecordingOptions(options: CameraBufferRecordingOpt
 
   if (prebuffer === 0) {
     throw new TypeError('The prebuffer of the camera capabilities block\'s recording option is 0, but a prebuffered recording reaches back at least 1 '
-      + 'millisecond: a camera that records with no lead-up states the mode \'onDemand\'.')
+      + 'millisecond: a camera that keeps no prebuffer states the mode \'onDemand\'.')
   }
 
   const settled = (mode === 'onDemand')
@@ -318,10 +318,12 @@ interface OpenedTracks {
  * segment cut at a keyframe keeps within already, the buffer dropping a keyframe its newest picture reaches back past: its newest picture's stand-in is
  * cut to the time that reach leaves it, and a newest picture it leaves none is left out and counted as dropped. A segment under the reach is written as
  * it stands. A segment whose pictures span no time, a run's lone picture of no length before any picture's length is known, is not sent, and the next
- * run's first picture takes the decode time it would have held. After a run's end the recording carries on from the next keyframe the buffer keeps. Its
- * packets wait in a queue its iterable reads, the initialization segment first, each segment's packet carrying the wall clock its first picture was
- * taken at. An end the recorder makes itself ends its iterable with the end marker once a media segment has gone, and before any, the recording waiting
- * or opened on its initialization segment alone, with a throw naming the close's reason, which the recording stream turns into a close to the hub.
+ * run's first picture takes the decode time it would have held. After a run's end the recording carries on from the next keyframe the buffer keeps, the
+ * lead-up a restart brings included, which means a clip can repeat video the restart hands over again and loses none, the repeat standing in the clip's
+ * time like any other video. Its packets wait in a queue its iterable reads, the initialization segment first, each segment's packet carrying the wall
+ * clock its first picture was taken at. An end the recorder makes itself ends its iterable with the end marker once a media segment has gone, and before
+ * any, the recording waiting or opened on its initialization segment alone, with a throw naming the close's reason, which the recording stream turns into
+ * a close to the hub.
  */
 class OpenRecording implements BufferPlace {
   keyframe?: BufferedSample
@@ -444,8 +446,9 @@ class OpenRecording implements BufferPlace {
   }
 
   /* A recording holding no keyframe takes its place at the first the buffer keeps: a waiting recording opens there where the buffer is ready, a keyframe
-   * a decoder cannot read passed over, and an opened one carries on there after a run's end. Sound timed inside a segment already sent is counted as
-   * dropped.
+   * a decoder cannot read passed over, its lead-up's first where the stream brings one, and an opened one carries on there after a run's end, the
+   * lead-up a restart brings included. A clip can therefore repeat video the restart hands over again, and it loses none: the repeat stands in the clip's
+   * time like any other video. Sound timed inside a segment already sent is counted as dropped.
    */
   taken(sample: BufferedSample): void {
     if (sample.track.medium === 'video') {
@@ -868,8 +871,8 @@ class OpenRecording implements BufferPlace {
  * camera was reset or removed. An open it admits begins a recording once it is answered, told of through `recording-started` with that same start,
  * which yields an initialization segment of the picture and, unless Recording Audio Active reads off at the open, the sound, and then segments, those the
  * buffer holds whole at once and each later one as the fragment holding its closing keyframe ends. In the on-demand mode a recording on a buffer that is
- * not ready waits for the stream's first decodable keyframe, which it opens on with no lead-up, through every failure of its stream, and the failsafe
- * ends a recording still waiting `DELEGATE_CALL_TIMEOUT` after the hub's open, whatever its stream does.
+ * not ready waits through every failure of its stream for the stream's first decodable keyframe, its lead-up's where the stream brings one, and opens on
+ * it, and the failsafe ends a recording still waiting `DELEGATE_CALL_TIMEOUT` after the hub's open, whatever its stream does.
  *
  * A recording ends once, after its last whole segment, its `recording-ended` emitted as the end is decided: at the hub's acknowledgement or close, a close
  * telling the reason the hub named and a close with the reason TIMEOUT raising one `recording-timed-out` problem, and at an end the recorder makes itself,

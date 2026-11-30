@@ -1,5 +1,6 @@
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
 import type { CameraProblemKind } from '../diagnostics/problems.js'
+import type { TierDemandReason } from '../StreamingOptions.js'
 import type { Tier, TierHold, TierHolder, TierTable } from '../TierTable.js'
 import type { BufferedSample, BufferPlace, TierBuffer } from './CameraBuffer.js'
 
@@ -14,11 +15,11 @@ const FIRST_WAIT = 1000
 const LONGEST_WAIT = 30 * 1000
 
 /**
- * Why the library holds a tier: it is the recorded tier, held while the user's switch allows recording in the prebuffered mode and while a recording is
- * open or motion is detected in the on-demand mode, or it is marked `keepRunning` and the user's switch allows streaming, each while the camera is in
- * service, its accessory published and its source not stated away.
+ * Why the library holds a tier, in the words a tier's stream states its demand's reason in: `'recording'`, the recorded tier, held while the user's switch
+ * allows recording in the prebuffered mode and while a recording is open or motion is detected in the on-demand mode, or `'keepRunning'`, a tier marked
+ * `keepRunning` while the user's switch allows streaming, each while the camera is in service, its accessory published and its source not stated away.
  */
-export type TierKeeperReason = 'kept-running' | 'recording'
+export type TierKeeperReason = Exclude<TierDemandReason, 'view'>
 
 /**
  * What a keeper holds and how it reaches it: the callback that tells an open recording of a gap, the prebuffer the tier's buffer spans while the keeper
@@ -32,7 +33,8 @@ export interface TierKeeperOptions {
    */
   readonly gap?: () => void
   /**
-   * How far back the tier's buffer reaches while the keeper holds the tier for its recording, in milliseconds.
+   * How far back the tier's buffer reaches while the keeper holds the tier for its recording, in milliseconds. A prebuffer of 0, the on-demand mode's, is
+   * also what has the keeper's join state `'recording'` for the demand it raises while the recording reason stands.
    */
   readonly prebuffer: number
   /**
@@ -129,10 +131,12 @@ class KeptHold implements BufferPlace, TierHolder {
 /**
  * The library's own hold of one video tier, the one keeper of its tier, kept for as long as any of its reasons stands: raised for its first reason, it
  * joins the tier through the table with no consumer, with a holder that carries no connection, which raises the tier's demand and calls
- * `tierDemandStarted` when the tier has none, and reads its clocks from a place of its own in the tier's buffer, which holds no keyframe; released from
- * its last, it leaves the demand, which ends with its last join as any demand does, and every clock it runs stops. The tier's buffer spans the prebuffer
- * while the recording reason stands and nothing otherwise, the head moving at once as the span falls, whatever other reason holds the tier. A closed
- * keeper takes no reason, and once the reasons that stood are released it holds nothing, whatever is raised after.
+ * `tierDemandStarted` when the tier has none, stating the reason that demand's stream reads from the reasons standing at that join, `'recording'` while the
+ * recording reason stands on a keeper of no prebuffer and `'keepRunning'` otherwise, and reads its clocks from a place of its own in the tier's buffer,
+ * which holds no keyframe; released from its last, it leaves the demand, which ends with its last join as any demand does, and every clock it runs
+ * stops. The tier's buffer spans the prebuffer while the recording reason stands and nothing otherwise, the head moving at once as the span falls,
+ * whatever other reason holds the tier. A closed keeper takes no reason, and once the reasons that stood are released it holds nothing, whatever is
+ * raised after.
  *
  * A start still pending is waited on as the engine's joins wait, with no bound of the keeper's own: the start's own bound, `DELEGATE_CALL_TIMEOUT` counted
  * once from its call whoever joined it, withdraws a start that never settles, the hold among the joins it refuses, and a join onto a demand whose start is
@@ -305,6 +309,15 @@ export class TierKeeper implements Disposable {
       : 0
   }
 
+  // The reason the keeper's join states for a demand it raises, read from what the span reads, the recording reason and the prebuffer: 'recording' while
+  // the recording reason stands on a keeper of no prebuffer, the on-demand mode's, and 'keepRunning' otherwise, a prebuffered recording's hold among them,
+  // since its stream runs whether or not a hub records.
+  private get demandReason(): TierKeeperReason {
+    return (this.reasons.has('recording') && (this.options.prebuffer === 0))
+      ? 'recording'
+      : 'keepRunning'
+  }
+
   // Releases the hold, and does nothing while it is not raised.
   private releaseHold(): void {
     if (this.target === undefined) {
@@ -351,7 +364,7 @@ export class TierKeeper implements Disposable {
     this.held = held
     tier.buffer.takePlace(held)
 
-    const hold = held.hold = table.hold(tier, held)
+    const hold = held.hold = table.hold(tier, held, this.demandReason)
 
     if (held.dropped) {
       hold.release()

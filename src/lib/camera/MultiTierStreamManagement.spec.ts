@@ -2450,7 +2450,7 @@ describe('multiTierStreamManagement', () => {
 
       // Another holder raises the sound tier again, whose stream writes a sound, and the view's own tier writes a keyframe, timed past every picture it
       // handed over through the bound.
-      const raised = table.hold(soundTier, scriptedHolder())
+      const raised = table.hold(soundTier, scriptedHolder(), 'recording')
 
       writeTierFrame(streamOf(delegate, 1), 'audio', {
         data: Buffer.alloc(60, 1),
@@ -2480,7 +2480,7 @@ describe('multiTierStreamManagement', () => {
       const from = await endpoint()
       const connection = buildEmitterConnection()
       const answer = await streaming(service, connection, from, 2)
-      const other = table.hold(table.videoTiers.get(1)!, scriptedHolder())
+      const other = table.hold(table.videoTiers.get(1)!, scriptedHolder(), 'recording')
 
       writeTierFrame(streamOf(delegate, 1), 'audio', {
         data: Buffer.alloc(60, 1),
@@ -2515,7 +2515,7 @@ describe('multiTierStreamManagement', () => {
       const { delegate, service, table } = harness({ tiers: SHARED_TIERS })
       const soundTier = table.videoTiers.get(1)!
       // Another holder keeps the sound's tier past its failure, and the failed demand stands until that holder releases.
-      const other = table.hold(soundTier, scriptedHolder())
+      const other = table.hold(soundTier, scriptedHolder(), 'recording')
 
       await settle()
       streamOf(delegate, 1).fail('The sound encoder crashed.')
@@ -2531,7 +2531,7 @@ describe('multiTierStreamManagement', () => {
       expect(endsOf(delegate, 1)).toBe(1)
 
       // A later holder of the sound's tier, as the recorded tier's keeper asking again, raises a demand of its own.
-      const later = table.hold(soundTier, scriptedHolder())
+      const later = table.hold(soundTier, scriptedHolder(), 'recording')
 
       await settle()
 
@@ -3440,7 +3440,7 @@ describe('multiTierStreamManagement', () => {
 
       // The library alone holds the tier while a keyframe of 2100 packets, past the 2048 a video pool holds, and a picture of 10 behind it fall due, which is why
       // nothing is sent before the session joins.
-      table.hold(table.videoTiers.get(1)!, scriptedHolder())
+      table.hold(table.videoTiers.get(1)!, scriptedHolder(), 'recording')
       await settle()
 
       const stream = streamOf(delegate)

@@ -69,6 +69,12 @@ export interface BufferedSample {
    */
   readonly wallClock?: number
   /**
+   * Whether the sample is a recording's lead-up, video or sound its stream states as taken before an on-demand recording's start, or a sound that states
+   * no time handed over on such a stream ahead of its first live picture, whether or not any lead-up video comes with it, which the recorder reads and no
+   * viewer is sent: present, as `true`, only on such a sample.
+   */
+  readonly leadUp?: true
+  /**
    * The sample's decode time in whole microseconds, which the buffer compares its tracks on.
    */
   readonly time: number
@@ -184,6 +190,9 @@ interface TrackRun {
  *
  * The buffer offers one walk from a keyframe on, which a recording's segments read and a view's opening reads. A view's opening holds no place: it reads
  * the walk from its keyframe while the buffer keeps that keyframe, and once the buffer lets it go reads the buffer's keyframes again.
+ *
+ * A sample its tier's demand hands over as a recording's lead-up is kept with that mark, and the buffer treats it as any other sample in every rule
+ * above. The recorder reads it, while its keyframe lookup answers no keyframe that is lead-up, which means no view opens on one.
  */
 export class TierBuffer {
   /**
@@ -308,9 +317,10 @@ export class TierBuffer {
    * ends it on a track it holds a run of, a sample that brings a mark and a leap ending it once. The mark is spent at this sample whatever it ends.
    * @param sample - The sample, whose octets the buffer keeps as they are.
    * @param moment - The moment the sample arrived, in milliseconds of the steady clock.
+   * @param leadUp - Whether the sample is a recording's lead-up, as the tier's demand reads it, which the kept sample is marked with.
    */
-  take(sample: Mp4StreamSample, moment: number): void {
-    const kept = keptOf(sample, moment, this.fragmentCount, this.sampleCount++)
+  take(sample: Mp4StreamSample, moment: number, leadUp = false): void {
+    const kept = keptOf(sample, moment, this.fragmentCount, this.sampleCount++, leadUp)
     const { medium } = sample.track
     const run = this.runs[medium]
     const restarted = this.marked && this.holdsRun
@@ -408,12 +418,18 @@ export class TierBuffer {
   }
 
   /**
-   * The latest keyframe the buffer keeps that the stream delivered before a place in its delivery order.
+   * The latest keyframe the buffer keeps that the stream delivered before a place in its delivery order, and none where that keyframe is a recording's
+   * lead-up: a demand's lead-up video comes ahead of all its live video, which means no live keyframe stands before the place then. Every view's opening,
+   * every answer to a viewer's keyframe request and every snapshot reads its keyframe here.
    * @param before - The place, a sample's order, which the keyframe stands before.
-   * @returns The keyframe, or `undefined` when the buffer keeps none before that place.
+   * @returns The keyframe, or `undefined` when the buffer keeps none before that place or the latest it keeps there is a recording's lead-up.
    */
   keyframeBefore(before: number): BufferedSample | undefined {
-    return this.keyframes.findLast(keyframe => keyframe.order < before)
+    const keyframe = this.keyframes.findLast(kept => kept.order < before)
+
+    return (keyframe?.leadUp === true)
+      ? undefined
+      : keyframe
   }
 
   /**
@@ -722,11 +738,46 @@ export function takenAt(sample: BufferedSample): number {
 }
 
 // A sample as the buffer keeps it: its own octets and times, with its decode time in microseconds, the moment it arrived, the fragment it arrived in, its
-// place in the delivery order and the wall clock its stream states for it, where it states one. Each shape is a literal of its own, which builds a kept
-// sample once and leaves out a wall clock its stream does not state rather than holding it undefined.
-function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order: number): KeptSample {
+// place in the delivery order, the wall clock its stream states for it, where it states one, and the mark of a recording's lead-up, where its demand marks
+// it. Each shape is a literal of its own, which builds a kept sample once and leaves out a wall clock its stream does not state and a mark the sample does
+// not carry rather than holding them undefined. A marked sample with no wall clock is a sound that states no time, which a recording's demand marks inside
+// its lead-up window up to its first video that is no lead-up, whether or not lead-up video came before it.
+function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order: number, leadUp: boolean): KeptSample {
   const { compositionOffset, data, decodeTime, duration, sync, track, wallClock } = sample
   const time = Number(decodeTime * MICROSECONDS / BigInt(track.timescale))
+
+  if (leadUp) {
+    return wallClock === undefined
+      ? {
+          arrival: moment,
+          compositionOffset,
+          data,
+          decodeTime,
+          duration,
+          fragment,
+          leadUp,
+          order,
+          settled: false,
+          sync,
+          time,
+          track,
+        }
+      : {
+          arrival: moment,
+          compositionOffset,
+          data,
+          decodeTime,
+          duration,
+          fragment,
+          leadUp,
+          order,
+          settled: false,
+          sync,
+          time,
+          track,
+          wallClock,
+        }
+  }
 
   return wallClock === undefined
     ? {

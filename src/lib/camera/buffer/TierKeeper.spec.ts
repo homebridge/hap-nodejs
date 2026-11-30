@@ -481,7 +481,7 @@ describe('tierKeeper', () => {
       ]
       const readings: number[][] = []
 
-      keeper.raise('kept-running')
+      keeper.raise('keepRunning')
       await settle()
       readings.push(reading())
       keeper.raise('recording')
@@ -490,7 +490,7 @@ describe('tierKeeper', () => {
       keeper.release('recording')
       readings.push(reading())
       keeper.raise('recording')
-      keeper.release('kept-running')
+      keeper.release('keepRunning')
       readings.push(reading())
       keeper.release('recording')
       await settle()
@@ -498,7 +498,7 @@ describe('tierKeeper', () => {
       keeper.raise('recording')
       await settle()
       keeper.close()
-      keeper.raise('kept-running')
+      keeper.raise('keepRunning')
       readings.push(reading())
       keeper.release('recording')
       await settle()
@@ -611,6 +611,78 @@ describe('tierKeeper', () => {
           'audio 1',
         ],
       ])
+    })
+  })
+
+  describe('the reason its join states', () => {
+    // A keeper of no prebuffer, the on-demand mode's, states recording while the recording reason stands, and one of a prebuffer states keepRunning.
+    const KEEPERS = [
+      { prebuffer: 0, recording: 'recording' },
+      { prebuffer: 2000, recording: 'keepRunning' },
+    ] as const
+
+    // The reason each start of the keeper's tier read, in the order of the starts.
+    function reasons(delegate: ScriptedTierDelegate): string[] {
+      return streamsOf(delegate).map(({ reason }) => reason)
+    }
+
+    // A keeper of the prebuffer given on the fake clock, whose tier's failed streams warn on no console.
+    function fakedKeeper(prebuffer: number): Rig {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      return rig(prebuffer)
+    }
+
+    it.each(KEEPERS)('states keepRunning on a keeper of a prebuffer of $prebuffer raised for keepRunning, and a raise for the recording reason onto '
+      + 'that running hold starts nothing', async ({ prebuffer }) => {
+      const { delegate, keeper } = fakedKeeper(prebuffer)
+
+      keeper.raise('keepRunning')
+      await settle()
+      keeper.raise('recording')
+      await settle()
+
+      expect(reasons(delegate)).toEqual(['keepRunning'])
+    })
+
+    it.each(KEEPERS)('states $recording on a keeper of a prebuffer of $prebuffer raised for the recording reason alone', async ({ prebuffer, recording }) => {
+      const { delegate, keeper } = fakedKeeper(prebuffer)
+
+      keeper.raise('recording')
+      await settle()
+
+      expect(reasons(delegate)).toEqual([recording])
+    })
+
+    it.each(KEEPERS)('states $recording on a keeper of a prebuffer of $prebuffer at its join after a failure while both reasons stand', async ({
+      prebuffer,
+      recording,
+    }) => {
+      const { delegate, keeper } = fakedKeeper(prebuffer)
+
+      keeper.raise('keepRunning')
+      keeper.raise('recording')
+      await settle()
+      streamOf(delegate).fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(1000)
+
+      expect(reasons(delegate)).toEqual(['keepRunning', recording])
+    })
+
+    it.each(KEEPERS)('states $recording on a keeper of a prebuffer of $prebuffer at the join of a raiseNow for the recording reason that clears an '
+      + 'armed ask while keepRunning stands', async ({ prebuffer, recording }) => {
+      const { delegate, keeper } = fakedKeeper(prebuffer)
+
+      keeper.raise('keepRunning')
+      await settle()
+      streamOf(delegate).fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(10)
+      keeper.raiseNow('recording')
+
+      expect(reasons(delegate)).toEqual(['keepRunning', recording])
     })
   })
 
@@ -751,7 +823,7 @@ describe('tierKeeper', () => {
 
       pendingStart(delegate)
 
-      const other = table.hold(table.videoTiers.get(1)!, scriptedHolder())
+      const other = table.hold(table.videoTiers.get(1)!, scriptedHolder(), 'recording')
 
       await vi.advanceTimersByTimeAsync(10000)
       other.release()
@@ -2033,7 +2105,7 @@ describe('tierKeeper', () => {
 
       it.each([
         { reason: 'recording' as const },
-        { reason: 'kept-running' as const },
+        { reason: 'keepRunning' as const },
       ])('asks in its own turn on a keeper raised for $reason whose ask is armed after a refused start, and none at the old ask\'s moment, the next '
         + 'start after a refusal of that one a second on and one tier-failed standing across the call', async ({ reason }) => {
         fakeClock()
@@ -2067,14 +2139,14 @@ describe('tierKeeper', () => {
           hold: 'a start pending',
           raised: async ({ delegate, keeper }: Rig): Promise<void> => {
             pendingStart(delegate)
-            keeper.raise('kept-running')
+            keeper.raise('keepRunning')
             await settle()
           },
         },
         {
           hold: 'a stream running',
           raised: async ({ delegate, keeper }: Rig): Promise<void> => {
-            keeper.raise('kept-running')
+            keeper.raise('keepRunning')
             await settle()
             streamOf(delegate).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
             streamOf(delegate).write(fragmentAt(0, true))
@@ -2083,7 +2155,7 @@ describe('tierKeeper', () => {
         {
           hold: 'the wait on a failed demand another holder keeps',
           raised: async ({ delegate, keeper, table }: Rig): Promise<void> => {
-            keeper.raise('kept-running')
+            keeper.raise('keepRunning')
             await settle()
             streamOf(delegate).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
             streamOf(delegate).write(fragmentAt(0, true))
@@ -2123,7 +2195,7 @@ describe('tierKeeper', () => {
 
         const { delegate, keeper, table } = rig(2000)
 
-        keeper.raise('kept-running')
+        keeper.raise('keepRunning')
         await settle()
         streamOf(delegate).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
         streamOf(delegate).write(fragmentAt(0, true))

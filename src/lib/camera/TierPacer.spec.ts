@@ -1,11 +1,11 @@
 import type { Mock, MockInstance } from 'vitest'
 
-import type { ScriptedTierDelegate } from '../../test-utils/cameraFixtures.js'
+import type { FrameOptions, ScriptedTierDelegate } from '../../test-utils/cameraFixtures.js'
 import type { Deferred } from '../../test-utils/settle.js'
 import type { CameraReporter } from './diagnostics/CameraReporter.js'
 import type { CameraProblem } from './diagnostics/problems.js'
 import type { Mp4StreamSample } from './mp4/Mp4StreamReader.js'
-import type { CameraKeyframe, MultiTierStreamingDelegate, SensorStreamTiers, StreamTierMedium, TierStream } from './StreamingOptions.js'
+import type { CameraKeyframe, MultiTierStreamingDelegate, SensorStreamTiers, StreamTierMedium, TierDemandReason, TierStream } from './StreamingOptions.js'
 import type { KeyframeAnswer, PacketConsumer, StartAnswer, Tier, TierDemand, TierHold, TierHolder } from './TierTable.js'
 
 import { Buffer } from 'node:buffer'
@@ -17,6 +17,7 @@ import {
   disposedOf,
   endsOf,
   FIRST_VIDEO_SENSOR,
+  frames,
   openingStamp,
   pendingStart,
   scriptedTierDelegate,
@@ -36,6 +37,7 @@ import {
 } from '../../test-utils/mp4Fixtures.js'
 import { detachedReporter, problemsOf } from '../../test-utils/reporterFixtures.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
+import { ntpTime } from '../util/ntp.js'
 import { TierBuffer } from './buffer/CameraBuffer.js'
 import { Mp4StreamReader } from './mp4/Mp4StreamReader.js'
 import { ClockRun } from './rtp/RTPClock.js'
@@ -763,7 +765,7 @@ describe('tierPacer', () => {
       const silence = 1
 
       // A picture let go as it falls due while the library alone holds the tier, and a keyframe that falls due after a viewer joins, its first picture.
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         pictures: [100 / 3],
@@ -797,7 +799,7 @@ describe('tierPacer', () => {
 
       // Pictures a third of a second long on their own time: the first two, neither a keyframe, arrive while the library alone holds the tier, which is why a viewer
       // joining at 500 ms joins the live releases. The third, a keyframe, arrives after the join.
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         pictures: [1000 / 3],
@@ -831,7 +833,7 @@ describe('tierPacer', () => {
 
       // A second-long picture on its own time and a picture 100 ms late while the library alone holds the tier, neither a keyframe, then a viewer, and a
       // keyframe on its own time, held to the late one's target less 0.9 s of fall.
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         pictures: [1000],
@@ -861,7 +863,7 @@ describe('tierPacer', () => {
 
       // Pictures that are no keyframe, each with its sound, fall due while the library alone holds the tier, and a keyframe with its sound arrives after a
       // viewer of the picture and the sound joins. The sound, which waits for no keyframe, reads what the join let go as the picture does.
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         pictures: [100 / 3],
@@ -970,7 +972,7 @@ describe('tierPacer', () => {
 
     it('sends a viewer nothing after its hold\'s release, and leaves no timer after the demand\'s end', async () => {
       const { at, delegate, stream, table, tier, view } = rig()
-      const library = table.hold(tier, scriptedHolder())
+      const library = table.hold(tier, scriptedHolder(), 'recording')
       const { hold, releases } = view()
 
       stream().write(tierStreamInitialization())
@@ -1146,7 +1148,7 @@ describe('tierPacer', () => {
 
       // While the library alone holds the tier, its first picture falls due as it arrives and opens the run, and the keyframe arrives behind pictures
       // the pacer still holds when the viewers join.
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         pictures: [100 / 3, 100 / 3, 100 / 3, 100 / 3],
@@ -1215,7 +1217,7 @@ describe('tierPacer', () => {
 
       // While the library alone holds the tier, a run of pictures that are no keyframe, the second still held when the viewers join, and the next keyframe
       // after the join.
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         pictures: [100 / 3, 100 / 3],
@@ -1269,7 +1271,7 @@ describe('tierPacer', () => {
 
       // A keyframe and the pictures after it fall due while the library alone holds the tier. The viewers open from that keyframe, and more pictures
       // follow live once their openings are level.
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         keyframe: true,
@@ -1296,7 +1298,7 @@ describe('tierPacer', () => {
 
       // While the library alone holds the tier, pictures that are no keyframe arrive. The viewer joins and waits, and its request comes in the turn the keyframe
       // arrives, which falls due on its arrival: the answer opens it from that keyframe before the keyframe's own live release.
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         pictures: [100 / 3, 100 / 3],
@@ -1430,7 +1432,7 @@ describe('tierPacer', () => {
           + 'from that stream: no view of its sensor and no recording of the tier has sound.',
         tierId: 1,
       })
-      const first = table.hold(soundTier, scriptedHolder())
+      const first = table.hold(soundTier, scriptedHolder(), 'recording')
 
       await settle()
       streamsOf(delegate, 1)[0].write(silent)
@@ -1439,7 +1441,7 @@ describe('tierPacer', () => {
       expect(problems).toEqual([fault])
 
       first.release()
-      table.hold(soundTier, scriptedHolder())
+      table.hold(soundTier, scriptedHolder(), 'recording')
       await settle()
       streamsOf(delegate, 1)[1].write(silent)
 
@@ -1454,7 +1456,7 @@ describe('tierPacer', () => {
       const delegate = scriptedTierDelegate()
       const table = new TierTable(delegate, tiers, options => new TierBuffer(options), reporter)
 
-      table.hold(table.videoTiers.get(tierId)!, scriptedHolder())
+      table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording')
       await settle()
       streamsOf(delegate, tierId)[0].write(tierStreamInitialization({ sound: false }))
       await settle()
@@ -1473,7 +1475,7 @@ describe('tierPacer', () => {
         if (held === 'a viewer') {
           view()
         } else {
-          table.hold(tier, scriptedHolder())
+          table.hold(tier, scriptedHolder(), 'recording')
         }
 
         stream().write(tierStreamInitialization())
@@ -1590,7 +1592,7 @@ describe('tierPacer', () => {
       async () => {
         const { at, stream, table, tier, view } = rig()
 
-        table.hold(tier, scriptedHolder())
+        table.hold(tier, scriptedHolder(), 'recording')
         stream().write(tierStreamInitialization())
 
         for (let index = 0; index < 10; index++) {
@@ -1633,7 +1635,7 @@ describe('tierPacer', () => {
     it('opens a viewer of a tier with a prebuffer from its latest keyframe released, not from the head the prebuffer holds', async () => {
       const { at, stream, table, tier, view } = rig()
 
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       tier.buffer.span = 5000
       stream().write(tierStreamInitialization())
 
@@ -1666,7 +1668,7 @@ describe('tierPacer', () => {
     it('hands each of two viewers opening in one turn every picture of its opening once, and each release after it once', async () => {
       const { at, stream, table, tier, view } = rig()
 
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         keyframe: true,
@@ -2222,7 +2224,7 @@ describe('tierPacer', () => {
       const pictures = placements(table, tier)
       const sounds = placements(table, tier, 'audio')
 
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       stream().write(tierStreamInitialization())
 
       for (let index = 0; index < 10; index++) {
@@ -2381,7 +2383,7 @@ describe('tierPacer', () => {
         const zero = performance.now()
 
         opens.mockClear()
-        table.hold(tier, scriptedHolder())
+        table.hold(tier, scriptedHolder(), 'recording')
         stream().write(tierStreamInitialization())
         stream().write(fragment({
           keyframe: true,
@@ -2540,7 +2542,7 @@ describe('tierPacer', () => {
           }
         })
 
-        table.hold(tier, scriptedHolder())
+        table.hold(tier, scriptedHolder(), 'recording')
 
         const hold = table.joinFrames(tier, 'video', scriptedHolder(), { take })
 
@@ -2642,7 +2644,7 @@ describe('tierPacer', () => {
         } else {
           // The library holds the tier, whose stream has started and written a picture that is no keyframe, let go as it falls due before the viewer
           // joins, and the viewer, joined to the live releases, makes its request before the stream's next keyframe.
-          table.hold(tier, scriptedHolder())
+          table.hold(tier, scriptedHolder(), 'recording')
           await settle()
           stream().write(tierStreamInitialization())
           stream().write(fragment({
@@ -2684,7 +2686,7 @@ describe('tierPacer', () => {
       // takes, which takes it off with its hold left unreleased, and a viewer whose hold is released.
       const { at, stream, table, tier, view } = rig()
       const live = view()
-      const alone = table.hold(tier, scriptedHolder())
+      const alone = table.hold(tier, scriptedHolder(), 'recording')
       const thrown = table.joinFrames(tier, 'video', scriptedHolder(), {
         take: () => {
           throw new Error('The viewer\'s stream failed.')
@@ -3155,7 +3157,7 @@ describe('tierPacer', () => {
           order.push('older')
         })
         written.defer(() => {
-          const held = table.hold(tier, scriptedHolder())
+          const held = table.hold(tier, scriptedHolder(), 'recording')
 
           inside.push([held.waiting, held.started, delegate.tierDemandStarted.mock.calls.length])
           order.push('newer')
@@ -4383,7 +4385,7 @@ describe('tierPacer', () => {
         const { at, delegate, table } = rig()
         const best = table.videoTiers.get(1)!
 
-        table.hold(table.videoTiers.get(2)!, scriptedHolder())
+        table.hold(table.videoTiers.get(2)!, scriptedHolder(), 'recording')
         await at(0)
 
         const lesser = startStream(streamsOf(delegate, 2)[0], 120)
@@ -4393,7 +4395,7 @@ describe('tierPacer', () => {
         expect(best.demand).toBeUndefined()
         expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(1)
 
-        table.hold(best, scriptedHolder())
+        table.hold(best, scriptedHolder(), 'recording')
         await at(0)
 
         const bestKeyframe = startStream(streamsOf(delegate, 1)[0], 140)
@@ -4410,7 +4412,7 @@ describe('tierPacer', () => {
       expect(table.latestKeyframe()).toBeUndefined()
       expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
 
-      const holds = [1, 2].map(tierId => table.hold(table.videoTiers.get(tierId)!, scriptedHolder()))
+      const holds = [1, 2].map(tierId => table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording'))
 
       await at(0)
 
@@ -4467,7 +4469,7 @@ describe('tierPacer', () => {
       + 'age by the steady clock', async () => {
       const { at, stream, table, tier } = rig()
 
-      table.hold(tier, scriptedHolder())
+      table.hold(tier, scriptedHolder(), 'recording')
       await at(0)
       startStream(stream(), 100)
 
@@ -4500,7 +4502,7 @@ describe('tierPacer', () => {
       const { at, delegate, table } = rig()
 
       // The fixture's third tier runs at 15 frames a second, an interval of 6000 ticks of the picture's 90 kHz track.
-      table.hold(table.videoTiers.get(3)!, scriptedHolder())
+      table.hold(table.videoTiers.get(3)!, scriptedHolder(), 'recording')
       await at(0)
 
       const stream = streamsOf(delegate, 3)[0]
@@ -4545,7 +4547,7 @@ describe('tierPacer', () => {
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const lines = captureDebug('HAP-NodeJS:*')
       const { at, delegate, table } = rig()
-      const [, lesserHold] = [1, 2].map(tierId => table.hold(table.videoTiers.get(tierId)!, scriptedHolder()))
+      const [, lesserHold] = [1, 2].map(tierId => table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording'))
 
       await at(0)
 
@@ -4598,7 +4600,7 @@ describe('tierPacer', () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const { at, delegate, table } = rig()
 
-      table.hold(table.videoTiers.get(1)!, scriptedHolder())
+      table.hold(table.videoTiers.get(1)!, scriptedHolder(), 'recording')
       await at(0)
 
       const stream = streamsOf(delegate, 1)[0]
@@ -4621,6 +4623,549 @@ describe('tierPacer', () => {
 
       expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(keyframe.data)
       expect(warn).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('the reason a demand states', () => {
+    it('states view for a demand a packet join or a frame join raises and the reason a hold states for one it raises, and leaves a running demand\'s '
+      + 'reason as it stands at a later join of any kind', async () => {
+      const { at, delegate, table } = rig()
+      const tier = (tierId: number): Tier => table.videoTiers.get(tierId)!
+      // Each start's tier and the reason its stream reads, in the order of the starts.
+      const reasons = (): string[] => streamsOf(delegate).map(({ reason, tier: { id } }) => `${id} ${reason}`)
+
+      table.join(tier(1), scriptedHolder(), buildEmitterConnection(), ['video'], () => sessionHalf(10).consumer)
+      table.joinFrames(tier(2), 'audio', scriptedHolder(), {
+        take: () => undefined,
+      })
+
+      const recording = table.hold(tier(3), scriptedHolder(), 'recording')
+
+      await at(0)
+
+      const raised = reasons()
+
+      table.hold(tier(1), scriptedHolder(), 'keepRunning')
+      table.joinFrames(tier(2), 'video', scriptedHolder(), {
+        take: () => undefined,
+      })
+
+      const viewed = table.joinFrames(tier(3), 'video', scriptedHolder(), {
+        take: () => undefined,
+      })
+
+      await at(0)
+
+      const joined = reasons()
+
+      recording.release()
+      viewed.release()
+      await at(0)
+      table.hold(tier(3), scriptedHolder(), 'keepRunning')
+      await at(0)
+
+      expect([
+        raised,
+        joined,
+        reasons(),
+      ]).toEqual([
+        ['1 view', '2 view', '3 recording'],
+        ['1 view', '2 view', '3 recording'],
+        [
+          '1 view',
+          '2 view',
+          '3 recording',
+          '3 keepRunning',
+        ],
+      ])
+    })
+  })
+
+  describe('a recording\'s lead-up', () => {
+    // The moment every row starts at, a fixed synthetic date, which a demand raised at the row's start reads as its start's moment.
+    const START = Date.parse('2026-11-12T00:00:00.000Z')
+
+    // The length of a frame at 30 frames a second, in milliseconds.
+    const FRAME = 100 / 3
+
+    // One frame a consumer was handed: the steady clock's own moment of its release, its time in milliseconds and its timestamp.
+    interface Handed {
+      readonly at: number
+      readonly time: number
+      readonly timestamp: number
+    }
+
+    interface LeadUpRig {
+      readonly table: TierTable
+      readonly tier: Tier
+      readonly stream: () => TierStream
+      // Moves the mock clock to a moment of the row's own timeline, in milliseconds from its start, each timer due by then running at its own moment.
+      readonly at: (moment: number) => Promise<void>
+      // Joins a frame consumer of a medium, the picture unless the row names the sound, which keeps each frame it is handed.
+      readonly view: (medium?: StreamTierMedium) => { readonly handed: Handed[], readonly hold: TierHold }
+    }
+
+    // How live writes a stream's frames: the moment of the row's timeline its first frame is written at, and a call made at each frame's moment before
+    // that frame is written.
+    interface LiveOptions extends FrameOptions {
+      readonly during?: (index: number) => void
+      readonly first?: number
+    }
+
+    /* A table of the fixture's tiers built as rig builds one, on mock timers that fake the wall clock too and stand at START, its tier 1 raised for the
+     * reason given before anything is written: by a hold that states it for recording and keepRunning, and by the row's first view for view.
+     */
+    function leadUpRig(raised: TierDemandReason = 'recording'): LeadUpRig {
+      vi.useFakeTimers({
+        now: START,
+        toFake: [
+          'setTimeout',
+          'clearTimeout',
+          'performance',
+          'Date',
+        ],
+      })
+
+      const delegate = scriptedTierDelegate()
+      const table = new TierTable(delegate, TIERS, options => new TierBuffer(options), detachedReporter())
+      const tier = table.videoTiers.get(1)!
+      const zero = performance.now()
+
+      if (raised !== 'view') {
+        table.hold(tier, scriptedHolder(), raised)
+      }
+
+      return {
+        at: async (moment) => {
+          await vi.advanceTimersByTimeAsync(zero + moment - performance.now())
+        },
+        stream: () => delegate.tierDemandStarted.mock.calls.at(-1)![0],
+        table,
+        tier,
+        view: (medium = 'video') => {
+          const handed: Handed[] = []
+          const hold = table.joinFrames(tier, medium, scriptedHolder(), {
+            take: (frame, timestamp) => {
+              handed.push({
+                at: performance.now(),
+                time: Math.round(frame.time / 1000),
+                timestamp,
+              })
+            },
+          })
+
+          return { handed, hold }
+        },
+      }
+    }
+
+    // The NTP time a stream states for its picture's decode time zero where the frame of the index given, a multiple of three, is stated the offset given
+    // after the row's start.
+    function clockFor(index: number, offset = 0): bigint {
+      return ntpTime(START + offset - index * 1000 / 30)
+    }
+
+    // Writes a stream's initialization segment and then the frames from one index up to another at once, as a camera hands over the video it kept.
+    function leadUp(r: LeadUpRig, from: number, to: number, options: FrameOptions = {}): void {
+      r.stream().write(tierStreamInitialization())
+      frames(r.stream(), from, to, { inBand: true, ...options })
+    }
+
+    // Writes the frames from one index up to another each at its own moment, a frame's length after the one before from the first's, and lets half a
+    // second pass after the last, which releases every frame written.
+    async function live(r: LeadUpRig, from: number, to: number, { during, first = 0, ...options }: LiveOptions = {}): Promise<void> {
+      for (let index = from; index < to; index++) {
+        await r.at(first + (index - from) * FRAME)
+        during?.(index)
+        frames(r.stream(), index, index + 1, { inBand: true, ...options })
+      }
+
+      await r.at(first + (to - from) * FRAME + 500)
+    }
+
+    // A fragment of sound alone behind no producer reference time box, which states no time: the sounds the frames fixture times inside the frame of the
+    // index given.
+    function soundAlone(index: number): Buffer {
+      const first = Math.ceil(index * 5 / 3)
+
+      return fragment({
+        soundAt: first * 20,
+        sounds: Math.ceil((index + 1) * 5 / 3) - first,
+      })
+    }
+
+    it('sends a viewer joined before a recording\'s lead-up none of it, its first picture the first live keyframe', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+      })
+      await live(r, 90, 120, {
+        clock: clockFor(90),
+      })
+
+      expect(handed[0].time).toBe(3000)
+    })
+
+    it('opens the run at the first live picture after a recording\'s lead-up, placing it at the sensor\'s clock as it is released', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+      })
+      await live(r, 90, 120, {
+        clock: clockFor(90),
+      })
+
+      // The first live picture, frame 90, is read by its time whatever the viewer was handed ahead of it.
+      const first = handed.find(({ time }) => time === 3000)!
+
+      expect(first.timestamp).toBe(r.tier.context.clock.timestamp('video', first.at))
+    })
+
+    it('opens a viewer joining after a recording\'s lead-up and before the first live keyframe from no keyframe of the lead-up, its first picture that '
+      + 'live keyframe', async () => {
+      const r = leadUpRig()
+      let handed: Handed[] = []
+
+      leadUp(r, 0, 75, {
+        clock: clockFor(75),
+      })
+      await live(r, 75, 120, {
+        clock: clockFor(75),
+        during: (index) => {
+          if (index === 84) {
+            handed = r.view().handed
+          }
+        },
+      })
+
+      expect(handed[0].time).toBe(3000)
+    })
+
+    it('opens a viewer joining after the first live keyframe that follows a recording\'s lead-up from that keyframe, its pictures standing on the '
+      + 'sensor\'s clock', async () => {
+      const r = leadUpRig()
+      let handed: Handed[] = []
+
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+      })
+      await live(r, 90, 135, {
+        clock: clockFor(90),
+        during: (index) => {
+          if (index === 105) {
+            handed = r.view().handed
+          }
+        },
+      })
+
+      const last = handed.at(-1)!
+
+      expect(handed[0].time).toBe(3000)
+      expect(Math.abs(last.timestamp - r.tier.context.clock.timestamp('video', last.at))).toBeLessThan(250 * PICTURE_TICKS)
+    })
+
+    it('answers a viewer\'s keyframe request with no keyframe kept while the tier holds a recording\'s lead-up alone', async () => {
+      const r = leadUpRig()
+      const { hold } = r.view()
+
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+      })
+      await r.at(300)
+
+      expect(hold.answerKeyframeRequest()).toBe('no keyframe kept')
+    })
+
+    it('answers no newest keyframe for a snapshot while the tier holds a recording\'s lead-up alone', async () => {
+      const r = leadUpRig()
+
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+      })
+      await r.at(300)
+
+      expect(r.table.latestKeyframe()).toBeUndefined()
+    })
+
+    it('sends a session at home no packet of a recording\'s lead-up and counts none', async () => {
+      const r = leadUpRig()
+
+      session(r.table, r.tier, 1000)
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+      })
+      await r.at(300)
+
+      expect(r.stream().statistics().packets).toBe(0)
+    })
+
+    it('reads a first keyframe stated at the start\'s moment as live, its viewer sent the stream from it', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+
+      r.stream().write(tierStreamInitialization())
+      await live(r, 0, 45, {
+        clock: clockFor(0),
+      })
+
+      expect(handed[0].time).toBe(0)
+    })
+
+    it('reads a first keyframe stated a millisecond before the start\'s moment as lead-up, its viewer\'s first picture the next keyframe', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+
+      r.stream().write(tierStreamInitialization())
+      await live(r, 0, 45, {
+        clock: clockFor(0, -1),
+      })
+
+      expect(handed[0].time).toBe(1000)
+    })
+
+    it('latches a stream live at its first picture that states no time, sending every picture it later states as taken before the start', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+
+      r.stream().write(tierStreamInitialization())
+      await live(r, 0, 30)
+      await live(r, 30, 60, {
+        clock: clockFor(0, -10000),
+        first: 30 * FRAME + 500,
+      })
+
+      expect(handed).toHaveLength(60)
+    })
+
+    it('sends a sound stated after the start ahead of the first live picture, and no sound of the lead-up stated before it', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view('audio')
+      // Every sound from frame 89's fragment on stands 40 ms later, which states that fragment's sound 20 ms after the start.
+      const retimeSound = (index: number, decodeTime: number): number => (index >= 89)
+        ? decodeTime + 40 * SOUND_TICKS
+        : decodeTime
+
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+        retimeSound,
+      })
+      await live(r, 90, 120, {
+        clock: clockFor(90),
+        retimeSound,
+      })
+
+      expect(handed[0].time).toBe(3020)
+    })
+
+    it('reads a recording\'s lead-up across a discontinuity up to the first live video', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+
+      leadUp(r, 0, 45, {
+        clock: clockFor(0, -10000),
+      })
+      r.stream().discontinuity()
+      frames(r.stream(), 0, 45, {
+        clock: clockFor(45),
+        inBand: true,
+      })
+      await live(r, 45, 90, {
+        clock: clockFor(45),
+      })
+
+      expect(handed[0].time).toBe(2000)
+    })
+
+    it('places the first live keyframe after a recording\'s lead-up and a gap of more than a second at the sensor\'s clock as it is released', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+
+      leadUp(r, 0, 90, {
+        clock: clockFor(150),
+      })
+      await live(r, 150, 180, {
+        clock: clockFor(150),
+      })
+
+      const [first] = handed
+
+      expect([first.time, first.timestamp]).toEqual([
+        5000,
+        r.tier.context.clock.timestamp('video', first.at),
+      ])
+    })
+
+    it('reads a stream stated far behind the computer\'s clock as lead-up for the window from its first sample, its viewer\'s first picture the keyframe '
+      + 'after the window', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+      const clock = ntpTime(START - 5 * 60 * 1000)
+
+      leadUp(r, 0, 1, { clock })
+      await live(r, 1, 360, { clock, first: FRAME + 10 })
+
+      expect(handed[0].time).toBe(10000)
+    })
+
+    it.each(['view', 'keepRunning'] as const)('reads no lead-up on a demand raised for %s, its viewer sent the stream from its first keyframe', async (
+      raised,
+    ) => {
+      const r = leadUpRig(raised)
+      const { handed } = r.view()
+
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+      })
+      await live(r, 90, 120, {
+        clock: clockFor(90),
+      })
+
+      expect(handed[0].time).toBe(0)
+    })
+
+    it('counts the window from the stream\'s first sample, a stream whose first bytes come 12 seconds after its start bringing its lead-up then', async () => {
+      const r = leadUpRig()
+      const { handed } = r.view()
+
+      await r.at(12000)
+      leadUp(r, 0, 90, {
+        clock: clockFor(90),
+      })
+      await live(r, 450, 480, {
+        clock: clockFor(90),
+        first: 12000,
+      })
+
+      expect(handed[0].time).toBe(15000)
+    })
+
+    it('takes a sound that states no time for lead-up once the lead-up has begun, the run opening at the first live picture', async () => {
+      const r = leadUpRig()
+      const pictures = r.view().handed
+      const sounds = r.view('audio').handed
+
+      r.stream().write(tierStreamInitialization())
+
+      for (let index = 0; index < 90; index++) {
+        frames(r.stream(), index, index + 1, {
+          clock: clockFor(90),
+          inBand: true,
+          sound: false,
+        })
+        r.stream().write(soundAlone(index))
+      }
+
+      await live(r, 90, 120, {
+        clock: clockFor(90),
+      })
+
+      const [first] = pictures
+
+      expect({
+        ahead: first.timestamp - r.tier.context.clock.timestamp('video', first.at),
+        firstPicture: first.time,
+        firstSound: sounds[0].time,
+        soundsBefore: sounds.filter(({ time }) => time < 3000).length,
+      }).toEqual({
+        ahead: 0,
+        firstPicture: 3000,
+        firstSound: 3000,
+        soundsBefore: 0,
+      })
+    })
+
+    it('takes a sound that states no time for lead-up ahead of the first picture of a stream that states nothing, and sends every sound after that '
+      + 'picture', async () => {
+      const r = leadUpRig()
+      const pictures = r.view().handed
+      const sounds = r.view('audio').handed
+
+      r.stream().write(tierStreamInitialization())
+
+      for (let index = 0; index < 30; index++) {
+        await r.at(index * FRAME)
+        r.stream().write(soundAlone(index))
+        frames(r.stream(), index, index + 1, { inBand: true, sound: false })
+      }
+
+      await r.at(30 * FRAME + 500)
+
+      // The sound written ahead of frame 0 is timed at 0 and 20 ms, and the sound written ahead of frame 1 opens at 40 ms, every later sound following
+      // 20 ms apart up to the last frame's at 980 ms.
+      expect({
+        firstPicture: pictures[0].time,
+        sounds: sounds.map(({ time }) => time),
+      }).toEqual({
+        firstPicture: 0,
+        sounds: Array.from({ length: 48 }, (_, index) => 40 + index * 20),
+      })
+    })
+
+    it('takes a sound that states no time written ahead of the lead-up\'s first picture for lead-up, the run opening at the first live picture', async () => {
+      const r = leadUpRig()
+      const pictures = r.view().handed
+      const sounds = r.view('audio').handed
+
+      r.stream().write(tierStreamInitialization())
+
+      for (let index = 0; index < 90; index++) {
+        r.stream().write(soundAlone(index))
+        frames(r.stream(), index, index + 1, {
+          clock: clockFor(90),
+          inBand: true,
+          sound: false,
+        })
+      }
+
+      await live(r, 90, 120, {
+        clock: clockFor(90),
+      })
+
+      const [first] = pictures
+
+      expect({
+        ahead: first.timestamp - r.tier.context.clock.timestamp('video', first.at),
+        firstPicture: first.time,
+        firstSound: sounds[0].time,
+        soundsBefore: sounds.filter(({ time }) => time < 3000).length,
+      }).toEqual({
+        ahead: 0,
+        firstPicture: 3000,
+        firstSound: 3000,
+        soundsBefore: 0,
+      })
+    })
+
+    it('sends a sound that states no time arriving the window\'s length or more after the stream\'s first sample, ahead of any picture', async () => {
+      const r = leadUpRig()
+      const sounds = r.view('audio').handed
+      let picturesFrom = 0
+
+      r.stream().write(tierStreamInitialization())
+
+      // A fragment of one sound every 20 ms for 12 seconds, each timed at the moment it is written from the row's start, which means a sound's time is
+      // the moment it arrived.
+      for (let index = 0; index < 600; index++) {
+        await r.at(index * 20)
+        r.stream().write(fragment({ soundAt: index * 20, sounds: 1 }))
+      }
+
+      // The frames whose times follow the last sound's, each written with its sound at its own moment from 12 seconds on.
+      await live(r, 360, 390, {
+        during: (index) => {
+          if (index === 360) {
+            picturesFrom = performance.now()
+          }
+        },
+        first: 12000,
+      })
+
+      expect(sounds.map(({ time }) => time)).toEqual(Array.from({ length: 150 }, (_, index) => 10000 + index * 20))
+      expect(sounds[0].at).toBeLessThan(picturesFrom)
     })
   })
 

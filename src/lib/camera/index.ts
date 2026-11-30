@@ -17,6 +17,7 @@ export type {
   ResourceScope,
   TalkbackSink,
   Talker,
+  TierDemandReason,
   TierStream,
   TierStreamStatistics,
 } from './StreamingOptions.js'

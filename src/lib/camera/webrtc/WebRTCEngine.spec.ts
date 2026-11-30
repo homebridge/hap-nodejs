@@ -1976,7 +1976,7 @@ describe('webRTCEngine', () => {
 
       // The library holds tier 2, whose stream releases a keyframe and a picture before the session connects. The session's picture stream of tier 2
       // joins with an opening from that keyframe. Each frame written falls due as it arrives.
-      table.hold(table.videoTiers.get(2)!, rowHolder())
+      table.hold(table.videoTiers.get(2)!, rowHolder(), 'recording')
       await vi.advanceTimersByTimeAsync(0)
 
       const stream = streamOf(delegate, 2)
@@ -2161,7 +2161,7 @@ describe('webRTCEngine', () => {
         toFake: ['setTimeout', 'clearTimeout', 'performance'],
       })
       fakeTimeoutSignals()
-      table.hold(table.videoTiers.get(2)!, rowHolder())
+      table.hold(table.videoTiers.get(2)!, rowHolder(), 'recording')
       await vi.advanceTimersByTimeAsync(0)
 
       const stream = streamOf(delegate, 2)
@@ -2309,7 +2309,7 @@ describe('webRTCEngine', () => {
       fakeTimeoutSignals()
 
       // The library holds tier 3, whose start never settles, and leaves it at 10 seconds. The session's join at 20 seconds takes the demand back.
-      const held = table.hold(table.videoTiers.get(3)!, rowHolder())
+      const held = table.hold(table.videoTiers.get(3)!, rowHolder(), 'recording')
 
       await vi.advanceTimersByTimeAsync(10000)
       held.release()
