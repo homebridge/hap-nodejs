@@ -946,6 +946,14 @@ export enum CameraControllerEvents {
    * is a `plugin-failure` problem on the camera's channel and the next listener is still called.
    */
   LIVE_VIEW_ENDED = 'live-view-ended',
+  /**
+   * Emitted once with a {@link CameraSnapshotRefusal} for each snapshot a hub asks of a camera with the camera capabilities block that the library refuses
+   * before its snapshot function is called, over the data stream and a resource request alike: while streaming is not allowed, while the user switched off
+   * the kind of snapshot the request's reason names, while the camera is out of service, and for a width or a height that is not a positive whole number.
+   * It is never emitted for a snapshot the library lets through, whatever the snapshot function then does. Each listener is called in turn and the library
+   * waits on none: a throw or a rejection is a `plugin-failure` problem on the camera's channel and the next listener is still called.
+   */
+  SNAPSHOT_REFUSED = 'snapshot-refused',
 }
 
 /**
@@ -1041,6 +1049,27 @@ export type CameraLiveView = {
   readonly where: 'away'
 })
 
+/**
+ * A snapshot the library refused before the snapshot function was called, as the `snapshot-refused` event tells of it.
+ *
+ * @group Camera
+ */
+export interface CameraSnapshotRefusal {
+  /**
+   * Why the library refused the snapshot:
+   *
+   * - `not-allowed`: streaming is not allowed.
+   * - `switched-off`: the user switched off the kind of snapshot the request's reason names.
+   * - `out-of-service`: the camera is out of service.
+   * - `size-refused`: the request names a width or a height that is not a positive whole number.
+   */
+  readonly cause: 'not-allowed' | 'out-of-service' | 'size-refused' | 'switched-off'
+  /**
+   * The reason the hub gave for the snapshot, as the snapshot function would have been handed it, absent where the hub gave none.
+   */
+  readonly reason?: ResourceRequestReason
+}
+
 export declare interface CameraController {
   on(event: 'microphone-change', listener: (muted: boolean, volume: number) => void): this
   on(event: 'speaker-change', listener: (muted: boolean, volume: number) => void): this
@@ -1050,6 +1079,7 @@ export declare interface CameraController {
   on(event: 'recording-ended', listener: (end: CameraRecordingEnd) => void): this
   on(event: 'live-view-started', listener: (view: CameraLiveView) => void): this
   on(event: 'live-view-ended', listener: (view: CameraLiveView) => void): this
+  on(event: 'snapshot-refused', listener: (refusal: CameraSnapshotRefusal) => void): this
 
   emit(event: 'microphone-change', muted: boolean, volume: number): boolean
   emit(event: 'speaker-change', muted: boolean, volume: number): boolean
@@ -1059,6 +1089,7 @@ export declare interface CameraController {
   emit(event: 'recording-ended', end: CameraRecordingEnd): boolean
   emit(event: 'live-view-started', view: CameraLiveView): boolean
   emit(event: 'live-view-ended', view: CameraLiveView): boolean
+  emit(event: 'snapshot-refused', refusal: CameraSnapshotRefusal): boolean
 }
 
 /**
@@ -2271,9 +2302,10 @@ export class CameraController extends EventEmitter implements SerializableContro
   /* The recording management reads the event triggers from the recording and sensor options the controller keeps. On a camera with the capabilities block
    * it takes the configuration's feed, which turns on the producer reference time box its recordings carry and serves those recordings to the HKSV3
    * recording management's clips, and the recorder's decision it asks before it answers a recording open, and it answers the snapshots a hub asks over
-   * the data stream through this controller's snapshot gate, whose cause of a refusal it maps to its own reason, and its fetch. The feed goes on the
-   * ownership stack before that management: a removal drops the management first. The feed's `store-full` problem names the sensor the camera buffer
-   * records and goes through this configuration's reporter, as each failed call of that management's delegate does.
+   * the data stream through this controller's snapshot gate, whose cause of a refusal it maps to its own reason, its fetch, and the route that tells
+   * this controller's `snapshot-refused` event of a size the management refuses. The feed goes on the ownership stack before that management: a removal
+   * drops the management first. The feed's `store-full` problem names the sensor the camera buffer records and goes through this configuration's
+   * reporter, as each failed call of that management's delegate does.
    */
   private createRecordingManagement(
     delegate: CameraRecordingDelegate,
@@ -2293,6 +2325,7 @@ export class CameraController extends EventEmitter implements SerializableContro
       snapshot: {
         refusal: (reason: ResourceRequestReason | undefined): SnapshotRefusal | undefined => this.snapshotGate(this.reporter!.name, reason),
         fetch: async (request: SnapshotFetch): Promise<Buffer> => await this.fetchSnapshot(request),
+        sizeRefused: (reason: ResourceRequestReason | undefined): void => this.snapshotRefused('size-refused', reason),
       },
     }
     const management = new RecordingManagement(options, delegate, this.retrieveEventTriggerOptions(), services, this.operatingMode, capabilities)
@@ -2921,7 +2954,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     }
 
     const refusal = this.snapshot
-      ? this.pictureSizeGate(height, width, accessoryName)
+      ? this.pictureSizeGate(height, width, accessoryName, reason)
       : this.legacySnapshotGate(accessoryName, reason)
 
     if (refusal !== undefined) {
@@ -2940,7 +2973,7 @@ export class CameraController extends EventEmitter implements SerializableContro
   /* The one gate a snapshot over the data stream passes on a camera with the capabilities block, and the first gate a resource request's snapshot passes
    * there. It answers the cause of its refusal, which each path maps to a status of its own: not allowed while streaming is not allowed and then while the
    * user switched off the kind the request's reason names, the user's switches read first, and then out of service while the camera is out of service.
-   * The snapshot function is never called for a camera out of service.
+   * Each refusal is told as the `snapshot-refused` event before the gate answers it. The snapshot function is never called for a camera out of service.
    */
   private snapshotGate(accessoryName?: string, reason?: ResourceRequestReason): SnapshotRefusal | undefined {
     if (!this.operatingMode.streamingAllowed()) {
@@ -2948,6 +2981,7 @@ export class CameraController extends EventEmitter implements SerializableContro
         accessoryName,
         sentence: `[${accessoryName}] Rejecting snapshot as streaming is not allowed.`,
       }))
+      this.snapshotRefused('not-allowed', reason)
       return 'not allowed'
     }
 
@@ -2959,6 +2993,7 @@ export class CameraController extends EventEmitter implements SerializableContro
         sentence: `[${accessoryName}] Rejecting snapshot as ${switchedOff} snapshots are switched off.`,
         switchedOff,
       }))
+      this.snapshotRefused('switched-off', reason)
       return 'not allowed'
     }
 
@@ -2967,10 +3002,20 @@ export class CameraController extends EventEmitter implements SerializableContro
         accessoryName,
         sentence: `[${accessoryName}] Rejecting snapshot as the camera is out of service.`,
       }))
+      this.snapshotRefused('out-of-service', reason)
       return 'out of service'
     }
 
     return undefined
+  }
+
+  // Tells the snapshot-refused event of a snapshot a gate refused before the snapshot function was called, with the request's reason where it names one.
+  private snapshotRefused(cause: CameraSnapshotRefusal['cause'], reason: ResourceRequestReason | undefined): void {
+    const named = (reason === undefined)
+      ? {}
+      : { reason }
+
+    dispatchEvent(this, CameraControllerEvents.SNAPSHOT_REFUSED, this.reporter, { cause, ...named })
   }
 
   /* The kind of snapshot the user switched off that a request's reason asks for, read as the legacy gate reads the switches: an event snapshot while Event
@@ -2989,14 +3034,15 @@ export class CameraController extends EventEmitter implements SerializableContro
     return undefined
   }
 
-  // The size a resource request's snapshot names on a camera with the capabilities block, checked as the data stream's open checks it. The snapshot
-  // function is handed only a size a picture can have.
-  private pictureSizeGate(height: number, width: number, accessoryName?: string): HAPStatus | undefined {
+  // The size a resource request's snapshot names on a camera with the capabilities block, checked as the data stream's open checks it, a refusal told as
+  // the `snapshot-refused` event with the request's reason. The snapshot function is handed only a size a picture can have.
+  private pictureSizeGate(height: number, width: number, accessoryName?: string, reason?: ResourceRequestReason): HAPStatus | undefined {
     if (!isPictureSize(width, height)) {
       this.reporter!.debug(CONTROLLER_DEBUG, 'snapshot-size-refused', () => ({
         accessoryName,
         sentence: `[${accessoryName}] Rejecting snapshot as it names no valid picture size.`,
       }))
+      this.snapshotRefused('size-refused', reason)
       return HAPStatus.INVALID_VALUE_IN_REQUEST
     }
 

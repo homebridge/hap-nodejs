@@ -2405,6 +2405,7 @@ describe('webRTCStreamManagement', () => {
         OPERATING_MODE_CHANGED: 'operating-mode-change',
         RECORDING_ENDED: 'recording-ended',
         RECORDING_STARTED: 'recording-started',
+        SNAPSHOT_REFUSED: 'snapshot-refused',
         SPEAKER_PROPERTIES_CHANGED: 'speaker-change',
         STREAMING_ENABLED_CHANGED: 'streaming-enabled-change',
       })

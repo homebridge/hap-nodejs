@@ -408,12 +408,14 @@ interface RecordingManagementCapabilities {
   readonly reporter: CameraReporter
   /**
    * The camera's snapshots over the data stream: the cause for which its gate refuses one, read at each open with the request's reason and undefined
-   * where the gate lets it through, and the fetch of one picture at the size a hub asks, with the request's reason when it names one and the snapshot
-   * stream's signal, which every close of the stream aborts. Without it, a snapshot open meets the recording's checks as on any other camera.
+   * where the gate lets it through, the fetch of one picture at the size a hub asks, with the request's reason when it names one and the snapshot
+   * stream's signal, which every close of the stream aborts, and the one route by which the management tells the camera of a size it refuses, with the
+   * request's reason, before it answers the open. Without it, a snapshot open meets the recording's checks as on any other camera.
    */
   readonly snapshot?: {
     readonly refusal: (reason: ResourceRequestReason | undefined) => SnapshotRefusal | undefined
     readonly fetch: (request: SnapshotFetchRequest & { readonly signal: AbortSignal }) => Promise<Buffer>
+    readonly sizeRefused: (reason: ResourceRequestReason | undefined) => void
   }
 }
 
@@ -869,7 +871,9 @@ export class RecordingManagement {
    * camera's gate and its fetch alike. It is refused while the camera's gate refuses, as not allowed while streaming is not allowed or the kind its reason
    * names is switched off and as busy while the camera is out of service, then as busy when it names a stream ID the connection's route holds, the held
    * stream left as it is, and as an unexpected failure, the open's status for a fault no other status names, when its width or height is not a positive
-   * whole number. Otherwise a snapshot stream joins the route, answers the open and sends the picture its fetch brings.
+   * whole number. The gate's refusals and the size's are each told as the camera's `snapshot-refused` event before the open is answered, the gate telling
+   * its own and the size's going through the capability's route, while a held stream ID is a clash of the data stream's own and tells none. Otherwise a
+   * snapshot stream joins the route, answers the open and sends the picture its fetch brings.
    */
   private handleSnapshotOpen(
     connection: DataStreamConnection,
@@ -927,6 +931,7 @@ export class RecordingManagement {
         sentence: `[HDS ${connection.remoteAddress}] Rejecting DATA_SEND OPEN of snapshot stream ${streamId} as it names no valid picture size.`,
         streamId,
       }))
+      snapshot.sizeRefused(reason)
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
       })
