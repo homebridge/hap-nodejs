@@ -161,6 +161,61 @@ describe('AccessoryInfo', () => {
       expect(info.getConfigVersion()).toBe(version)
     })
 
+    describe('with the library version checked, as a publish checks it', () => {
+      const configuration = (perms: Perms[]): AccessoryJsonObject[] => [
+        accessory(1, [
+          characteristic(2, perms),
+        ]),
+      ]
+
+      // The record as the store holds it once the check saved it.
+      const stored = (): { configVersion: number, lastFirmwareVersion: string } => HAPStorage.storage().getItem(AccessoryInfo.persistKey(info.username))
+
+      let running: string
+
+      beforeEach(() => {
+        info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ]), true)
+        // @ts-expect-error: private access
+        running = info.lastFirmwareVersion
+      })
+
+      it('should raise the configuration number by one and save when only the library version differs', () => {
+        const version = info.getConfigVersion()
+        // @ts-expect-error: private access
+        info.lastFirmwareVersion = '0.0.1'
+        const save = vi.spyOn(info, 'save')
+
+        expect(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ]), true)).toBe(true)
+
+        expect(info.getConfigVersion()).toBe(version + 1)
+        expect(save).toHaveBeenCalledOnce()
+        expect(stored()).toMatchObject({ configVersion: version + 1, lastFirmwareVersion: running })
+      })
+
+      it('should raise the configuration number once when the library version and the configuration both differ', () => {
+        const version = info.getConfigVersion()
+        // @ts-expect-error: private access
+        info.lastFirmwareVersion = '99.0.0'
+        const save = vi.spyOn(info, 'save')
+
+        expect(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ, Perms.NOTIFY]), true)).toBe(true)
+
+        expect(info.getConfigVersion()).toBe(version + 1)
+        expect(save).toHaveBeenCalledOnce()
+        expect(stored()).toMatchObject({ configVersion: version + 1, lastFirmwareVersion: running })
+      })
+
+      it('should answer false and save nothing when neither differs', () => {
+        const version = info.getConfigVersion()
+        const save = vi.spyOn(info, 'save')
+
+        expect(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ]), true)).toBe(false)
+
+        expect(info.getConfigVersion()).toBe(version)
+        expect(save).not.toHaveBeenCalled()
+      })
+    })
+
     it('should emit a debug line when the configuration number increments', () => {
       const previousNamespaces = createDebug.disable()
       const originalLog = createDebug.log

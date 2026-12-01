@@ -200,48 +200,43 @@ export class AccessoryInfo {
 
   /**
    * Checks based on the current accessory configuration if the current configuration number needs to be incremented.
-   * Additionally, if desired, it checks if the firmware version was incremented (aka the HAP-NodeJS version did grow).
+   * Additionally, if desired, it checks whether the HAP-NodeJS version differs from the one stored, which raises the number as well.
    *
    * @param configuration - The current accessory configuration.
-   * @param checkFirmwareIncrement
-   * @returns True if the current configuration number was incremented and thus a new TXT must be advertised.
+   * @param checkFirmwareIncrement - Whether a HAP-NodeJS version that differs from the stored one raises the number, as a publish asks.
+   * @returns True if the configuration number rose, and thus a new TXT record must be advertised.
    */
   public checkForCurrentConfigurationNumberIncrement(configuration: AccessoryJsonObject[], checkFirmwareIncrement?: boolean): boolean {
     const shasum = crypto.createHash('sha1')
     shasum.update(JSON.stringify(AccessoryInfo.canonicalizeConfiguration(configuration)))
     const configHash = shasum.digest('hex')
 
-    let changed = false
+    // The HAP-NodeJS version is the accessory server's firmware, and the specification has an accessory raise its configuration number after a
+    // firmware update, the number being what tells a controller to read the accessory again. A version that differs raises it whether it is newer or
+    // older, because a controller holding what another library served has to read the accessory again all the same.
+    const version = checkFirmwareIncrement
+      ? getVersion()
+      : this.lastFirmwareVersion
 
-    if (configHash !== this.configHash) {
-      const previousHash = this.configHash
-      this.configVersion++
-      this.configHash = configHash
-
-      this.ensureConfigVersionBounds()
-      changed = true
-
-      // the increment is otherwise invisible: a bridge whose configuration churns bumps c# (and re-advertises)
-      // with no trace in any log, which is exactly what made homebridge/homebridge#3984 hard to diagnose
-      debug('[%s] Configuration number incremented to %d (configuration hash %s -> %s)',
-        this.username, this.configVersion, previousHash || '<none>', configHash)
+    if (configHash === this.configHash && version === this.lastFirmwareVersion) {
+      return false
     }
 
-    if (checkFirmwareIncrement) {
-      const version = getVersion()
-      if (this.lastFirmwareVersion !== version) {
-        // we only check if it is different and not only if it is incremented
-        // HomeKit spec prohibits firmware downgrades, but with hap-nodejs it's possible lol
-        this.lastFirmwareVersion = version
-        changed = true
-      }
-    }
+    const previousHash = this.configHash
+    const previousVersion = this.lastFirmwareVersion
+    this.configVersion++
+    this.configHash = configHash
+    this.lastFirmwareVersion = version
+    this.ensureConfigVersionBounds()
 
-    if (changed) {
-      this.save()
-    }
+    // the increment is otherwise invisible: a bridge whose configuration churns bumps c# (and re-advertises)
+    // with no trace in any log, which is exactly what made homebridge/homebridge#3984 hard to diagnose
+    debug('[%s] Configuration number incremented to %d (configuration hash %s -> %s, library version %s -> %s)',
+      this.username, this.configVersion, previousHash || '<none>', configHash, previousVersion, version)
 
-    return changed
+    this.save()
+
+    return true
   }
 
   public getConfigVersion(): number {
