@@ -221,11 +221,11 @@ function readinessOf({ cameraKey, credential, publishingPoint }: RecordingProvis
   }
 }
 
-// What a clip asks of its management: the next clip number saved as the mark, an event queued, its end reported, the failure that ended its upload
-// reported as the camera's problem, the camera's reporter, which its ingest session reports through, with its debug events on the management's debug
-// name, and the target duration its media playlist states in its opening and its closing form.
+// What a clip asks of its management: the next clip number, answered once it is saved as the mark, an event queued, its end reported, the failure that
+// ended its upload reported as the camera's problem, the camera's reporter, which its ingest session reports through, with its debug events on the
+// management's debug name, and the target duration its media playlist states in its opening and its closing form.
 interface ClipContext {
-  readonly allocate: () => bigint
+  readonly allocate: () => Promise<bigint>
   readonly debug: DebugWriter
   readonly enqueue: (event: CameraBufferEventInput) => void
   readonly ended: (clip: ClipSession) => void
@@ -722,7 +722,7 @@ class ClipSession {
 
       if (attempt.kind === 'answered') {
         if (attempt.status === ALREADY_REPORTED && object.kind === 'multivariant') {
-          if (!this.advance()) {
+          if (!(await this.advance()) || signal.aborted) {
             return
           }
 
@@ -945,9 +945,9 @@ class ClipSession {
 
   // Moves the folder to the next clip number from the mark, saved before the resend so an overlapping clip's number is never taken. A save that fails
   // ends the clip with CMAF Error Unknown, because no CMAF error names a failed save more closely.
-  private advance(): boolean {
+  private async advance(): Promise<boolean> {
     try {
-      this.folder = this.context.allocate()
+      this.folder = await this.context.allocate()
     } catch (error) {
       this.context.debug('clip-number-unsaved', () => ({
         clipID: String(this.clipID),
@@ -1262,7 +1262,9 @@ export class CMAFRecordingManagement {
   }
 
   /* Builds the identity's event queue from the record's sequence mark, sets Buffer Event Sequence Number to it at once and saves the queue's counter as the
-   * mark at once, which is why no number is used twice across a crash. A restored mark within two skip-aheads of 2^64 reads as absent, and the counter cannot wrap.
+   * mark at once, held from that call as the newest mark the camera wants on disk, which is why no number is used twice across a crash, a clip number or
+   * a hub's write saved while that save waits carrying the counter too. A restored mark within two skip-aheads of 2^64 reads as absent, and the counter
+   * cannot wrap.
    */
   private buildEvents(): void {
     let restoredMark = this.entry.sequenceMark
@@ -1279,7 +1281,7 @@ export class CMAFRecordingManagement {
     this.saveMark()
   }
 
-  // Queues an event, sets Buffer Event Sequence Number to the queue's counter, and saves the counter as the mark once it passes the saved one by half a
+  // Queues an event, sets Buffer Event Sequence Number to the queue's counter, and saves the counter as the mark once it passes the held one by half a
   // skip-ahead.
   private enqueue(event: CameraBufferEventInput): void {
     const events = this.events
@@ -1297,8 +1299,11 @@ export class CMAFRecordingManagement {
   }
 
   // Saves the queue's counter as the sequence mark, beside the held clip mark, into the record as it stands, and the save writes back no part of the
-  // package the record does not hold. The mark moves outside any write a hub makes: a save that fails is a storage-failed problem naming the failure,
-  // the camera serving from memory, and every later event saves again until one succeeds.
+  // package the record does not hold. The mark moves outside any write a hub makes, which is why nothing waits on its save. The camera holds the new mark
+  // at once, before its save, as the newest it wants on disk, which is why a clip number or a hub's write saved meanwhile carries it and an event queued
+  // while the save waits starts no save of its own. A save that fails puts back the mark held before it, where the management still stands for the
+  // identity the save was made under and still holds that save's mark, which is what makes the next event save again, and is a storage-failed problem
+  // naming the failure, the camera serving from memory.
   private saveMark(): void {
     const identity = this.identity
 
@@ -1306,27 +1311,40 @@ export class CMAFRecordingManagement {
       return
     }
 
+    const previous = this.entry.sequenceMark
     const sequenceMark = this.events.sequenceNumber
 
-    try {
-      RecordingProvisioning.saveMarks(identity.username, identity.accessoryUUID, { clipMark: this.entry.clipMark, sequenceMark })
-      this.entry = { ...this.entry, sequenceMark }
-    } catch (error) {
+    this.entry = { ...this.entry, sequenceMark }
+    void RecordingProvisioning.saveMarks(identity.username, identity.accessoryUUID, { clipMark: this.entry.clipMark, sequenceMark }).catch((error: unknown) => {
+      if (this.serves(identity) && this.entry.sequenceMark === sequenceMark) {
+        this.entry = { ...this.entry, sequenceMark: previous }
+      }
+
       this.storageFailed(`The camera's recording provisioning record could not be written: ${errorMessage(error)}`, error)
-    }
+    })
   }
 
-  // Takes the next clip number, the held clip mark plus one, saved as the mark beside the held sequence mark into the record as it stands before it is
-  // used, which is why no number is used again, across a crash or by another clip, and no part of the package the record does not hold is written back. It
-  // throws when the record cannot save it, and after the management's destroy has started. No unsaved number is used.
-  private allocate(): bigint {
+  /* Takes the next clip number, the held clip mark plus one. The mark is held at once, before its save, as the sequence mark is: the held marks are the
+   * newest the camera wants on disk, which is why allocations in flight each take a number of their own and a sequence mark or a hub's write saved
+   * meanwhile carries the clip mark. The number is answered only once it is saved as the mark, beside the held sequence mark, into the record as it
+   * stands, which is why no number is used again, across a crash or by another clip, no older sequence mark is written over a newer one, and no part of
+   * the package the record does not hold is written back. It rejects when the record cannot save it, the number spent, and once the management's destroy
+   * has started. No unsaved number is used.
+   */
+  private async allocate(): Promise<bigint> {
     const { accessoryUUID, username } = this.served()
     const clipMark = (this.entry.clipMark ?? 0n) + 1n
 
-    RecordingProvisioning.saveMarks(username, accessoryUUID, { clipMark, sequenceMark: this.entry.sequenceMark })
     this.entry = { ...this.entry, clipMark }
+    await RecordingProvisioning.saveMarks(username, accessoryUUID, { clipMark, sequenceMark: this.entry.sequenceMark })
 
     return clipMark
+  }
+
+  // Whether the management stands and still serves the identity a write was made under: a destroy, or a context naming another identity, during the
+  // write's wait leaves its outcome to no one.
+  private serves(identity: Identity): boolean {
+    return !this.destroyed && this.identity === identity
   }
 
   private async eventCommand({ command, limit, sequenceNumber }: BufferEventCommandRequest): Promise<BufferEventCommandResponse> {
@@ -1412,7 +1430,7 @@ export class CMAFRecordingManagement {
       this.resume(clip, start)
     }
 
-    const opened = clip ?? this.open(sessionID, start)
+    const opened = clip ?? await this.open(sessionID, start)
 
     if (bound !== undefined) {
       opened.stopAt(bound.place, bound.action)
@@ -1425,43 +1443,29 @@ export class CMAFRecordingManagement {
    * or the accessory is unpublished, whatever the plugin states of the camera's source, while the camera holds no Camera Key a content key derives from, a
    * refusal that also raises the problem refusalWarning states, and with no recording to draw on: a place that matches no fragment start within half a
    * fragment across every recording the feed keeps, or one whose bytes are released. Its Clip ID is saved before the answer, and a save that fails opens
-   * and queues nothing. The clip's reader opens in this same turn as the check that found the fragment's bytes.
+   * and queues nothing. Video keeps arriving while the save is waited for, and the camera can be destroyed or handed another identity: the Start is
+   * checked again once its number is saved, and one refused then has spent its number. The clip's reader opens in this same turn as the check that found
+   * the fragment's bytes.
    */
-  private open(sessionID: bigint, start: bigint): ClipSession {
-    const { readiness } = this
+  private async open(sessionID: bigint, start: bigint): Promise<ClipSession> {
+    const identity = this.served()
 
-    if (readiness.kind === 'unprovisioned' || !this.policy.recordingPublished()) {
-      this.debug('start-refused-not-ready', () => ({
-        sentence: 'Buffer Upload Command refuses a Start while the camera holds no credential or no publishing point, recording is disallowed or the '
-          + 'accessory is unpublished.',
-      }))
-      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-    }
-
-    // A camera that cannot encrypt a clip's video and audio refuses before any fragment is read, any clip number spent or any event queued.
-    if (readiness.kind !== 'ready') {
-      this.debug('start-refused-keyless', () => ({
-        sentence: 'Buffer Upload Command refuses a Start while the camera holds no Camera Key it can encrypt a clip\'s video and audio with.',
-      }))
-      this.refusalWarning(readiness)
-      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-    }
-
-    const found = this.feed.fragmentAt(start, 'start')
-
-    if (found?.fragment.bytes === undefined) {
-      this.debug('start-refused-no-recording', () => ({ sentence: 'Buffer Upload Command refuses a Start with no recording to draw on.' }))
-      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-    }
+    this.startable(start)
 
     let clipID: bigint
 
     try {
-      clipID = this.allocate()
+      clipID = await this.allocate()
     } catch (error) {
       this.storageFailed(`Buffer Upload Command could not save the clip number: ${errorMessage(error)}`, error)
       throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
     }
+
+    if (!this.serves(identity)) {
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    const { found, readiness } = this.startable(start)
 
     this.enqueue({ cmafSessionID: clipID, type: CameraBufferEventType.CMAF_SESSION_START })
 
@@ -1488,6 +1492,39 @@ export class CMAFRecordingManagement {
     }))
 
     return clip
+  }
+
+  // The checks a Start passes before its number is taken and again once it is saved, each refusal written as its debug event: the camera provisioned,
+  // recording allowed and published, a Camera Key the camera can encrypt with, and a fragment whose bytes are served at the place it names.
+  private startable(start: bigint): { found: { fragment: ServedFragment, recording: ServedRecording }, readiness: Extract<UploadReadiness, { kind: 'ready' }> } {
+    const { readiness } = this
+
+    if (readiness.kind === 'unprovisioned' || !this.policy.recordingPublished()) {
+      this.debug('start-refused-not-ready', () => ({
+        sentence: 'Buffer Upload Command refuses a Start while the camera holds no credential or no publishing point, recording is disallowed or the '
+          + 'accessory is unpublished.',
+      }))
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    // A camera that cannot encrypt a clip's video and audio refuses before any fragment is read or any event queued, and at the first check before any
+    // clip number is spent.
+    if (readiness.kind !== 'ready') {
+      this.debug('start-refused-keyless', () => ({
+        sentence: 'Buffer Upload Command refuses a Start while the camera holds no Camera Key it can encrypt a clip\'s video and audio with.',
+      }))
+      this.refusalWarning(readiness)
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    const found = this.feed.fragmentAt(start, 'start')
+
+    if (found?.fragment.bytes === undefined) {
+      this.debug('start-refused-no-recording', () => ({ sentence: 'Buffer Upload Command refuses a Start with no recording to draw on.' }))
+      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    }
+
+    return { found, readiness }
   }
 
   /* Raises an upload-refused problem for a Start refused for want of a Camera Key the camera can encrypt a clip with: at the first such refusal since the
@@ -1692,7 +1729,7 @@ export class CMAFRecordingManagement {
     this.served()
 
     if (request === CLEAR) {
-      this.save({ ...this.entry, cameraKey: undefined, credential: undefined })
+      await this.save({ cameraKey: undefined, credential: undefined })
 
       return {}
     }
@@ -1714,8 +1751,7 @@ export class CMAFRecordingManagement {
       throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
 
-    this.save({
-      ...this.entry,
+    await this.save({
       credential: { ca: request.ca, certificate: request.clientCertificate, privateKey },
     })
     this.pendingKey = undefined
@@ -1725,7 +1761,7 @@ export class CMAFRecordingManagement {
 
   private async cameraKey(cameraKey: CameraKeyPayload): Promise<object> {
     this.served()
-    this.save({ ...this.entry, cameraKey })
+    await this.save({ cameraKey })
 
     return {}
   }
@@ -1734,7 +1770,7 @@ export class CMAFRecordingManagement {
     this.served()
 
     if (point === CLEAR) {
-      this.save({ ...this.entry, publishingPoint: undefined })
+      await this.save({ publishingPoint: undefined })
 
       return {}
     }
@@ -1754,24 +1790,43 @@ export class CMAFRecordingManagement {
       throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
 
-    this.save({ ...this.entry, publishingPoint: point })
+    await this.save({ publishingPoint: point })
 
     return {}
   }
 
-  // Saves the whole entry, its marks with it, and takes it as the one held once the record has it. A save that fails leaves the entry held as it was and
-  // answers the write with a failure the hub repeats; a save that would leave the record as it is writes nothing.
-  private save(entry: RecordingProvisioningEntry): void {
-    const { accessoryUUID, username } = this.served()
+  /* Saves the whole entry with a hub's change to a part of it, its held marks with it, the newest the camera wants on disk, and answers the write once the
+   * save is on disk, taking the changed entry as the one held where the management stands for the identity the write served. The change is made to the
+   * entry held then, its marks among it: a clip can take a number, or an event a sequence mark, while the write waits, and that mark is saved over the
+   * entry the write left in the record. A save that fails leaves the entry held as it was, saves that entry back without waiting, which makes it what the
+   * store writes and keeps every other camera's entry, and answers the write with a failure the hub repeats; a destroy or another identity during the wait
+   * leaves the record to its own. A save that would leave the record as it is writes nothing.
+   */
+  private async save(change: RecordingProvisioningEntry): Promise<void> {
+    const identity = this.served()
+    const { accessoryUUID, username } = identity
 
     try {
-      RecordingProvisioning.save(username, accessoryUUID, entry)
+      await RecordingProvisioning.save(username, accessoryUUID, {
+        ...this.entry,
+        ...change,
+      })
     } catch (error) {
       this.storageFailed(`The recording provisioning record could not be saved: ${errorMessage(error)}`, error)
+
+      if (this.serves(identity)) {
+        void RecordingProvisioning.save(username, accessoryUUID, this.entry)
+      }
+
       throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
     }
 
-    this.setEntry(entry)
+    if (this.serves(identity)) {
+      this.setEntry({
+        ...this.entry,
+        ...change,
+      })
+    }
   }
 
   // Takes an entry as the one held: the certificate's end read, whether the camera can upload read, the feed holding while it can, which is what

@@ -68,13 +68,16 @@ function storedAccessories(key: string): Record<string, unknown> {
     : {}
 }
 
-// Writes one camera's stored entry into its username's file beside every other camera's, writing nothing when the file already holds it.
-function writeEntry(key: string, accessories: Record<string, unknown>, accessoryUUID: string, stored: object): void {
+/* Saves one camera's stored entry into its username's file beside every other camera's, and answers the store's promise for it. An entry the file
+ * already holds saves nothing and answers the record's pending settlement, the store's comparison with the disk being the one skip: a write of that
+ * state still on its way answers it, and one that failed is tried again.
+ */
+function writeEntry(key: string, accessories: Record<string, unknown>, accessoryUUID: string, stored: object): Promise<void> {
   if (isDeepStrictEqual(accessories[accessoryUUID], stored)) {
-    return
+    return HAPStorage.storage().settled(key)
   }
 
-  HAPStorage.storage().setItemSync(key, {
+  return HAPStorage.storage().setItem(key, {
     accessories: {
       ...accessories,
       [accessoryUUID]: stored,
@@ -228,15 +231,20 @@ function readPart<Part extends keyof RecordingProvisioningEntry>(
 }
 
 /**
- * The synchronous record of each camera's recording provisioning package: the hub-issued credential, the Camera Key, the publishing point, and the
- * high-water marks of the event sequence counter and the clip number. Losing the hub-issued identity keeps recording dark until the Home app provisions
- * again, which is why it is written as soon as it changes, never postponed, and it outlives any controller. It is removed only with its accessory's data or its own
- * entry, and cleared to its marks at an unpairing, when its camera leaves its bridge and when its camera starts without the camera capabilities block:
- * its credentials and its Camera Key go and its marks stay.
+ * The record of each camera's recording provisioning package: the hub-issued credential, the Camera Key, the publishing point, and the high-water marks of
+ * the event sequence counter and the clip number. Losing the hub-issued identity keeps recording dark until the Home app provisions again, which is why
+ * it is saved as soon as it changes, never postponed, and it outlives any controller. It is removed only with its accessory's data or its own entry, and
+ * cleared to its marks at an unpairing, when its camera leaves its bridge and when its camera starts without the camera capabilities block: its
+ * credentials and its Camera Key go and its marks stay.
+ *
+ * Each write changes the store's memory at once and is saved in the background, off the thread that sends video. Each answers the store's promise for
+ * it, which settles once the disk holds the write's state, rejects where that write failed, and is marked handled: a hub's write of the credential, the
+ * Camera Key or the publishing point is answered, and a clip number used, only once it is on disk, while a clear and a sequence mark save with nothing
+ * waiting on them, the store warning of a failed write itself.
  *
  * One file per publishing username, as `AccessoryInfo` keys its record, holds every camera's entry by accessory UUID, because bridged cameras share their
- * bridge's username. A write that would leave the file as it is writes nothing, because a hub repeats an empty clear about every half minute on a camera
- * whose recording is off. Stored data never makes a read throw: a part that does not read is left out.
+ * bridge's username. A write that would leave the file as it is saves nothing and answers the record's pending settlement, because a hub repeats an
+ * empty clear about every half minute on a camera whose recording is off. Stored data never makes a read throw: a part that does not read is left out.
  */
 export class RecordingProvisioning {
   /**
@@ -276,34 +284,35 @@ export class RecordingProvisioning {
   }
 
   /**
-   * Replaces a camera's stored entry and writes it at once. An entry with no part removes the camera's entry as {@link removeEntry} does.
+   * Replaces a camera's stored entry and saves it at once, in the background. An entry with no part removes the camera's entry as {@link removeEntry}
+   * does.
    * @param username - The publishing username.
    * @param accessoryUUID - The camera's accessory UUID.
    * @param entry - The whole entry.
+   * @returns The store's promise for the save.
    */
-  static save(username: MacAddress, accessoryUUID: string, entry: RecordingProvisioningEntry): void {
+  static save(username: MacAddress, accessoryUUID: string, entry: RecordingProvisioningEntry): Promise<void> {
     const serialized = serialize(entry)
 
     if (Object.keys(serialized).length === 0) {
-      RecordingProvisioning.removeEntry(username, accessoryUUID)
-
-      return
+      return RecordingProvisioning.removeEntry(username, accessoryUUID)
     }
 
     const key = RecordingProvisioning.persistKey(username)
 
-    writeEntry(key, storedAccessories(key), accessoryUUID, serialized)
+    return writeEntry(key, storedAccessories(key), accessoryUUID, serialized)
   }
 
   /**
-   * Writes a camera's high-water marks into its stored entry as it stands and at once, every other part left as stored and none of them read. A mark
-   * that moves outside a hub's write never writes back a part the record does not hold. A mark not given leaves the stored one as it is, and a write
-   * that would leave the record as it is writes nothing.
+   * Saves a camera's high-water marks into its stored entry as it stands and at once, in the background, every other part left as stored and none of
+   * them read. A mark that moves outside a hub's write never writes back a part the record does not hold. A mark not given leaves the stored one as it
+   * is, and a write that would leave the record as it is saves nothing.
    * @param username - The publishing username.
    * @param accessoryUUID - The camera's accessory UUID.
    * @param marks - The sequence mark and the clip mark.
+   * @returns The store's promise for the save.
    */
-  static saveMarks(username: MacAddress, accessoryUUID: string, marks: Pick<RecordingProvisioningEntry, 'clipMark' | 'sequenceMark'>): void {
+  static saveMarks(username: MacAddress, accessoryUUID: string, marks: Pick<RecordingProvisioningEntry, 'clipMark' | 'sequenceMark'>): Promise<void> {
     const key = RecordingProvisioning.persistKey(username)
     const accessories = storedAccessories(key)
     const stored = accessories[accessoryUUID]
@@ -315,45 +324,45 @@ export class RecordingProvisioning {
     }
 
     if (Object.keys(entry).length === 0) {
-      return
+      return HAPStorage.storage().settled(key)
     }
 
-    writeEntry(key, accessories, accessoryUUID, entry)
+    return writeEntry(key, accessories, accessoryUUID, entry)
   }
 
   /**
-   * Removes a camera's stored entry, and the username's file once it holds no entry.
+   * Removes a camera's stored entry, and the username's file once it holds no entry, in the background.
    * @param username - The publishing username.
    * @param accessoryUUID - The camera's accessory UUID.
+   * @returns The store's promise for the save.
    */
-  static removeEntry(username: MacAddress, accessoryUUID: string): void {
+  static removeEntry(username: MacAddress, accessoryUUID: string): Promise<void> {
     const key = RecordingProvisioning.persistKey(username)
     const accessories = storedAccessories(key)
 
     if (!Object.hasOwn(accessories, accessoryUUID)) {
-      return
+      return HAPStorage.storage().settled(key)
     }
 
     const remaining = Object.fromEntries(Object.entries(accessories).filter(([uuid]) => uuid !== accessoryUUID))
 
     if (Object.keys(remaining).length === 0) {
-      HAPStorage.storage().removeItemSync(key)
-
-      return
+      return HAPStorage.storage().removeItem(key)
     }
 
-    HAPStorage.storage().setItemSync(key, { accessories: remaining })
+    return HAPStorage.storage().setItem(key, { accessories: remaining })
   }
 
   /**
    * Strips a camera's entry, or every camera's entry under a username when no camera is named, to its high-water marks, as an unpairing, a camera
    * leaving its bridge and a camera starting without the camera capabilities block each clear what the hubs provisioned, its credentials and its Camera
    * Key going. The marks stay so no number is used twice, because the service keeps a camera's session folders and a plugin may add the same camera back.
-   * An entry left with no mark is removed, and the file once it holds no entry. A clear that changes nothing writes nothing.
+   * An entry left with no mark is removed, and the file once it holds no entry. A clear that changes nothing saves nothing.
    * @param username - The publishing username.
    * @param accessoryUUID - The camera's accessory UUID, leaving every other camera's entry as it is.
+   * @returns The store's promise for the save.
    */
-  static clearProvisioning(username: MacAddress, accessoryUUID?: string): void {
+  static clearProvisioning(username: MacAddress, accessoryUUID?: string): Promise<void> {
     const key = RecordingProvisioning.persistKey(username)
     const accessories = storedAccessories(key)
     const cleared: Record<string, unknown> = {}
@@ -373,23 +382,22 @@ export class RecordingProvisioning {
     }
 
     if (isDeepStrictEqual(cleared, accessories)) {
-      return
+      return HAPStorage.storage().settled(key)
     }
 
     if (Object.keys(cleared).length === 0) {
-      HAPStorage.storage().removeItemSync(key)
-
-      return
+      return HAPStorage.storage().removeItem(key)
     }
 
-    HAPStorage.storage().setItemSync(key, { accessories: cleared })
+    return HAPStorage.storage().setItem(key, { accessories: cleared })
   }
 
   /**
-   * Removes a username's whole record, every camera's entry with it.
+   * Removes a username's whole record, every camera's entry with it, in the background.
    * @param username - The publishing username.
+   * @returns The store's promise for the removal.
    */
-  static remove(username: MacAddress): void {
-    HAPStorage.storage().removeItemSync(RecordingProvisioning.persistKey(username))
+  static remove(username: MacAddress): Promise<void> {
+    return HAPStorage.storage().removeItem(RecordingProvisioning.persistKey(username))
   }
 }
