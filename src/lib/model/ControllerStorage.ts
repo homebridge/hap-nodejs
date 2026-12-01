@@ -71,7 +71,7 @@ export class ControllerStorage {
     }
 
     if (!this.username) {
-      // a bridged accessory removed from its bridge has nowhere to save to; a timer here would throw in save()
+      // a bridged accessory removed from its bridge and a retired storage have nowhere to save to; a timer here would throw in save()
       return
     }
 
@@ -407,16 +407,19 @@ export class ControllerStorage {
   }
 
   /**
-   * Drops a save which is still queued. Called when the data of the accessory is removed from disk,
-   * as the queued save would write the removed file again.
+   * Retires the storage of an accessory whose data was removed from disk. Its controllers still report their state changes to it, and any save it
+   * made would write the removed file again: the queued save is dropped and the username cleared, which makes every later save stop at the username
+   * guard, a linked storage's through this one among them.
    *
    * @private
    */
-  cancelQueuedSave(): void {
+  retire(): void {
     if (this.queuedSaveTimeout) {
       clearTimeout(this.queuedSaveTimeout)
       this.queuedSaveTimeout = this.queuedSaveTime = undefined
     }
+
+    this.username = undefined
   }
 
   static persistKey(username: MacAddress): string {
