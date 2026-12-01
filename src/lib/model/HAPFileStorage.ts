@@ -400,11 +400,12 @@ export class HAPFileStorage {
     this.covered(key, taken)
   }
 
-  // A value's text as the store keeps and writes it: its compact JSON. A value with no JSON form is refused at the call, before anything is stored.
+  // A value's text as the store keeps and writes it: its compact JSON. A value with no JSON form is refused at the call, before anything is stored, the
+  // refusal naming the value's type and never its text, which for a function is its whole source.
   private static serialize(key: string, value: unknown): string {
     const text = JSON.stringify(value) as string | undefined
     if (text === undefined) {
-      throw new TypeError(`HAP-NodeJS's storage cannot save ${String(value)} under ${JSON.stringify(key)}, as it has no JSON form.`)
+      throw new TypeError(`HAP-NodeJS's storage cannot save a value of type ${typeof value} under ${JSON.stringify(key)}, as it has no JSON form.`)
     }
 
     return text
