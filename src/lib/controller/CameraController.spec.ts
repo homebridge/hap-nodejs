@@ -70,6 +70,7 @@ import { ControllerStorage } from '../model/ControllerStorage.js'
 import { HAPStorage } from '../model/HAPStorage.js'
 import { RecordingProvisioning } from '../model/RecordingProvisioning.js'
 import { Service, ServiceEventTypes } from '../Service.js'
+import { generateEd25519KeyPair } from '../util/hapCrypto.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import * as uuid from '../util/uuid.js'
 import { CameraController, CameraControllerEvents, DoorbellController, ResourceRequestReason } from './index.js'
@@ -1746,7 +1747,14 @@ describe('CameraController', () => {
       },
     }
 
-    const SAVED_RECORD = { configHash: 'd565436eb68211c1e8dbaf7556c74052d7babbab', configVersion: 2 }
+    // The accessory's record as the earlier start saved it, with keys generated for the suite, which a record holds to load at all.
+    const SAVED_KEYS = generateEd25519KeyPair()
+    const SAVED_RECORD = {
+      configHash: 'd565436eb68211c1e8dbaf7556c74052d7babbab',
+      configVersion: 2,
+      signPk: Buffer.from(SAVED_KEYS.publicKey).toString('hex'),
+      signSk: Buffer.from(SAVED_KEYS.secretKey).toString('hex'),
+    }
 
     // The accessory as the accessory cache holds it, the camera's service map among its controllers, built from the saved services.
     function savedAccessory(): SerializedAccessory {

@@ -26,6 +26,10 @@ const SUPPORTED_METHODS = 'initSync, getItem, setItem, removeItem, idle, settled
 // public keys of the controllers paired with it.
 const FILE_MODE = 0o600
 
+// What the store says of a file it could not use, in the warning that it was ignored and in the one that names the copy it was kept as.
+const NOT_JSON = 'does not hold valid JSON'
+const NO_RECORD = 'holds no record HAP-NodeJS can use'
+
 // The count of this process's writes, which names each temporary file apart from every other one the process makes.
 let temporaryCount = 0
 
@@ -134,10 +138,10 @@ export class HAPFileStorage {
   // the text each record's file holds as far as this store knows, from the start's reads and its own writes: a wanted state equal to it writes nothing
   private readonly disk = new Map<string, string>()
 
-  // keys whose file was not valid JSON at initSync. The folder is shared with plugins (one keeps a binary certificate
-  // there), so such a file is only warned about when HAP-NodeJS reads its key, and only set aside when it saves or
-  // removes that key: a file HAP-NodeJS never uses stays where it is, untouched and unmentioned
-  private readonly unreadable = new Set<string>()
+  // keys whose file was not valid JSON at initSync, or held no record of its kind when a record loaded it, each with what the store says of the file.
+  // The folder is shared with plugins (one keeps a binary certificate there), so such a file is only warned about when HAP-NodeJS reads its key, and
+  // only set aside when it saves or removes that key: a file HAP-NodeJS never uses stays where it is, untouched and unmentioned
+  private readonly unreadable = new Map<string, string>()
   private readonly warned = new Set<string>()
 
   // the records waiting for the writer, each with the waiters its next write settles, in the order their wanted states first arose
@@ -217,7 +221,7 @@ export class HAPFileStorage {
           this.disk.set(entry.name, json)
         } catch {
           // node-persist 0.0.12 swallowed unparseable files, leaving the value undefined. That stays (see `unreadable`)
-          this.unreadable.add(entry.name)
+          this.unreadable.set(entry.name, NOT_JSON)
         }
       }
     } else {
@@ -238,11 +242,11 @@ export class HAPFileStorage {
   getItem(key: string, ...legacyCallback: never[]): unknown {
     HAPFileStorage.refuseCallback('getItem', legacyCallback)
 
-    if (this.unreadable.has(key) && !this.warned.has(key)) {
+    const unusable = this.unreadable.get(key)
+    if (unusable !== undefined && !this.warned.has(key)) {
       this.warned.add(key)
       // an accessory whose file reads as nothing starts as a new, unpaired one. Only the path is printed: the file can hold keys
-      console.warn(`HAP-NodeJS WARNING: The storage file '${path.join(this.dir, key)}' does not hold valid JSON and was ignored. `
-        + 'What it stored is treated as missing. It is kept under a new name before anything is saved in its place.')
+      HAPFileStorage.warnIgnored(path.join(this.dir, key), unusable)
     }
 
     const text = this.data.get(key)
@@ -314,6 +318,20 @@ export class HAPFileStorage {
     return this.join(key) ?? (this.failed.has(key)
       ? this.enqueue(key)
       : Promise.resolve())
+  }
+
+  /**
+   * Treats the file of a key whose value parses but holds no record of its kind as one which does not parse: what it holds is dropped from memory,
+   * which reads the key as missing, and the key takes the same mark, which sets the file aside under a new name before anything is saved in its place.
+   * Its warning, printed here and naming the file alone, stands for the file at every later read of the key.
+   *
+   * @private
+   */
+  markUnreadable(key: string): void {
+    this.data.delete(key)
+    this.unreadable.set(key, NO_RECORD)
+    this.warned.add(key)
+    HAPFileStorage.warnIgnored(path.join(this.dir, key), NO_RECORD)
   }
 
   /**
@@ -469,15 +487,17 @@ export class HAPFileStorage {
    * first) is left to the write or removal which follows.
    */
   private setAsideUnreadable(key: string): void {
-    if (!this.unreadable.delete(key)) {
+    const unusable = this.unreadable.get(key)
+    if (unusable === undefined) {
       return
     }
 
+    this.unreadable.delete(key)
     const file = path.join(this.dir, key)
     const aside = path.join(this.dir, `.${key}.corrupt-${Date.now()}`)
     try {
       fs.renameSync(file, aside)
-      HAPFileStorage.warnKeptAside(file, aside)
+      HAPFileStorage.warnKeptAside(file, unusable, aside)
     } catch {
       // nothing to keep
     }
@@ -658,7 +678,8 @@ export class HAPFileStorage {
    * mark stays until the rename succeeds or finds no file: any other failure fails the write, and the next write of the key sets the file aside first.
    */
   private async setAside(key: string): Promise<void> {
-    if (!this.unreadable.has(key)) {
+    const unusable = this.unreadable.get(key)
+    if (unusable === undefined) {
       return
     }
 
@@ -679,7 +700,7 @@ export class HAPFileStorage {
     }
 
     this.unreadable.delete(key)
-    HAPFileStorage.warnKeptAside(file, aside)
+    HAPFileStorage.warnKeptAside(file, unusable, aside)
   }
 
   /* Removes every temporary file an earlier process left for the key: its whole name matched, the dot, the key, a process id, a write count where the
@@ -771,7 +792,8 @@ export class HAPFileStorage {
 
   // The synchronous form of the set-aside, its mark kept until the rename succeeds or finds no file.
   private setAsideNow(key: string): void {
-    if (!this.unreadable.has(key)) {
+    const unusable = this.unreadable.get(key)
+    if (unusable === undefined) {
       return
     }
 
@@ -791,7 +813,7 @@ export class HAPFileStorage {
     }
 
     this.unreadable.delete(key)
-    HAPFileStorage.warnKeptAside(file, aside)
+    HAPFileStorage.warnKeptAside(file, unusable, aside)
   }
 
   /* Writes, at the process's exit, every record whose state is not on disk: the write in flight first, its temporary file removed, then each record
@@ -912,9 +934,15 @@ export class HAPFileStorage {
     }
   }
 
-  // Every set-aside, the released methods', the writer's and the exit's, names the file and its new name in this one sentence.
-  private static warnKeptAside(file: string, aside: string): void {
-    console.warn(`HAP-NodeJS WARNING: The storage file '${file}', which does not hold valid JSON, was kept as '${aside}'.`)
+  // A file the store cannot use is warned of once, naming the file alone: it can hold keys.
+  private static warnIgnored(file: string, unusable: string): void {
+    console.warn(`HAP-NodeJS WARNING: The storage file '${file}' ${unusable} and was ignored. `
+      + 'What it stored is treated as missing. It is kept under a new name before anything is saved in its place.')
+  }
+
+  // Every set-aside, the released methods', the writer's and the exit's, names the file, what the store found in it and its new name in this one sentence.
+  private static warnKeptAside(file: string, unusable: string, aside: string): void {
+    console.warn(`HAP-NodeJS WARNING: The storage file '${file}', which ${unusable}, was kept as '${aside}'.`)
   }
 
   private static removeQuietly(file: string | undefined): void {
