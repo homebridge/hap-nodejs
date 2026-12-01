@@ -39,6 +39,7 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - fix(datastream): answer every request once and survive a plugin's error (#1156) (@hjdhjd)
 - fix(advertiser): release the mDNS responder when a goodbye fails (#1156) (@hjdhjd)
 - feat(definitions): add apple's new camera definitions from the latest v891 metadata
+- chore(deps): dependency updates
 
 ### Homebridge Dependencies
 

@@ -57,19 +57,19 @@
   "dependencies": {
     "@homebridge/ciao": "1.4.1",
     "bonjour-hap": "3.11.1",
-    "dbus-native": "^0.16.3",
-    "debug": "^4.4.3",
+    "dbus-native": "0.16.3",
+    "debug": "4.4.3",
     "fast-srp-hap": "2.0.5",
-    "source-map-support": "^0.5.21",
-    "werift": "0.28.0"
+    "source-map-support": "0.5.21",
+    "werift": "0.29.2"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
     "@types/debug": "^4.1.13",
     "@types/escape-html": "^1.0.4",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@types/plist": "^3.0.5",
-    "@vitest/coverage-v8": "^5.1.1",
+    "@vitest/coverage-v8": "^5.1.2",
     "commander": "^15.1.0",
     "escape-html": "^1.0.3",
     "eslint-plugin-format": "^2.0.1",
@@ -80,7 +80,7 @@
     "tweetnacl": "^1.0.3",
     "typedoc": "^0.28.20",
     "typescript": "^6.0.3",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "micromark-extension-math": {
