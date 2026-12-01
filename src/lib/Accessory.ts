@@ -1629,10 +1629,11 @@ export class Accessory extends EventEmitter {
     }
     this.removeAllListeners()
 
-    // The store's idle is asked after the removals, as one asked earlier would settle before they were wanted, and only where the destroy removed or
+    // The store's idle is asked a microtask after this call's synchronous part, once the save at the end of the turn that the removal from the bridge
+    // marked is queued in the store, as one asked within the call would settle before that save was wanted. It is asked only where the destroy removed or
     // cleared a record: an accessory that never published and is on no published bridge builds no store.
     const idle = (clearsOnBridge || removesRecords)
-      ? HAPStorage.storage().idle()
+      ? Promise.resolve().then(() => HAPStorage.storage().idle())
       : undefined
 
     return Promise.allSettled([unpublished, idle]).then(([outcome]) => {

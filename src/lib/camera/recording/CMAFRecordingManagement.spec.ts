@@ -4754,9 +4754,9 @@ describe('cMAFRecordingManagement', () => {
       await startAt(clip, placeOf(clip, 0))
       await eventually(() => expect(paths(clip)).toContain('session_1/index.m3u8'))
 
-      // Switching the recording on queued a save of the controller storage, which the row lets land first. The spy reads only what the destroy causes.
-      // @ts-expect-error: private access
-      await eventually(() => expect(clip.accessory.controllerStorage.queuedSaveTimeout).toBeUndefined())
+      // Switching the recording on saved the controller storage at the end of its turn, which the row lets land first. The spy reads only what the destroy
+      // causes.
+      await HAPStorage.storage().idle()
 
       const held = RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)?.sequenceMark ?? -1n
       const key = RecordingProvisioning.persistKey(USERNAME)
@@ -4799,9 +4799,9 @@ describe('cMAFRecordingManagement', () => {
       await startAt(clip, placeOf(clip, 0))
       await eventually(() => expect(paths(clip)).toContain('session_1/index.m3u8'))
 
-      // Switching the recording on queued a save of the controller storage, which the row lets land first. The spy reads only what the destroy causes.
-      // @ts-expect-error: private access
-      await eventually(() => expect(bridge.controllerStorage.queuedSaveTimeout).toBeUndefined())
+      // Switching the recording on saved the controller storage at the end of its turn, which the row lets land first. The spy reads only what the destroy
+      // causes.
+      await HAPStorage.storage().idle()
 
       const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
 

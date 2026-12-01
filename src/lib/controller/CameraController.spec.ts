@@ -2309,7 +2309,7 @@ describe('CameraController', () => {
 
         first.configureController(earlier)
         await publish(first)
-        first.controllerStorage.save()
+        await first.controllerStorage.save()
 
         if (order === 'before') {
           saved = Accessory.serialize(first)
@@ -2359,7 +2359,7 @@ describe('CameraController', () => {
 
         cameraActive(first).setValue(false)
         await settle()
-        first.controllerStorage.save()
+        await first.controllerStorage.save()
         await first.unpublish()
         first.removeController(earlier)
 
