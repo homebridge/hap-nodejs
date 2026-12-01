@@ -25,6 +25,8 @@ import type { PairingInformation } from './model/AccessoryInfo.js'
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import { format } from 'node:util'
 
 import createDebug from 'debug'
@@ -43,6 +45,7 @@ import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
 import { deferred, until } from '../test-utils/settle.js'
+import { storeDirectory, storedText } from '../test-utils/storeFixtures.js'
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -1297,6 +1300,55 @@ describe('Accessory', () => {
       expect(first).toMatch(/^X-HM:\/\/.*ABCD$/)
       expect(second).toMatch(/^X-HM:\/\/.*WXYZ$/)
       expect(second).not.toEqual(first)
+    })
+
+    it.each([
+      ['holds no cache', 'AB:CD:EF:00:11:9A', {}],
+      [
+        'holds a cache which is an array',
+        'AB:CD:EF:00:11:9B',
+        { cache: [] },
+      ],
+    ])('should warn once naming the file of a stored identifier record that %s, read it as absent and publish with fresh ids, setting it aside '
+      + 'before the new cache is saved', async (_, username, value) => {
+      const key = IdentifierCache.persistKey(username)
+      const store = HAPStorage.storage()
+      await store.setItem(key, value)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      let warnings: string[]
+
+      try {
+        expect(IdentifierCache.load(username)).toBeNull()
+        expect(IdentifierCache.load(username)).toBeNull()
+        expect(warn).toHaveBeenCalledOnce()
+
+        await accessory.publish({
+          username,
+          pincode: '123-45-678',
+          category: Categories.SWITCH,
+          advertiser: MDNSAdvertiser.BONJOUR,
+        })
+        await store.idle()
+      } finally {
+        warnings = warn.mock.calls.map(([message]) => String(message)).filter(message => message.includes(key))
+        warn.mockRestore()
+      }
+
+      const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
+      expect(asideNames).toHaveLength(1)
+      expect(storedText(asideNames[0])).toBe(JSON.stringify(value))
+      expect(warnings).toEqual([
+        expect.stringContaining(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`),
+        expect.stringContaining(`was kept as '${path.join(storeDirectory(), asideNames[0])}'.`),
+      ])
+
+      // the publish handed out fresh ids, one after another from the first, and the file holds the cache it saved
+      const iids = accessory.services.flatMap(service => [
+        service.iid!,
+        ...service.characteristics.map(characteristic => characteristic.iid!),
+      ])
+      expect(iids.toSorted((a, b) => a - b)).toEqual(iids.map((_, index) => index + 1))
+      expect(JSON.parse(storedText(key)!)).toEqual({ cache: accessory._identifierCache!._cache })
     })
 
     describe('a configuration change that is still pending at destroy', () => {

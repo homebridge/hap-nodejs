@@ -9,6 +9,7 @@ import { createPrivateKey } from 'node:crypto'
 import { format, isDeepStrictEqual } from 'node:util'
 
 import { HAPStorage } from './HAPStorage.js'
+import { isPlainObject } from './plainObject.js'
 
 // A stored number is a decimal with no sign or leading zero, read only within uint64, because BigInt reads '', '-5' and '0x10' without complaint.
 const DECIMAL = /^(?:0|[1-9]\d*)$/
@@ -56,17 +57,13 @@ interface StoredEntry {
   clipMark?: string
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 /* The stored entries of one username's file, keyed by accessory UUID, as the store holds them, read as a fresh copy. A write builds a new map from them
  * beside the one entry it changes. A stored value that is not an object holding an accessories object reads as an empty map.
  */
 function storedAccessories(key: string): Record<string, unknown> {
   const stored: unknown = HAPStorage.storage().getItem(key)
 
-  return isRecord(stored) && isRecord(stored.accessories)
+  return isPlainObject(stored) && isPlainObject(stored.accessories)
     ? stored.accessories
     : {}
 }
@@ -119,7 +116,7 @@ function serialize(entry: RecordingProvisioningEntry): StoredEntry {
 function marksOf(stored: unknown): StoredEntry {
   const marks: StoredEntry = {}
 
-  if (!isRecord(stored)) {
+  if (!isPlainObject(stored)) {
     return marks
   }
 
@@ -261,7 +258,7 @@ export class RecordingProvisioning {
   static load(username: MacAddress, accessoryUUID: string, unreadable?: (part: keyof RecordingProvisioningEntry) => void): RecordingProvisioningEntry | undefined {
     const stored = storedAccessories(RecordingProvisioning.persistKey(username))[accessoryUUID]
 
-    if (!isRecord(stored)) {
+    if (!isPlainObject(stored)) {
       return undefined
     }
 
@@ -311,7 +308,7 @@ export class RecordingProvisioning {
     const accessories = storedAccessories(key)
     const stored = accessories[accessoryUUID]
     const entry = {
-      ...(isRecord(stored)
+      ...(isPlainObject(stored)
         ? stored
         : {}),
       ...serialize(marks),

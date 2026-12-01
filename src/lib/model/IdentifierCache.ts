@@ -3,6 +3,7 @@ import type { MacAddress } from '../../types.js'
 import util from 'node:util'
 
 import { HAPStorage } from './HAPStorage.js'
+import { isPlainObject } from './plainObject.js'
 
 /**
  * IdentifierCache is a model class that manages a system of associating HAP "Accessory IDs" and "Instance IDs"
@@ -124,6 +125,14 @@ export class IdentifierCache {
   static load(username: MacAddress): IdentifierCache | null {
     const key = IdentifierCache.persistKey(username)
     const saved = HAPStorage.storage().getItem(key)
+
+    // a value that parses and holds no cache object is set aside, as a file that does not parse is, and the ids start anew
+    if (saved && !(isPlainObject(saved) && isPlainObject(saved.cache))) {
+      HAPStorage.storage().markUnreadable(key)
+
+      return null
+    }
+
     if (saved) {
       const info = new IdentifierCache(username)
       info._cache = saved.cache

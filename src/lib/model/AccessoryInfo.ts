@@ -13,8 +13,27 @@ import { Categories } from '../Accessory.js'
 import { EventedHTTPServer } from '../util/eventedhttp.js'
 import { generateEd25519KeyPair } from '../util/hapCrypto.js'
 import { HAPStorage } from './HAPStorage.js'
+import { isPlainObject } from './plainObject.js'
 
 const debug = createDebug('HAP-NodeJS:AccessoryInfo')
+
+// The sizes signing requires of the accessory's Ed25519 keys: the secret key in tweetnacl's layout, its seed followed by its public key, and the
+// public key alone.
+const SECRET_KEY_BYTES = 64
+const PUBLIC_KEY_BYTES = 32
+
+// Whether a stored key is hex text, lowercase or uppercase, of the given number of bytes.
+function isStoredKey(value: unknown, bytes: number): boolean {
+  return typeof value === 'string' && value.length === 2 * bytes && /^[\da-f]*$/i.test(value)
+}
+
+/* Whether a stored value is a pairing record: a plain object holding the accessory's secret and public keys at the sizes signing requires. Only what an
+ * accessory cannot work without is checked. Every other field keeps the default a load gives it, as a record an older release saved lacks the fields
+ * that came later, and every release saved the keys under these names.
+ */
+function isPairingRecord(value: unknown): boolean {
+  return isPlainObject(value) && isStoredKey(value.signSk, SECRET_KEY_BYTES) && isStoredKey(value.signPk, PUBLIC_KEY_BYTES)
+}
 
 let libraryVersion: string | undefined
 
@@ -335,6 +354,13 @@ export class AccessoryInfo {
     const key = AccessoryInfo.persistKey(username)
     // a file written by an older version, or one edited by hand, may lack any of the fields
     const saved: Partial<SavedAccessoryInfo> | undefined = HAPStorage.storage().getItem(key)
+
+    // a value that parses and is no pairing record is set aside, as a file that does not parse is, and the accessory starts as a new one
+    if (saved && !isPairingRecord(saved)) {
+      HAPStorage.storage().markUnreadable(key)
+
+      return null
+    }
 
     if (saved) {
       const info = new AccessoryInfo(username)
