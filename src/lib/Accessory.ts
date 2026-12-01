@@ -1602,9 +1602,12 @@ export class Accessory extends EventEmitter {
    * Accessory object will no longer be valid after invoking this method
    * Trying to invoke publish() on the object will result in undefined behavior
    *
-   * Its controllers, and those of each accessory bridged to it, hear that it is not published, and a camera ends its own streams within the call.
+   * A bridged accessory first leaves its bridge, as {@link removeBridgedAccessory} takes it off. Its controllers, and those of each accessory bridged to
+   * it, hear that it is not published, and a camera ends its own streams within the call.
    */
   public destroy(): Promise<void> {
+    this.bridge?.removeBridgedAccessory(this)
+
     const promise = this.unpublish()
 
     if (this._accessoryInfo) {
@@ -1618,8 +1621,8 @@ export class Accessory extends EventEmitter {
       this.controllerStorage = new ControllerStorage(this)
     }
 
-    // The controllers and every bridged accessory's learn, once the data is removed, that the accessory is not published and, unless it is bridged, is
-    // published under no username: none writes its removed data again.
+    // The controllers and every bridged accessory's learn, once the data is removed, that the accessory is not published and is published under no
+    // username: none writes its removed data again.
     this.handAccessoryContext(false)
     for (const accessory of this.bridgedAccessories) {
       accessory.handAccessoryContext(false)

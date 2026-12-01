@@ -828,9 +828,11 @@ describe('Accessory', () => {
       await target.destroy()
       await bridge.destroy()
 
-      // A destroy unpublishes first, and then hands its own context once its data is removed, a bridged accessory's own reading its bridge's username.
+      // A destroy unpublishes first, and then hands its own context once its data is removed. A bridged accessory's own destroy takes it off its bridge
+      // before that, and its controllers are handed the context the removal hands, reading no username, once at the removal and again at the destroy.
       expect(leftAtOwnDestroy).toEqual([
-        { accessoryUUID: leaving.UUID, published: false, username: bridgeName },
+        { accessoryUUID: leaving.UUID, published: false, username: undefined },
+        { accessoryUUID: leaving.UUID, published: false, username: undefined },
       ])
       expect(own.contexts.slice(ownHanded)).toEqual([
         { accessoryUUID: target.UUID, published: false, username: name },
@@ -840,6 +842,21 @@ describe('Accessory', () => {
         { accessoryUUID: bridged.UUID, published: false, username: bridgeName },
         { accessoryUUID: bridged.UUID, published: false, username: undefined },
       ])
+    })
+
+    it('hands a bridged camera no context at its bridge\'s publish after its own destroy', async () => {
+      const bridge = new Bridge('Bridge', uuid.generate('context destroyed off bridge'))
+      const target = new Accessory('Camera', uuid.generate('context destroyed off bridge camera'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+      bridge.addBridgedAccessory(target)
+      await target.destroy()
+      const handed = contexts.length
+
+      await publish(bridge, username(24))
+
+      expect(bridge.bridgedAccessories).toEqual([])
+      expect(contexts.slice(handed)).toEqual([])
     })
 
     it('hands a camera being removed a context reading not published, after its untrack and before its factory reset', async () => {
@@ -1126,6 +1143,37 @@ describe('Accessory', () => {
 
       bridge.removeBridgedAccessory(target)
 
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+    })
+
+    it('takes a camera off its published bridge at its own destroy as a removal does, its link, its bridge\'s listeners and its entry\'s credentials gone '
+      + 'and its neighbor\'s entry whole', async () => {
+      const name = username(23)
+      const bridge = new Bridge('Bridge', uuid.generate('record destroyed bridge'))
+      const target = new Accessory('Camera', uuid.generate('record destroyed bridged'))
+      const neighbor = uuid.generate('record destroyed neighbor')
+      await publish(bridge, name)
+      provisioned(name, target.UUID)
+      provisioned(name, neighbor)
+      bridge.addBridgedAccessory(target)
+
+      await target.destroy()
+
+      expect(bridge.bridgedAccessories).toEqual([])
+      expect(target.bridged).toBe(false)
+      expect(target.bridge).toBeUndefined()
+      // @ts-expect-error: private access
+      expect(bridge.bridgedAccessoryListeners.has(target)).toBe(false)
+      // @ts-expect-error: private access
+      expect(bridge.controllerStorage.linkedAccessories).toEqual([])
+      // @ts-expect-error: private access
+      expect(target.controllerStorage.parent).toBeUndefined()
       expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
       expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
         cameraKey: CAMERA_KEY,
