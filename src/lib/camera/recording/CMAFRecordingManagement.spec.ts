@@ -3489,6 +3489,8 @@ describe('cMAFRecordingManagement', () => {
       accessory._accessoryInfo!.addPairedClient(hub, randomBytes(32), PermissionTypes.ADMIN)
       // @ts-expect-error: private access
       accessory.handleRemovePairing({ username: hub } as HAPConnection, hub, () => undefined)
+      // the unpairing runs its resets once the accessory's pairing record is on disk
+      await HAPStorage.storage().idle()
 
       expect(zones).toHaveBeenCalledWith(expect.anything(), 'reset', expect.any(AbortSignal))
       expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toStrictEqual({ sequenceMark: SKIP_AHEAD / 2n })

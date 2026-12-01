@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { storedText } from '../../test-utils/storeFixtures.js'
 import { HAPStorage } from './HAPStorage.js'
 import { IdentifierCache } from './IdentifierCache.js'
 
@@ -132,7 +133,7 @@ describe('IdentifierCache', () => {
 
     function spyOnSaveWork() {
       return {
-        setItemSync: vi.spyOn(HAPStorage.storage(), 'setItemSync'),
+        setItem: vi.spyOn(HAPStorage.storage(), 'setItem'),
         stringify: vi.spyOn(JSON, 'stringify'),
         createHash: vi.spyOn(crypto, 'createHash'),
       }
@@ -151,7 +152,7 @@ describe('IdentifierCache', () => {
       identifierCache.stopTrackingUsageAndExpireUnused()
       identifierCache.save()
 
-      expect(spies.setItemSync).not.toHaveBeenCalled()
+      expect(spies.setItem).not.toHaveBeenCalled()
       expect(spies.stringify).not.toHaveBeenCalled()
       expect(spies.createHash).not.toHaveBeenCalled()
     })
@@ -165,21 +166,24 @@ describe('IdentifierCache', () => {
       const spies = spyOnSaveWork()
       loaded.save()
 
-      expect(spies.setItemSync).not.toHaveBeenCalled()
+      expect(spies.setItem).not.toHaveBeenCalled()
       expect(spies.stringify).not.toHaveBeenCalled()
     })
 
-    it('still saves after a new id was handed out', () => {
+    it('still saves after a new id was handed out', async () => {
       const identifierCache = createIdentifierCache('changed')
       identifierCache.getAID('accessory')
       identifierCache.save()
 
       const spies = spyOnSaveWork()
       identifierCache.getAID('other accessory')
-      identifierCache.save()
+      await identifierCache.save()
 
-      expect(spies.setItemSync).toHaveBeenCalledTimes(1)
-      expect(IdentifierCache.load('changed')!._cache).toEqual({ 'accessory': 2, 'other accessory': 3, '|nextAID': 4 })
+      expect(spies.setItem).toHaveBeenCalledTimes(1)
+      // the file holds the new id, which the store's memory alone would not prove
+      expect(JSON.parse(storedText(IdentifierCache.persistKey('changed'))!)).toEqual({
+        cache: { 'accessory': 2, 'other accessory': 3, '|nextAID': 4 },
+      })
     })
 
     it('still saves after an unused id expired', () => {
@@ -194,7 +198,7 @@ describe('IdentifierCache', () => {
       identifierCache.stopTrackingUsageAndExpireUnused()
       identifierCache.save()
 
-      expect(spies.setItemSync).toHaveBeenCalledTimes(1)
+      expect(spies.setItem).toHaveBeenCalledTimes(1)
       expect(IdentifierCache.load('expired')!._cache).toEqual({ 'accessory': 2, '|nextAID': 4 })
     })
   })

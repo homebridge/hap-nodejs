@@ -78,6 +78,7 @@ import {
 } from './HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from './model/AccessoryInfo.js'
 import { ControllerStorage } from './model/ControllerStorage.js'
+import { HAPStorage } from './model/HAPStorage.js'
 import { IdentifierCache } from './model/IdentifierCache.js'
 import { RecordingProvisioning } from './model/RecordingProvisioning.js'
 import { Service, ServiceEventTypes } from './Service.js'
@@ -1303,8 +1304,8 @@ export class Accessory extends EventEmitter {
       if (this.shouldPurgeUnusedIDs) {
         this._identifierCache.stopTrackingUsageAndExpireUnused()
       }
-      // Save in case we have new ones
-      this._identifierCache.save()
+      // Save in case we have new ones, in the background: no answer to a hub waits on the ids reaching the disk
+      void this._identifierCache.save()
     }
   }
 
@@ -1452,12 +1453,13 @@ export class Accessory extends EventEmitter {
     this._accessoryInfo.setupID = this._setupID
     this._setupURI = undefined // built from the pincode, the category and the setup id, which may all differ from the last publish
 
-    // make sure we have up-to-date values in AccessoryInfo, then save it in case they changed (or if we just created it)
+    // make sure we have up-to-date values in AccessoryInfo, then save it in case they changed (or if we just created it). The save is awaited below,
+    // inside the window an unpublish or a destroy is guarded against, which keeps a destroy during the wait from being written over
     this._accessoryInfo.displayName = this.displayName
     this._accessoryInfo.model = this.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Model).value as string
     this._accessoryInfo.category = info.category || Categories.OTHER
     this._accessoryInfo.pincode = info.pincode
-    this._accessoryInfo.save()
+    const identitySaved = this._accessoryInfo.save()
 
     // create our IdentifierCache, so we can provide clients with stable aid/iid's
     this._identifierCache = IdentifierCache.load(info.username)
@@ -1515,6 +1517,8 @@ export class Accessory extends EventEmitter {
     // a variable of our own: the object belongs to the caller, who may publish with it again
     let advertiser = info.advertiser ?? MDNSAdvertiser.CIAO
     const unpublishCount = this.unpublishCount
+    // the accessory is served only once its identity is on disk, and a save that fails rejects the publish
+    await identitySaved
     const unavailable = (advertiser === MDNSAdvertiser.AVAHI && !await AvahiAdvertiser.isAvailable())
       || (advertiser === MDNSAdvertiser.RESOLVED && !await ResolvedAdvertiser.isAvailable())
 
@@ -1562,7 +1566,7 @@ export class Accessory extends EventEmitter {
       this.displayName = name
       if (this._accessoryInfo) {
         this._accessoryInfo.displayName = name
-        this._accessoryInfo.save()
+        void this._accessoryInfo.save()
       }
 
       // bonjour service name MUST match the name in the accessory information service
@@ -1604,11 +1608,17 @@ export class Accessory extends EventEmitter {
    *
    * A bridged accessory first leaves its bridge, as {@link removeBridgedAccessory} takes it off. Its controllers, and those of each accessory bridged to
    * it, hear that it is not published, and a camera ends its own streams within the call.
+   *
+   * The promise settles once the unpublish has and every record the destroy removed or cleared is off the disk, and rejects with the unpublish's failure
+   * only then.
    */
   public destroy(): Promise<void> {
+    // a bridge that published holds a username, under which the removal below clears this accessory's recording provisioning entry
+    const clearsOnBridge = this.bridge?._accessoryInfo != null
     this.bridge?.removeBridgedAccessory(this)
 
-    const promise = this.unpublish()
+    const unpublished = this.unpublish()
+    const removesRecords = this._accessoryInfo != null
 
     if (this._accessoryInfo) {
       Accessory.cleanupAccessoryData(this._accessoryInfo.username)
@@ -1629,16 +1639,32 @@ export class Accessory extends EventEmitter {
     }
     this.removeAllListeners()
 
-    return promise
+    // The store's idle is asked after the removals, as one asked earlier would settle before they were wanted, and only where the destroy removed or
+    // cleared a record: an accessory that never published and is on no published bridge builds no store.
+    const idle = (clearsOnBridge || removesRecords)
+      ? HAPStorage.storage().idle()
+      : undefined
+
+    return Promise.allSettled([unpublished, idle]).then(([outcome]) => {
+      if (outcome.status === 'rejected') {
+        throw outcome.reason
+      }
+    })
   }
 
   /**
    * Removes this accessory from the network, closing its HAP server and ending its advertisement. Its controllers, and those of each accessory bridged to
    * it, hear that it is not published before the call's first wait, which means a camera ends its own streams within the call's synchronous part. A controller's
    * failure there is logged and stops nothing of the unpublish.
+   *
+   * The promise settles once every record stored under the accessory's username is on disk, a caller that awaits it knowing they are, and a store failure
+   * never rejects it: the store warns of it and writes the record again at its next save or at the exit. An advertisement that fails to end rejects it
+   * once the records are on disk.
    */
   public async unpublish(): Promise<void> {
     this.unpublishCount++ // cancels a publish() which is still checking its advertiser
+    // read before the first wait, as a destroy that called this clears it in its own synchronous part
+    const username = this._accessoryInfo?.username
     if (this.configurationChangeDebounceTimeout) {
       // nothing is left to tell about a changed configuration, and destroy() takes away what the update needs
       clearTimeout(this.configurationChangeDebounceTimeout)
@@ -1655,11 +1681,33 @@ export class Accessory extends EventEmitter {
         accessory.handAccessoryContext()
       }
     }
-    if (this._advertiser) {
-      // noinspection JSIgnoredPromiseFromCall
-      await this._advertiser.destroy()
-      this._advertiser = undefined
+    try {
+      if (this._advertiser) {
+        await this._advertiser.destroy()
+        this._advertiser = undefined
+      }
+    } finally {
+      if (username !== undefined) {
+        await Accessory.recordsSettled(username)
+      }
     }
+  }
+
+  // Every record class the library stores under a username, in the order a removal of them all takes them.
+  private static usernameRecords(): readonly [typeof IdentifierCache, typeof AccessoryInfo, typeof ControllerStorage, typeof RecordingProvisioning] {
+    return [
+      IdentifierCache,
+      AccessoryInfo,
+      ControllerStorage,
+      RecordingProvisioning,
+    ]
+  }
+
+  // Settles once every record stored under the username is on disk as wanted or its write has failed, which asking tries again. It never rejects.
+  private static async recordsSettled(username: MacAddress): Promise<void> {
+    const store = HAPStorage.storage()
+
+    await Promise.all(Accessory.usernameRecords().map(record => store.settled(record.persistKey(username)).catch(() => undefined)))
   }
 
   private enqueueConfigurationUpdate(): void {
@@ -1739,80 +1787,164 @@ export class Accessory extends EventEmitter {
   private handleInitialPairSetupFinished(username: string, publicKey: Buffer, callback: PairCallback): void {
     debug('[%s] Paired with client %s', this.displayName, username)
 
-    if (this._accessoryInfo) {
-      this._accessoryInfo.addPairedClient(username, publicKey, PermissionTypes.ADMIN)
-      this._accessoryInfo.save()
+    const accessoryInfo = this._accessoryInfo
+    if (!accessoryInfo) {
+      callback(new Error('The accessory holds no pairing record to save the pairing in.'))
+      return
     }
 
-    // update our advertisement, so it can pick up on the paired status of AccessoryInfo
-    if (this._advertiser) {
-      this._advertiser.updateAdvertisement()
-    }
+    accessoryInfo.addPairedClient(username, publicKey, PermissionTypes.ADMIN)
 
-    callback()
+    this.answerPairingChange(accessoryInfo, `the pairing of ${username}`, () => {
+      delete accessoryInfo.pairedClients[username]
+    }, (saved, current) => {
+      if (!saved) {
+        callback(new Error('The pairing record could not be saved.'))
+        return
+      }
 
-    this.emit(AccessoryEventTypes.PAIRED)
+      // The hub is answered first, as a removal's is, and the advertisement then picks up on the paired status of AccessoryInfo.
+      callback()
+
+      if (current) {
+        this.advertisePairingChange()
+        this.emit(AccessoryEventTypes.PAIRED)
+      }
+    })
   }
 
   private handleAddPairing(connection: HAPConnection, username: string, publicKey: Buffer, permission: PermissionTypes, callback: AddPairingCallback): void {
-    if (!this._accessoryInfo) {
+    const accessoryInfo = this._accessoryInfo
+    if (!accessoryInfo) {
       callback(TLVErrorCode.UNAVAILABLE)
       return
     }
 
-    if (!connection.username || !this._accessoryInfo.hasAdminPermissions(connection.username)) {
+    if (!connection.username || !accessoryInfo.hasAdminPermissions(connection.username)) {
       callback(TLVErrorCode.AUTHENTICATION)
       return
     }
 
-    const existingKey = this._accessoryInfo.getClientPublicKey(username)
-    if (existingKey) {
-      if (!existingKey.equals(publicKey)) {
+    // the undo takes back this change alone: another change made meanwhile keeps its own
+    let undo: () => void
+    const existing = accessoryInfo.pairedClients[username]
+    if (existing) {
+      if (!existing.publicKey.equals(publicKey)) {
         callback(TLVErrorCode.UNKNOWN)
         return
       }
 
-      this._accessoryInfo.updatePermission(username, permission)
+      const previous = existing.permission
+      accessoryInfo.updatePermission(username, permission)
+      undo = () => accessoryInfo.updatePermission(username, previous)
     } else {
-      this._accessoryInfo.addPairedClient(username, publicKey, permission)
+      accessoryInfo.addPairedClient(username, publicKey, permission)
+      undo = () => {
+        delete accessoryInfo.pairedClients[username]
+      }
     }
 
-    this._accessoryInfo.save()
     // there should be no need to update advertisement
-    callback(0)
+    this.answerPairingChange(accessoryInfo, `the pairing of ${username}`, undo, (saved) => {
+      callback(saved
+        ? 0
+        : TLVErrorCode.UNKNOWN)
+    })
   }
 
   private handleRemovePairing(connection: HAPConnection, username: HAPUsername, callback: RemovePairingCallback): void {
-    if (!this._accessoryInfo) {
+    const accessoryInfo = this._accessoryInfo
+    if (!accessoryInfo) {
       callback(TLVErrorCode.UNAVAILABLE)
       return
     }
 
-    if (!connection.username || !this._accessoryInfo.hasAdminPermissions(connection.username)) {
+    if (!connection.username || !accessoryInfo.hasAdminPermissions(connection.username)) {
       callback(TLVErrorCode.AUTHENTICATION)
       return
     }
 
-    this._accessoryInfo.removePairedClient(connection, username)
-    this._accessoryInfo.save()
+    // the removal of the last admin takes every pairing with it, and its undo puts back each one it took that no other change put back meanwhile. The
+    // connections it closed stay closed
+    const paired = Object.entries(accessoryInfo.pairedClients)
+    accessoryInfo.removePairedClient(connection, username)
+    const taken = paired.filter(([name]) => !accessoryInfo.isPaired(name))
 
-    callback(0) // first of all ensure the pairing is removed before we advertise availability again
+    // Whether this removal is the one that unpaired the accessory is read here, at the removal, because every removal in flight reads the accessory unpaired
+    // after its own wait, and only the one that took the last pairing runs the unpaired branch. An admin's connection means the accessory was paired before it.
+    const unpaired = !accessoryInfo.paired()
 
-    if (!this._accessoryInfo.paired()) {
-      if (this._advertiser) {
-        this._advertiser.updateAdvertisement()
+    this.answerPairingChange(accessoryInfo, `the removal of the pairing of ${username}`, () => {
+      for (const [name, pairing] of taken) {
+        accessoryInfo.pairedClients[name] ??= pairing
       }
+    }, (saved, current) => {
+      // first of all ensure the pairing is removed before we advertise availability again
+      callback(saved
+        ? 0
+        : TLVErrorCode.UNKNOWN)
+
+      if (!saved || !current || !unpaired || accessoryInfo.paired()) {
+        return
+      }
+
+      this.advertisePairingChange()
       this.emit(AccessoryEventTypes.UNPAIRED)
 
       // What the hubs provisioned on every camera stored under this username is cleared before any controller resets: each reset reads the cleared
       // record, and every number the cameras used is kept.
-      const { username: accessoryUsername } = this._accessoryInfo
+      const { username: accessoryUsername } = accessoryInfo
       this.writeRecordingProvisioning(() => RecordingProvisioning.clearProvisioning(accessoryUsername))
 
       this.handleAccessoryUnpairedForControllers()
       for (const accessory of this.bridgedAccessories) {
         accessory.handleAccessoryUnpairedForControllers()
       }
+    })
+  }
+
+  /* Answers a pairing change once the save of the pairing record it changed in memory settles, which the hub hears only then. A save that fails takes
+   * the change back with its undo and saves that without waiting, which makes the undone record what the store writes; the store warns of the failure
+   * itself. An accessory destroyed or published again during the wait holds another record by then, or none, and runs no undo on one it does not hold.
+   * The answer is told whether the save landed and whether the accessory still holds the record. A throw from it, from a listener of the event it tells
+   * or from a controller's reset among them, is warned of, naming the accessory, the change and the failure.
+   */
+  private answerPairingChange(accessoryInfo: AccessoryInfo, change: string, undo: () => void, answer: (saved: boolean, current: boolean) => void): void {
+    const answered = async (): Promise<void> => {
+      let saved = true
+
+      try {
+        await accessoryInfo.save()
+      } catch {
+        saved = false
+      }
+
+      const current = this._accessoryInfo === accessoryInfo
+
+      if (!saved) {
+        debug('[%s] Refused %s, as the pairing record could not be saved', this.displayName, change)
+
+        if (current) {
+          undo()
+          void accessoryInfo.save()
+        }
+      }
+
+      answer(saved, current)
+    }
+
+    void answered().catch((error) => {
+      console.warn(`[${this.displayName}] Answering ${change} threw an error: ${errorStack(error) ?? errorMessage(error)}`)
+    })
+  }
+
+  // Updates the advertisement for a pairing answer, which then reads the pairing record's paired status. A throw from the advertiser, which ciao raises once
+  // an unpublish has begun its destroy, is logged at debug and stops nothing of the answer.
+  private advertisePairingChange(): void {
+    try {
+      this._advertiser?.updateAdvertisement()
+    } catch (error) {
+      debug('[%s] The advertisement could not be updated for a pairing change: %s', this.displayName, errorMessage(error))
     }
   }
 
@@ -2494,10 +2626,10 @@ export class Accessory extends EventEmitter {
   }
 
   public static cleanupAccessoryData(username: MacAddress): void {
-    IdentifierCache.remove(username)
-    AccessoryInfo.remove(username)
-    ControllerStorage.remove(username)
-    RecordingProvisioning.remove(username)
+    // a destroy that calls this waits for the removals to reach the disk
+    for (const record of Accessory.usernameRecords()) {
+      void record.remove(username)
+    }
   }
 
   private static serializeServiceMap(serviceMap: ControllerServiceMap): SerializedServiceMap {
