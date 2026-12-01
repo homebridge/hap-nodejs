@@ -1612,7 +1612,9 @@ export class Accessory extends EventEmitter {
 
       this._accessoryInfo = undefined
       this._identifierCache = undefined
-      this.controllerStorage.cancelQueuedSave() // it would write the file again which was just removed
+      // The storage the controllers still report to saves nothing more, its bridged accessories' storages through it among them: a save would write the
+      // removed file again.
+      this.controllerStorage.retire()
       this.controllerStorage = new ControllerStorage(this)
     }
 

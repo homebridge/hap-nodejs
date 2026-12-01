@@ -2,6 +2,7 @@ import type { ControllerIdentifier, ControllerServiceMap, SerializableController
 
 import { describe, expect, it, vi } from 'vitest'
 
+import { storedText } from '../../test-utils/storeFixtures.js'
 import { Accessory } from '../Accessory.js'
 import { Bridge } from '../Bridge.js'
 import { Characteristic } from '../Characteristic.js'
@@ -59,6 +60,12 @@ class SteppedController implements SerializableController<ControllerServiceMap, 
 
   handleFactoryReset(): void {
     this.state = {}
+  }
+
+  // Takes a new state and reports it to the storage it was tracked by, as a controller does when a characteristic changes.
+  change(state: State): void {
+    this.state = state
+    this.stateChangeDelegate?.()
   }
 }
 
@@ -176,6 +183,43 @@ describe('ControllerStorage', () => {
 
       expect(HAPStorage.storage().getItem(ControllerStorage.persistKey(username))).toBeUndefined()
     } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a state change after a destroy writes nothing back, a bridged accessory\'s after its bridge\'s destroy among them', async () => {
+    vi.useFakeTimers()
+    const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+    try {
+      const username = 'AA:BB:CC:00:00:09'
+      const accessory = new Accessory('Test', uuid.generate('controller-storage-retired'))
+      const controller = new SteppedController()
+      accessory.controllerStorage.trackController(controller)
+      accessory.controllerStorage.load(username)
+      accessory._accessoryInfo = AccessoryInfo.create(username)
+
+      const bridgeName = 'AA:BB:CC:00:00:0A'
+      const bridge = new Bridge('Bridge', uuid.generate('controller-storage-retired-bridge'))
+      const bridged = new Accessory('Child', uuid.generate('controller-storage-retired-child'))
+      const bridgedController = new SteppedController()
+      bridged.controllerStorage.trackController(bridgedController)
+      bridge.addBridgedAccessory(bridged)
+      bridge.controllerStorage.load(bridgeName)
+      bridge._accessoryInfo = AccessoryInfo.create(bridgeName)
+
+      await accessory.destroy()
+      await bridge.destroy()
+
+      // Each controller still reports to the storage it was tracked by, the one its accessory held before the destroy, the bridged one's through its bridge's.
+      controller.change({ first: 'a', second: 'b' })
+      bridgedController.change({ first: 'c', second: 'd' })
+      vi.advanceTimersByTime(1000)
+
+      const keys = [username, bridgeName].map(name => ControllerStorage.persistKey(name))
+      expect(setItemSync.mock.calls.filter(([key]) => keys.includes(key))).toEqual([])
+      expect(keys.map(key => storedText(key))).toEqual([undefined, undefined])
+    } finally {
+      setItemSync.mockRestore()
       vi.useRealTimers()
     }
   })
