@@ -725,9 +725,9 @@ export interface RestartRun {
  * A camera's accessory over restarts under one username of its own, each run as Homebridge runs one: the last run's accessory taken through
  * `Accessory.serialize` and `Accessory.deserialize`, or a fresh accessory at the first run, the camera configured before or after the publish, the
  * publish through the suite's mocked advertiser, what the row does on the running camera, the configure's debounced configuration pass run, then the
- * accessory unpublished, its controller storage saved and the accessory serialized, since Homebridge's shutdown unpublishes each accessory before it saves
- * the accessory cache. A run never destroys the accessory, since a destroy deletes the accessory record, the identifier cache and the controller data the
- * next run restores. The row's end removes each run's camera and deletes the username's data.
+ * accessory unpublished, which settles once its records, its controller data among them, are on disk, and the accessory serialized, since Homebridge's
+ * shutdown unpublishes each accessory before it saves the accessory cache. A run never destroys the accessory, since a destroy deletes the accessory
+ * record, the identifier cache and the controller data the next run restores. The row's end removes each run's camera and deletes the username's data.
  */
 export interface RestartHarness {
   readonly username: string
@@ -779,7 +779,6 @@ export function restartHarness(): RestartHarness {
       const afterPass = accessory._accessoryInfo!.getConfigVersion()
 
       await accessory.unpublish()
-      accessory.controllerStorage.save()
       saved = Accessory.serialize(accessory)
 
       return { accessory, afterPass, atPublish }

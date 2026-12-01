@@ -2,7 +2,6 @@ import type { MacAddress } from '../../types.js'
 import type { Accessory } from '../Accessory.js'
 import type { ControllerIdentifier, SerializableController } from '../controller/index.js'
 
-/* global NodeJS */
 import util from 'node:util'
 
 import createDebug from 'debug'
@@ -39,11 +38,10 @@ export class ControllerStorage {
   private readonly accessoryUUID: string
   private initialized = false
 
-  // ----- properties only set in parent storage object ------
+  // The root storage's own: a bridge's, or a lone accessory's. A bridged accessory's storage saves through its bridge's and sets none of them.
   private username?: MacAddress
   private fileCreated = false
   purgeUnidentifiedAccessoryData = true
-  // ---------------------------------------------------------
 
   private trackedControllers: SerializableController[] = [] // used to track controllers before data was loaded from disk
   private controllerData: Record<ControllerIdentifier, ControllerData> = {}
@@ -57,39 +55,53 @@ export class ControllerStorage {
   private parent?: ControllerStorage
   private linkedAccessories?: ControllerStorage[]
 
-  private queuedSaveTimeout?: NodeJS.Timeout
-  private queuedSaveTime?: number
+  // Whether a change waits for the save at the end of its turn, and whether the storage was retired. A retired storage saves nothing more, and is told
+  // apart from one that has no username for another reason, a bridged accessory's taken off its bridge or one never loaded, which has never saved.
+  private changed = false
+  private retired = false
 
   public constructor(accessory: Accessory) {
     this.accessoryUUID = accessory.UUID
   }
 
-  private enqueueSaveRequest(timeout = 0): void {
+  /* Marks the root storage changed, a bridged accessory's through its bridge's. The root saves once at the end of the turn the change was made in, after
+   * whatever load, link or restore made it has returned, which holds every change of the turn to one serialization of the file and keeps a save out of a
+   * half-finished load. A storage with no username has nowhere to save to, a bridged accessory's taken off its bridge and a retired one among them: the
+   * mark stops here, before anything is serialized.
+   */
+  private markChanged(): void {
     if (this.parent) {
-      this.parent.enqueueSaveRequest(timeout)
+      this.parent.markChanged()
+
       return
     }
 
-    if (!this.username) {
-      // a bridged accessory removed from its bridge and a retired storage have nowhere to save to; a timer here would throw in save()
+    const { username } = this
+
+    if (username === undefined || this.changed) {
       return
     }
 
-    const plannedTime = Date.now() + timeout
+    this.changed = true
+    queueMicrotask(() => {
+      this.saveChanges(username)
+    })
+  }
 
-    if (this.queuedSaveTimeout) {
-      if (plannedTime <= (this.queuedSaveTime ?? 0)) {
-        return
-      }
-
-      clearTimeout(this.queuedSaveTimeout)
+  // The save at the end of a turn that changed the storage, under the username the change was marked under. A save made since the mark covers the change,
+  // and a storage retired since then writes nothing back.
+  private saveChanges(username: MacAddress): void {
+    if (!this.changed) {
+      return
     }
 
-    this.queuedSaveTimeout = setTimeout(() => {
-      this.queuedSaveTimeout = this.queuedSaveTime = undefined
-      this.save()
-    }, timeout).unref()
-    this.queuedSaveTime = Date.now() + timeout
+    this.changed = false
+
+    if (this.retired) {
+      return
+    }
+
+    void this.writeFile(username)
   }
 
   /**
@@ -108,7 +120,7 @@ export class ControllerStorage {
 
     if (storage.initialized) {
       // the accessory was bridged before and removed again; its storage still holds the live controller data
-      this.enqueueSaveRequest(100)
+      this.markChanged()
       return
     }
 
@@ -141,7 +153,7 @@ export class ControllerStorage {
     storage.parent = undefined
 
     if (this.initialized) {
-      this.enqueueSaveRequest(100)
+      this.markChanged()
     }
   }
 
@@ -173,7 +185,7 @@ export class ControllerStorage {
     delete this.controllerData[controller.controllerId()]
 
     if (this.initialized) {
-      this.enqueueSaveRequest(100)
+      this.markChanged()
     }
   }
 
@@ -202,11 +214,10 @@ export class ControllerStorage {
     }
 
     if (this.initialized) { // only save if data was loaded
-      // run save data "async", as handleStateChange call will probably always be caused by a http request
-      // this should improve our response time
-      this.enqueueSaveRequest(100)
+      // the change is saved at the end of the turn, after the request that caused it has been answered
+      this.markChanged()
     } else {
-      hksvDebug('handleStateChange acc=%s: not enqueuing save — storage not yet initialized', this.accessoryUUID)
+      hksvDebug('handleStateChange acc=%s: no save marked, the storage is not loaded yet', this.accessoryUUID)
     }
   }
 
@@ -233,13 +244,18 @@ export class ControllerStorage {
       } finally {
         this.restoring = wasRestoring
       }
-      controllerData.purgeOnNextLoad = undefined
+
+      // A purge mark the disk holds would drop this data at the next start, which is why a restore that clears one saves.
+      if (controllerData.purgeOnNextLoad) {
+        controllerData.purgeOnNextLoad = undefined
+        this.markChanged()
+      }
 
       // State changes are ignored while restoring, so a controller which found its stored data to be of no use any
       // more (like an adaptive lighting schedule which ran out while the accessory was off) could not have it removed.
       if (controller.serialize() === undefined && this.controllerData[controller.controllerId()] === controllerData) {
         delete this.controllerData[controller.controllerId()]
-        this.enqueueSaveRequest(100)
+        this.markChanged()
       }
     }
   }
@@ -287,7 +303,7 @@ export class ControllerStorage {
     })
 
     if (purgedData) {
-      this.enqueueSaveRequest(500)
+      this.markChanged()
     }
   }
 
@@ -345,19 +361,37 @@ export class ControllerStorage {
     }
   }
 
-  public save(): void {
+  /**
+   * Saves the controller data of the root storage and every storage linked to it in the background, a save at the end of the turn being due no more.
+   * A retired storage writes nothing and answers at once, and one never loaded, or one with no username that was never retired, throws.
+   *
+   * @returns The store's promise for the save, which settles once the disk holds the file, or holds none where no controller data is left.
+   */
+  public save(): Promise<void> {
     if (this.parent) {
-      this.parent.save()
-      return
+      return this.parent.save()
     }
 
     if (!this.initialized) {
       throw new Error('ControllerStorage has not yet been loaded!')
     }
+
+    if (this.retired) {
+      return Promise.resolve()
+    }
+
     if (!this.username) {
       throw new Error('Cannot save controllerData for a storage without a username!')
     }
 
+    this.changed = false
+
+    return this.writeFile(this.username)
+  }
+
+  // Builds the file from the root storage's controller data and every linked storage's, and saves it through the store in the background, or removes
+  // it once no controller data is left. A file that never stood and holds nothing saves nothing, and answers the record's pending settlement.
+  private writeFile(username: MacAddress): Promise<void> {
     const accessories: Record<string, Record<ControllerIdentifier, ControllerData>> = {
       [this.accessoryUUID]: this.controllerData,
     }
@@ -379,7 +413,8 @@ export class ControllerStorage {
       }
     })
 
-    const key = ControllerStorage.persistKey(this.username)
+    const store = HAPStorage.storage()
+    const key = ControllerStorage.persistKey(username)
     if (Object.keys(accessoryData).length > 0) {
       const saved: StorageLayout = {
         accessories: accessoryData,
@@ -387,7 +422,7 @@ export class ControllerStorage {
 
       if (hksvDebug.enabled) {
         // Only build the per-accessory controller-id map when the namespace is enabled,
-        // since save() runs on every debounced state change.
+        // since the file is built at the end of every turn that changed the storage.
         hksvDebug('save write %s accs=%j ctrlsPerAcc=%j',
           key,
           Object.keys(accessoryData),
@@ -398,27 +433,29 @@ export class ControllerStorage {
       }
 
       this.fileCreated = true
-      HAPStorage.storage().setItemSync(key, saved)
-    } else if (this.fileCreated) {
+
+      return store.setItem(key, saved)
+    }
+
+    if (this.fileCreated) {
       hksvDebug('save remove %s (no controller data left)', key)
       this.fileCreated = false
-      HAPStorage.storage().removeItemSync(key)
+
+      return store.removeItem(key)
     }
+
+    return store.settled(key)
   }
 
   /**
    * Retires the storage of an accessory whose data was removed from disk. Its controllers still report their state changes to it, and any save it
-   * made would write the removed file again: the queued save is dropped and the username cleared, which makes every later save stop at the username
-   * guard, a linked storage's through this one among them.
+   * made would write the removed file again: the username is cleared, which makes every later change stop at the mark, a linked storage's through this
+   * one among them, and a save due at the end of the turn is dropped as it runs.
    *
    * @private
    */
   retire(): void {
-    if (this.queuedSaveTimeout) {
-      clearTimeout(this.queuedSaveTimeout)
-      this.queuedSaveTimeout = this.queuedSaveTime = undefined
-    }
-
+    this.retired = true
     this.username = undefined
   }
 
@@ -426,8 +463,12 @@ export class ControllerStorage {
     return util.format('ControllerStorage.%s.json', username.replace(/:/g, '').toUpperCase())
   }
 
-  static remove(username: MacAddress): void {
-    const key = ControllerStorage.persistKey(username)
-    HAPStorage.storage().removeItemSync(key)
+  /**
+   * Removes a username's controller file in the background.
+   * @param username - The publishing username.
+   * @returns The store's promise for the removal.
+   */
+  static remove(username: MacAddress): Promise<void> {
+    return HAPStorage.storage().removeItem(ControllerStorage.persistKey(username))
   }
 }

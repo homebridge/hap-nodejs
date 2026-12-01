@@ -1102,8 +1102,6 @@ describe('camera controller characterization', () => {
           hash: expect.any(String),
         },
       })
-      // @ts-expect-error: private access
-      clearTimeout(storage.queuedSaveTimeout)
     })
   })
 
@@ -1283,8 +1281,6 @@ describe('camera controller characterization', () => {
         .toBe(Characteristic.HomeKitCameraActive.ON)
       // @ts-expect-error: private access
       expect(storage.controllerData.camera.data).toEqual(controller.serialize())
-      // @ts-expect-error: private access
-      clearTimeout(storage.queuedSaveTimeout)
     })
 
     it('comes back with recording when the same instance is configured again', () => {
