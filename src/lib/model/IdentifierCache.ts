@@ -101,17 +101,28 @@ export class IdentifierCache {
     return nextIID
   }
 
-  save(): void {
+  /**
+   * Saves the cache in the background where it changed since its last save.
+   *
+   * @returns The store's promise for the save, which settles once the disk holds the cache, and rejects where that write failed. An unchanged cache
+   * answers the record's pending settlement, which tries a failed write of it again. It is marked handled, as every promise of the store is.
+   */
+  save(): Promise<void> {
+    const key = IdentifierCache.persistKey(this.username)
+
     if (!this.dirty) {
-      return // called on every pass over the accessories, which rarely changes an id
+      // called on every pass over the accessories, which rarely changes an id. The store's comparison with the disk is the one skip, which leaves the
+      // answer to the record's last save
+      return HAPStorage.storage().settled(key)
     }
 
     const saved = {
       cache: this._cache,
     }
-    const key = IdentifierCache.persistKey(this.username)
-    HAPStorage.storage().setItemSync(key, saved)
+    const promise = HAPStorage.storage().setItem(key, saved)
     this.dirty = false
+
+    return promise
   }
 
   /**
@@ -143,8 +154,13 @@ export class IdentifierCache {
     }
   }
 
-  static remove(username: MacAddress): void {
+  /**
+   * Removes the cache in the background.
+   *
+   * @returns The store's promise for the removal, settled once the disk holds no file for the cache, marked handled as every save's is.
+   */
+  static remove(username: MacAddress): Promise<void> {
     const key = this.persistKey(username)
-    HAPStorage.storage().removeItemSync(key)
+    return HAPStorage.storage().removeItem(key)
   }
 }

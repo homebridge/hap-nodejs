@@ -94,7 +94,6 @@ export class AccessoryInfo {
   signSk: Buffer
   signPk: Buffer
   pairedClients: Record<HAPUsername, PairingInformation>
-  pairedAdminClients: number
   private configVersion = 1
   private configHash: string
   setupID: string
@@ -109,10 +108,17 @@ export class AccessoryInfo {
     this.signSk = Buffer.alloc(0)
     this.signPk = Buffer.alloc(0)
     this.pairedClients = {}
-    this.pairedAdminClients = 0
     this.configHash = ''
 
     this.setupID = ''
+  }
+
+  /**
+   * The count of admin pairings, read from the pairings at each call: every change to the pairings, an undo that puts them back included, changes the
+   * count with it.
+   */
+  get pairedAdminClients(): number {
+    return Object.values(this.pairedClients).filter(({ permission }) => permission === PermissionTypes.ADMIN).length
   }
 
   /**
@@ -122,18 +128,10 @@ export class AccessoryInfo {
    * @param {PermissionTypes} permission
    */
   public addPairedClient(username: HAPUsername, publicKey: Buffer, permission: PermissionTypes): void {
-    if (this.pairedClients[username]?.permission === PermissionTypes.ADMIN) {
-      this.pairedAdminClients-- // paired as admin already: it must not be counted a second time below
-    }
-
     this.pairedClients[username] = {
       username,
       publicKey,
       permission,
-    }
-
-    if (permission === PermissionTypes.ADMIN) {
-      this.pairedAdminClients++
     }
   }
 
@@ -141,14 +139,7 @@ export class AccessoryInfo {
     const pairingInformation = this.pairedClients[username]
 
     if (pairingInformation) {
-      const oldPermission = pairingInformation.permission
       pairingInformation.permission = permission
-
-      if (oldPermission === PermissionTypes.ADMIN && permission !== PermissionTypes.ADMIN) {
-        this.pairedAdminClients--
-      } else if (oldPermission !== PermissionTypes.ADMIN && permission === PermissionTypes.ADMIN) {
-        this.pairedAdminClients++
-      }
     }
   }
 
@@ -178,9 +169,6 @@ export class AccessoryInfo {
   }
 
   private _removePairedClient0(connection: HAPConnection, username: HAPUsername): void {
-    if (this.pairedClients[username] && this.pairedClients[username].permission === PermissionTypes.ADMIN) {
-      this.pairedAdminClients--
-    }
     delete this.pairedClients[username]
 
     EventedHTTPServer.destroyExistingConnectionsAfterUnpair(connection, username)
@@ -253,7 +241,8 @@ export class AccessoryInfo {
     debug('[%s] Configuration number incremented to %d (configuration hash %s -> %s, library version %s -> %s)',
       this.username, this.configVersion, previousHash || '<none>', configHash, previousVersion, version)
 
-    this.save()
+    // nothing waits on the number reaching the disk: the advertisement carries it from memory
+    void this.save()
 
     return true
   }
@@ -300,7 +289,13 @@ export class AccessoryInfo {
     }
   }
 
-  save(): void {
+  /**
+   * Saves the record in the background: the store holds it from this call on, and its write is made off the calling thread.
+   *
+   * @returns The store's promise for this save, which settles once the disk holds this state or a later one of the record, and rejects where that write
+   * failed. It is marked handled: a caller that does not wait on it never ends the process, and the store warns of a failed write itself.
+   */
+  save(): Promise<void> {
     const saved: SavedAccessoryInfo = {
       displayName: this.displayName,
       category: this.category,
@@ -325,7 +320,7 @@ export class AccessoryInfo {
 
     const key = AccessoryInfo.persistKey(this.username)
 
-    HAPStorage.storage().setItemSync(key, saved)
+    return HAPStorage.storage().setItem(key, saved)
   }
 
   // Gets a key for storing this AccessoryInfo in the filesystem, like "AccessoryInfo.CC223DE3CEF3.json"
@@ -384,9 +379,6 @@ export class AccessoryInfo {
           publicKey: Buffer.from(publicKey, 'hex'),
           permission,
         }
-        if (permission === PermissionTypes.ADMIN) {
-          info.pairedAdminClients++
-        }
       }
 
       info.configVersion = saved.configVersion || 1
@@ -404,9 +396,14 @@ export class AccessoryInfo {
     }
   }
 
-  static remove(username: MacAddress): void {
+  /**
+   * Removes the record in the background.
+   *
+   * @returns The store's promise for the removal, settled once the disk holds no file for the record, marked handled as every save's is.
+   */
+  static remove(username: MacAddress): Promise<void> {
     const key = AccessoryInfo.persistKey(username)
-    HAPStorage.storage().removeItemSync(key)
+    return HAPStorage.storage().removeItem(key)
   }
 
   static assertValidUsername(username: MacAddress): void {

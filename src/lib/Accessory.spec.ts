@@ -1,5 +1,6 @@
 import type { Mock, MockInstance } from 'vitest'
 
+import type { HeldWrites } from '../test-utils/storeFixtures.js'
 import type {
   AccessoriesResponse,
   CharacteristicJsonObject,
@@ -44,8 +45,8 @@ import {
 import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
-import { deferred, until } from '../test-utils/settle.js'
-import { storeDirectory, storedText } from '../test-utils/storeFixtures.js'
+import { deferred, settle, until } from '../test-utils/settle.js'
+import { failWrites, holdWrites, storeDirectory, storedText } from '../test-utils/storeFixtures.js'
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -1010,7 +1011,7 @@ describe('Accessory', () => {
       })
     }
 
-    it('clears the camera\'s entry to its marks at the last pairing\'s removal before the camera resets', () => {
+    it('clears the camera\'s entry to its marks at the last pairing\'s removal before the camera resets', async () => {
       vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
       const name = username(16)
       const target = new Accessory('Camera', uuid.generate('record unpaired'))
@@ -1030,6 +1031,7 @@ describe('Accessory', () => {
 
       // @ts-expect-error: private access
       target.handleRemovePairing(connection, clientUsername0, callback)
+      await settle()
 
       expect(callback).toHaveBeenCalledWith(0)
       expect(readAtReset).toEqual([
@@ -1058,6 +1060,8 @@ describe('Accessory', () => {
 
       // @ts-expect-error: private access
       bridge.handleRemovePairing(connection, clientUsername0, callback)
+      // the removal is answered once the bridge's pairing record is on disk
+      await HAPStorage.storage().idle()
 
       expect(callback).toHaveBeenCalledWith(0)
       expect(readAtReset).toEqual([
@@ -1112,6 +1116,7 @@ describe('Accessory', () => {
       await expect(publish(earlyBridge, earlyName)).resolves.toBeUndefined()
       // @ts-expect-error: private access
       expect(() => unpaired.handleRemovePairing(connection, clientUsername0, callback)).not.toThrow()
+      await settle()
 
       expect(callback).toHaveBeenCalledWith(0)
       expect(warn.mock.calls).toEqual([
@@ -1349,6 +1354,235 @@ describe('Accessory', () => {
       ])
       expect(iids.toSorted((a, b) => a - b)).toEqual(iids.map((_, index) => index + 1))
       expect(JSON.parse(storedText(key)!)).toEqual({ cache: accessory._identifierCache!._cache })
+    })
+
+    describe('the records it waits for', () => {
+      // The persist key of each record the library stores under a username.
+      const recordKeys = (name: string): string[] => [
+        AccessoryInfo,
+        IdentifierCache,
+        ControllerStorage,
+        RecordingProvisioning,
+      ].map(record => record.persistKey(name))
+
+      it('should start no server while the identity record\'s write is held, and reject when that write fails', async () => {
+        const name = username(40)
+        const target = new Accessory('Identity', uuid.generate('identity held'))
+        const key = AccessoryInfo.persistKey(name)
+        const held = holdWrites(key)
+
+        try {
+          const publishing = publish(target, name)
+          await held.reached
+          await settle()
+
+          expect(target._server).toBeUndefined()
+
+          held.release()
+          await publishing
+
+          expect(target._server).toBeDefined()
+        } finally {
+          held.restore()
+        }
+
+        const failedName = username(41)
+        const failing = failWrites(AccessoryInfo.persistKey(failedName), 'EIO')
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        try {
+          await expect(publish(new Accessory('Identity', uuid.generate('identity failed')), failedName)).rejects.toMatchObject({ code: 'EIO' })
+        } finally {
+          failing.restore()
+          warn.mockRestore()
+          await HAPStorage.storage().settled(AccessoryInfo.persistKey(failedName))
+        }
+      })
+
+      it('should write no identifier cache back after a destroy made while the identity record\'s write is held', async () => {
+        const name = username(42)
+        const target = new Accessory('Identity', uuid.generate('identity destroyed'))
+        const held = holdWrites(AccessoryInfo.persistKey(name))
+        let destroyed: Promise<void>
+
+        try {
+          const publishing = publish(target, name)
+          await held.reached
+          destroyed = target.destroy()
+          held.release()
+
+          await expect(publishing).rejects.toThrow('The accessory was destroyed while it was being published')
+          await destroyed
+        } finally {
+          held.restore()
+        }
+
+        await HAPStorage.storage().idle()
+
+        expect(target._server).toBeUndefined()
+        expect(recordKeys(name).map(key => storedText(key))).toEqual([
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ])
+      })
+
+      it('should leave none of the records of the username it was last published under once the store is idle after a publish under another', async () => {
+        const previous = username(43)
+        const store = HAPStorage.storage()
+        const keys = recordKeys(previous)
+
+        await AccessoryInfo.create(previous).save()
+        await new IdentifierCache(previous).save()
+        await store.setItem(ControllerStorage.persistKey(previous), { accessories: {} })
+        await store.setItem(RecordingProvisioning.persistKey(previous), { accessories: {} })
+        expect(keys.map(key => storedText(key) === undefined)).toEqual([false, false, false, false])
+
+        const target = new Accessory('Renamed', uuid.generate('username changed'))
+        target.lastKnownUsername = previous
+        await publish(target, username(44))
+        await store.idle()
+
+        expect(keys.map(key => storedText(key))).toEqual([
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ])
+      })
+
+      it('should settle an unpublish only once its username\'s records are on disk, and never reject it for a store failure', async () => {
+        const name = username(45)
+        const target = new Accessory('Unpublished', uuid.generate('unpublish waits'))
+        const key = AccessoryInfo.persistKey(name)
+        await publish(target, name)
+        const held = holdWrites(key)
+
+        try {
+          target._accessoryInfo!.displayName = 'Renamed'
+          void target._accessoryInfo!.save()
+          await held.reached
+          let unpublished = false
+          const unpublishing = target.unpublish().then(() => {
+            unpublished = true
+          })
+          await settle()
+
+          expect(unpublished).toBe(false)
+
+          held.release()
+          await unpublishing
+        } finally {
+          held.restore()
+        }
+
+        expect(JSON.parse(storedText(key)!)).toMatchObject({ displayName: 'Renamed' })
+
+        const failing = failWrites(key, 'EIO')
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        try {
+          target._accessoryInfo!.displayName = 'Renamed again'
+          void target._accessoryInfo!.save()
+
+          await expect(target.unpublish()).resolves.toBeUndefined()
+          expect(failing.attempts()).toBe(1)
+        } finally {
+          failing.restore()
+          warn.mockRestore()
+          await HAPStorage.storage().settled(key)
+        }
+      })
+
+      it('should reject an unpublish over an advertiser whose goodbye fails with that failure only once its username\'s records are on disk', async () => {
+        const name = username(46)
+        const target = new Accessory('Unpublished', uuid.generate('unpublish goodbye fails'))
+        const key = AccessoryInfo.persistKey(name)
+        const failure = new Error('The goodbye could not be sent.')
+        await publish(target, name)
+        const goodbye = vi.spyOn(target._advertiser!, 'destroy').mockRejectedValue(failure)
+        const held = holdWrites(key)
+        const outcome = vi.fn()
+
+        try {
+          target._accessoryInfo!.displayName = 'Renamed'
+          void target._accessoryInfo!.save()
+          await held.reached
+          const unpublishing = target.unpublish().catch(outcome)
+          await settle()
+
+          expect(outcome).not.toHaveBeenCalled()
+
+          held.release()
+          await unpublishing
+        } finally {
+          held.restore()
+          goodbye.mockRestore()
+        }
+
+        expect(outcome.mock.calls).toEqual([
+          [failure],
+        ])
+        expect(JSON.parse(storedText(key)!)).toMatchObject({ displayName: 'Renamed' })
+      })
+
+      it('should reject a destroy over an advertiser whose goodbye fails with that failure only once the store is idle', async () => {
+        const store = HAPStorage.storage()
+        const failure = new Error('The goodbye could not be sent.')
+        const target = new Accessory('Destroyed', uuid.generate('destroy goodbye fails'))
+        const internals = target as any
+        // a record never saved: the destroy's removals find nothing on disk, which leaves the store's idle as what the destroy waits for
+        internals._accessoryInfo = AccessoryInfo.create(username(47))
+        internals._advertiser = {
+          destroy: vi.fn(async () => {
+            throw failure
+          }),
+        }
+        const held = holdWrites('unrelated.json')
+        const outcome = vi.fn()
+
+        try {
+          const unrelated = store.setItem('unrelated.json', 1)
+          await held.reached
+          const destroying = target.destroy().catch(outcome)
+          await settle()
+
+          expect(outcome).not.toHaveBeenCalled()
+
+          held.release()
+          await Promise.all([destroying, unrelated])
+        } finally {
+          held.restore()
+          await store.removeItem('unrelated.json')
+        }
+
+        expect(outcome.mock.calls).toEqual([
+          [failure],
+        ])
+      })
+
+      it('should settle a destroy with every record it removed off the disk', async () => {
+        const name = username(48)
+        const target = new Accessory('Destroyed', uuid.generate('destroy removes'))
+        const store = HAPStorage.storage()
+        const keys = recordKeys(name)
+        await publish(target, name)
+        await store.setItem(ControllerStorage.persistKey(name), { accessories: {} })
+        await store.setItem(RecordingProvisioning.persistKey(name), { accessories: {} })
+        await store.idle()
+        expect(keys.map(key => storedText(key) === undefined)).toEqual([false, false, false, false])
+
+        await target.unpublish()
+        await target.destroy()
+
+        expect(keys.map(key => storedText(key))).toEqual([
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ])
+      })
     })
 
     describe('a configuration change that is still pending at destroy', () => {
@@ -2153,6 +2387,7 @@ describe('Accessory', () => {
       const callback = vi.fn()
       // @ts-expect-error: private access
       accessory.handleInitialPairSetupFinished(clientUsername0, publicKey, callback)
+      await settle()
 
       expect(accessoryInfoUnpaired.addPairedClient).toHaveBeenCalledTimes(1)
       expect(accessoryInfoUnpaired.addPairedClient).toHaveBeenCalledWith(clientUsername0, publicKey, PermissionTypes.ADMIN)
@@ -2165,25 +2400,28 @@ describe('Accessory', () => {
     })
 
     describe('handleAddPairing', () => {
-      it('unavailable', () => {
+      it('unavailable', async () => {
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNAVAILABLE)
       })
 
-      it('missing admin permissions', () => {
+      it('missing admin permissions', async () => {
         accessory._accessoryInfo = accessoryInfoUnpaired
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
       })
 
       it.each([PermissionTypes.USER, PermissionTypes.ADMIN])(
-        'adding pairing: %p', (type) => {
+        'adding pairing: %p', async (type) => {
           accessory._accessoryInfo = accessoryInfoPaired
 
           // @ts-expect-error: private access
           accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, type, callback)
+          await settle()
           expect(callback).toHaveBeenCalledWith(0)
 
           const expectedPairings: PairingInformation[] = [
@@ -2206,7 +2444,7 @@ describe('Accessory', () => {
         { previous: PermissionTypes.USER, update: PermissionTypes.USER },
         { previous: PermissionTypes.ADMIN, update: PermissionTypes.ADMIN },
       ])(
-        'update pairing: %p', (type) => {
+        'update pairing: %p', async (type) => {
           accessory._accessoryInfo = accessoryInfoPaired
           accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, type.previous)
           expect(accessoryInfoPaired.pairedAdminClients)
@@ -2216,6 +2454,7 @@ describe('Accessory', () => {
 
           // @ts-expect-error: private access
           accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, type.update, callback)
+          await settle()
           expect(callback).toHaveBeenCalledWith(0)
 
           const expectedPairings: PairingInformation[] = [
@@ -2232,16 +2471,17 @@ describe('Accessory', () => {
           expect(saveMock).toHaveBeenCalledTimes(1)
         })
 
-      it('update permission with non-matching public key', () => {
+      it('update permission with non-matching public key', async () => {
         accessory._accessoryInfo = accessoryInfoPaired
         accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, PermissionTypes.USER)
 
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, crypto.randomBytes(32), PermissionTypes.ADMIN, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNKNOWN)
       })
 
-      it('update permission with a public key which only differs in bytes that are not valid UTF-8', () => {
+      it('update permission with a public key which only differs in bytes that are not valid UTF-8', async () => {
         // 0x80 and 0x81 are both a lone UTF-8 continuation byte, so toString() turns both into the same U+FFFD
         const existingKey = Buffer.alloc(32, 0x80)
         accessory._accessoryInfo = accessoryInfoPaired
@@ -2249,6 +2489,7 @@ describe('Accessory', () => {
 
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, Buffer.alloc(32, 0x81), PermissionTypes.ADMIN, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNKNOWN)
         expect(accessoryInfoPaired.pairedClients[clientUsername1].permission).toBe(PermissionTypes.USER)
       })
@@ -2266,21 +2507,23 @@ describe('Accessory', () => {
         EventedHTTPServer.destroyExistingConnectionsAfterUnpair = storage
       })
 
-      it('unavailable', () => {
+      it('unavailable', async () => {
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername1, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNAVAILABLE)
       })
 
-      it('missing admin permissions', () => {
+      it('missing admin permissions', async () => {
         accessory._accessoryInfo = accessoryInfoUnpaired
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername1, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
       })
 
       it.each([PermissionTypes.ADMIN, PermissionTypes.USER])(
-        'remove pairing: %s', (type) => {
+        'remove pairing: %s', async (type) => {
           const count = type === PermissionTypes.ADMIN
             ? 2
             : 1
@@ -2290,6 +2533,7 @@ describe('Accessory', () => {
 
           // @ts-expect-error: private access
           accessory.handleRemovePairing(connection, clientUsername1, callback)
+          await settle()
           expect(callback).toHaveBeenCalledWith(0)
 
           expect(accessoryInfoPaired.listPairings())
@@ -2301,7 +2545,7 @@ describe('Accessory', () => {
             .toHaveBeenCalledWith(connection, clientUsername1)
         })
 
-      it('remove last ADMIN pairing', () => {
+      it('remove last ADMIN pairing', async () => {
         accessory._accessoryInfo = accessoryInfoPaired
         accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, PermissionTypes.USER)
 
@@ -2323,6 +2567,7 @@ describe('Accessory', () => {
 
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername0, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(0)
 
         expect(accessoryInfoPaired.listPairings()).toEqual([])
@@ -2369,6 +2614,501 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleListPairings(connection, callback)
         expect(callback).toHaveBeenCalledWith(0, [defaultPairingInfo])
+      })
+    })
+
+    describe('answered once the pairing record is on disk', () => {
+      const key = AccessoryInfo.persistKey(serverUsername)
+      const thirdUsername = 'AB:CD:EF:00:11:25'
+      let info: AccessoryInfo
+      let advertiser: { destroy: Mock, updateAdvertisement: Mock }
+      let paired: Mock
+      let closed: MockInstance
+
+      // An accessory serving a pairing record of its own, which holds the admin pairing of the controller the connection speaks for.
+      beforeEach(async () => {
+        info = AccessoryInfo.create(serverUsername)
+        info.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
+        await info.save()
+        advertiser = {
+          destroy: vi.fn(async () => undefined),
+          updateAdvertisement: vi.fn(),
+        }
+        const internals = accessory as any
+        internals._accessoryInfo = info
+        internals._advertiser = advertiser
+        paired = vi.fn()
+        accessory.on(AccessoryEventTypes.PAIRED, paired)
+        closed = vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      })
+
+      afterEach(() => {
+        vi.restoreAllMocks()
+      })
+
+      // Stores the record a change starts from, with the second controller's pairing beside the admin's where its permission is given, and answers the
+      // record's text as the disk then holds it.
+      async function stored(permission?: PermissionTypes): Promise<string> {
+        if (permission !== undefined) {
+          info.addPairedClient(clientUsername1, clientPublicKey1, permission)
+        }
+
+        await info.save()
+
+        return storedText(key)!
+      }
+
+      // The record's pairings as each controller's username, public key and permission, which a later change to a pairing object leaves as read.
+      function pairingsOf(record: AccessoryInfo): [string, string, PermissionTypes][] {
+        return record.listPairings().map(({ permission, publicKey, username }) => [
+          username,
+          publicKey.toString('hex'),
+          permission,
+        ])
+      }
+
+      /* Has the advertiser behave as ciao's service does once an unpublish begins its destroy: the destroy marks the service destroyed at its start and
+       * waits for its goodbye, and an update of a destroyed service throws. Answers the function that lets the goodbye go.
+       */
+      function goodbyeHeld(): () => void {
+        const goodbye = deferred()
+        let destroyed = false
+
+        advertiser.destroy.mockImplementation(async () => {
+          destroyed = true
+          await goodbye.promise
+        })
+        advertiser.updateAdvertisement.mockImplementation(() => {
+          if (destroyed) {
+            throw new Error('Cannot update destroyed service!')
+          }
+        })
+
+        return () => goodbye.resolve()
+      }
+
+      it.each([
+        [
+          'pair-setup\'s M6',
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          [],
+          1,
+        ],
+        [
+          'an add\'s M2',
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, answer),
+          [0],
+          0,
+        ],
+        [
+          'a removal\'s M2',
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          [0],
+          0,
+        ],
+      ])('should write %s only once the pairing record\'s held write is released, pair-setup emitting PAIRED once after it', async (
+        _,
+        call,
+        answered,
+        pairedEvents,
+      ) => {
+        const held = holdWrites(key)
+        const answer = vi.fn()
+
+        try {
+          call(answer)
+          await held.reached
+          await settle()
+
+          expect(answer).not.toHaveBeenCalled()
+          expect(paired).not.toHaveBeenCalled()
+
+          held.release()
+          await until(() => answer.mock.calls.length > 0)
+        } finally {
+          held.restore()
+        }
+
+        expect(answer.mock.calls).toEqual([answered])
+        expect(paired).toHaveBeenCalledTimes(pairedEvents)
+      })
+
+      it.each([
+        {
+          change: 'pair-setup',
+          pairing: undefined,
+          // @ts-expect-error: private access
+          call: (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          refused: [
+            expect.any(Error),
+          ],
+        },
+        {
+          change: 'an add',
+          pairing: undefined,
+          // @ts-expect-error: private access
+          call: (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.ADMIN, answer),
+          refused: [TLVErrorCode.UNKNOWN],
+        },
+        {
+          change: 'a permission update',
+          pairing: PermissionTypes.USER,
+          // @ts-expect-error: private access
+          call: (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.ADMIN, answer),
+          refused: [TLVErrorCode.UNKNOWN],
+        },
+        {
+          change: 'the last admin\'s removal',
+          pairing: PermissionTypes.USER,
+          // @ts-expect-error: private access
+          call: (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          refused: [TLVErrorCode.UNKNOWN],
+        },
+      ] as { call: (answer: Mock) => void, change: string, pairing?: PermissionTypes, refused: unknown[] }[])(
+        'should refuse $change whose save fails, memory, the store and the file reading as before it, with no event, advertisement, clear or reset',
+        async ({ call, pairing, refused }) => {
+          const before = await stored(pairing)
+          const pairingsBefore = pairingsOf(info)
+          const store = HAPStorage.storage()
+          const emit = vi.spyOn(accessory, 'emit')
+          const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+          const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+          const failing = failWrites(key, 'ENOSPC')
+          const answer = vi.fn()
+
+          try {
+            call(answer)
+            await until(() => answer.mock.calls.length > 0)
+            await store.idle()
+
+            expect(answer.mock.calls).toEqual([refused])
+            expect(pairingsOf(info)).toEqual(pairingsBefore)
+            expect(store.getItem(key)).toEqual(JSON.parse(before))
+            expect(storedText(key)).toBe(before)
+          } finally {
+            failing.restore()
+            await store.settled(key)
+          }
+
+          expect(storedText(key)).toBe(before)
+          expect(emit).not.toHaveBeenCalled()
+          expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+          expect(clear).not.toHaveBeenCalled()
+          expect(reset).not.toHaveBeenCalled()
+        },
+      )
+
+      it('should leave the connections a failed removal closed closed', async () => {
+        await stored(PermissionTypes.USER)
+        const failing = failWrites(key, 'ENOSPC')
+        const answer = vi.fn()
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing(connection, clientUsername0, answer)
+          await until(() => answer.mock.calls.length > 0)
+        } finally {
+          failing.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        // the removal of the last admin closed every controller's connections, and putting the pairings back opens none of them again
+        expect(closed.mock.calls).toEqual([
+          [connection, clientUsername0],
+          [connection, clientUsername1],
+        ])
+        expect(info.isPaired(clientUsername0)).toBe(true)
+        expect(info.isPaired(clientUsername1)).toBe(true)
+      })
+
+      it.each([
+        [
+          'lands',
+          (held: HeldWrites) => held.release(),
+          0,
+        ],
+        [
+          'fails',
+          (held: HeldWrites) => held.fail('EIO'),
+          TLVErrorCode.UNKNOWN,
+        ],
+      ])('should only answer the hub of a removal whose accessory a destroy took while its save was held and then %s', async (_, settleWrite, refused) => {
+        await stored(PermissionTypes.USER)
+        const held = holdWrites(key)
+        const save = vi.spyOn(info, 'save')
+        const emit = vi.spyOn(accessory, 'emit')
+        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+        const unhandled = vi.fn()
+        const answer = vi.fn()
+        process.on('unhandledRejection', unhandled)
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing(connection, clientUsername0, answer)
+          await held.reached
+          const destroyed = accessory.destroy()
+          settleWrite(held)
+          await until(() => answer.mock.calls.length > 0)
+          await destroyed
+          await settle()
+        } finally {
+          process.off('unhandledRejection', unhandled)
+          held.restore()
+        }
+
+        expect(answer.mock.calls).toEqual([
+          [refused],
+        ])
+        expect(save).toHaveBeenCalledOnce()
+        expect(info.listPairings()).toEqual([])
+        expect(emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED)).toEqual([])
+        expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+        expect(clear).not.toHaveBeenCalled()
+        expect(reset).not.toHaveBeenCalled()
+        expect(unhandled).not.toHaveBeenCalled()
+      })
+
+      it('should refuse two adds from two admins whose shared write is held and then fails, the pairings as they stood before both', async () => {
+        const before = await stored(PermissionTypes.ADMIN)
+        const pairingsBefore = pairingsOf(info)
+        const store = HAPStorage.storage()
+        const held = holdWrites(key)
+        const first = vi.fn()
+        const second = vi.fn()
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleAddPairing({ username: clientUsername0 } as HAPConnection, thirdUsername, crypto.randomBytes(32), PermissionTypes.USER, first)
+          // @ts-expect-error: private access
+          accessory.handleAddPairing({ username: clientUsername1 } as HAPConnection, 'AB:CD:EF:00:11:26', crypto.randomBytes(32), PermissionTypes.ADMIN, second)
+          await held.reached
+          held.fail('EIO')
+          await until(() => first.mock.calls.length > 0 && second.mock.calls.length > 0)
+          await store.idle()
+        } finally {
+          held.restore()
+        }
+
+        expect(first.mock.calls).toEqual([
+          [TLVErrorCode.UNKNOWN],
+        ])
+        expect(second.mock.calls).toEqual([
+          [TLVErrorCode.UNKNOWN],
+        ])
+        expect(pairingsOf(info)).toEqual(pairingsBefore)
+        expect(store.getItem(key)).toEqual(JSON.parse(before))
+        expect(storedText(key)).toBe(before)
+      })
+
+      it('should keep a pairing made again while a removal of it waited for its save, which then fails, its undo putting back nothing over it', async () => {
+        await stored(PermissionTypes.ADMIN)
+        const held = holdWrites(key)
+        const publicKey = crypto.randomBytes(32)
+        const removal = vi.fn()
+        const add = vi.fn()
+
+        // The removal's write is held, the pairing is added again with another key while it waits, and the held write then fails, the stand-in taken off
+        // before the add's write reaches its rename.
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing(connection, clientUsername1, removal)
+          await held.reached
+          // @ts-expect-error: private access
+          accessory.handleAddPairing(connection, clientUsername1, publicKey, PermissionTypes.USER, add)
+          held.fail('EIO')
+          held.restore()
+          await HAPStorage.storage().idle()
+          await settle()
+        } finally {
+          held.restore()
+        }
+
+        expect({
+          add: add.mock.calls,
+          removal: removal.mock.calls,
+        }).toEqual({
+          add: [
+            [0],
+          ],
+          removal: [
+            [TLVErrorCode.UNKNOWN],
+          ],
+        })
+        expect(pairingsOf(info)).toEqual([
+          [
+            clientUsername0,
+            clientPublicKey0.toString('hex'),
+            PermissionTypes.ADMIN,
+          ],
+          [
+            clientUsername1,
+            publicKey.toString('hex'),
+            PermissionTypes.USER,
+          ],
+        ])
+      })
+
+      it('should answer a last removal whose save lands while an unpublish sends its goodbye, then tell UNPAIRED, clear the provisioning and reset the '
+        + 'controllers once each', async () => {
+        await stored(PermissionTypes.USER)
+        const sendGoodbye = goodbyeHeld()
+        const held = holdWrites(key)
+        const emit = vi.spyOn(accessory, 'emit')
+        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+        const answer = vi.fn()
+        let unpublished: Promise<void> | undefined
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing(connection, clientUsername0, answer)
+          await held.reached
+          unpublished = accessory.unpublish()
+          held.release()
+          await HAPStorage.storage().settled(key)
+          await settle()
+        } finally {
+          sendGoodbye()
+          held.restore()
+          await unpublished
+        }
+
+        expect(answer.mock.calls).toEqual([
+          [0],
+        ])
+        expect(info.listPairings()).toEqual([])
+        expect({
+          clears: clear.mock.calls.length,
+          resets: reset.mock.calls.length,
+          unpaired: emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED).length,
+        }).toEqual({ clears: 1, resets: 1, unpaired: 1 })
+      })
+
+      it('should answer pair-setup whose save lands while an unpublish sends its goodbye, then tell PAIRED once', async () => {
+        const sendGoodbye = goodbyeHeld()
+        const held = holdWrites(key)
+        const answer = vi.fn()
+        let unpublished: Promise<void> | undefined
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer)
+          await held.reached
+          unpublished = accessory.unpublish()
+          held.release()
+          await HAPStorage.storage().settled(key)
+          await settle()
+        } finally {
+          sendGoodbye()
+          held.restore()
+          await unpublished
+        }
+
+        expect(info.isPaired(thirdUsername)).toBe(true)
+        expect(answer.mock.calls).toEqual([[]])
+        expect(paired).toHaveBeenCalledOnce()
+      })
+
+      it('should answer two admins each removing its own pairing at once over one held write, telling UNPAIRED, clearing the provisioning and resetting '
+        + 'the controllers once', async () => {
+        await stored(PermissionTypes.ADMIN)
+        const held = holdWrites(key)
+        const emit = vi.spyOn(accessory, 'emit')
+        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+        const first = vi.fn()
+        const second = vi.fn()
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing({ username: clientUsername0 } as HAPConnection, clientUsername0, first)
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing({ username: clientUsername1 } as HAPConnection, clientUsername1, second)
+          await held.reached
+          held.release()
+          await HAPStorage.storage().settled(key)
+          await settle()
+        } finally {
+          held.restore()
+        }
+
+        expect({
+          first: first.mock.calls,
+          second: second.mock.calls,
+        }).toEqual({
+          first: [
+            [0],
+          ],
+          second: [
+            [0],
+          ],
+        })
+        expect(info.listPairings()).toEqual([])
+        expect({
+          clears: clear.mock.calls.length,
+          resets: reset.mock.calls.length,
+          unpaired: emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED).length,
+        }).toEqual({ clears: 1, resets: 1, unpaired: 1 })
+      })
+
+      it('should answer pair-setup before it updates the advertisement', async () => {
+        const answer = vi.fn()
+
+        // @ts-expect-error: private access
+        accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer)
+        await HAPStorage.storage().settled(key)
+        await settle()
+
+        expect(answer.mock.invocationCallOrder[0]).toBeLessThan(advertiser.updateAdvertisement.mock.invocationCallOrder[0])
+      })
+
+      it.each([
+        [
+          AccessoryEventTypes.PAIRED,
+          (listener: () => void) => accessory.on(AccessoryEventTypes.PAIRED, listener),
+          undefined,
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          [],
+          `the pairing of ${thirdUsername}`,
+        ],
+        [
+          AccessoryEventTypes.UNPAIRED,
+          (listener: () => void) => accessory.on(AccessoryEventTypes.UNPAIRED, listener),
+          PermissionTypes.USER,
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          [0],
+          `the removal of the pairing of ${clientUsername0}`,
+        ],
+      ])('should warn once of a listener of the %s event that throws, naming the accessory, the change and the failure, the hub answered first', async (
+        _,
+        listen,
+        pairing,
+        call,
+        answered,
+        change,
+      ) => {
+        await stored(pairing)
+        const warn = vi.mocked(console.warn)
+        const answer = vi.fn()
+
+        listen(() => {
+          throw new Error('The listener failed.')
+        })
+        call(answer)
+        await HAPStorage.storage().settled(key)
+        await settle()
+
+        expect(answer.mock.calls).toEqual([answered])
+        expect(warn).toHaveBeenCalledOnce()
+        expect(String(warn.mock.calls[0][0])).toMatch(new RegExp(`^\\[${TEST_DISPLAY_NAME}\\] Answering ${change} threw an error: Error: The listener failed\\.`))
+        expect(answer.mock.invocationCallOrder[0]).toBeLessThan(warn.mock.invocationCallOrder[0])
       })
     })
   })

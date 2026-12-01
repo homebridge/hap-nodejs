@@ -46,6 +46,8 @@ export interface HeldWrites {
   readonly issued: Promise<void>
   // Lets every held write and every later one go on to its rename.
   release: () => void
+  // Fails every held write and every later one at its rename with an error of the given code, as a drive that refuses the rename would.
+  fail: (code: string) => void
   // Releases the writes and takes the stand-in off.
   restore: () => void
 }
@@ -53,7 +55,7 @@ export interface HeldWrites {
 export function holdWrites(key: string): HeldWrites {
   const reached = deferred()
   const issued = deferred()
-  const gate = deferred()
+  const gate = deferred<string | undefined>()
   const rename = fs.promises.rename.bind(fs.promises)
   const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
     if (!temporaryOf(from, key)) {
@@ -61,7 +63,11 @@ export function holdWrites(key: string): HeldWrites {
     }
 
     reached.resolve()
-    await gate.promise
+    const code = await gate.promise
+
+    if (code !== undefined) {
+      throw Object.assign(new Error(`${code}: a synthetic failure, rename '${String(from)}'`), { code })
+    }
 
     const renamed = rename(from, to)
     issued.resolve()
@@ -70,11 +76,12 @@ export function holdWrites(key: string): HeldWrites {
   })
 
   return {
+    fail: code => gate.resolve(code),
     issued: issued.promise,
     reached: reached.promise,
-    release: () => gate.resolve(),
+    release: () => gate.resolve(undefined),
     restore: () => {
-      gate.resolve()
+      gate.resolve(undefined)
       spy.mockRestore()
     },
   }
