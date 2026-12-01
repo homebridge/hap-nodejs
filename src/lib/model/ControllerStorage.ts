@@ -299,8 +299,8 @@ export class ControllerStorage {
 
     const key = ControllerStorage.persistKey(username)
     const stored: StorageLayout | undefined = HAPStorage.storage().getItem(key)
-    // The storage hands out the object it keeps in memory. Entries are removed below as they are handed to their
-    // accessories, and that must happen on a copy: otherwise the next load in this process finds nothing.
+    // Entries are removed below as they are handed to their accessories, from a map of the load's own: the removals stay off what the storage
+    // answered, whatever the storage hands out, and the next load in this process finds every entry.
     const saved: StorageLayout | undefined = stored && {
       accessories: { ...stored.accessories },
     }

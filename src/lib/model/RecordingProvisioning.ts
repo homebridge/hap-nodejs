@@ -60,9 +60,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/* The stored entries of one username's file, keyed by accessory UUID, as the store holds them. This is the store's own object, served by reference, which is why no
- * method changes it: a write builds a new map, which keeps a failed write from changing what the store holds. A stored value that is not an object
- * holding an accessories object reads as an empty map.
+/* The stored entries of one username's file, keyed by accessory UUID, as the store holds them, read as a fresh copy. A write builds a new map from them
+ * beside the one entry it changes. A stored value that is not an object holding an accessories object reads as an empty map.
  */
 function storedAccessories(key: string): Record<string, unknown> {
   const stored: unknown = HAPStorage.storage().getItem(key)
