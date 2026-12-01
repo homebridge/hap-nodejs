@@ -5,6 +5,7 @@ import type { MockInstance } from 'vitest'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import { vi } from 'vitest'
 
@@ -214,6 +215,75 @@ export function failWrites(keys: string | readonly string[], code: string): Fail
       for (const spy of spies) {
         spy.mockRestore()
       }
+    },
+  }
+}
+
+/**
+ * A drive slowed by the given delay at each of the store's file calls, synchronous and background: a synchronous call blocks the calling thread for
+ * the delay, as a slow drive blocks the thread that waits on it, and a background call waits on a real timer before it runs, which leaves the thread
+ * free. The calls are spied and made visible to a named import through `syncBuiltinESMExports`.
+ */
+export interface SlowDrive {
+  // Takes the stand-in off.
+  restore: () => void
+}
+
+// The store's file calls, by the names `node:fs` gives their synchronous form and `fs.promises` their background form.
+const STORE_SYNC_CALLS = [
+  'closeSync',
+  'fsyncSync',
+  'mkdirSync',
+  'openSync',
+  'readdirSync',
+  'renameSync',
+  'rmSync',
+  'unlinkSync',
+  'writeFileSync',
+] as const
+const STORE_BACKGROUND_CALLS = [
+  'mkdir',
+  'open',
+  'readdir',
+  'rename',
+  'rm',
+] as const
+
+export function slowDrive(delay: number): SlowDrive {
+  const blocked = new Int32Array(new SharedArrayBuffer(4))
+  const spies: MockInstance[] = []
+  const calls = fs as unknown as Record<string, (...args: unknown[]) => unknown>
+  const backgroundCalls = fs.promises as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
+
+  for (const name of STORE_SYNC_CALLS) {
+    const original = calls[name]
+
+    spies.push(vi.spyOn(calls, name).mockImplementation(function (this: unknown, ...args: unknown[]) {
+      Atomics.wait(blocked, 0, 0, delay)
+
+      return original.apply(this, args)
+    }))
+  }
+
+  for (const name of STORE_BACKGROUND_CALLS) {
+    const original = backgroundCalls[name]
+
+    spies.push(vi.spyOn(backgroundCalls, name).mockImplementation(async function (this: unknown, ...args: unknown[]) {
+      await sleep(delay)
+
+      return await original.apply(this, args)
+    }))
+  }
+
+  syncBuiltinESMExports()
+
+  return {
+    restore: () => {
+      for (const spy of spies) {
+        spy.mockRestore()
+      }
+
+      syncBuiltinESMExports()
     },
   }
 }
