@@ -135,8 +135,10 @@ export class HAPFileStorage {
   // each record's wanted state as its text, which a read parses afresh: the store hands out nothing it keeps and keeps nothing a caller holds
   private readonly data = new Map<string, string>()
 
-  // the text each record's file holds as far as this store knows, from the start's reads and its own writes: a wanted state equal to it writes nothing
-  private readonly disk = new Map<string, string>()
+  // the text each record's file holds as far as this store knows, from the start's reads and its own writes: a wanted state equal to it writes nothing.
+  // No entry is no file. Null, which no wanted state equals, is a file whose state the store does not know, because a step of an abandoned background
+  // write may have changed it
+  private readonly disk = new Map<string, string | null>()
 
   // keys whose file was not valid JSON at initSync, or held no record of its kind when a record loaded it, each with what the store says of the file.
   // The folder is shared with plugins (one keeps a binary certificate there), so such a file is only warned about when HAP-NodeJS reads its key, and
@@ -269,10 +271,7 @@ export class HAPFileStorage {
     HAPFileStorage.refuseCallback('setItem', legacyCallback)
     HAPFileStorage.assertPlainKey(key)
 
-    const text = JSON.stringify(value) as string | undefined
-    if (text === undefined) {
-      throw new TypeError(`HAP-NodeJS's storage cannot save ${String(value)} under ${JSON.stringify(key)}, as it has no JSON form.`)
-    }
+    const text = HAPFileStorage.serialize(key, value)
 
     this.data.set(key, text)
 
@@ -302,7 +301,7 @@ export class HAPFileStorage {
   idle(): Promise<void> {
     const keys = new Set(this.queued.keys())
 
-    if (this.flight && !this.flight.abort.signal.aborted) {
+    if (this.flight) {
       keys.add(this.flight.key)
     }
 
@@ -335,49 +334,32 @@ export class HAPFileStorage {
   }
 
   /**
-   * Persists the given value, replacing the file for this key atomically.
+   * Persists the given value synchronously, and the value is safe on disk at the return: it is written to a new temporary file readable by its owner
+   * alone, its bytes synced before the file is renamed over the target, and the storage directory synced after. An interrupted write or a power loss
+   * leaves the previous contents intact instead of a truncated file, which matters because a truncated `AccessoryInfo` file reads back as an accessory
+   * which lost its pairings.
    *
-   * The value is written to a temporary file which is then renamed over the target, so an interrupted write
-   * leaves the previous contents intact instead of a truncated file. This matters because a truncated
-   * `AccessoryInfo` file reads back as an accessory which lost its pairings.
-   *
-   * The in-memory value is only replaced once the new one reached the disk, so a failed write cannot leave
-   * an accessory which reads as paired now and unpaired after a restart.
+   * It throws where a step fails, and memory takes the new value only once it is on disk, which means a failed write never leaves an accessory that
+   * reads as paired while the process runs and unpaired after a restart.
    *
    * A background write of the same key that is in flight is abandoned, its temporary file removed first, and a state of the key that is waiting for
-   * the background writer is taken as this call's own: every save of the key that waits settles once this write returns.
+   * the background writer is taken as this call's own: every save of the key that waits settles once this write returns. HAP-NodeJS itself calls
+   * neither this nor {@link removeItemSync}: its saves go through {@link setItem} and {@link removeItem}, which wait for the drive off the calling thread.
+   *
+   * A step of that background write already on Node's file threads, the removal of the key's file or the set-aside of a file that did not parse,
+   * cannot be stopped: the value is safe on disk at the return, can be lost to that step a moment later, and is written again once that write ends,
+   * as is the value memory keeps where this call throws. A file being set aside at that moment may not be kept, as this call's value can be set aside
+   * under the same name. At the process's exit the flush writes such a key, which a step still on the file threads can still take.
    */
   // eslint-disable-next-line ts/explicit-module-boundary-types
   setItemSync(key: string, value: any): void {
     HAPFileStorage.assertPlainKey(key)
 
-    const text = JSON.stringify(value)
+    const text = HAPFileStorage.serialize(key, value)
     const taken = this.takeOver(key)
-    const file = path.join(this.dir, key)
-    // the dot prefix keeps a temporary file left behind by a crash from being loaded as a key by initSync,
-    // the pid keeps processes sharing a storage directory (like child bridges) from racing on the same temporary file.
-    // it sits in the storage directory next to its target, as renaming across directories would not be atomic
-    const temporaryFile = path.join(this.dir, `.${key}.${process.pid}.tmp`)
 
     try {
-      // node-persist 0.0.12 ran mkdirp.sync before every write, which recreated a storage directory removed at runtime
-      fs.mkdirSync(this.dir, { recursive: true })
-      this.setAsideUnreadable(key)
-
-      try {
-        // AccessoryInfo holds the accessory's private key and the keys of its paired controllers, so no other
-        // user of the system may read it. The temporary file is new every time, so the mode always applies
-        fs.writeFileSync(temporaryFile, text, { mode: FILE_MODE })
-        fs.renameSync(temporaryFile, file)
-      } catch (error) {
-        try {
-          fs.unlinkSync(temporaryFile)
-        } catch {
-          // the temporary file may never have been created, in which case there is nothing to clean up
-        }
-
-        throw error
-      }
+      this.writeNow(key, text)
     } catch (error) {
       this.giveBack(key, taken)
       throw error
@@ -386,14 +368,21 @@ export class HAPFileStorage {
     // only now that the value is on disk: everything is served from memory afterwards, so a value cached
     // for a write which never landed would be indistinguishable from a saved one until the next restart
     this.data.set(key, text)
-    this.disk.set(key, text)
     this.covered(key, taken)
   }
 
   /**
-   * Removes the file of this key and its in-memory value. A background write of the same key that is in flight is abandoned, its temporary file
-   * removed first, and a state of the key that is waiting for the background writer is taken as this call's own: every save of the key that waits
-   * settles once this removal returns.
+   * Removes the file of this key and its in-memory value synchronously, and the removal is safe on disk at the return: the storage directory is synced
+   * after the file goes. It throws where a step fails, and the in-memory value is only dropped once the file is gone.
+   *
+   * A background write of the same key that is in flight is abandoned, its temporary file removed first, and a state of the key that is waiting for
+   * the background writer is taken as this call's own: every save of the key that waits settles once this removal returns. HAP-NodeJS itself calls
+   * neither this nor {@link setItemSync}.
+   *
+   * A step of that background write already on Node's file threads, the removal of the key's file or the set-aside of a file that did not parse,
+   * cannot be stopped, and changes nothing of the state this removal leaves. Where this call throws, the file of the value memory keeps can be lost to
+   * that step a moment later, and is written again once that write ends; at the process's exit the flush writes it, which a step still on the file
+   * threads can still take.
    */
   removeItemSync(key: string): void {
     HAPFileStorage.assertPlainKey(key)
@@ -401,20 +390,24 @@ export class HAPFileStorage {
     const taken = this.takeOver(key)
 
     try {
-      this.setAsideUnreadable(key)
-
-      // force ignores a file which is already gone, without the exists-then-unlink
-      // gap in which another process (child bridges share a storage directory)
-      // could remove the file first and turn this into an ENOENT crash
-      fs.rmSync(path.join(this.dir, key), { force: true })
+      this.writeNow(key, undefined)
     } catch (error) {
       this.giveBack(key, taken)
       throw error
     }
 
     this.data.delete(key)
-    this.disk.delete(key)
     this.covered(key, taken)
+  }
+
+  // A value's text as the store keeps and writes it: its compact JSON. A value with no JSON form is refused at the call, before anything is stored.
+  private static serialize(key: string, value: unknown): string {
+    const text = JSON.stringify(value) as string | undefined
+    if (text === undefined) {
+      throw new TypeError(`HAP-NodeJS's storage cannot save ${String(value)} under ${JSON.stringify(key)}, as it has no JSON form.`)
+    }
+
+    return text
   }
 
   // Refuses node-persist's legacy callback argument, which would otherwise never be called.
@@ -480,29 +473,6 @@ export class HAPFileStorage {
     }
   }
 
-  /**
-   * Renames the file of a key which could not be read at {@link initSync}, before a save or a removal of that key would
-   * overwrite or delete what is left of it (an accessory which reads as unpaired saves new keys at once). The dot keeps
-   * it from being loaded at the next start. A failed rename (another process sharing the directory may have done it
-   * first) is left to the write or removal which follows.
-   */
-  private setAsideUnreadable(key: string): void {
-    const unusable = this.unreadable.get(key)
-    if (unusable === undefined) {
-      return
-    }
-
-    this.unreadable.delete(key)
-    const file = path.join(this.dir, key)
-    const aside = path.join(this.dir, `.${key}.corrupt-${Date.now()}`)
-    try {
-      fs.renameSync(file, aside)
-      HAPFileStorage.warnKeptAside(file, unusable, aside)
-    } catch {
-      // nothing to keep
-    }
-  }
-
   // Whether the disk holds the record's wanted state, as far as this store knows: a file left unread at the start never does.
   private matchesDisk(key: string): boolean {
     return !this.unreadable.has(key) && this.disk.get(key) === this.data.get(key)
@@ -542,7 +512,7 @@ export class HAPFileStorage {
       return HAPFileStorage.wait(waiters)
     }
 
-    if (this.flight?.key === key && !this.flight.abort.signal.aborted) {
+    if (this.flight?.key === key) {
       return HAPFileStorage.wait(this.flight.waiters)
     }
 
@@ -748,20 +718,24 @@ export class HAPFileStorage {
     }
   }
 
-  /* The synchronous run of a write's steps under a temporary name of its own, for the exit: the directory made, a file that did not parse set aside,
-   * then the removal of the record's file, or a new temporary file created exclusively at the store's mode, its bytes written and synced and the file
-   * closed before the rename, and the directory synced last. It throws where a step fails, its temporary file removed.
+  /* The synchronous run of a write's steps under a temporary name of its own, which the released methods and the exit take. A removal sets aside a file
+   * that did not parse and removes the record's file; a value makes the directory, sets aside a file that did not parse, and creates a new temporary
+   * file exclusively at the store's mode, its bytes written and synced and the file closed before the rename. The directory is synced last. It throws
+   * where a step fails, its temporary file removed, and records what the disk holds once every step is done.
    */
-  private writeNow(key: string): void {
-    const text = this.data.get(key)
+  private writeNow(key: string, text: string | undefined): void {
     const file = path.join(this.dir, key)
 
-    fs.mkdirSync(this.dir, { recursive: true })
-    this.setAsideNow(key)
-
     if (text === undefined) {
+      this.setAsideNow(key)
+      // force ignores a file which is already gone, without the exists-then-unlink gap in which another process (child bridges share a storage
+      // directory) could remove the file first and turn this into an ENOENT crash
       fs.rmSync(file, { force: true })
     } else {
+      // node-persist 0.0.12 ran mkdirp.sync before every write, which recreated a storage directory removed at runtime
+      fs.mkdirSync(this.dir, { recursive: true })
+      this.setAsideNow(key)
+
       const temporary = this.temporaryFile(key)
 
       try {
@@ -843,7 +817,7 @@ export class HAPFileStorage {
       }
 
       try {
-        this.writeNow(key)
+        this.writeNow(key, this.data.get(key))
       } catch (error) {
         console.warn(`HAP-NodeJS WARNING: The storage file '${path.join(this.dir, key)}' could not be written at the process's exit `
           + `(${errorMessage(error)}).`)
@@ -853,46 +827,68 @@ export class HAPFileStorage {
 
   /* Takes a record over for a released method: the temporary file of the record's write in flight is removed first, because an abort checked between
    * steps cannot stop a rename already handed to the file threads, which would then put the older state over the released one; the write is aborted;
-   * and the record's state waiting for the writer is taken as the released method's own. Answers every waiter it took, which the released method settles.
+   * and the record's state waiting for the writer is taken as the released method's own. Answers every waiter it took, which the released method settles,
+   * or nothing where it took no state: a state taken with no waiter is still a state taken, which a failed call hands back.
    */
-  private takeOver(key: string): Waiter[] {
-    const taken: Waiter[] = []
+  private takeOver(key: string): Waiter[] | undefined {
     const flight = this.flight
+    let taken: Waiter[] | undefined
 
     if (flight?.key === key && !flight.abort.signal.aborted) {
       HAPFileStorage.removeQuietly(flight.temporary)
       flight.abort.abort()
-      taken.push(...flight.waiters.splice(0))
+      taken = flight.waiters.splice(0)
     }
 
     const waiting = this.queued.get(key)
     if (waiting) {
       this.queued.delete(key)
-      taken.push(...waiting)
+      taken = (taken ?? []).concat(waiting)
     }
 
     return taken
   }
 
   // A released method's write landed: the waiters it took settle as covered, and nothing failed of the record is owed any more.
-  private covered(key: string, taken: Waiter[]): void {
+  private covered(key: string, taken: Waiter[] | undefined): void {
     this.failed.delete(key)
     this.failureWarned.delete(key)
-    HAPFileStorage.resolve(taken)
+    HAPFileStorage.resolve(taken ?? [])
+    this.queueBehindAbandoned(key)
     this.track()
   }
 
-  // A released method's write failed: the state it took is still wanted, and goes back to the writer with its waiters.
-  private giveBack(key: string, taken: Waiter[]): void {
-    if (taken.length === 0) {
+  // A released method's write failed: the state it took is still wanted, and goes back to the writer with its waiters, or with none where it had none.
+  private giveBack(key: string, taken: Waiter[] | undefined): void {
+    if (taken) {
+      const waiters = this.queued.get(key)
+      if (waiters) {
+        waiters.push(...taken)
+      } else {
+        this.queued.set(key, taken)
+      }
+
+      this.wake()
+    }
+
+    this.queueBehindAbandoned(key)
+  }
+
+  /* A released method's call has ended, by its return or its throw. Where a background write of the record that a released call abandoned is still in
+   * flight, a step of it already on Node's file threads, the removal of the record's file or its set-aside, can change the file after the call, as the
+   * abort is checked between the steps alone. The record then goes back to the writer, waiters or none, and what the store believes its file holds is
+   * dropped, which no wanted state matches. The pass awaits each write before it takes the next, so the writer reaches the record once the abandoned
+   * write has ended, and then puts memory's state on disk whatever the step left.
+   */
+  private queueBehindAbandoned(key: string): void {
+    if (this.flight?.key !== key) {
       return
     }
 
-    const waiters = this.queued.get(key)
-    if (waiters) {
-      waiters.push(...taken)
-    } else {
-      this.queued.set(key, taken)
+    this.disk.set(key, null)
+
+    if (!this.queued.has(key)) {
+      this.queued.set(key, [])
     }
 
     this.wake()

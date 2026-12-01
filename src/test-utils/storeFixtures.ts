@@ -42,13 +42,56 @@ function temporaryOf(file: unknown, key: string): boolean {
   return name.startsWith(`.${key}.`) && name.endsWith('.tmp')
 }
 
+// The one hold `holdWrites` and `holdFileSteps` put their steps through: it tells the row when a step reaches it, when a released step's call is made
+// and when that step has ended.
+interface Hold {
+  readonly reached: Promise<void>
+  readonly issued: Promise<void>
+  readonly ended: Promise<void>
+  // Lets every held step and every later one go on.
+  release: () => void
+  // Fails every held step and every later one with an error of the given code, before the step's call is made.
+  fail: (code: string) => void
+  // Holds one step until the row releases or fails it, the step named by the call it makes for a failure's message.
+  step: (named: string, call: () => Promise<void>) => Promise<void>
+}
+
+function hold(): Hold {
+  const reached = deferred()
+  const issued = deferred()
+  const ended = deferred()
+  const gate = deferred<string | undefined>()
+
+  return {
+    ended: ended.promise,
+    fail: code => gate.resolve(code),
+    issued: issued.promise,
+    reached: reached.promise,
+    release: () => gate.resolve(undefined),
+    step: async (named, call) => {
+      reached.resolve()
+      const code = await gate.promise
+
+      if (code !== undefined) {
+        throw Object.assign(new Error(`${code}: a synthetic failure, ${named}`), { code })
+      }
+
+      const running = call()
+      issued.resolve()
+      void running.then(() => ended.resolve(), () => ended.resolve())
+
+      return running
+    },
+  }
+}
+
 /**
  * A stand-in that holds each background write of one record at its rename, the bytes written and synced and the file closed, until the row releases it.
  */
 export interface HeldWrites {
   // Settles once a write of the record reaches its rename.
   readonly reached: Promise<void>
-  // Settles once a released write has handed its rename to Node's file threads.
+  // Settles once a released write's call of its rename is made.
   readonly issued: Promise<void>
   // Lets every held write and every later one go on to its rename.
   release: () => void
@@ -59,36 +102,66 @@ export interface HeldWrites {
 }
 
 export function holdWrites(key: string): HeldWrites {
-  const reached = deferred()
-  const issued = deferred()
-  const gate = deferred<string | undefined>()
+  const held = hold()
   const rename = fs.promises.rename.bind(fs.promises)
-  const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
-    if (!temporaryOf(from, key)) {
-      return rename(from, to)
-    }
-
-    reached.resolve()
-    const code = await gate.promise
-
-    if (code !== undefined) {
-      throw Object.assign(new Error(`${code}: a synthetic failure, rename '${String(from)}'`), { code })
-    }
-
-    const renamed = rename(from, to)
-    issued.resolve()
-
-    return renamed
-  })
+  const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => temporaryOf(from, key)
+    ? held.step(`rename '${String(from)}'`, () => rename(from, to))
+    : rename(from, to))
 
   return {
-    fail: code => gate.resolve(code),
-    issued: issued.promise,
-    reached: reached.promise,
-    release: () => gate.resolve(undefined),
+    fail: held.fail,
+    issued: held.issued,
+    reached: held.reached,
+    release: held.release,
     restore: () => {
-      gate.resolve(undefined)
+      held.release()
       spy.mockRestore()
+    },
+  }
+}
+
+/**
+ * A stand-in that holds each background step that changes one record's own file, its removal and its rename to a set-aside name, until the row
+ * releases it. Such a step is one a released method's abort cannot stop once it is on Node's file threads.
+ */
+export interface HeldFileSteps {
+  // Settles once a step reaches the record's file.
+  readonly reached: Promise<void>
+  // Settles once a released step's call is made, which for a removal is turns ahead of the unlink itself, as `fs.promises.rm` first reads the file's
+  // state on the file threads.
+  readonly issued: Promise<void>
+  // Settles once a released step has ended on the file threads, whatever its outcome.
+  readonly ended: Promise<void>
+  // Lets every held step and every later one go on.
+  release: () => void
+  // Releases the steps and takes the stand-in off.
+  restore: () => void
+}
+
+export function holdFileSteps(key: string): HeldFileSteps {
+  const held = hold()
+  const rm = fs.promises.rm.bind(fs.promises)
+  const rename = fs.promises.rename.bind(fs.promises)
+  const spies: MockInstance[] = [
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => path.basename(String(file)) === key
+      ? held.step(`rm '${String(file)}'`, () => rm(file, options))
+      : rm(file, options)),
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => path.basename(String(to)).startsWith(`.${key}.corrupt-`)
+      ? held.step(`rename '${String(from)}'`, () => rename(from, to))
+      : rename(from, to)),
+  ]
+
+  return {
+    ended: held.ended,
+    issued: held.issued,
+    reached: held.reached,
+    release: held.release,
+    restore: () => {
+      held.release()
+
+      for (const spy of spies) {
+        spy.mockRestore()
+      }
     },
   }
 }
