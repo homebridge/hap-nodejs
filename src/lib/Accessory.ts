@@ -833,7 +833,7 @@ export class Accessory extends EventEmitter {
     if (username === undefined) {
       this.unpublishedRemovals.add(accessory.UUID)
     } else {
-      this.writeRecordingProvisioning(() => RecordingProvisioning.clearProvisioning(username, accessory.UUID))
+      void RecordingProvisioning.clearProvisioning(username, accessory.UUID)
     }
 
     if (!deferUpdate) {
@@ -1056,16 +1056,6 @@ export class Accessory extends EventEmitter {
       accessoryUUID: this.UUID,
       published,
       username,
-    }
-  }
-
-  // A write of the recording provisioning record that fails keeps what the store held and is logged. An unpairing, a bridged accessory's removal or a
-  // publish carries on whatever the disk does.
-  private writeRecordingProvisioning(write: () => void): void {
-    try {
-      write()
-    } catch (error) {
-      console.warn(`[${this.displayName}] The recording provisioning record could not be written: ${errorMessage(error)}`)
     }
   }
 
@@ -1485,7 +1475,7 @@ export class Accessory extends EventEmitter {
       // Each bridged accessory removed before this first publish has its recording provisioning entry cleared to its marks here, the outcome its removal
       // after the publish would have had.
       for (const accessoryUUID of this.unpublishedRemovals) {
-        this.writeRecordingProvisioning(() => RecordingProvisioning.clearProvisioning(info.username, accessoryUUID))
+        void RecordingProvisioning.clearProvisioning(info.username, accessoryUUID)
       }
 
       this.unpublishedRemovals.clear()
@@ -1893,8 +1883,7 @@ export class Accessory extends EventEmitter {
 
       // What the hubs provisioned on every camera stored under this username is cleared before any controller resets: each reset reads the cleared
       // record, and every number the cameras used is kept.
-      const { username: accessoryUsername } = accessoryInfo
-      this.writeRecordingProvisioning(() => RecordingProvisioning.clearProvisioning(accessoryUsername))
+      void RecordingProvisioning.clearProvisioning(accessoryInfo.username)
 
       this.handleAccessoryUnpairedForControllers()
       for (const accessory of this.bridgedAccessories) {

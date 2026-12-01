@@ -47,6 +47,7 @@ import {
 } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, namedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
+import { failedWriteWarning, failWrites, holdWrites, storedText } from '../../../test-utils/storeFixtures.js'
 import { Accessory, Categories, MDNSAdvertiser } from '../../Accessory.js'
 import { Bridge } from '../../Bridge.js'
 import { Access, Characteristic } from '../../Characteristic.js'
@@ -528,11 +529,14 @@ async function unhandledRejections(call: () => Promise<void>): Promise<unknown[]
 }
 
 describe('cMAFRecordingManagement', () => {
-  afterEach(() => {
+  // Each row's records are removed on disk before the next row begins, which leaves no write of one row to meet another row's stand-ins.
+  afterEach(async () => {
     vi.restoreAllMocks()
     vi.useRealTimers()
-    RecordingProvisioning.remove(USERNAME)
-    RecordingProvisioning.remove(OTHER_USERNAME)
+    await Promise.all([
+      RecordingProvisioning.remove(USERNAME),
+      RecordingProvisioning.remove(OTHER_USERNAME),
+    ])
   })
 
   describe('provisioning', () => {
@@ -662,12 +666,12 @@ describe('cMAFRecordingManagement', () => {
 
       expect(RecordingProvisioning.load(USERNAME, CAMERA)).toStrictEqual({ clipMark: 25n, sequenceMark: 5n + SKIP_AHEAD })
 
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
 
       await write(management, Characteristic.CameraRecordingPublishingPoint, '', connection)
       await write(management, Characteristic.CameraClientCertificate, '', connection)
 
-      expect(setItemSync).not.toHaveBeenCalled()
+      expect(setItem).not.toHaveBeenCalled()
       expect(await needsUpdate(management, connection)).toBe(true)
       expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
       await management.destroy()
@@ -737,12 +741,12 @@ describe('cMAFRecordingManagement', () => {
       await provision(management, connection)
 
       const load = vi.spyOn(RecordingProvisioning, 'load')
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
 
       management.handleAccessoryContext(context(USERNAME))
 
       expect(load).not.toHaveBeenCalled()
-      expect(setItemSync).not.toHaveBeenCalled()
+      expect(setItem).not.toHaveBeenCalled()
       expect(await needsUpdate(management, connection)).toBe(false)
 
       const credential = await certify(management, connection)
@@ -756,7 +760,7 @@ describe('cMAFRecordingManagement', () => {
 
       expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(3n)
       await expect(writeCertificate(management, credential, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(setItemSync.mock.calls.map(([key]) => key)).toEqual([
+      expect(setItem.mock.calls.map(([key]) => key)).toEqual([
         RecordingProvisioning.persistKey(OTHER_USERNAME),
       ])
       await management.destroy()
@@ -794,14 +798,32 @@ describe('cMAFRecordingManagement', () => {
 
     it('answers a Camera Key write the record cannot save with a failure the hub repeats, serving what the record holds', async () => {
       const connection = buildEmitterConnection()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const management = published()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof failWrites> | undefined
 
-      vi.spyOn(HAPStorage.storage(), 'setItemSync').mockImplementation(() => {
-        throw new Error('The disk is full.')
-      })
+      // The context's mark save lands before the record's writes fail.
+      await HAPStorage.storage().idle()
 
-      await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
+      try {
+        writes = failWrites(key, 'ENOSPC')
+        await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      // The store's warning of the failed write, then the camera's storage problem, which its channel prints with no subscriber.
+      expect(warn.mock.calls).toEqual([
+        [
+          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
+        ],
+        [
+          expect.stringMatching(/^The recording provisioning record could not be saved: ENOSPC: /),
+        ],
+      ])
       await management.destroy()
     })
 
@@ -814,24 +836,173 @@ describe('cMAFRecordingManagement', () => {
         ...options(),
         reporter,
       })
-      const full = new Error('The disk is full.')
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof failWrites> | undefined
 
       management.handleAccessoryContext(context(USERNAME))
-      vi.spyOn(HAPStorage.storage(), 'setItemSync').mockImplementation(() => {
-        throw full
-      })
+      // The context's mark save lands before the record's writes fail.
+      await HAPStorage.storage().idle()
 
-      await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      try {
+        writes = failWrites(key, 'ENOSPC')
+        await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
       expect(problems).toEqual([
         {
           accessoryUUID: CAMERA,
-          error: full,
+          error: expect.objectContaining({ code: 'ENOSPC' }),
           kind: 'storage-failed',
           level: 'warning',
-          sentence: 'The recording provisioning record could not be saved: The disk is full.',
+          sentence: expect.stringMatching(/^The recording provisioning record could not be saved: ENOSPC: /),
         },
       ])
-      expect(warn).not.toHaveBeenCalled()
+      // The camera prints nothing of its own, and the store's warning of the failed write stands for the record.
+      expect(warn.mock.calls).toEqual([
+        [
+          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
+        ],
+      ])
+      await management.destroy()
+    })
+
+    it('answers a provisioning write only once its record is on disk, serving the written part from then on', async () => {
+      const connection = buildEmitterConnection()
+      const management = published()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+      let answered = false
+
+      // The context's mark save lands before the record's writes are held.
+      await HAPStorage.storage().idle()
+
+      try {
+        writes = holdWrites(key)
+
+        const written = writeKey(management, CAMERA_KEY, connection).finally(() => {
+          answered = true
+        })
+
+        await writes.reached
+        await settle()
+
+        expect(answered).toBe(false)
+        expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
+        expect(JSON.parse(storedText(key)!).accessories[CAMERA]).not.toHaveProperty('keyNumber')
+
+        writes.release()
+        await written
+
+        expect(JSON.parse(storedText(key)!).accessories[CAMERA].keyNumber).toBe('7')
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(7n)
+      await management.destroy()
+    })
+
+    it('answers a provisioning write that cannot be saved with a failure and a storage problem, its record left holding the entry held before it beside '
+      + 'another camera\'s', async () => {
+      const connection = buildEmitterConnection()
+      const neighbor = 'b1b2c3d4-0000-4000-8000-000000000009'
+      const { problems, reporter } = problemsOf(CAMERA)
+      const management = new CMAFRecordingManagement({
+        ...options(),
+        reporter,
+      })
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof failWrites> | undefined
+
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      management.handleAccessoryContext(context(USERNAME))
+      await RecordingProvisioning.save(USERNAME, neighbor, { clipMark: 3n, publishingPoint: POINT })
+      await HAPStorage.storage().idle()
+
+      const before = HAPStorage.storage().getItem(key)
+      const stored = storedText(key)
+
+      // The write's undo is a save of the entry the camera held before it, which makes that entry what the store holds and writes, beside the neighbor's.
+      try {
+        writes = failWrites(key, 'ENOSPC')
+        await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await HAPStorage.storage().idle()
+
+        expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual([
+          [
+            'storage-failed',
+            expect.stringMatching(/^The recording provisioning record could not be saved: ENOSPC: /),
+          ],
+        ])
+        expect(HAPStorage.storage().getItem(key)).toEqual(before)
+        expect(storedText(key)).toBe(stored)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      expect(JSON.parse(storedText(key)!)).toEqual(before)
+      expect(Object.keys(before.accessories)).toEqual([CAMERA, neighbor])
+      expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
+      await management.destroy()
+    })
+
+    it.each([
+      [
+        'fails',
+        (held: ReturnType<typeof holdWrites>) => held.fail('ENOSPC'),
+        undefined,
+      ],
+      [
+        'lands',
+        (held: ReturnType<typeof holdWrites>) => held.release(),
+        '7',
+      ],
+    ])('leaves another identity\'s entry and record alone where a Camera Key write\'s save %s once the management serves that identity, the write\'s own '
+      + 'record taking nothing of that entry', async (_, settleWrite, storedKeyNumber) => {
+      const connection = buildEmitterConnection()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let held: ReturnType<typeof holdWrites> | undefined
+
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      await RecordingProvisioning.save(OTHER_USERNAME, CAMERA, {
+        cameraKey: {
+          key: Buffer.alloc(32, 1),
+          keyNumber: 3n,
+        },
+      })
+
+      const management = published()
+
+      // The context's mark save lands before the record's writes are held.
+      await HAPStorage.storage().idle()
+
+      // The write's save is held, the management comes to serve the other identity, and the save then fails or lands, the stand-in taken off before any
+      // later write reaches its rename.
+      try {
+        held = holdWrites(key)
+
+        const written = writeKey(management, CAMERA_KEY, connection)
+
+        await held.reached
+        management.handleAccessoryContext(context(OTHER_USERNAME))
+        settleWrite(held)
+        held.restore()
+        await written.catch(() => undefined)
+        await HAPStorage.storage().idle()
+
+        expect(JSON.parse(storedText(key)!).accessories[CAMERA].keyNumber).toBe(storedKeyNumber)
+      } finally {
+        held?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(3n)
+      expect(RecordingProvisioning.load(OTHER_USERNAME, CAMERA)?.cameraKey?.keyNumber).toBe(3n)
       await management.destroy()
     })
 
@@ -843,12 +1014,12 @@ describe('cMAFRecordingManagement', () => {
       management.handleFactoryReset()
 
       const updates = Object.values(management.services).map(service => vi.spyOn(service, 'updateCharacteristic'))
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
 
       management.handleFactoryReset()
 
       expect(updates.flatMap(update => update.mock.calls)).toEqual([])
-      expect(setItemSync).not.toHaveBeenCalled()
+      expect(setItem).not.toHaveBeenCalled()
       await management.destroy()
     })
   })
@@ -943,23 +1114,341 @@ describe('cMAFRecordingManagement', () => {
       return management.services.buffer.getCharacteristic(Characteristic.BufferEventSequenceNumber).value
     }
 
+    // The sequence mark the management holds.
+    function heldMarkOf(management: CMAFRecordingManagement): bigint | undefined {
+      // @ts-expect-error: private access
+      return management.entry.sequenceMark
+    }
+
+    // The sequence mark the record's file holds on disk for the camera published under the username given.
+    function storedMark(username = USERNAME): bigint {
+      return BigInt(JSON.parse(storedText(RecordingProvisioning.persistKey(username))!).accessories[CAMERA].sequenceMark)
+    }
+
+    // Drives Motion edges until the counter reaches the number given, the event that reaches it saving the mark where it passes the held one by half a
+    // skip-ahead.
+    function driveTo(management: CMAFRecordingManagement, target: bigint): void {
+      while (BigInt(sequenceNumberOf(management) as number) < target) {
+        management.motionChanged((sequenceNumberOf(management) as number) % 2 === 0)
+      }
+    }
+
+    /* The highest number the camera has used when it crashes before its next mark save lands: the counter is driven half a skip-ahead past the held mark,
+     * which saves it again, and one more event is queued while that save is held, as a camera queues events while a save waits.
+     */
+    async function usedBeforeNextSave(management: CMAFRecordingManagement): Promise<number> {
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let next: ReturnType<typeof holdWrites> | undefined
+
+      try {
+        next = holdWrites(key)
+        driveTo(management, heldMarkOf(management)! + SKIP_AHEAD / 2n)
+        await next.reached
+        management.motionChanged((sequenceNumberOf(management) as number) % 2 === 0)
+
+        return sequenceNumberOf(management) as number
+      } finally {
+        next?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+    }
+
     it('saves the counter as the sequence mark at the context, and again once it passes the saved mark by half a skip-ahead', async () => {
       const management = published()
 
       expect(RecordingProvisioning.load(USERNAME, CAMERA)?.sequenceMark).toBe(0n)
 
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
 
       // The counter also numbers the error event an overflow queues, which is why the loop drives edges until the counter, not a count of edges, reaches its target.
       while ((sequenceNumberOf(management) as number) < Number(SKIP_AHEAD / 2n) - 1) {
         management.motionChanged((sequenceNumberOf(management) as number) % 2 === 0)
       }
 
-      expect(setItemSync).not.toHaveBeenCalled()
+      expect(setItem).not.toHaveBeenCalled()
 
       management.motionChanged(true)
 
       expect(RecordingProvisioning.load(USERNAME, CAMERA)?.sequenceMark).toBe(SKIP_AHEAD / 2n)
+      await management.destroy()
+    })
+
+    it('holds a new sequence mark from its save\'s call, while its write is held, and puts the old one back with a storage problem where its save fails', async () => {
+      const { problems, reporter } = problemsOf(CAMERA)
+      const management = new CMAFRecordingManagement({
+        ...options(),
+        reporter,
+      })
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let held: ReturnType<typeof holdWrites> | undefined
+      let failing: ReturnType<typeof failWrites> | undefined
+
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      management.handleAccessoryContext(context(USERNAME))
+      await HAPStorage.storage().idle()
+
+      try {
+        held = holdWrites(key)
+        driveTo(management, SKIP_AHEAD / 2n)
+        await held.reached
+
+        expect(heldMarkOf(management)).toBe(SKIP_AHEAD / 2n)
+
+        held.release()
+        await HAPStorage.storage().idle()
+
+        expect(heldMarkOf(management)).toBe(SKIP_AHEAD / 2n)
+      } finally {
+        held?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      try {
+        failing = failWrites(key, 'ENOSPC')
+        driveTo(management, SKIP_AHEAD)
+        await HAPStorage.storage().idle()
+
+        expect(heldMarkOf(management)).toBe(SKIP_AHEAD / 2n)
+        expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual([
+          [
+            'storage-failed',
+            expect.stringMatching(/^The camera's recording provisioning record could not be written: ENOSPC: /),
+          ],
+        ])
+      } finally {
+        failing?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      await management.destroy()
+    })
+
+    it('keeps on disk the sequence mark the camera holds where a Start takes a number while that mark\'s save waits, a restart numbering its first event '
+      + 'above every number used', async () => {
+      await using camera = await clipCamera()
+      const { management } = camera
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+
+      serve(camera)
+      await judge(camera, 0)
+      await HAPStorage.storage().idle()
+
+      // The event that reaches half a skip-ahead saves the mark, and that write is held at its rename while a Start takes the next number.
+      try {
+        writes = holdWrites(key)
+        driveTo(management, SKIP_AHEAD / 2n)
+        await writes.reached
+
+        const start = startAt(camera, placeOf(camera, 0))
+
+        await settle()
+        writes.release()
+
+        expect(await start).toBe(1n)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      await HAPStorage.storage().idle()
+
+      const stored = storedMark()
+
+      expect({
+        held: heldMarkOf(management),
+        stored,
+      }).toEqual({ held: SKIP_AHEAD / 2n, stored: SKIP_AHEAD / 2n })
+      // A restart from the mark on disk numbers its first event a skip-ahead and one past it.
+      expect(Number(stored + SKIP_AHEAD + 1n)).toBeGreaterThan(await usedBeforeNextSave(management))
+    })
+
+    it('keeps on disk the sequence mark the camera holds where a hub\'s Camera Key write lands while that mark\'s save waits, a restart numbering its '
+      + 'first event above every number used', async () => {
+      const connection = buildEmitterConnection()
+      const management = published()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+
+      await HAPStorage.storage().idle()
+
+      try {
+        writes = holdWrites(key)
+        driveTo(management, SKIP_AHEAD / 2n)
+        await writes.reached
+
+        const written = writeKey(management, CAMERA_KEY, connection)
+
+        await settle()
+        writes.release()
+        await written
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      await HAPStorage.storage().idle()
+
+      const stored = storedMark()
+
+      expect({
+        held: heldMarkOf(management),
+        stored,
+      }).toEqual({ held: SKIP_AHEAD / 2n, stored: SKIP_AHEAD / 2n })
+      expect(Number(stored + SKIP_AHEAD + 1n)).toBeGreaterThan(await usedBeforeNextSave(management))
+      await management.destroy()
+    })
+
+    it('holds and keeps on disk the later of two sequence marks whose saves are in flight at once where a hub\'s Camera Key write lands between their '
+      + 'settlements', async () => {
+      const connection = buildEmitterConnection()
+      const management = published()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+      let written: Promise<unknown> | undefined
+
+      await HAPStorage.storage().idle()
+
+      // The save at half a skip-ahead is held at its rename, the counter then reaches a skip-ahead, which saves a later mark behind it, and the hub
+      // writes the Camera Key once the earlier save has settled and before the later one has.
+      try {
+        writes = holdWrites(key)
+        driveTo(management, SKIP_AHEAD / 2n)
+        await writes.reached
+
+        const earlier = HAPStorage.storage().settled(key)
+
+        driveTo(management, SKIP_AHEAD)
+        writes.release()
+        await earlier
+        written = writeKey(management, CAMERA_KEY, connection)
+      } finally {
+        writes?.restore()
+        await written
+        await HAPStorage.storage().idle()
+      }
+
+      expect({
+        held: heldMarkOf(management),
+        stored: storedMark(),
+      }).toEqual({ held: SKIP_AHEAD, stored: SKIP_AHEAD })
+      await management.destroy()
+    })
+
+    it('numbers a restarted camera\'s first event above every number used before it where a hub\'s write lands while the context\'s mark save waits', async () => {
+      const connection = buildEmitterConnection()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      const first = published()
+      let writes: ReturnType<typeof holdWrites> | undefined
+
+      await HAPStorage.storage().idle()
+      await first.destroy()
+
+      // The next run's context saves its mark, a skip-ahead past the stored one, and that write is held while a hub writes the Camera Key.
+      const second = new CMAFRecordingManagement(options())
+
+      try {
+        writes = holdWrites(key)
+        second.handleAccessoryContext(context(USERNAME))
+        await writes.reached
+
+        const written = writeKey(second, CAMERA_KEY, connection)
+
+        await settle()
+        writes.release()
+        await written
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      for (let edge = 0; edge < 5; edge++) {
+        second.motionChanged(edge % 2 === 0)
+      }
+
+      const used = sequenceNumberOf(second) as number
+
+      await second.destroy()
+
+      // A clean restart reads the record and numbers its first event.
+      const restarted = published()
+
+      restarted.motionChanged(true)
+
+      expect(sequenceNumberOf(restarted) as number).toBeGreaterThan(used)
+      await restarted.destroy()
+    })
+
+    it('puts back no mark at a failed sequence mark save where a later mark has replaced its own, and reports the failure as a storage problem', async () => {
+      const { problems, reporter } = problemsOf(CAMERA)
+      const management = new CMAFRecordingManagement({
+        ...options(),
+        reporter,
+      })
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let held: ReturnType<typeof holdWrites> | undefined
+
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      management.handleAccessoryContext(context(USERNAME))
+      await HAPStorage.storage().idle()
+
+      // The save at half a skip-ahead is held, the counter then passes that mark by half a skip-ahead again, which saves a later one, and the held write
+      // fails while the later one lands, the stand-in taken off before that write reaches its rename.
+      try {
+        held = holdWrites(key)
+        driveTo(management, SKIP_AHEAD / 2n)
+        await held.reached
+        driveTo(management, SKIP_AHEAD)
+        held.fail('ENOSPC')
+        held.restore()
+        await HAPStorage.storage().idle()
+      } finally {
+        held?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      expect({
+        held: heldMarkOf(management),
+        stored: storedMark(),
+      }).toEqual({ held: SKIP_AHEAD, stored: SKIP_AHEAD })
+      expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual([
+        [
+          'storage-failed',
+          expect.stringMatching(/^The camera's recording provisioning record could not be written: ENOSPC: /),
+        ],
+      ])
+      await management.destroy()
+    })
+
+    it('puts back no mark at a failed sequence mark save once the management serves another identity whose held mark reads the same number', async () => {
+      const management = new CMAFRecordingManagement(options())
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let held: ReturnType<typeof holdWrites> | undefined
+
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      // The first identity's context saves its mark, the first number, and that write is held, and the other identity's context then holds a mark of its
+      // own with the same number.
+      try {
+        held = holdWrites(key)
+        management.handleAccessoryContext(context(USERNAME))
+        await held.reached
+        management.handleAccessoryContext(context(OTHER_USERNAME))
+
+        expect(heldMarkOf(management)).toBe(0n)
+
+        held.fail('ENOSPC')
+        held.restore()
+        await HAPStorage.storage().idle()
+      } finally {
+        held?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      expect({
+        held: heldMarkOf(management),
+        stored: storedMark(OTHER_USERNAME),
+      }).toEqual({ held: 0n, stored: 0n })
       await management.destroy()
     })
 
@@ -1063,24 +1552,33 @@ describe('cMAFRecordingManagement', () => {
 
     it('logs a record write that fails at a context as one warning naming no stored value, and serves from memory, throwing into no caller', async () => {
       const connection = buildEmitterConnection()
+      const key = RecordingProvisioning.persistKey(USERNAME)
 
-      RecordingProvisioning.save(USERNAME, CAMERA, { cameraKey: CAMERA_KEY })
+      await RecordingProvisioning.save(USERNAME, CAMERA, { cameraKey: CAMERA_KEY })
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-
-      vi.spyOn(HAPStorage.storage(), 'setItemSync').mockImplementation(() => {
-        throw new Error('The disk is full.')
-      })
-
       const management = new CMAFRecordingManagement(options())
+      let writes: ReturnType<typeof failWrites> | undefined
 
-      expect(() => management.handleAccessoryContext(context(USERNAME))).not.toThrow()
+      try {
+        writes = failWrites(key, 'ENOSPC')
+        expect(() => management.handleAccessoryContext(context(USERNAME))).not.toThrow()
+        await HAPStorage.storage().idle()
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      // The camera's one warning of its mark save follows the store's own warning of the failed write, and neither names a stored value.
       expect(warn.mock.calls).toEqual([
         [
-          expect.stringContaining('The disk is full.'),
+          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
+        ],
+        [
+          expect.stringContaining('The camera\'s recording provisioning record could not be written: ENOSPC: '),
         ],
       ])
-      expect(String(warn.mock.calls[0][0])).not.toContain(CAMERA_KEY.key.toString('hex'))
+      expect(warn.mock.calls.flat().filter(line => String(line).includes(CAMERA_KEY.key.toString('hex')))).toEqual([])
       expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(7n)
       await management.destroy()
     })
@@ -1090,24 +1588,35 @@ describe('cMAFRecordingManagement', () => {
       const information = new Service.AccessoryInformation() as AccessoryInformation
 
       information.setCharacteristic(Characteristic.Name, 'Front Door')
-      vi.spyOn(HAPStorage.storage(), 'setItemSync').mockImplementation(() => {
-        throw new Error('The disk is full.')
-      })
 
       const management = new CMAFRecordingManagement({
         ...options(),
         reporter: namedReporter('Front Door'),
       })
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof failWrites> | undefined
 
-      management.handleAccessoryContext({
-        accessoryInformation: information,
-        accessoryUUID: CAMERA,
-        published: true,
-        username: USERNAME,
-      })
+      try {
+        writes = failWrites(key, 'ENOSPC')
+        management.handleAccessoryContext({
+          accessoryInformation: information,
+          accessoryUUID: CAMERA,
+          published: true,
+          username: USERNAME,
+        })
+        await HAPStorage.storage().idle()
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
 
       expect(warn.mock.calls).toEqual([
-        ['[Front Door] The camera\'s recording provisioning record could not be written: The disk is full.'],
+        [
+          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
+        ],
+        [
+          expect.stringMatching(/^\[Front Door\] The camera's recording provisioning record could not be written: ENOSPC: /),
+        ],
       ])
       await management.destroy()
     })
@@ -2187,12 +2696,13 @@ describe('cMAFRecordingManagement', () => {
       serve(camera)
       await judge(camera, 0)
 
+      // Each mark save once it is on disk, with the requests sent by then. A number's first save is the allocation's, which raises the mark it saves.
       const saved: [bigint | undefined, number][] = []
-      const save = RecordingProvisioning.save.bind(RecordingProvisioning)
+      const saveMarks = RecordingProvisioning.saveMarks.bind(RecordingProvisioning)
 
-      vi.spyOn(RecordingProvisioning, 'save').mockImplementation((username, accessoryUUID, entry) => {
-        saved.push([entry.clipMark, paths(camera).length])
-        save(username, accessoryUUID, entry)
+      vi.spyOn(RecordingProvisioning, 'saveMarks').mockImplementation(async (username, accessoryUUID, marks) => {
+        await saveMarks(username, accessoryUUID, marks)
+        saved.push([marks.clipMark, paths(camera).length])
       })
 
       expect(await startAt(camera, placeOf(camera, 0), SESSION)).toBe(1n)
@@ -2203,9 +2713,12 @@ describe('cMAFRecordingManagement', () => {
         expect(paths(camera).filter(path => path === `session_${folder}/index.m3u8`)).toHaveLength(1)
       }
 
-      // Each advance saved its number before any request under it.
-      for (const [clipMark, sent] of saved.filter(([clipMark]) => clipMark === 3n || clipMark === 4n)) {
-        expect(paths(camera).slice(0, sent)).not.toContain(`session_${clipMark}/index.m3u8`)
+      // Each advance's number was on disk before any request under it.
+      for (const folder of [3n, 4n]) {
+        const sent = saved.find(([clipMark]) => clipMark === folder)?.[1]
+
+        expect(sent).toBeDefined()
+        expect(paths(camera).slice(0, sent)).not.toContain(`session_${folder}/index.m3u8`)
       }
 
       expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(4n)
@@ -2237,33 +2750,43 @@ describe('cMAFRecordingManagement', () => {
 
     it('ends a clip with CMAF Error UNKNOWN and a warning when the number a 208 asks for cannot be saved, sending nothing more', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof failWrites> | undefined
 
-      await using camera = await clipCamera({
-        answer: (request) => {
-          if (request.path === `${POINT_PATH}session_1/index.m3u8`) {
-            vi.spyOn(HAPStorage.storage(), 'setItemSync').mockImplementation(() => {
-              throw new Error('The disk is full.')
-            })
+      // The record's writes fail from the 208 on, the advance's number among them.
+      try {
+        await using camera = await clipCamera({
+          answer: (request) => {
+            if (request.path === `${POINT_PATH}session_1/index.m3u8`) {
+              writes ??= failWrites(key, 'ENOSPC')
 
-            return { status: 208 }
-          }
+              return { status: 208 }
+            }
 
-          return { status: 201 }
-        },
-      })
+            return { status: 201 }
+          },
+        })
 
-      serve(camera)
-      await judge(camera, 0)
+        serve(camera)
+        await judge(camera, 0)
 
-      const clipID = await startAt(camera, placeOf(camera, 0))
+        const clipID = await startAt(camera, placeOf(camera, 0))
 
-      expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
-      expect(paths(camera)).toEqual(['session_1/index.m3u8'])
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringMatching(/^A clip's upload failed\. The next clip number could not be saved: The disk is full\.$/),
-        ],
-      ])
+        expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
+        expect(paths(camera)).toEqual(['session_1/index.m3u8'])
+        expect(warn.mock.calls).toEqual([
+          [
+            expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
+          ],
+          [
+            expect.stringMatching(/^A clip's upload failed\. The next clip number could not be saved: ENOSPC: /),
+          ],
+        ])
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
       vi.restoreAllMocks()
     })
 
@@ -2330,19 +2853,30 @@ describe('cMAFRecordingManagement', () => {
 
     it('answers a Start whose Clip ID the record cannot save with Service Communication Failure, opening, queuing and sending nothing', async () => {
       await using camera = await clipCamera()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof failWrites> | undefined
 
       serve(camera)
       await judge(camera, 0)
+      // The context's mark save lands before the record's writes fail.
+      await HAPStorage.storage().idle()
 
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync').mockImplementation(() => {
-        throw new Error('The disk is full.')
-      })
+      const stored = storedText(key)
 
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      setItemSync.mockRestore()
+      // The file keeps the record as stored, which holds no clip mark, while memory holds the number the failed save spent.
+      try {
+        writes = failWrites(key, 'ENOSPC')
+        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        expect(storedText(key)).toBe(stored)
+        expect(JSON.parse(stored!).accessories[CAMERA]).not.toHaveProperty('clipMark')
+        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(1n)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
       await sleep(100)
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBeUndefined()
       expect(await queried(camera.management, camera.connection)).toEqual([])
       expect(camera.mock.requests).toEqual([])
     })
@@ -2351,30 +2885,238 @@ describe('cMAFRecordingManagement', () => {
       + 'printing nothing while the camera\'s channel has a subscriber', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const { problems, reporter } = problemsOf(CAMERA)
-      const full = new Error('The disk is full.')
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof failWrites> | undefined
 
       await using camera = await clipCamera({ reporter })
 
       serve(camera)
       await judge(camera, 0)
+      // The context's mark save lands before the record's writes fail.
+      await HAPStorage.storage().idle()
 
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync').mockImplementation(() => {
-        throw full
-      })
-
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      setItemSync.mockRestore()
+      try {
+        writes = failWrites(key, 'ENOSPC')
+        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
 
       expect(problems).toEqual([
         {
           accessoryUUID: CAMERA,
-          error: full,
+          error: expect.objectContaining({ code: 'ENOSPC' }),
           kind: 'storage-failed',
           level: 'warning',
-          sentence: 'Buffer Upload Command could not save the clip number: The disk is full.',
+          sentence: expect.stringMatching(/^Buffer Upload Command could not save the clip number: ENOSPC: /),
         },
       ])
-      expect(warn).not.toHaveBeenCalled()
+      // The camera prints nothing of its own, and the store's warning of the failed write stands for the record.
+      expect(warn.mock.calls).toEqual([
+        [
+          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
+        ],
+      ])
+    })
+
+    it('takes two numbers for a Start and a clip\'s 208 advance whose saves are in flight together', async () => {
+      // The first clip's 208 comes once its Start is answered, and its advance's number waits at its write while a second Start takes a number.
+      await using camera = await clipCamera({
+        answer: answers({
+          'session_1/index.m3u8': [
+            { delay: 300, status: 208 },
+          ],
+        }),
+      })
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+
+      serve(camera)
+      await judge(camera, 0)
+
+      expect(await startAt(camera, placeOf(camera, 0), SESSION)).toBe(1n)
+
+      try {
+        writes = holdWrites(key)
+        await writes.reached
+
+        const second = startAt(camera, placeOf(camera, 0), SESSION + 1n)
+
+        // Each allocation holds its number before its save, which is why the second takes the number after the advance's while that one still waits.
+        await eventually(() => expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(3n))
+        writes.release()
+
+        expect(await second).toBe(3n)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      // The advanced clip sends under its new number and the second clip under its own.
+      await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_2/high/segment_1001.m4s', 'session_3/high/segment_1001.m4s'])))
+    })
+
+    it('keeps the number a clip\'s 208 advance took when a hub\'s Camera Key write waiting beside it lands', async () => {
+      // The clip's 208 comes while the hub's write waits at its rename, and the advance raises the mark the write then lands beside.
+      await using camera = await clipCamera({
+        answer: answers({
+          'session_1/index.m3u8': [
+            { delay: 300, status: 208 },
+          ],
+        }),
+      })
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+
+      serve(camera)
+      await judge(camera, 0)
+
+      expect(await startAt(camera, placeOf(camera, 0), SESSION)).toBe(1n)
+
+      try {
+        writes = holdWrites(key)
+
+        const written = writeKey(camera.management, { ...CAMERA_KEY, keyNumber: 8n }, camera.connection)
+
+        await writes.reached
+        await eventually(() => expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n))
+        writes.release()
+        await written
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+      // The camera holds the Camera Key the hub wrote beside the advance's mark, which is why the next Start takes the number after the advance's.
+      expect(decodeCameraKeyID(await read(camera.management, Characteristic.CameraKeyID, camera.connection)).keyID).toBe(8n)
+      expect(await startAt(camera, placeOf(camera, 0), SESSION + 1n)).toBe(3n)
+    })
+
+    it('answers a Start only once its number is on disk, the tier\'s video still written to the recording while the number waits', async () => {
+      await using camera = await clipCamera()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+      let answered = false
+
+      serve(camera)
+      await judge(camera, 0)
+      // The context's mark save lands before the record's writes are held.
+      await HAPStorage.storage().idle()
+
+      try {
+        writes = holdWrites(key)
+
+        const start = startAt(camera, placeOf(camera, 0)).finally(() => {
+          answered = true
+        })
+
+        await writes.reached
+        serve(camera, 2)
+        await settle()
+
+        expect(camera.recording.length).toBe(3)
+        expect(answered).toBe(false)
+        expect(JSON.parse(storedText(key)!).accessories[CAMERA]).not.toHaveProperty('clipMark')
+
+        writes.release()
+
+        expect(await start).toBe(1n)
+        expect(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark).toBe('1')
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+    })
+
+    it('refuses a Start whose fragment is released while its number waits for the disk, the number spent', async () => {
+      await using camera = await clipCamera()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+
+      serve(camera, 2)
+      await judge(camera, 0)
+      await judge(camera, 1)
+      // The context's mark save lands before the record's writes are held.
+      await HAPStorage.storage().idle()
+
+      try {
+        writes = holdWrites(key)
+
+        const start = startAt(camera, placeOf(camera, 0))
+
+        await writes.reached
+        camera.recording.releaseOldest()
+        writes.release()
+
+        await expect(start).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      expect(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark).toBe('1')
+      expect(await startAt(camera, placeOf(camera, 1))).toBe(2n)
+      await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+      expect(paths(camera).filter(path => path.startsWith('session_1/'))).toEqual([])
+    })
+
+    it('opens no clip at a camera destroyed while a Start\'s number waits for the disk', async () => {
+      await using camera = await clipCamera()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof holdWrites> | undefined
+
+      serve(camera)
+      await judge(camera, 0)
+      // The context's mark save lands before the record's writes are held.
+      await HAPStorage.storage().idle()
+
+      try {
+        writes = holdWrites(key)
+
+        const start = startAt(camera, placeOf(camera, 0))
+
+        await writes.reached
+        await camera.management.destroy()
+        writes.release()
+
+        await expect(start).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      await sleep(100)
+
+      // @ts-expect-error: private access
+      expect(camera.management.clips.size).toBe(0)
+      expect(camera.mock.requests).toEqual([])
+    })
+
+    it('spends a number whose save fails, the next Start taking the number after it', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      await using camera = await clipCamera()
+      const key = RecordingProvisioning.persistKey(USERNAME)
+      let writes: ReturnType<typeof failWrites> | undefined
+
+      serve(camera)
+      await judge(camera, 0)
+      // The context's mark save lands before the record's writes fail.
+      await HAPStorage.storage().idle()
+
+      try {
+        writes = failWrites(key, 'ENOSPC')
+        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(key)
+      }
+
+      expect(await startAt(camera, placeOf(camera, 0))).toBe(2n)
+      expect(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark).toBe('2')
     })
 
     it('holds every fragment from a held answer on, repeats the answer after a GOAWAY, and releases each fragment by the rule once it is answered', async () => {
@@ -2514,12 +3256,12 @@ describe('cMAFRecordingManagement', () => {
       await startAt(camera, placeOf(camera, 0))
       await eventually(() => expect(paths(camera)).toContain('session_1/index.m3u8'))
 
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
 
       await camera.management.destroy()
       await sleep(400)
 
-      expect(setItemSync).not.toHaveBeenCalled()
+      expect(setItem).not.toHaveBeenCalled()
     })
 
     it('keeps the record cleared at an unpairing\'s reset when a clip\'s cancel takes the counter across the half step', async () => {
@@ -4018,19 +4760,19 @@ describe('cMAFRecordingManagement', () => {
 
       const held = RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)?.sequenceMark ?? -1n
       const key = RecordingProvisioning.persistKey(USERNAME)
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
-      const removeItemSync = vi.spyOn(HAPStorage.storage(), 'removeItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
 
       await clip.accessory.destroy()
       await sleep(100)
 
       // The destroy's unpublish takes the camera out of service, and the clip's end that causes saves a sequence mark past the one the record held, before
       // the data's removal deletes the record, which nothing writes after it.
-      const removed = removeItemSync.mock.invocationCallOrder[removeItemSync.mock.calls.findIndex(([removing]) => removing === key)]
-      const writes = setItemSync.mock.calls.map(([written, value], index) => [
+      const removed = removeItem.mock.invocationCallOrder[removeItem.mock.calls.findIndex(([removing]) => removing === key)]
+      const writes = setItem.mock.calls.map(([written, value], index) => [
         written,
         BigInt((value as { accessories: Record<string, { sequenceMark: string }> }).accessories[ACCESSORY_UUID].sequenceMark) > held,
-        setItemSync.mock.invocationCallOrder[index] < removed,
+        setItem.mock.invocationCallOrder[index] < removed,
       ])
 
       // @ts-expect-error: private access
@@ -4042,6 +4784,7 @@ describe('cMAFRecordingManagement', () => {
         [key, true, true],
       ])
       expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toBeUndefined()
+      expect(storedText(key)).toBeUndefined()
     })
 
     it('drops a bridged camera\'s identity and its clip at its bridge\'s destroy mid-clip, writing nothing to the record after the data is removed', async () => {
@@ -4060,7 +4803,7 @@ describe('cMAFRecordingManagement', () => {
       // @ts-expect-error: private access
       await eventually(() => expect(bridge.controllerStorage.queuedSaveTimeout).toBeUndefined())
 
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
 
       await bridge.destroy()
       await sleep(100)
@@ -4069,7 +4812,7 @@ describe('cMAFRecordingManagement', () => {
       expect(clip.camera.accessoryContext.username).toBeUndefined()
       // @ts-expect-error: private access
       expect(clip.management.clips.size).toBe(0)
-      expect(setItemSync).not.toHaveBeenCalled()
+      expect(setItem).not.toHaveBeenCalled()
       expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toBeUndefined()
     })
   })

@@ -39,12 +39,8 @@ export type DebugBody = Readonly<Record<string, unknown>> & {
  */
 export type DebugWriter = (kind: string, build: () => DebugBody) => void
 
-/**
- * The Name of an accessory's Accessory Information service, as a camera's lines open with it, and empty where the service holds none.
- * @param context - The context the accessory handed the camera's controller.
- * @returns The accessory's Name.
- */
-export function accessoryNameOf(context: ControllerAccessoryContext): string {
+// The Name of an accessory's Accessory Information service, as a camera's lines open with it, and empty where the service holds none.
+function accessoryNameOf(context: ControllerAccessoryContext): string {
   return String(context.accessoryInformation.getCharacteristic(Characteristic.Name).value ?? '')
 }
 

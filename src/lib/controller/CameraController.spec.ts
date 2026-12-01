@@ -55,6 +55,7 @@ import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.j
 import { TIER_STREAM_PARAMETER_SETS, tierPicture, tierStreamFragment, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
 import { problemsOf } from '../../test-utils/reporterFixtures.js'
 import { deferred, settle } from '../../test-utils/settle.js'
+import { failedWriteWarning, failWrites, storedText } from '../../test-utils/storeFixtures.js'
 import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
 import { Bridge } from '../Bridge.js'
 import { TierKeeper } from '../camera/buffer/TierKeeper.js'
@@ -569,8 +570,8 @@ describe('CameraController', () => {
       const harness = restartHarness()
       const storage = HAPStorage.storage()
       const key = RecordingProvisioning.persistKey(harness.username)
-      const setItem = vi.spyOn(storage, 'setItemSync')
-      const removeItem = vi.spyOn(storage, 'removeItemSync')
+      const setItem = vi.spyOn(storage, 'setItem')
+      const removeItem = vi.spyOn(storage, 'removeItem')
 
       // The storage is the suite's one store, which is why its spies go with the row.
       onTestFinished(() => {
@@ -619,14 +620,17 @@ describe('CameraController', () => {
       })
     })
 
-    it.each(ORDERS)('warns once where the store throws at the clear of a start without the block, and completes the restore, its recording delegate told '
-      + 'as where the store does not throw, the camera configured %s', async (_, configure) => {
+    it.each(ORDERS)('warns once where the clear of a start without the block fails in the background, and completes the restore, its recording delegate '
+      + 'told as where the clear lands, the camera configured %s', async (_, configure) => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const storage = HAPStorage.storage()
-      const setItemSync = storage.setItemSync.bind(storage)
       const failing = restartHarness()
       const steady = restartHarness()
       const failingKey = RecordingProvisioning.persistKey(failing.username)
+
+      // The console is every row's, which is why its spy goes with the row.
+      onTestFinished(() => {
+        warn.mockRestore()
+      })
 
       // A first run of each camera turns recording on, which means the next run's restore has a recording state to report to the delegate once it completes. The
       // cameras run side by side, each under a username of its own.
@@ -634,46 +638,47 @@ describe('CameraController', () => {
         await harness.run(legacyCamera(false), configure, (accessory) => {
           accessory.getService(Service.CameraRecordingManagement)!.setCharacteristic(Characteristic.Active, Characteristic.Active.ACTIVE)
         })
-        RecordingProvisioning.save(harness.username, NUMBERED_ACCESSORY_UUID, wholeEntry())
+        await RecordingProvisioning.save(harness.username, NUMBERED_ACCESSORY_UUID, wholeEntry())
       }))
 
-      // The store throws at every write of the failing camera's record, the clear's among them, and writes every other key as it stands. The storage is
-      // the suite's one store and the console every row's, which is why their spies go with the row.
-      const setItem = vi.spyOn(storage, 'setItemSync').mockImplementation((key, value) => {
-        if (key === failingKey) {
-          throw new Error('The disk is full.')
-        }
+      const stored = storedText(failingKey)
+      let writes: ReturnType<typeof failWrites> | undefined
+      let runs: { accessory: Accessory, heard: string[] }[]
+      let afterRun: string | undefined
 
-        setItemSync(key, value)
-      })
+      // Every write of the failing camera's record fails, the clear's among them, and every other record is written as it stands. The clear is saved
+      // with nothing waiting on it, which leaves its failure to the store's own warning, once for the record.
+      try {
+        writes = failWrites(failingKey, 'ENOSPC')
+        runs = await Promise.all([failing, steady].map(async (harness) => {
+          const heard: string[] = []
+          const delegate = Object.assign(new MockDelegate(), {
+            updateRecordingActive: (active: boolean) => heard.push(`active ${active}`),
+          })
+          const { accessory } = await harness.run(new CameraController({
+            ...createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate),
+            sensors: { motion: true },
+          }), configure)
 
-      onTestFinished(() => {
-        setItem.mockRestore()
-        warn.mockRestore()
-      })
+          return { accessory, heard }
+        }))
+        await HAPStorage.storage().idle()
+        afterRun = storedText(failingKey)
 
-      const runs = await Promise.all([failing, steady].map(async (harness) => {
-        const heard: string[] = []
-        const delegate = Object.assign(new MockDelegate(), {
-          updateRecordingActive: (active: boolean) => heard.push(`active ${active}`),
-        })
-        const { accessory } = await harness.run(new CameraController({
-          ...createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate),
-          sensors: { motion: true },
-        }), configure)
+        expect(warn.mock.calls.filter(([line]) => String(line).includes('HAP-NodeJS WARNING: The storage file'))).toEqual([
+          [
+            expect.stringContaining(`${failedWriteWarning(failingKey)}ENOSPC: `),
+          ],
+        ])
+        expect(storedText(failingKey)).toBe(stored)
+      } finally {
+        writes?.restore()
+        await HAPStorage.storage().settled(failingKey)
+      }
 
-        return { accessory, heard }
-      }))
-
-      // The name the warning carries is the failing accessory's Accessory Information Name, which its publish wrote.
-      const name = runs[0].accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name).value
-
-      expect(warn.mock.calls.filter(([line]) => String(line).includes('recording provisioning record'))).toEqual([
-        [`[${String(name)}] The camera's recording provisioning record could not be written: The disk is full.`],
-      ])
       expect(runs[0].heard).toContain('active true')
       expect(runs[0].heard).toEqual(runs[1].heard)
-      expect(Object.keys(storedEntries(failing.username)[NUMBERED_ACCESSORY_UUID] as object)).toContain('certificate')
+      expect(Object.keys(JSON.parse(afterRun!).accessories[NUMBERED_ACCESSORY_UUID] as object)).toContain('certificate')
     })
 
     it.each(ORDERS)('clears nothing of a camera with the block at its first context, the camera configured %s', async (_, configure) => {

@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { storedText } from '../../test-utils/storeFixtures.js'
+import { failWrites, storedText } from '../../test-utils/storeFixtures.js'
 import { HAPStorage } from './HAPStorage.js'
 import { IdentifierCache } from './IdentifierCache.js'
 
@@ -184,6 +184,34 @@ describe('IdentifierCache', () => {
       expect(JSON.parse(storedText(IdentifierCache.persistKey('changed'))!)).toEqual({
         cache: { 'accessory': 2, 'other accessory': 3, '|nextAID': 4 },
       })
+    })
+
+    it('tries a failed save nobody waits on again at the same unchanged save, which answers the retried write', async () => {
+      const identifierCache = createIdentifierCache('retried')
+      const key = IdentifierCache.persistKey('retried')
+      let failing: ReturnType<typeof failWrites> | undefined
+
+      try {
+        try {
+          failing = failWrites(key, 'ENOSPC')
+          identifierCache.getAID('accessory')
+          void identifierCache.save()
+          await HAPStorage.storage().idle()
+          expect(storedText(key)).toBeUndefined()
+        } finally {
+          failing?.restore()
+        }
+
+        // The cache holds no change since its last save, which leaves the same save made again unchanged: it answers the record's retried write.
+        await identifierCache.save()
+
+        expect(failing!.attempts()).toBe(1)
+        expect(JSON.parse(storedText(key)!)).toEqual({
+          cache: { 'accessory': 2, '|nextAID': 3 },
+        })
+      } finally {
+        await HAPStorage.storage().settled(key)
+      }
     })
 
     it('still saves after an unused id expired', () => {

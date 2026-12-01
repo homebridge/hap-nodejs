@@ -29,6 +29,12 @@ export function storedText(key: string, directory: string = storeDirectory()): s
   }
 }
 
+// The opening of the store's own warning that a record's background write failed, naming the record's file and the act that failed, which the failure
+// it names follows.
+export function failedWriteWarning(key: string, act: 'removed' | 'written' = 'written'): string {
+  return `HAP-NodeJS WARNING: The storage file '${path.join(storeDirectory(), key)}' could not be ${act} (`
+}
+
 // Whether a path names one of the record's temporary files: the dot, the key, and a closing `.tmp`.
 function temporaryOf(file: unknown, key: string): boolean {
   const name = path.basename(String(file))
@@ -88,17 +94,21 @@ export function holdWrites(key: string): HeldWrites {
 }
 
 /**
- * A stand-in that fails each background write of one record with an error of the given code: a value's write at the creation of its temporary file, and
- * a removal at the removal of the record's file. It counts the writes it failed.
+ * A stand-in that fails each background write of the given records with an error of the given code: a value's write at the creation of its temporary
+ * file, and a removal at the removal of the record's file. It counts the writes it failed. One stand-in takes every record a row fails, as a second spy on
+ * the same file call would replace the first.
  */
 export interface FailedWrites {
-  // The writes of the record the stand-in has failed.
+  // The writes of the records the stand-in has failed.
   readonly attempts: () => number
   // Takes the stand-in off.
   restore: () => void
 }
 
-export function failWrites(key: string, code: string): FailedWrites {
+export function failWrites(keys: string | readonly string[], code: string): FailedWrites {
+  const records: readonly string[] = typeof keys === 'string'
+    ? [keys]
+    : keys
   let attempts = 0
   const failure = (file: unknown): Error => {
     attempts++
@@ -110,14 +120,14 @@ export function failWrites(key: string, code: string): FailedWrites {
   const rm = fs.promises.rm.bind(fs.promises)
   const spies: MockInstance[] = [
     vi.spyOn(fs.promises, 'open').mockImplementation(async (file, ...args) => {
-      if (temporaryOf(file, key)) {
+      if (records.some(key => temporaryOf(file, key))) {
         throw failure(file)
       }
 
       return open(file, ...args)
     }),
     vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
-      if (path.basename(String(file)) === key) {
+      if (records.includes(path.basename(String(file)))) {
         throw failure(file)
       }
 

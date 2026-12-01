@@ -46,7 +46,7 @@ import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
 import { deferred, settle, until } from '../test-utils/settle.js'
-import { failWrites, holdWrites, storeDirectory, storedText } from '../test-utils/storeFixtures.js'
+import { failedWriteWarning, failWrites, holdWrites, storeDirectory, storedText } from '../test-utils/storeFixtures.js'
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -711,7 +711,7 @@ describe('Accessory', () => {
 
     it('hands a camera the same context again at a second publish, alone and behind a bridge, holding one equal to the first and loading or writing no '
       + 'record', async () => {
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
       const load = vi.spyOn(RecordingProvisioning, 'load')
       const name = username(6)
       const target = new Accessory('Camera', uuid.generate('context repeated'))
@@ -756,7 +756,7 @@ describe('Accessory', () => {
       ])
       expect(heldContext(behind.camera)).toEqual(heldBehind)
       expect(heldContext(behind.camera)).not.toBe(heldBehind)
-      expect(setItemSync.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+      expect(setItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
       expect(load).not.toHaveBeenCalled()
     })
 
@@ -895,8 +895,8 @@ describe('Accessory', () => {
       await publish(target, name)
       const held = heldContext(camera) as ControllerAccessoryContext
       const load = vi.spyOn(RecordingProvisioning, 'load')
-      const setItemSync = vi.spyOn(HAPStorage.storage(), 'setItemSync')
-      const removeItemSync = vi.spyOn(HAPStorage.storage(), 'removeItemSync')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
       const moved = { ...held, published: !held.published }
 
       camera.handleAccessoryContext(moved)
@@ -905,8 +905,8 @@ describe('Accessory', () => {
       // @ts-expect-error: private access
       expect(camera.cmafRecordingManagement.identity).toEqual({ accessoryUUID: target.UUID, username: name })
       expect(load).not.toHaveBeenCalled()
-      expect(setItemSync.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
-      expect(removeItemSync.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+      expect(setItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+      expect(removeItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
     })
 
     it('logs a controller\'s failure to take its accessory\'s context and goes on with the hand and its caller, a bridge\'s unpublish destroying its '
@@ -1093,50 +1093,63 @@ describe('Accessory', () => {
       pairings.save = vi.fn()
       unpaired._accessoryInfo = pairings
       RecordingProvisioning.save(unpairedName, unpaired.UUID, keyOnly)
+      await HAPStorage.storage().idle()
 
-      // Only the record's own writes fail. The publish still stores the accessory's pairing data.
-      const storage = HAPStorage.storage()
-      const setItemSync = storage.setItemSync.bind(storage)
-      const removeItemSync = storage.removeItemSync.bind(storage)
-      const failing = (key: string): void => {
-        if (key.startsWith('RecordingProvisioning.')) {
-          throw new Error('The disk is full.')
-        }
+      // Only the records' own writes fail. The publish still stores the accessory's pairing data.
+      const keys = [removedName, earlyName, unpairedName].map(name => RecordingProvisioning.persistKey(name))
+      const stored = keys.map(key => storedText(key))
+      // The unpaired camera's clear leaves its entry with no mark, which removes the record.
+      const acts = ['written', 'written', 'removed'] as const
+      let failing: ReturnType<typeof failWrites> | undefined
+
+      try {
+        failing = failWrites(keys, 'ENOSPC')
+        expect(() => removedBridge.removeBridgedAccessory(removed)).not.toThrow()
+        await expect(publish(earlyBridge, earlyName)).resolves.toBeUndefined()
+        // @ts-expect-error: private access
+        expect(() => unpaired.handleRemovePairing(connection, clientUsername0, callback)).not.toThrow()
+        await settle()
+        await HAPStorage.storage().idle()
+
+        expect(callback).toHaveBeenCalledWith(0)
+        // Each failed write is the store's to warn of, once for its record, naming its file.
+        expect(warn.mock.calls).toEqual(keys.map((key, index) => [
+          expect.stringContaining(`${failedWriteWarning(key, acts[index])}ENOSPC: `),
+        ]))
+        // Each file keeps the record as stored, the hubs' Camera Key and publishing point beside the marks.
+        expect(keys.map(key => storedText(key))).toEqual(stored)
+        expect([removed, early, unpaired].map((camera, index) => Object.keys(JSON.parse(stored[index]!).accessories[camera.UUID]).sort())).toEqual([
+          [
+            'cameraKey',
+            'clipMark',
+            'keyNumber',
+            'sequenceMark',
+            'serverCAs',
+            'url',
+          ],
+          [
+            'cameraKey',
+            'clipMark',
+            'keyNumber',
+            'sequenceMark',
+            'serverCAs',
+            'url',
+          ],
+          [
+            'cameraKey',
+            'keyNumber',
+            'serverCAs',
+            'url',
+          ],
+        ])
+        // Memory holds each failed clear's wanted state: the removed and the early camera's entries cleared to their marks, the unpaired camera's gone.
+        expect(RecordingProvisioning.load(removedName, removed.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+        expect(RecordingProvisioning.load(earlyName, early.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+        expect(RecordingProvisioning.load(unpairedName, unpaired.UUID)).toBeUndefined()
+      } finally {
+        failing?.restore()
+        await Promise.all(keys.map(key => HAPStorage.storage().settled(key)))
       }
-      vi.spyOn(storage, 'setItemSync').mockImplementation((key, value) => {
-        failing(key)
-        setItemSync(key, value)
-      })
-      vi.spyOn(storage, 'removeItemSync').mockImplementation((key) => {
-        failing(key)
-        removeItemSync(key)
-      })
-
-      expect(() => removedBridge.removeBridgedAccessory(removed)).not.toThrow()
-      await expect(publish(earlyBridge, earlyName)).resolves.toBeUndefined()
-      // @ts-expect-error: private access
-      expect(() => unpaired.handleRemovePairing(connection, clientUsername0, callback)).not.toThrow()
-      await settle()
-
-      expect(callback).toHaveBeenCalledWith(0)
-      expect(warn.mock.calls).toEqual([
-        [`[${removedBridge.displayName}] The recording provisioning record could not be written: The disk is full.`],
-        [`[${earlyBridge.displayName}] The recording provisioning record could not be written: The disk is full.`],
-        ['[Side Camera] The recording provisioning record could not be written: The disk is full.'],
-      ])
-      expect(RecordingProvisioning.load(removedName, removed.UUID)).toStrictEqual({
-        cameraKey: CAMERA_KEY,
-        clipMark: 9n,
-        publishingPoint: PUBLISHING_POINT,
-        sequenceMark: 5n,
-      })
-      expect(RecordingProvisioning.load(earlyName, early.UUID)).toStrictEqual({
-        cameraKey: CAMERA_KEY,
-        clipMark: 9n,
-        publishingPoint: PUBLISHING_POINT,
-        sequenceMark: 5n,
-      })
-      expect(RecordingProvisioning.load(unpairedName, unpaired.UUID)).toStrictEqual(keyOnly)
     })
 
     it('clears a camera\'s entry to its marks when it leaves a published bridge and keeps its neighbor\'s whole', async () => {

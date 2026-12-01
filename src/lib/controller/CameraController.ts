@@ -58,7 +58,7 @@ import createDebug from 'debug'
 import { longestReach, TierBuffer } from '../camera/buffer/CameraBuffer.js'
 import { TierKeeper } from '../camera/buffer/TierKeeper.js'
 import { CAPABILITY_KEY_PREFIX } from '../camera/capabilityKeys.js'
-import { accessoryNameOf, CameraReporter } from '../camera/diagnostics/CameraReporter.js'
+import { CameraReporter } from '../camera/diagnostics/CameraReporter.js'
 import { debugChannel } from '../camera/diagnostics/debugChannels.js'
 import { GlobalOperatingMode } from '../camera/GlobalOperatingMode.js'
 import {
@@ -85,7 +85,6 @@ import { RecordingProvisioning } from '../model/RecordingProvisioning.js'
 import { Service } from '../Service.js'
 import { counted } from '../util/counted.js'
 import { DisposableStack } from '../util/disposableStack.js'
-import { errorMessage } from '../util/errors.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { isThenable, logDelegateFailure } from '../util/promise-utils.js'
 import { guardValues } from '../util/valueGuard.js'
@@ -2732,22 +2731,12 @@ export class CameraController extends EventEmitter implements SerializableContro
       /* A camera that starts without the capabilities block clears its own entry of the recording provisioning record to its marks. The credentials
        * and the Camera Key a run with the block left go, and a later run with the block reads Needs Update, while the marks stay so no number is used
        * twice. It names its own accessory, since a bridged camera's username is its bridge's, which every camera of the bridge shares. The clear follows
-       * the restore's mark and report inside a guard of its own, which is why a store that throws warns and skips neither.
+       * the restore's mark and report and is saved in the background, nothing waiting on it: a write that fails is the store's to warn of.
        */
       if (this.legacy) {
-        try {
-          RecordingProvisioning.clearProvisioning(context.username, context.accessoryUUID)
-        } catch (error) {
-          console.warn(`[${this.accessoryName()}] The camera's recording provisioning record could not be written: ${errorMessage(error)}`)
-        }
+        void RecordingProvisioning.clearProvisioning(context.username, context.accessoryUUID)
       }
     }
-  }
-
-  // The camera's name in a line a legacy camera writes, its Accessory Information's Name characteristic, since the accessory builds that service unnamed,
-  // and none while the controller holds no context. A camera with the capabilities block names itself through its reporter.
-  private accessoryName(): string | undefined {
-    return this.accessoryContext && accessoryNameOf(this.accessoryContext)
   }
 
   /* A cause of whether the camera is in service has changed, the camera in service before it as given. The policy recomputes every derivation, which as
