@@ -1001,6 +1001,44 @@ describe('HAPFileStorage', () => {
       await storage.idle()
       expect(fs.readdirSync(dir)).toEqual([])
     })
+
+    // Each value with no JSON form, with the type its refusal names.
+    const formless: [string, string, unknown][] = [
+      [
+        'a function',
+        'function',
+        () => 'the-text-of-the-function',
+      ],
+      ['undefined', 'undefined', undefined],
+      [
+        'an object with no toString whose toJSON answers undefined',
+        'object',
+        Object.assign(Object.create(null), {
+          toJSON: () => undefined,
+        }),
+      ],
+    ]
+
+    it.each(formless)('should refuse %s at the call of setItem and setItemSync with a TypeError that names the key and the type and holds no text of the '
+      + 'value, keeping memory and the disk as they were', async (_, type, value) => {
+      storage.setItemSync('key.json', { a: 1 })
+
+      const saves = [
+        () => storage.setItem('key.json', value),
+        () => storage.setItemSync('key.json', value),
+      ]
+
+      for (const save of saves) {
+        expect(save).toThrow(TypeError)
+        expect(save).toThrow(`cannot save a value of type ${type} under "key.json"`)
+        expect(save).not.toThrow('the-text-of-the-function')
+      }
+
+      await storage.idle()
+
+      expect(storage.getItem('key.json')).toEqual({ a: 1 })
+      expect(storedText('key.json', dir)).toBe('{"a":1}')
+    })
   })
 
   describe('the background writer', () => {
