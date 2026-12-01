@@ -249,6 +249,28 @@ describe('ServiceDefinitions', () => {
     })
   })
 
+  describe('CameraAVCStreamManagement', () => {
+    it('should be able to construct', () => {
+      const service0 = new Service.CameraAVCStreamManagement()
+      const service1 = new Service.CameraAVCStreamManagement('test name')
+      const service2 = new Service.CameraAVCStreamManagement('test name', 'test sub type')
+
+      expect(service0.displayName).toBe('')
+      expect(service0.testCharacteristic(Characteristic.Name)).toBe(false)
+      expect(service0.subtype).toBeUndefined()
+
+      expect(service1.displayName).toBe('test name')
+      expect(service1.testCharacteristic(Characteristic.Name)).toBe(true)
+      expect(service1.getCharacteristic(Characteristic.Name).value).toBe('test name')
+      expect(service1.subtype).toBeUndefined()
+
+      expect(service2.displayName).toBe('test name')
+      expect(service2.testCharacteristic(Characteristic.Name)).toBe(true)
+      expect(service2.getCharacteristic(Characteristic.Name).value).toBe('test name')
+      expect(service2.subtype).toBe('test sub type')
+    })
+  })
+
   describe('CameraBufferManagement', () => {
     it('should be able to construct', () => {
       const service0 = new Service.CameraBufferManagement()
@@ -425,6 +447,28 @@ describe('ServiceDefinitions', () => {
     })
   })
 
+  describe('CameraPrivacyZones', () => {
+    it('should be able to construct', () => {
+      const service0 = new Service.CameraPrivacyZones()
+      const service1 = new Service.CameraPrivacyZones('test name')
+      const service2 = new Service.CameraPrivacyZones('test name', 'test sub type')
+
+      expect(service0.displayName).toBe('')
+      expect(service0.testCharacteristic(Characteristic.Name)).toBe(false)
+      expect(service0.subtype).toBeUndefined()
+
+      expect(service1.displayName).toBe('test name')
+      expect(service1.testCharacteristic(Characteristic.Name)).toBe(true)
+      expect(service1.getCharacteristic(Characteristic.Name).value).toBe('test name')
+      expect(service1.subtype).toBeUndefined()
+
+      expect(service2.displayName).toBe('test name')
+      expect(service2.testCharacteristic(Characteristic.Name)).toBe(true)
+      expect(service2.getCharacteristic(Characteristic.Name).value).toBe('test name')
+      expect(service2.subtype).toBe('test sub type')
+    })
+  })
+
   describe('CameraRecordingManagement', () => {
     it('should be able to construct', () => {
       const service0 = new Service.CameraRecordingManagement()
@@ -452,6 +496,28 @@ describe('ServiceDefinitions', () => {
       const service0 = new Service.CameraRTPStreamManagement()
       const service1 = new Service.CameraRTPStreamManagement('test name')
       const service2 = new Service.CameraRTPStreamManagement('test name', 'test sub type')
+
+      expect(service0.displayName).toBe('')
+      expect(service0.testCharacteristic(Characteristic.Name)).toBe(false)
+      expect(service0.subtype).toBeUndefined()
+
+      expect(service1.displayName).toBe('test name')
+      expect(service1.testCharacteristic(Characteristic.Name)).toBe(true)
+      expect(service1.getCharacteristic(Characteristic.Name).value).toBe('test name')
+      expect(service1.subtype).toBeUndefined()
+
+      expect(service2.displayName).toBe('test name')
+      expect(service2.testCharacteristic(Characteristic.Name)).toBe(true)
+      expect(service2.getCharacteristic(Characteristic.Name).value).toBe('test name')
+      expect(service2.subtype).toBe('test sub type')
+    })
+  })
+
+  describe('CameraSensorOperatingMode', () => {
+    it('should be able to construct', () => {
+      const service0 = new Service.CameraSensorOperatingMode()
+      const service1 = new Service.CameraSensorOperatingMode('test name')
+      const service2 = new Service.CameraSensorOperatingMode('test name', 'test sub type')
 
       expect(service0.displayName).toBe('')
       expect(service0.testCharacteristic(Characteristic.Name)).toBe(false)

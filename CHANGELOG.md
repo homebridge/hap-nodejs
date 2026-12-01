@@ -2,6 +2,50 @@
 
 All notable changes to `@homebridge/hap-nodejs` will be documented in this file. This project tries to adhere to [Semantic Versioning](http://semver.org/).
 
+## v2.4.0 (Pending Release)
+
+### Changes
+
+- fix(definitions): write only validated, lint-clean definitions from the generator (#1154) (@hjdhjd)
+- feat(tlv): read and write 64-bit integers as bigint (#1154) (@hjdhjd)
+- feat(characteristic): add the transient and sensitive props flags, which keep a control point's values from lingering and a key's value out of the debug log (#1154) (@hjdhjd)
+- feat: raise the engine floor to Node 22.20 with the disposable stacks it lacks as globals (#1154) (@hjdhjd)
+- fix(datastream): end a destroyed data stream server for good, releasing the data stream's resources from disposable stacks (#1154) (@hjdhjd)
+- feat(definitions): add the camera services and characteristics for tiered streams, WebRTC views and buffered recording (#1154) (@hjdhjd)
+- feat(camera): add the TLV8 codecs of the camera characteristics over one field layer (#1154) (@hjdhjd)
+- feat(camera): add the camera diagnostics and the session plane every service a hub commands shares, each controller handed its accessory's context (#1154) (@hjdhjd)
+- feat(camera): add the modern camera's options and its own services: operating modes, video sensors and capabilities, motion attribution and motion zones (#1154) (@hjdhjd)
+- feat(camera): add the media primitives: the fragmented MP4 reader and writer, the RTP clock, the frame cutter and SRTP (#1154) (@hjdhjd)
+- feat(camera): add the recording that provisions a camera and uploads each clip a hub commands, packaged over CMAF and sealed under the Camera Key (#1154) (@hjdhjd)
+- feat(camera): add each video sensor's tier table, pacing every tier's frames from its camera buffer and keeping the tiers a camera holds itself running (#1154) (@hjdhjd)
+- feat(camera): stream live views at home through each video sensor's multi-tier RTP stream management, with its talkback (#1154) (@hjdhjd)
+- feat(camera): stream live views from away through each video sensor's WebRTC stream management, on a WebRTC engine over werift (#1154) (@hjdhjd)
+- feat(camera): compose every camera, legacy and modern, in the camera controller, recording from the camera buffer, with the suites that drive it (#1154) (@hjdhjd)
+- feat(examples): add a runnable camera example in the modern form, with the guides to the iOS 27 camera features (#1154) (@hjdhjd)
+- feat(camera): date each recording and its clip by when the video was taken (#1155) (@hjdhjd)
+- feat(camera): seal a clip's initialization segment (#1155) (@hjdhjd)
+- fix(camera): state one target duration for a clip (#1155) (@hjdhjd)
+- docs(guides): update the camera guides (#1155) (@hjdhjd)
+- feat(camera): name the recorded sensor and tier in the recording option (#1156) (@hjdhjd)
+- feat(camera): tell a plugin why a hub closed a recording (#1156) (@hjdhjd)
+- feat(camera): record on demand, from a stream started when a hub asks (#1156) (@hjdhjd)
+- feat(camera): name the cause of a failed stream and of a declined or timed-out recording (#1156) (@hjdhjd)
+- feat(camera): tell a plugin of each snapshot the library refuses (#1156) (@hjdhjd)
+- feat(camera): keep a recording's lead-up from its viewers, with the reason a stream is asked for (#1156) (@hjdhjd)
+- fix(camera): keep a recording's sound when it arrives after its picture (#1156) (@hjdhjd)
+- fix(camera): stream a modern camera to a controller in insecure mode (#1156) (@hjdhjd)
+- fix(camera): end a legacy stream its plugin is slow to prepare (#1156) (@hjdhjd)
+- fix(datastream): answer every prepared session once and release it when its connection closes (#1156) (@hjdhjd)
+- fix(datastream): answer every request once and survive a plugin's error (#1156) (@hjdhjd)
+- fix(advertiser): release the mDNS responder when a goodbye fails (#1156) (@hjdhjd)
+- feat(definitions): add apple's new camera definitions from the latest v891 metadata
+
+### Homebridge Dependencies
+
+- `@homebridge/ciao` @ `v1.4.1`
+- `bonjour-hap` @ `v3.11.1`
+- `fast-srp-hap` @ `v2.0.5`
+
 ## v2.3.1 (2026-11-27)
 
 ### ⚠️ Upgrade notes

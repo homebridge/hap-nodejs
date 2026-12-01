@@ -1093,11 +1093,47 @@ export const ServiceManualAdditions: Map<string, GeneratedService> = new Map([
  * Manual additions that deliberately overlap a plist definition, each mapped to the id of the plist definition it overlaps. Regeneration fails on every
  * other overlap: a manual id the plist also defines, a manual UUID the plist gives another id, and a UUID repeated within one namespace.
  */
-export const CharacteristicManualOverlaps: Map<string, string> = new Map([])
+export const CharacteristicManualOverlaps: Map<string, string> = new Map([
+  ['sensor-uuid', 'sensor-uuid'],
+  ['motion-enabled', 'motion-enabled'],
+  ['supported-video-stream-tiers', 'supported-video-stream-tiers'],
+  ['supported-audio-stream-tiers', 'supported-audio-stream-tiers'],
+  ['camera-capabilities', 'camera-capabilities'],
+  ['contributing-sensors', 'contributing-sensors'],
+  ['camera-key', 'camera-key'],
+  ['camera-key-id', 'camera-key-id'],
+  ['camera-buffer-command', 'camera-buffer-command'],
+  ['camera-activity-command', 'camera-activity-command'],
+  ['camera-buffer-event-command', 'camera-buffer-event-command'],
+  ['camera-buffer-event-sequence-number', 'camera-buffer-event-sequence-number'],
+  ['camera-recording-publishing-point', 'camera-recording-publishing-point'],
+  ['camera-zones', 'camera-zones'],
+  ['streaming-enabled', 'streaming-enabled'],
+  ['rtp-streaming-control', 'rtp-streaming-control'],
+  ['webrtc-solicit-offer', 'webrtc-solicit-offer'],
+  ['webrtc-provide-answer', 'webrtc-provide-answer'],
+  ['webrtc-streaming-control', 'webrtc-streaming-control'],
+  ['webrtc-number-of-active-sessions', 'webrtc-number-of-active-sessions'],
+  ['webrtc-reoffer', 'webrtc-reoffer'],
+  ['webrtc-update-session', 'webrtc-update-session'],
+  ['webrtc-supported-video-stream-tiers', 'webrtc-supported-video-stream-tiers'],
+  ['webrtc-supported-audio-stream-tiers', 'webrtc-supported-audio-stream-tiers'],
+  ['camera-client-csr', 'camera-client-csr'],
+  ['camera-client-certificate', 'camera-client-certificate'],
+  ['camera-client-certificate-status', 'camera-client-certificate-status'],
+])
 
 export const ServiceManualOverlaps: Map<string, string> = new Map([
   // The original Speaker service shares its UUID with the plist speaker service, which generates as TelevisionSpeaker.
   ['og-speaker', 'speaker'],
+  ['camera-capabilities', 'camera-capabilities'],
+  ['camera-global-operating-mode', 'camera-global-operating-mode'],
+  ['camera-motion-zones', 'camera-motion-zones'],
+  ['camera-buffer-management', 'camera-buffer-management'],
+  ['camera-multi-tier-rtp-stream-management', 'camera-multi-tier-rtp-stream-management'],
+  ['camera-webrtc-stream-management', 'camera-webrtc-stream-management'],
+  ['camera-key-management', 'camera-key-management'],
+  ['camera-client-certificate-management', 'camera-client-certificate-management'],
 ])
 
 export const CharacteristicSinceInformation: Map<string, string> = new Map([

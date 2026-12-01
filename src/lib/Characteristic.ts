@@ -16,6 +16,9 @@ import type {
   AppMatchingIdentifier,
   AssetUpdateReadiness,
   AudioFeedback,
+  AVCStreamingControl,
+  AVCStreamNegotiation,
+  AVCViewerRegistration,
   BatteryLevel,
   Brightness,
   BufferActivityCommand,
@@ -27,6 +30,7 @@ import type {
   CameraClientCertificate,
   CameraClientCertificateStatus,
   CameraClientCSR,
+  CameraICECandidates,
   CameraKey,
   CameraKeyID,
   CameraOperatingModeIndicator,
@@ -71,6 +75,7 @@ import type {
   CurrentVisibilityState,
   DataStreamHAPTransport,
   DataStreamHAPTransportInterrupt,
+  Dewarp,
   DiagonalFieldOfView,
   DigitalZoom,
   DisplayOrder,
@@ -879,6 +884,18 @@ export class Characteristic extends EventEmitter {
   /**
    * @group Characteristic Definitions
    */
+  public static AVCStreamingControl: typeof AVCStreamingControl
+  /**
+   * @group Characteristic Definitions
+   */
+  public static AVCStreamNegotiation: typeof AVCStreamNegotiation
+  /**
+   * @group Characteristic Definitions
+   */
+  public static AVCViewerRegistration: typeof AVCViewerRegistration
+  /**
+   * @group Characteristic Definitions
+   */
   public static BatteryLevel: typeof BatteryLevel
   /**
    * @group Characteristic Definitions
@@ -920,6 +937,10 @@ export class Characteristic extends EventEmitter {
    * @group Characteristic Definitions
    */
   public static CameraClientCSR: typeof CameraClientCSR
+  /**
+   * @group Characteristic Definitions
+   */
+  public static CameraICECandidates: typeof CameraICECandidates
   /**
    * @group Characteristic Definitions
    */
@@ -1096,6 +1117,10 @@ export class Characteristic extends EventEmitter {
    * @group Characteristic Definitions
    */
   public static DataStreamHAPTransportInterrupt: typeof DataStreamHAPTransportInterrupt
+  /**
+   * @group Characteristic Definitions
+   */
+  public static Dewarp: typeof Dewarp
   /**
    * @group Characteristic Definitions
    */

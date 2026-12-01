@@ -102,6 +102,24 @@ describe('CharacteristicDefinitions', () => {
     })
   })
 
+  describe('AVCStreamingControl', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.AVCStreamingControl()).not.toThrow()
+    })
+  })
+
+  describe('AVCStreamNegotiation', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.AVCStreamNegotiation()).not.toThrow()
+    })
+  })
+
+  describe('AVCViewerRegistration', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.AVCViewerRegistration()).not.toThrow()
+    })
+  })
+
   describe('BatteryLevel', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.BatteryLevel()).not.toThrow()
@@ -165,6 +183,12 @@ describe('CharacteristicDefinitions', () => {
   describe('CameraClientCSR', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.CameraClientCSR()).not.toThrow()
+    })
+  })
+
+  describe('CameraICECandidates', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.CameraICECandidates()).not.toThrow()
     })
   })
 
@@ -429,6 +453,12 @@ describe('CharacteristicDefinitions', () => {
   describe('DataStreamHAPTransportInterrupt', () => {
     it('should be able to construct', () => {
       expect(() => new Characteristic.DataStreamHAPTransportInterrupt()).not.toThrow()
+    })
+  })
+
+  describe('Dewarp', () => {
+    it('should be able to construct', () => {
+      expect(() => new Characteristic.Dewarp()).not.toThrow()
     })
   })
 

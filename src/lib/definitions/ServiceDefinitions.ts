@@ -238,6 +238,23 @@ export class Battery extends Service {
 Service.Battery = Battery
 
 /**
+ * Service "Camera AVC Stream Management"
+ */
+export class CameraAVCStreamManagement extends Service {
+  public static readonly UUID: string = '00008034-0000-1000-8000-0026BB765291'
+
+  constructor(displayName?: string, subtype?: string) {
+    super(displayName, CameraAVCStreamManagement.UUID, subtype)
+
+    // Required Characteristics
+    this.addCharacteristic(Characteristic.AVCStreamNegotiation)
+    this.addCharacteristic(Characteristic.AVCStreamingControl)
+    this.addCharacteristic(Characteristic.AVCViewerRegistration)
+  }
+}
+Service.CameraAVCStreamManagement = CameraAVCStreamManagement
+
+/**
  * Service "Camera Buffer Management"
  */
 export class CameraBufferManagement extends Service {
@@ -394,6 +411,24 @@ export class CameraOperatingMode extends Service {
 Service.CameraOperatingMode = CameraOperatingMode
 
 /**
+ * Service "Camera Privacy Zones"
+ */
+export class CameraPrivacyZones extends Service {
+  public static readonly UUID: string = '00008020-0000-1000-8000-0026BB765291'
+
+  constructor(displayName?: string, subtype?: string) {
+    super(displayName, CameraPrivacyZones.UUID, subtype)
+
+    // Required Characteristics
+    this.addCharacteristic(Characteristic.Active)
+    this.addCharacteristic(Characteristic.CameraZones)
+    this.addCharacteristic(Characteristic.SensorUUID)
+    this.addCharacteristic(Characteristic.Version)
+  }
+}
+Service.CameraPrivacyZones = CameraPrivacyZones
+
+/**
  * Service "Camera Recording Management"
  */
 export class CameraRecordingManagement extends Service {
@@ -437,6 +472,22 @@ export class CameraRTPStreamManagement extends Service {
   }
 }
 Service.CameraRTPStreamManagement = CameraRTPStreamManagement
+
+/**
+ * Service "Camera Sensor Operating Mode"
+ */
+export class CameraSensorOperatingMode extends Service {
+  public static readonly UUID: string = '00008035-0000-1000-8000-0026BB765291'
+
+  constructor(displayName?: string, subtype?: string) {
+    super(displayName, CameraSensorOperatingMode.UUID, subtype)
+
+    // Required Characteristics
+    this.addCharacteristic(Characteristic.Dewarp)
+    this.addCharacteristic(Characteristic.SensorUUID)
+  }
+}
+Service.CameraSensorOperatingMode = CameraSensorOperatingMode
 
 /**
  * Service "Camera WebRTC Stream Management"

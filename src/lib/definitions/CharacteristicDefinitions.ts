@@ -299,6 +299,54 @@ export class AudioFeedback extends Characteristic {
 Characteristic.AudioFeedback = AudioFeedback
 
 /**
+ * Characteristic "AVC Streaming Control"
+ */
+export class AVCStreamingControl extends Characteristic {
+  public static readonly UUID: string = '0000805F-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('AVC Streaming Control', AVCStreamingControl.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.AVCStreamingControl = AVCStreamingControl
+
+/**
+ * Characteristic "AVC Stream Negotiation"
+ */
+export class AVCStreamNegotiation extends Characteristic {
+  public static readonly UUID: string = '0000805D-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('AVC Stream Negotiation', AVCStreamNegotiation.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.AVCStreamNegotiation = AVCStreamNegotiation
+
+/**
+ * Characteristic "AVC Viewer Registration"
+ */
+export class AVCViewerRegistration extends Characteristic {
+  public static readonly UUID: string = '0000805E-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('AVC Viewer Registration', AVCViewerRegistration.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.AVCViewerRegistration = AVCViewerRegistration
+
+/**
  * Characteristic "Battery Level"
  */
 export class BatteryLevel extends Characteristic {
@@ -487,6 +535,22 @@ export class CameraClientCSR extends Characteristic {
   }
 }
 Characteristic.CameraClientCSR = CameraClientCSR
+
+/**
+ * Characteristic "Camera ICE Candidates"
+ */
+export class CameraICECandidates extends Characteristic {
+  public static readonly UUID: string = '00008055-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera ICE Candidates', CameraICECandidates.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraICECandidates = CameraICECandidates
 
 /**
  * Characteristic "Camera Key"
@@ -1373,6 +1437,27 @@ export class DataStreamHAPTransportInterrupt extends Characteristic {
   }
 }
 Characteristic.DataStreamHAPTransportInterrupt = DataStreamHAPTransportInterrupt
+
+/**
+ * Characteristic "Dewarp"
+ */
+export class Dewarp extends Characteristic {
+  public static readonly UUID: string = '00008088-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Dewarp', Dewarp.UUID, {
+      format: Formats.BOOL,
+      perms: [
+        Perms.NOTIFY,
+        Perms.PAIRED_READ,
+        Perms.PAIRED_WRITE,
+        Perms.TIMED_WRITE,
+      ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.Dewarp = Dewarp
 
 /**
  * Characteristic "Diagonal Field Of View"

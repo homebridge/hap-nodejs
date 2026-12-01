@@ -14,6 +14,7 @@ import type {
   Assistant,
   AudioStreamManagement,
   Battery,
+  CameraAVCStreamManagement,
   CameraBufferManagement,
   CameraCapabilities,
   CameraClientCertificateManagement,
@@ -22,8 +23,10 @@ import type {
   CameraMotionZones,
   CameraMultiTierRTPStreamManagement,
   CameraOperatingMode,
+  CameraPrivacyZones,
   CameraRecordingManagement,
   CameraRTPStreamManagement,
+  CameraSensorOperatingMode,
   CameraWebRTCStreamManagement,
   CarbonDioxideSensor,
   CarbonMonoxideSensor,
@@ -229,6 +232,10 @@ export class Service extends EventEmitter {
   /**
    * @group Service Definitions
    */
+  public static CameraAVCStreamManagement: typeof CameraAVCStreamManagement
+  /**
+   * @group Service Definitions
+   */
   public static CameraBufferManagement: typeof CameraBufferManagement
   /**
    * @group Service Definitions
@@ -261,11 +268,19 @@ export class Service extends EventEmitter {
   /**
    * @group Service Definitions
    */
+  public static CameraPrivacyZones: typeof CameraPrivacyZones
+  /**
+   * @group Service Definitions
+   */
   public static CameraRecordingManagement: typeof CameraRecordingManagement
   /**
    * @group Service Definitions
    */
   public static CameraRTPStreamManagement: typeof CameraRTPStreamManagement
+  /**
+   * @group Service Definitions
+   */
+  public static CameraSensorOperatingMode: typeof CameraSensorOperatingMode
   /**
    * @group Service Definitions
    */
