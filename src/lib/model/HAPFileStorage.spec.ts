@@ -1,5 +1,7 @@
 import type { MockInstance } from 'vitest'
 
+import type { HeldFileSteps } from '../../test-utils/storeFixtures.js'
+
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import crypto from 'node:crypto'
@@ -11,8 +13,8 @@ import { promisify } from 'node:util'
 
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 
-import { settle } from '../../test-utils/settle.js'
-import { failWrites, holdWrites, storedText, watchFileCalls } from '../../test-utils/storeFixtures.js'
+import { deferred, settle } from '../../test-utils/settle.js'
+import { failWrites, holdFileSteps, holdWrites, storedText, watchFileCalls } from '../../test-utils/storeFixtures.js'
 import { HAPFileStorage } from './HAPFileStorage.js'
 
 function tempDir(): string {
@@ -42,6 +44,51 @@ const IMPLEMENTED = 'initSync, getItem, setItem, removeItem, idle, settled, setI
 // The names of the temporary files standing in a directory.
 function temporaryFiles(directory: string): string[] {
   return fs.readdirSync(directory).filter(name => name.endsWith('.tmp'))
+}
+
+// The points in the call order at which a spy was called with the given descriptor, read by order rather than by the descriptor alone because the
+// system hands a closed descriptor's number out again to the next open.
+function callsWith(spy: { mock: { calls: unknown[][], invocationCallOrder: number[] } }, descriptor: unknown): number[] {
+  return spy.mock.invocationCallOrder.filter((_, index) => spy.mock.calls[index][0] === descriptor)
+}
+
+// Runs the callback with fs.openSync refusing the given path alone and passing every other open through.
+function withOpenRefused(refused: string, callback: () => void): void {
+  const { openSync } = fs
+  const spy = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+    if (file === refused) {
+      throw Object.assign(new Error(`EPERM: operation not permitted, open '${refused}'`), { code: 'EPERM' })
+    }
+
+    return openSync(file, flags, mode)
+  })
+
+  try {
+    callback()
+  } finally {
+    spy.mockRestore()
+  }
+}
+
+// Spies on fs.fsyncSync, passing every sync through until the given spy is first called and refusing each one after it with the EPERM Windows gives a
+// directory's sync.
+function refuseSyncsAfter(trigger: { mock: { calls: unknown[][] } }): MockInstance<typeof fs.fsyncSync> {
+  const { fsyncSync } = fs
+
+  return vi.spyOn(fs, 'fsyncSync').mockImplementation((descriptor) => {
+    if (trigger.mock.calls.length > 0) {
+      throw Object.assign(new Error('EPERM: operation not permitted, fsync'), { code: 'EPERM' })
+    }
+
+    fsyncSync(descriptor)
+  })
+}
+
+// Whether a path names one of the key's temporary files.
+function isTemporaryOf(file: unknown, key: string): boolean {
+  const name = path.basename(String(file))
+
+  return name.startsWith(`.${key}.`) && name.endsWith('.tmp')
 }
 
 describe('HAPFileStorage', () => {
@@ -430,6 +477,189 @@ describe('HAPFileStorage', () => {
       // the temporary file is cleaned up rather than left behind in the user's storage directory
       expect(fs.readdirSync(dir)).toEqual(['occupied'])
     })
+
+    it.skipIf(process.platform === 'win32')('should keep a temporary file an earlier process left out of the target, which takes the owner-only mode', () => {
+      // as a crashed process would leave one, readable by all, under the name each form of the store has given a temporary file
+      const leftovers = [`.key.json.${process.pid}.tmp`, `.key.json.${process.pid + 1}.1.tmp`].map(name => path.join(dir, name))
+      const previous = process.umask(0o022)
+
+      try {
+        for (const leftover of leftovers) {
+          fs.writeFileSync(leftover, 'stale')
+          fs.chmodSync(leftover, 0o644)
+        }
+
+        storage.setItemSync('key.json', { a: 1 })
+      } finally {
+        process.umask(previous)
+      }
+
+      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
+      expect(fs.statSync(path.join(dir, 'key.json')).mode & 0o777).toBe(0o600)
+      expect(leftovers.map(leftover => fs.readFileSync(leftover, 'utf8'))).toEqual(['stale', 'stale'])
+    })
+
+    it('should refuse a file which appears at the temporary name before the create, keeping the previous file and value', () => {
+      storage.setItemSync('key.json', { a: 1 })
+
+      // as another writer would plant it, which an exclusive create never writes through
+      const { openSync } = fs
+      const spy = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+        if (isTemporaryOf(file, 'key.json')) {
+          fs.writeFileSync(file, 'planted')
+        }
+
+        return openSync(file, flags, mode)
+      })
+
+      try {
+        expect(() => storage.setItemSync('key.json', { b: 2 })).toThrow(/EEXIST/)
+      } finally {
+        spy.mockRestore()
+      }
+
+      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
+      expect(storage.getItem('key.json')).toEqual({ a: 1 })
+      expect(fs.readdirSync(dir)).toEqual(['key.json'])
+    })
+
+    it('should sync the temporary file\'s bytes to the disk before renaming it over its target', () => {
+      const openSync = vi.spyOn(fs, 'openSync')
+      const fsyncSync = vi.spyOn(fs, 'fsyncSync')
+      const closeSync = vi.spyOn(fs, 'closeSync')
+      const renameSync = vi.spyOn(fs, 'renameSync')
+
+      try {
+        storage.setItemSync('key.json', { a: 1 })
+
+        const [temporaryFile] = renameSync.mock.calls[0] as [string, string]
+        const open = openSync.mock.calls.findIndex(([file]) => file === temporaryFile)
+
+        expect(open).not.toEqual(-1)
+
+        const opened = openSync.mock.invocationCallOrder[open]
+        const renamed = renameSync.mock.invocationCallOrder[0]
+        const syncs = callsWith(fsyncSync, openSync.mock.results[open].value)
+
+        expect(syncs.some(order => order > opened && order < renamed)).toBe(true)
+
+        // and closed between that sync and the rename, which must not act on a file this process still holds open
+        const synced = syncs.findLast(order => order > opened && order < renamed)!
+
+        expect(callsWith(closeSync, openSync.mock.results[open].value).some(order => order > synced && order < renamed)).toBe(true)
+      } finally {
+        renameSync.mockRestore()
+        closeSync.mockRestore()
+        fsyncSync.mockRestore()
+        openSync.mockRestore()
+      }
+    })
+
+    it('should sync the storage directory after the rename, which keeps the renamed entry through a power loss', () => {
+      const openSync = vi.spyOn(fs, 'openSync')
+      const fsyncSync = vi.spyOn(fs, 'fsyncSync')
+      const closeSync = vi.spyOn(fs, 'closeSync')
+      const renameSync = vi.spyOn(fs, 'renameSync')
+
+      try {
+        storage.setItemSync('key.json', { a: 1 })
+
+        const open = openSync.mock.calls.findIndex(([file]) => file === dir)
+
+        expect(open).not.toEqual(-1)
+
+        const opened = openSync.mock.invocationCallOrder[open]
+        const descriptor = openSync.mock.results[open].value
+
+        expect(opened).toBeGreaterThan(renameSync.mock.invocationCallOrder[0])
+        expect(callsWith(fsyncSync, descriptor).some(order => order > opened)).toBe(true)
+        expect(callsWith(closeSync, descriptor).some(order => order > opened)).toBe(true)
+      } finally {
+        renameSync.mockRestore()
+        closeSync.mockRestore()
+        fsyncSync.mockRestore()
+        openSync.mockRestore()
+      }
+    })
+
+    it('should still save when the storage directory cannot be opened to sync it', () => {
+      withOpenRefused(dir, () => {
+        expect(() => storage.setItemSync('key.json', { a: 1 })).not.toThrow()
+      })
+
+      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
+      expect(storage.getItem('key.json')).toEqual({ a: 1 })
+      expect(fs.readdirSync(dir)).toEqual(['key.json'])
+    })
+
+    it('should still save when the storage directory opens but cannot be synced, closing its descriptor after the failed sync', () => {
+      storage.setItemSync('key.json', { a: 1 })
+
+      const openSync = vi.spyOn(fs, 'openSync')
+      const closeSync = vi.spyOn(fs, 'closeSync')
+      const renameSync = vi.spyOn(fs, 'renameSync')
+      const fsyncSync = refuseSyncsAfter(renameSync)
+
+      try {
+        expect(() => storage.setItemSync('key.json', { b: 2 })).not.toThrow()
+
+        const open = openSync.mock.calls.findIndex(([file]) => file === dir)
+
+        expect(open).not.toEqual(-1)
+
+        const opened = openSync.mock.invocationCallOrder[open]
+        const descriptor = openSync.mock.results[open].value
+        const failed = fsyncSync.mock.calls.findIndex(([synced], index) => synced === descriptor && fsyncSync.mock.invocationCallOrder[index] > opened)
+
+        expect(failed).not.toEqual(-1)
+        expect(fsyncSync.mock.results[failed].type).toEqual('throw')
+        expect(callsWith(closeSync, descriptor).some(order => order > fsyncSync.mock.invocationCallOrder[failed])).toBe(true)
+      } finally {
+        fsyncSync.mockRestore()
+        renameSync.mockRestore()
+        closeSync.mockRestore()
+        openSync.mockRestore()
+      }
+
+      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"b":2}')
+      expect(storage.getItem('key.json')).toEqual({ b: 2 })
+      expect(fs.readdirSync(dir)).toEqual(['key.json'])
+    })
+
+    it('should throw and keep the previous file and value, closing the descriptor and leaving no temporary file, when the sync fails', () => {
+      storage.setItemSync('key.json', { a: 1 })
+
+      const openSync = vi.spyOn(fs, 'openSync')
+      const closeSync = vi.spyOn(fs, 'closeSync')
+      const rmSync = vi.spyOn(fs, 'rmSync')
+      const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+        throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
+      })
+
+      try {
+        expect(() => storage.setItemSync('key.json', { b: 2 })).toThrow(/EIO/)
+
+        // closed before the cleanup's removal, which would otherwise act on a file this process still holds open
+        const open = openSync.mock.calls.findIndex(([file]) => isTemporaryOf(file, 'key.json'))
+
+        expect(open).not.toEqual(-1)
+
+        const closes = callsWith(closeSync, openSync.mock.results[open].value)
+        const removal = rmSync.mock.calls.findIndex(([file]) => file === openSync.mock.calls[open][0])
+
+        expect(closes).toHaveLength(1)
+        expect(removal).not.toEqual(-1)
+        expect(closes[0]).toBeLessThan(rmSync.mock.invocationCallOrder[removal])
+        expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
+        expect(storage.getItem('key.json')).toEqual({ a: 1 })
+        expect(fs.readdirSync(dir)).toEqual(['key.json'])
+      } finally {
+        fsyncSync.mockRestore()
+        rmSync.mockRestore()
+        closeSync.mockRestore()
+        openSync.mockRestore()
+      }
+    })
   })
 
   describe('getItem', () => {
@@ -518,6 +748,74 @@ describe('HAPFileStorage', () => {
 
       expect(() => inner.removeItemSync(`..${path.sep}victim.json`)).toThrow(/plain filename/)
       expect(fs.existsSync(path.join(dir, 'victim.json'))).toBe(true)
+    })
+
+    it('should sync the storage directory after removing the file, and still remove it when the directory cannot be opened', () => {
+      storage.setItemSync('first.json', 1)
+      storage.setItemSync('second.json', 2)
+
+      const rmSync = vi.spyOn(fs, 'rmSync')
+      const openSync = vi.spyOn(fs, 'openSync')
+      const fsyncSync = vi.spyOn(fs, 'fsyncSync')
+
+      try {
+        storage.removeItemSync('first.json')
+
+        const removal = rmSync.mock.calls.findIndex(([file]) => file === path.join(dir, 'first.json'))
+        const open = openSync.mock.calls.findIndex(([file]) => file === dir)
+
+        expect(removal).not.toEqual(-1)
+        expect(open).not.toEqual(-1)
+
+        const opened = openSync.mock.invocationCallOrder[open]
+
+        expect(opened).toBeGreaterThan(rmSync.mock.invocationCallOrder[removal])
+        expect(callsWith(fsyncSync, openSync.mock.results[open].value).some(order => order > opened)).toBe(true)
+      } finally {
+        fsyncSync.mockRestore()
+        openSync.mockRestore()
+        rmSync.mockRestore()
+      }
+
+      withOpenRefused(dir, () => {
+        expect(() => storage.removeItemSync('second.json')).not.toThrow()
+      })
+
+      expect(fs.existsSync(path.join(dir, 'second.json'))).toBe(false)
+      expect(storage.getItem('second.json')).toBeUndefined()
+    })
+
+    it('should still remove when the storage directory opens but cannot be synced, closing its descriptor after the failed sync', () => {
+      storage.setItemSync('key.json', { a: 1 })
+
+      const openSync = vi.spyOn(fs, 'openSync')
+      const closeSync = vi.spyOn(fs, 'closeSync')
+      const rmSync = vi.spyOn(fs, 'rmSync')
+      const fsyncSync = refuseSyncsAfter(rmSync)
+
+      try {
+        expect(() => storage.removeItemSync('key.json')).not.toThrow()
+
+        const open = openSync.mock.calls.findIndex(([file]) => file === dir)
+
+        expect(open).not.toEqual(-1)
+
+        const opened = openSync.mock.invocationCallOrder[open]
+        const descriptor = openSync.mock.results[open].value
+        const failed = fsyncSync.mock.calls.findIndex(([synced], index) => synced === descriptor && fsyncSync.mock.invocationCallOrder[index] > opened)
+
+        expect(failed).not.toEqual(-1)
+        expect(fsyncSync.mock.results[failed].type).toEqual('throw')
+        expect(callsWith(closeSync, descriptor).some(order => order > fsyncSync.mock.invocationCallOrder[failed])).toBe(true)
+      } finally {
+        fsyncSync.mockRestore()
+        rmSync.mockRestore()
+        closeSync.mockRestore()
+        openSync.mockRestore()
+      }
+
+      expect(fs.existsSync(path.join(dir, 'key.json'))).toBe(false)
+      expect(storage.getItem('key.json')).toBeUndefined()
     })
   })
 
@@ -907,6 +1205,43 @@ describe('HAPFileStorage', () => {
       }
     })
 
+    it('should write a save back to the state the disk holds made while another state of the record is in flight', async () => {
+      await storage.setItem('key.json', { a: 1 })
+      const held = holdWrites('key.json')
+
+      try {
+        const changed = storage.setItem('key.json', { a: 2 })
+        await held.reached
+        const back = storage.setItem('key.json', { a: 1 })
+        held.release()
+
+        await Promise.all([changed, back])
+        await storage.idle()
+
+        expect(storedText('key.json', dir)).toBe('{"a":1}')
+      } finally {
+        held.restore()
+      }
+    })
+
+    it('should write nothing for a record whose state returns to the one on disk while it waits for the writer', async () => {
+      await storage.setItem('key.json', { a: 1 })
+      const open = vi.spyOn(fs.promises, 'open')
+
+      try {
+        await Promise.all([
+          storage.setItem('key.json', { a: 2 }),
+          storage.setItem('key.json', { a: 1 }),
+        ])
+
+        expect(open).not.toHaveBeenCalled()
+      } finally {
+        open.mockRestore()
+      }
+
+      expect(storedText('key.json', dir)).toBe('{"a":1}')
+    })
+
     it('should remove at a record\'s first write the temporary files earlier processes left for it, keeping its set-aside copy and another record\'s '
       + 'files', async () => {
       fs.writeFileSync(path.join(dir, '.key.json.4242.tmp'), '')
@@ -982,6 +1317,34 @@ describe('HAPFileStorage', () => {
       expect(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
       expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8')).toBe('{"signSk":"new"}')
     })
+
+    it('should be set aside at a removal of its key', async () => {
+      await storage.removeItem('AccessoryInfo.AABBCCDDEEFF.json')
+
+      expect(asideCopies()).toHaveLength(1)
+      expect(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
+      expect(fs.existsSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'))).toBe(false)
+    })
+
+    it('should keep its mark where the set-aside of setItemSync is refused, throwing from the call, and be set aside by the next write first', () => {
+      const refusing = vi.spyOn(fs, 'renameSync').mockImplementationOnce((from) => {
+        throw Object.assign(new Error(`EACCES: permission denied, rename '${String(from)}'`), { code: 'EACCES' })
+      })
+
+      try {
+        expect(() => storage.setItemSync('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })).toThrow(/EACCES/)
+      } finally {
+        refusing.mockRestore()
+      }
+
+      expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
+
+      storage.setItemSync('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })
+
+      expect(asideCopies()).toHaveLength(1)
+      expect(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
+      expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8')).toBe('{"signSk":"new"}')
+    })
   })
 
   describe('setItemSync and removeItemSync over a background write of their record', () => {
@@ -1021,6 +1384,11 @@ describe('HAPFileStorage', () => {
       ]
     }
 
+    // Keeps Node's file threads busy with key derivations, which leaves a step handed to them waiting behind those jobs, and settles once the jobs end.
+    const keepFileThreadsBusy = async (): Promise<void> => {
+      await Promise.all(Array.from({ length: 8 }, () => promisify(crypto.pbkdf2)('busy', 'salt', 200000, 64, 'sha512')))
+    }
+
     it.each(released)('should leave the file on the state %s writes when it is called while the write is held between its steps', async (_, call, state) => {
       const held = holdWrites('key.json')
 
@@ -1049,11 +1417,11 @@ describe('HAPFileStorage', () => {
         await held.reached
 
         // the file threads are kept busy, which leaves the issued rename waiting behind them
-        const busy = Array.from({ length: 8 }, () => promisify(crypto.pbkdf2)('busy', 'salt', 200000, 64, 'sha512'))
+        const busy = keepFileThreadsBusy()
         held.release()
         await held.issued
         call(storage)
-        await Promise.all(busy)
+        await busy
 
         await expect(earlier).resolves.toBeUndefined()
         expect(await outcome()).toEqual([state, [], 0])
@@ -1073,6 +1441,29 @@ describe('HAPFileStorage', () => {
       expect(await outcome()).toEqual([state, [], 0])
     })
 
+    it('should hand a save it took in that save\'s turn back to the writer where setItemSync fails, which settles it with memory\'s state on disk', async () => {
+      let settled = false
+      void storage.setItem('key.json', { a: 1 }).then(() => {
+        settled = true
+      })
+
+      // the released write fails at the sync of its bytes
+      const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+        throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
+      })
+
+      try {
+        expect(() => storage.setItemSync('key.json', { a: 2 })).toThrow(/EIO/)
+      } finally {
+        fsyncSync.mockRestore()
+      }
+
+      await storage.idle()
+
+      expect(settled).toBe(true)
+      expect(storedText('key.json', dir)).toBe('{"a":1}')
+    })
+
     it.each(released)('should leave the file on the state %s writes when it is called while another record\'s write holds the writer', async (_, call, state) => {
       const held = holdWrites('other.json')
 
@@ -1090,6 +1481,280 @@ describe('HAPFileStorage', () => {
         expect(await outcome()).toEqual([state, [], 0])
         expect(storedText('other.json', dir)).toBe('1')
       } finally {
+        held.restore()
+      }
+    })
+
+    // The rounds of a race on the real file threads, a fresh store in each: with the threads idle, and kept busy by key derivations that a step handed to
+    // them waits behind.
+    const rounds = ['idle', 'kept busy'].flatMap(threads => [1, 2, 3, 4, 5].map((round): [string, number] => [threads, round]))
+
+    // Calls setItemSync once the record's held background step is issued, the file threads idle or kept busy, and waits for that step to end and for
+    // the writer's turn after it.
+    const callOnceIssued = async (held: HeldFileSteps, threads: string): Promise<void> => {
+      await held.reached
+
+      const busy = threads === 'idle'
+        ? Promise.resolve()
+        : keepFileThreadsBusy()
+
+      held.release()
+      await held.issued
+      storage.setItemSync('key.json', { a: 2 })
+      await Promise.all([held.ended, busy])
+      await settle()
+    }
+
+    it.each(rounds)('should leave the file the next start reads on the value setItemSync writes when it is called once a background removal of its record '
+      + 'is issued, with the file threads %s, in round %i', async (threads) => {
+      const held = holdFileSteps('key.json')
+
+      try {
+        storage.setItemSync('key.json', { a: 1 })
+        void storage.removeItem('key.json')
+        await callOnceIssued(held, threads)
+        await storage.idle()
+
+        const next = new HAPFileStorage()
+        next.initSync({ dir })
+
+        expect(storedText('key.json', dir)).toBe('{"a":2}')
+        expect(next.getItem('key.json')).toEqual({ a: 2 })
+      } finally {
+        held.restore()
+      }
+    })
+
+    it.each(rounds)('should leave the file on the value setItemSync writes when it is called once a background set-aside of its record is issued, with '
+      + 'the file threads %s, in round %i', async (threads) => {
+      // the record's file does not parse, which a start reads as a file to set aside at the record's next write
+      fs.writeFileSync(path.join(dir, 'key.json'), '{"a"')
+      storage.initSync({ dir })
+      const held = holdFileSteps('key.json')
+
+      try {
+        void storage.setItem('key.json', { a: 1 })
+        await callOnceIssued(held, threads)
+        await storage.idle()
+
+        expect(storedText('key.json', dir)).toBe('{"a":2}')
+      } finally {
+        held.restore()
+      }
+    })
+
+    it('should settle idle and a pending settlement asked over setItemSync while a background removal of its record is held only once the file holds '
+      + 'memory\'s state', async () => {
+      const held = holdFileSteps('key.json')
+
+      try {
+        storage.setItemSync('key.json', { a: 1 })
+        void storage.removeItem('key.json')
+        await held.reached
+        storage.setItemSync('key.json', { a: 2 })
+
+        // each reads the record's file as it settles
+        const settledOn: string[] = []
+        void storage.idle().then(() => settledOn.push(`idle ${storedText('key.json', dir)}`))
+        void storage.settled('key.json').then(() => settledOn.push(`settled ${storedText('key.json', dir)}`))
+        await settle()
+
+        expect(settledOn).toEqual([])
+
+        held.release()
+        await held.ended
+        await settle()
+        await storage.idle()
+
+        expect(settledOn.sort()).toEqual(['idle {"a":2}', 'settled {"a":2}'])
+      } finally {
+        held.restore()
+      }
+    })
+
+    it('should write the record from memory once a held background removal of it ends, under a setItemSync that lands and a later one that fails '
+      + 'having taken no save', async () => {
+      const held = holdFileSteps('key.json')
+
+      try {
+        storage.setItemSync('key.json', { a: 1 })
+        void storage.removeItem('key.json')
+        await held.reached
+        storage.setItemSync('key.json', { a: 2 })
+
+        // the later call fails at the sync of its bytes, with no save of the record waiting for it to take
+        const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+          throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
+        })
+
+        try {
+          expect(() => storage.setItemSync('key.json', { a: 3 })).toThrow(/EIO/)
+        } finally {
+          fsyncSync.mockRestore()
+        }
+
+        held.release()
+        await held.ended
+        await settle()
+        await storage.idle()
+
+        expect(storedText('key.json', dir)).toBe('{"a":2}')
+        expect(storage.getItem('key.json')).toEqual({ a: 2 })
+      } finally {
+        held.restore()
+      }
+    })
+
+    it('should leave the file the next start reads on the value a second setItemSync writes when both land while one background removal of their record '
+      + 'is held', async () => {
+      const held = holdFileSteps('key.json')
+
+      try {
+        storage.setItemSync('key.json', { a: 1 })
+        void storage.removeItem('key.json')
+        await held.reached
+        storage.setItemSync('key.json', { a: 2 })
+
+        // the second call takes the record the first call's end queued behind the abandoned removal, and lands while that removal's step is still held
+        storage.setItemSync('key.json', { a: 3 })
+        held.release()
+        await held.ended
+        await settle()
+        await storage.idle()
+
+        const next = new HAPFileStorage()
+        next.initSync({ dir })
+
+        expect(storedText('key.json', dir)).toBe('{"a":3}')
+        expect(next.getItem('key.json')).toEqual({ a: 3 })
+      } finally {
+        held.restore()
+      }
+    })
+
+    it('should settle a save that waited during a held background removal of its record, taken by a setItemSync that fails, only once the file holds '
+      + 'memory\'s state', async () => {
+      const held = holdFileSteps('key.json')
+      const settledOn: string[] = []
+
+      try {
+        storage.setItemSync('key.json', { a: 1 })
+        void storage.removeItem('key.json')
+        await held.reached
+        storage.setItemSync('key.json', { a: 2 })
+
+        // the save waits for the writer behind the abandoned removal, and reads the record's file as it settles
+        void storage.setItem('key.json', { a: 3 }).then(
+          () => settledOn.push(`settled ${storedText('key.json', dir)}`),
+          () => settledOn.push('rejected'),
+        )
+
+        // the later call takes the waiting save and fails at the sync of its bytes, which hands the save back to the writer
+        const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+          throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
+        })
+
+        try {
+          expect(() => storage.setItemSync('key.json', { a: 4 })).toThrow(/EIO/)
+        } finally {
+          fsyncSync.mockRestore()
+        }
+
+        held.release()
+        await held.ended
+        await settle()
+        await storage.idle()
+
+        expect(settledOn).toEqual(['settled {"a":3}'])
+        expect(storedText('key.json', dir)).toBe('{"a":3}')
+      } finally {
+        held.restore()
+      }
+    })
+
+    it('should leave no file, with memory and the next start reading nothing, where setItemSync fails over a background removal of its record abandoned '
+      + 'before its removal step', async () => {
+      storage.setItemSync('key.json', { a: 1 })
+      void storage.removeItem('key.json')
+
+      // the writer's pass starts in a microtask and takes the removal, which then waits on the directory's creation, ahead of any step on the file
+      await Promise.resolve()
+      // @ts-expect-error: private access
+      expect(storage.flight?.key).toBe('key.json')
+
+      // the call fails at the sync of its bytes, which leaves the file on the earlier value and abandons the removal before its step
+      const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+        throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
+      })
+
+      try {
+        expect(() => storage.setItemSync('key.json', { a: 2 })).toThrow(/EIO/)
+      } finally {
+        fsyncSync.mockRestore()
+      }
+
+      await storage.idle()
+
+      const next = new HAPFileStorage()
+      next.initSync({ dir })
+
+      expect(storedText('key.json', dir)).toBeUndefined()
+      expect(storage.getItem('key.json')).toBeUndefined()
+      expect(next.getItem('key.json')).toBeUndefined()
+    })
+
+    it('should write the record from memory where a setItemSync that fails takes the record\'s place behind an ended background removal, with another '
+      + 'record\'s write holding the writer', async () => {
+      const held = holdFileSteps('key.json')
+      const reached = deferred()
+      const gate = deferred()
+      const open = fs.promises.open.bind(fs.promises)
+
+      // the other record's write is held at the creation of its temporary file, which keeps the writer on that record
+      const opened = vi.spyOn(fs.promises, 'open').mockImplementation(async (file, ...args) => {
+        if (path.basename(String(file)).startsWith('.other.json.')) {
+          reached.resolve()
+          await gate.promise
+        }
+
+        return open(file, ...args)
+      })
+
+      try {
+        storage.setItemSync('key.json', { a: 1 })
+        void storage.removeItem('key.json')
+        await held.reached
+
+        const other = storage.setItem('other.json', 1)
+
+        storage.setItemSync('key.json', { a: 2 })
+        held.release()
+        await held.ended
+        await reached.promise
+
+        // the abandoned removal has ended and taken the file, and the record waits behind the other record's write with no save of its own
+        expect(storedText('key.json', dir)).toBeUndefined()
+
+        // the later call takes the record's place in the queue and fails at the sync of its bytes
+        const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+          throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
+        })
+
+        try {
+          expect(() => storage.setItemSync('key.json', { a: 3 })).toThrow(/EIO/)
+        } finally {
+          fsyncSync.mockRestore()
+        }
+
+        gate.resolve()
+        await other
+        await storage.idle()
+
+        expect(storedText('key.json', dir)).toBe('{"a":2}')
+        expect(storage.getItem('key.json')).toEqual({ a: 2 })
+      } finally {
+        gate.resolve()
+        opened.mockRestore()
         held.restore()
       }
     })
