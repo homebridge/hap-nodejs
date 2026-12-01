@@ -19,6 +19,9 @@ vi.mock('bonjour-hap')
 const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hap-nodejs-vitest-'))
 HAPStorage.setCustomStoragePath(storageDir)
 
-afterAll(() => {
+// Every write the store has waiting lands before the directory goes, which keeps a background write from making it again. A file that never used the
+// store builds one here over its empty directory, which reads nothing and writes nothing.
+afterAll(async () => {
+  await HAPStorage.storage().idle()
   fs.rmSync(storageDir, { recursive: true, force: true })
 })

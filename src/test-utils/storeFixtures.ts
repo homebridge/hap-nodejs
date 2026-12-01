@@ -1,8 +1,15 @@
-// The store's helpers every spec shares, in a module of their own: a row reads a record's file on disk through them, never the store's memory alone.
+// The store's helpers every spec shares, in a module of their own: a row reads a record's file on disk through them, never the store's memory alone, and
+// holds or fails a record's background writes through the stand-ins here, each restored by the row in a finally.
+import type { MockInstance } from 'vitest'
+
 import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
 
+import { vi } from 'vitest'
+
 import { HAPStorage } from '../lib/model/HAPStorage.js'
+import { deferred } from './settle.js'
 
 // The directory the test file's store reads and writes, the one the setup made for it.
 export function storeDirectory(): string {
@@ -10,14 +17,158 @@ export function storeDirectory(): string {
 }
 
 // The text of a record's file on disk, or undefined where the file does not stand.
-export function storedText(key: string): string | undefined {
+export function storedText(key: string, directory: string = storeDirectory()): string | undefined {
   try {
-    return fs.readFileSync(path.join(storeDirectory(), key), 'utf8')
+    return fs.readFileSync(path.join(directory, key), 'utf8')
   } catch (error) {
     if ((error as { code?: unknown }).code === 'ENOENT') {
       return undefined
     }
 
     throw error
+  }
+}
+
+// Whether a path names one of the record's temporary files: the dot, the key, and a closing `.tmp`.
+function temporaryOf(file: unknown, key: string): boolean {
+  const name = path.basename(String(file))
+
+  return name.startsWith(`.${key}.`) && name.endsWith('.tmp')
+}
+
+/**
+ * A stand-in that holds each background write of one record at its rename, the bytes written and synced and the file closed, until the row releases it.
+ */
+export interface HeldWrites {
+  // Settles once a write of the record reaches its rename.
+  readonly reached: Promise<void>
+  // Settles once a released write has handed its rename to Node's file threads.
+  readonly issued: Promise<void>
+  // Lets every held write and every later one go on to its rename.
+  release: () => void
+  // Releases the writes and takes the stand-in off.
+  restore: () => void
+}
+
+export function holdWrites(key: string): HeldWrites {
+  const reached = deferred()
+  const issued = deferred()
+  const gate = deferred()
+  const rename = fs.promises.rename.bind(fs.promises)
+  const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+    if (!temporaryOf(from, key)) {
+      return rename(from, to)
+    }
+
+    reached.resolve()
+    await gate.promise
+
+    const renamed = rename(from, to)
+    issued.resolve()
+
+    return renamed
+  })
+
+  return {
+    issued: issued.promise,
+    reached: reached.promise,
+    release: () => gate.resolve(),
+    restore: () => {
+      gate.resolve()
+      spy.mockRestore()
+    },
+  }
+}
+
+/**
+ * A stand-in that fails each background write of one record with an error of the given code: a value's write at the creation of its temporary file, and
+ * a removal at the removal of the record's file. It counts the writes it failed.
+ */
+export interface FailedWrites {
+  // The writes of the record the stand-in has failed.
+  readonly attempts: () => number
+  // Takes the stand-in off.
+  restore: () => void
+}
+
+export function failWrites(key: string, code: string): FailedWrites {
+  let attempts = 0
+  const failure = (file: unknown): Error => {
+    attempts++
+
+    return Object.assign(new Error(`${code}: a synthetic failure, '${String(file)}'`), { code })
+  }
+
+  const open = fs.promises.open.bind(fs.promises)
+  const rm = fs.promises.rm.bind(fs.promises)
+  const spies: MockInstance[] = [
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (file, ...args) => {
+      if (temporaryOf(file, key)) {
+        throw failure(file)
+      }
+
+      return open(file, ...args)
+    }),
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+      if (path.basename(String(file)) === key) {
+        throw failure(file)
+      }
+
+      return rm(file, options)
+    }),
+  ]
+
+  return {
+    attempts: () => attempts,
+    restore: () => {
+      for (const spy of spies) {
+        spy.mockRestore()
+      }
+    },
+  }
+}
+
+/**
+ * The file calls watcher: every function of `node:fs` whose name ends in `Sync` and every function of `fs.promises`, spied and made visible to a named
+ * import through `syncBuiltinESMExports`. The calls are read before the restore, which clears what the spies recorded.
+ */
+export interface FileCalls {
+  // The name of each call made since the watch began, in order.
+  readonly calls: () => string[]
+  // Takes every spy off.
+  restore: () => void
+}
+
+export function watchFileCalls(): FileCalls {
+  const calls: string[] = []
+  const spies: MockInstance[] = []
+  const watch = (target: Record<string, unknown>, name: string, label: string): void => {
+    const original = target[name] as (...args: unknown[]) => unknown
+    spies.push(vi.spyOn(target as Record<string, (...args: unknown[]) => unknown>, name).mockImplementation(function (this: unknown, ...args: unknown[]) {
+      calls.push(label)
+
+      return original.apply(this, args)
+    }))
+  }
+
+  for (const name of Object.keys(fs).filter(name => name.endsWith('Sync') && typeof (fs as unknown as Record<string, unknown>)[name] === 'function')) {
+    watch(fs as unknown as Record<string, unknown>, name, name)
+  }
+
+  for (const name of Object.keys(fs.promises).filter(name => typeof (fs.promises as unknown as Record<string, unknown>)[name] === 'function')) {
+    watch(fs.promises as unknown as Record<string, unknown>, name, `promises.${name}`)
+  }
+
+  syncBuiltinESMExports()
+
+  return {
+    calls: () => [...calls],
+    restore: () => {
+      for (const spy of spies) {
+        spy.mockRestore()
+      }
+
+      syncBuiltinESMExports()
+    },
   }
 }
