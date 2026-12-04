@@ -119,8 +119,13 @@ const REPEATED_ERRORS: ReadonlySet<CMAFError> = new Set<CMAFError>([
 // The answer to an object the folder already holds.
 const ALREADY_REPORTED = 208
 
-// An ended clip's Session ID answers its Clip ID this long, and a hub's late Stop or repeated Start is answered as the clip was.
+// A chain's Session IDs answer this long once every clip of the chain has ended with no next clip pending, a hub's late Stop or repeated Start answered
+// as its clip was.
 const ENDED_TAIL = 60 * 1000
+
+// The longest span a clip's media covers on the hub's timeline, the five minutes Apple states for a CMAF session, as an NTP span: a clip ends itself
+// before the fragment that would end past it and carries the recording on in the next clip.
+const CLIP_SPAN_LIMIT = 300n << 32n
 
 // A hub clears a part of the package by writing no bytes to its characteristic.
 const CLEAR = Symbol('clear')
@@ -225,11 +230,26 @@ function readinessOf({ cameraKey, credential, publishingPoint }: RecordingProvis
   }
 }
 
-// What a clip asks of its management: the next clip number, answered once it is saved as the mark, an event queued, its end reported, the failure that
-// ended its upload reported as the camera's problem, the camera's reporter, which its ingest session reports through, with its debug events on the
-// management's debug name, and the target duration its media playlist states in its opening and its closing form.
+// A Stop as its command names it: its place on the hub's timeline and what the clip does there.
+interface NamedStop {
+  readonly action: BufferUploadStopAction
+  readonly place: bigint
+}
+
+// Where the clip after a cut opens, the fragment of the cut clip's recording that would end past its bound, and the Stop the bound cut short, which the
+// next clip takes as its own.
+interface CarriedOn {
+  readonly index: number
+  readonly recording: ServedRecording
+  readonly stop?: NamedStop
+}
+
+// What a clip asks of its management: the next clip number, answered once it is saved as the mark, the next clip where it cuts its recording, an event
+// queued, its end reported, the failure that ended its upload reported as the camera's problem, the camera's reporter, which its ingest session reports
+// through, with its debug events on the management's debug name, and the target duration its media playlist states in its opening and its closing form.
 interface ClipContext {
   readonly allocate: () => Promise<bigint>
+  readonly cut: (clip: ClipSession, next: CarriedOn) => void
   readonly debug: DebugWriter
   readonly enqueue: (event: CameraBufferEventInput) => void
   readonly ended: (clip: ClipSession) => void
@@ -387,25 +407,32 @@ function userAgentField(value: unknown): string {
     : field
 }
 
-/* One clip session: the span of a served recording a hub commanded, keyed by the hub's Session ID and uploaded as an HLS session folder under the clip
- * number the camera allocated. The clip reads fragments from its reader as they arrive, before it knows which it will send: it notices its recording's
- * end, its unusability, a released fragment or its reader's end even while it waits on a verdict. It requests a fragment it read only once that fragment
- * is known to lie inside its window: the fragment its Start names at once, a later one once a Should Record verdict on it or on a fragment after it
- * arrives, or once a Stop puts it inside. A Should Not Record verdict on a fragment of its recording holds the clip at the fragment before that one, and
- * until its Stop it sends nothing past the hold whatever later verdicts read; a later rejection only lowers the hold, and a Stop that reaches past it sends
- * what it includes. A stop, once set, bounds the clip whatever later verdicts read. Every fragment requested is sent, in order, one object answered before
- * the next, as a segment of each of the clip's tracks that holds one, which means each track's folder holds exactly the segments its closing playlist
- * lists. The clip's tracks are one ordered list fixed when its multivariant playlist is sent, its video tracks first and then its audio track where its
- * recording states sound, each track with its own playlists, initialization segments, segment numbers and repeats, and every step of the upload walks
- * the list in its order.
+/* One clip session: a span of a served recording that a hub's Start or the camera's own cut opened, one link of the chain a hub's Session ID names,
+ * uploaded as an HLS session folder under the clip number the camera allocated. The clip reads fragments from its reader as they arrive, before it knows
+ * which it will send: it notices its recording's end, its unusability, a released fragment or its reader's end even while it waits on a verdict. It
+ * requests a fragment it read only once that fragment is known to lie inside its window: the fragment its Start names at once, a later one once a Should
+ * Record verdict on it or on a fragment after it arrives, or once a Stop puts it inside. A Should Not Record verdict on a fragment of its recording holds
+ * the clip at the fragment before that one, and until its Stop it sends nothing past the hold whatever later verdicts read; a later rejection only lowers
+ * the hold, and a Stop that reaches past it sends what it includes. A stop, once set, bounds the clip whatever later verdicts read. Every fragment
+ * requested is sent, in order, one object answered before the next, as a segment of each of the clip's tracks that holds one, which means each track's
+ * folder holds exactly the segments its closing playlist lists. The clip's tracks are one ordered list fixed when its multivariant playlist is sent, its
+ * video tracks first and then its audio track where its recording states sound, each track with its own playlists, initialization segments, segment
+ * numbers and repeats, and every step of the upload walks the list in its order.
+ *
+ * A clip covers at most five minutes of the hub's timeline, counted from its first fragment's place across a pause and a resume. Where a fragment it reads
+ * would end past that bound and no stop of the clip falls before that fragment, the clip stops at the fragment before with a Finalize, as a hub's Stop
+ * does, its hold yielding, and asks its management for the next clip at that fragment, handing on any Stop the bound cut short. The bound is read before
+ * the fragment that crosses it is requested, which means a clip never sends it, even where a verdict already lets it in, and a clip's first fragment is
+ * always sent.
  *
  * A clip's end is one routine guarded by its first step, which every path that ends it runs: a finalize, a failure, a disallow or an unpublish, a reset
  * and a removal.
  */
 class ClipSession {
-  readonly sessionID: bigint
-
   readonly clipID: bigint
+
+  // The place and the duration of the fragment the clip opened at, which its bound and the place a later Start may join it at are read from.
+  readonly first: Pick<ServedFragment, 'duration' | 'place'>
 
   private readonly identity: ClipIdentity
 
@@ -453,6 +480,9 @@ class ClipSession {
 
   private action?: BufferUploadStopAction
 
+  // The latest Stop the clip took, as its command named it, which a cut hands on where the bound falls before that Stop's fragment.
+  private named?: NamedStop
+
   // The hold, a fragment index on the reader's recording past which the clip sends nothing while no stop is set, lowered by each Should Not Record verdict
   // on that recording and ended by a Stop or a resume.
   private hold?: number
@@ -465,16 +495,17 @@ class ClipSession {
 
   private wakeup?: () => void
 
-  constructor({ clipID, context, from, identity, recording, sessionID }: {
+  constructor({ clipID, context, from, identity, recording }: {
     clipID: bigint
     context: ClipContext
     from: number
     identity: ClipIdentity
     recording: ServedRecording
-    sessionID: bigint
   }) {
-    this.sessionID = sessionID
+    const { duration, place } = recording.fragment(from)!
+
     this.clipID = clipID
+    this.first = { duration, place }
     this.folder = clipID
     this.identity = identity
     this.context = context
@@ -494,6 +525,33 @@ class ClipSession {
     return this.clipState
   }
 
+  /**
+   * Whether the clip holds a stop, set at a fragment or kept as a place.
+   */
+  get bounded(): boolean {
+    return this.stop !== undefined || this.stopPlace !== undefined
+  }
+
+  /**
+   * Whether a fragment ends past the clip's bound, more than the span limit after its first fragment's place by serial arithmetic modulo 2^64.
+   * @param fragment - The fragment.
+   * @returns Whether the clip may not send the fragment.
+   */
+  pastBound(fragment: ServedFragment): boolean {
+    return distance(this.first.place, BigInt.asUintN(64, fragment.place + fragment.duration)) > CLIP_SPAN_LIMIT
+  }
+
+  /**
+   * Whether a fragment lies on the recording the clip reads, at or after its first fragment's place.
+   * @param found - The fragment and its recording.
+   * @param found.fragment - The fragment.
+   * @param found.recording - The recording holding it.
+   * @returns Whether it does.
+   */
+  reads({ fragment, recording }: { fragment: ServedFragment, recording: ServedRecording }): boolean {
+    return recording === this.recording && distance(this.first.place, fragment.place) >= 0n
+  }
+
   // The clip's first video track, whose budget the multivariant playlist's repeats count against and whose playlist states the clip's length, once the
   // clip's tracks are made.
   private get firstVideo(): ClipTrackState {
@@ -511,6 +569,7 @@ class ClipSession {
     this.stop = undefined
     this.stopPlace = undefined
     this.action = undefined
+    this.named = undefined
     this.hold = undefined
     this.recording = recording
     this.readerStart = from
@@ -549,6 +608,7 @@ class ClipSession {
     }
 
     this.action = action
+    this.named = { action, place }
     this.hold = undefined
     clearTimeout(this.grace)
     this.grace = undefined
@@ -648,8 +708,9 @@ class ClipSession {
   }
 
   /* Reads a reader's fragments as they arrive, requesting each the window lets in. Each fragment is split by track once, as it is read, its run's
-   * initialization segment split once at the first fragment of that run. An iterator that ends on its own, rather than at the clip's end of its reader,
-   * starts the grace. Nothing observes a reading, which is why a throw here, a fragment the split refuses among them, ends the clip rather than rejecting.
+   * initialization segment split once at the first fragment of that run. A fragment that ends past the clip's bound is read against it before it is split
+   * or requested, and a clip it cuts reads no further. An iterator that ends on its own, rather than at the clip's end of its reader, starts the grace.
+   * Nothing observes a reading, which is why a throw here, a fragment the split refuses among them, ends the clip rather than rejecting.
    */
   private async read(reader: ServedReader, recording: ServedRecording): Promise<void> {
     try {
@@ -658,6 +719,10 @@ class ClipSession {
 
         if (this.reader !== reader || run === undefined) {
           break
+        }
+
+        if (this.cutAt(fragment)) {
+          return
         }
 
         if (this.split?.run !== run) {
@@ -697,6 +762,40 @@ class ClipSession {
     } catch (error) {
       this.failed(error)
     }
+  }
+
+  /* Cuts the clip before a fragment that ends past its bound where no stop of the clip falls before that fragment, a kept Stop place first read again
+   * against the fragments served: the clip stops at the fragment before with a Finalize, its hold yielding as at a hub's Stop, and its management opens
+   * the next clip at the fragment, handed the Stop the bound cut short. The reader's first fragment never cuts: a clip's first is always sent, and a
+   * resume whose fragment ends past the bound opens the next clip before this clip reads it.
+   */
+  private cutAt(fragment: ServedFragment): boolean {
+    if (fragment.index === this.readerStart || !this.pastBound(fragment)) {
+      return false
+    }
+
+    this.resolveStopPlace()
+
+    if (this.stop !== undefined && this.stop < fragment.index) {
+      return false
+    }
+
+    const handed = this.bounded
+      ? this.named
+      : undefined
+
+    this.action = BufferUploadStopAction.FINALIZE
+    this.hold = undefined
+    this.setStop(fragment.index - 1)
+    this.context.debug('clip-cut', () => ({
+      clipID: String(this.clipID),
+      fragment: fragment.index,
+      sentence: `Clip ${this.clipID} ends before fragment ${fragment.index}, which would take it past five minutes, and the next clip opens there.`,
+    }))
+    this.context.cut(this, { index: fragment.index, recording: this.recording, stop: handed })
+    this.reconsider()
+
+    return true
   }
 
   /* The reader's iterator ended with the clip running: a kept Stop place resolves at the last fragment read, and a stop past it clamps to it. With no Stop,
@@ -1206,6 +1305,102 @@ class ClipSession {
   }
 }
 
+// The camera's own open of the clip after a cut, pending while it waits on the management's queue: where it opens, the Stop it takes, which a hub's Stop
+// or StartAndStop that runs meanwhile replaces, and the identity the cut ran under.
+interface NextOpen extends CarriedOn {
+  readonly identity: Identity
+  stop?: NamedStop
+}
+
+/* A chain of clips: the clips one hub session's commands reach, in order, the first opened by a hub's Start and each later one at the fragment the camera
+ * cut the clip before it at, and each Session ID naming the chain with the clip its Start opened or joined and the place that Start named. Every clip but
+ * the last is cut, and the last is the chain's open clip until it ends or the camera cuts it, the next open then pending until it settles, which means a
+ * chain holds at most one open clip and one pending open. A chain is live until a boundary ends its clips or forgets it, and an open for a chain that is
+ * not live opens nothing.
+ */
+class ClipChain {
+  readonly clips: ClipSession[] = []
+
+  readonly sessions = new Map<bigint, { readonly clip: ClipSession, readonly start: bigint }>()
+
+  next?: NextOpen
+
+  state: 'live' | 'ended' | 'forgotten' = 'live'
+
+  // The timer that forgets the chain once its Session IDs have answered for the tail.
+  tail?: ReturnType<typeof setTimeout>
+
+  /**
+   * The chain's open clip: its last, while it has not ended and no next open is pending.
+   */
+  get open(): ClipSession | undefined {
+    const last = this.clips.at(-1)
+
+    return this.next === undefined && last !== undefined && last.state !== 'ended'
+      ? last
+      : undefined
+  }
+
+  /**
+   * Whether the camera cut a clip of the chain: every clip but the last, and the last while the next open is pending.
+   * @param clip - The clip.
+   * @returns Whether it is cut.
+   */
+  cut(clip: ClipSession): boolean {
+    return clip !== this.clips.at(-1) || this.next !== undefined
+  }
+
+  /**
+   * Whether a Start opened or joined a clip of the chain.
+   * @param clip - The clip.
+   * @returns Whether a Session ID names it.
+   */
+  named(clip: ClipSession): boolean {
+    return [
+      ...this.sessions.values(),
+    ].some(session => session.clip === clip)
+  }
+}
+
+// Where a clip opens: the place a hub's Start names, found across every recording the feed keeps, with the chain it carries on where a resume past a
+// clip's bound opens it; or the fragment a cut names, for the chain it carries on.
+type OpenAt
+  = | { readonly chain?: ClipChain, readonly kind: 'start', readonly start: bigint }
+    | { readonly chain: ClipChain, readonly kind: 'cut', readonly next: NextOpen }
+
+// Why a clip does not open: the identity it was asked under not served or its chain not live, the camera unprovisioned or recording
+// disallowed or unpublished, no Camera Key it can encrypt with, or no recording to draw on.
+type Refusal = 'ended' | 'keyless' | 'no-recording' | 'not-ready'
+
+// The debug event and sentence of a hub's Start each refusal answers.
+const START_REFUSALS: Readonly<Record<Refusal, { kind: string, sentence: string }>> = {
+  'ended': {
+    kind: 'start-refused-ended',
+    sentence: 'Buffer Upload Command refuses a Start once the camera stops serving the identity it was written under, or a boundary has ended its clips.',
+  },
+  'keyless': {
+    kind: 'start-refused-keyless',
+    sentence: 'Buffer Upload Command refuses a Start while the camera holds no Camera Key it can encrypt a clip\'s video and audio with.',
+  },
+  'no-recording': {
+    kind: 'start-refused-no-recording',
+    sentence: 'Buffer Upload Command refuses a Start with no recording to draw on.',
+  },
+  'not-ready': {
+    kind: 'start-refused-not-ready',
+    sentence: 'Buffer Upload Command refuses a Start while the camera holds no credential or no publishing point, recording is disallowed or the '
+      + 'accessory is unpublished.',
+  },
+}
+
+// The reason the camera's own open after a cut states for each refusal.
+const NEXT_REFUSALS: Readonly<Record<Refusal, string>> = {
+  'ended': 'the camera stopped serving the identity the cut ran under, or a boundary ended the clips of its chain.',
+  'keyless': 'the camera holds no Camera Key it can encrypt a clip\'s video and audio with.',
+  'no-recording': 'the bytes of the fragment it would open at are released.',
+  'not-ready': 'the camera holds no credential or no publishing point, recording is disallowed or the accessory is unpublished.',
+}
+
 /* The HKSV3 recording management of a camera with the capabilities block: the Camera Buffer Management, Camera Key Management and Camera Client
  * Certificate Management services, and the recording provisioning package a hub writes through them, kept in the record under the camera's publishing
  * username and accessory UUID. HKSV3 is Apple's own name for the iOS 27 camera features, of which this is the recording part, and its public guide does
@@ -1219,11 +1414,13 @@ class ClipSession {
  * entry in memory stays as the record has it.
  *
  * A hub's verdicts reach the served recordings through Buffer Activity Command, a Should Not Record verdict holding each clip on its recording at the
- * fragment before the one it names until that clip's Stop, and its Buffer Upload Command opens, stops, pauses and resumes clip sessions keyed by its
- * Session ID, never by its connection, each uploading the span of a served recording the hub names. A Start is answered a Clip ID saved as the clip mark
- * before the answer. The clips' gate reads the user's switches and the accessory being published and nothing of the camera's source: while recording is
- * disallowed or the accessory is unpublished no clip runs, and a camera whose source the plugin states away leaves each clip in flight to finish with what
- * its recording served, a hub's Start for a recording already served opening a clip meanwhile.
+ * fragment before the one it names until that clip's Stop, and its Buffer Upload Command opens, stops, pauses and resumes clip sessions through its
+ * Session ID, never its connection, each uploading a span of a served recording. A hub's Session ID names a chain of clips the camera may cut, each clip
+ * at most five minutes of the hub's timeline: the camera ends a clip before the fragment that would take it past five minutes, opens the next clip there
+ * under the next clip number on the management's command queue, and a hub's Start under a new Session ID inside that clip joins it. A Start is answered a
+ * Clip ID saved as the clip mark before the answer. The clips' gate reads the user's switches and the accessory being published and nothing of the
+ * camera's source: while recording is disallowed or the accessory is unpublished no clip runs, and a camera whose source the plugin states away leaves
+ * each clip in flight to finish with what its recording served, a hub's Start for a recording already served opening a clip meanwhile.
  *
  * A clip's video and audio are always encrypted: each initialization segment and each media segment uploads sealed under the content key of the Camera
  * Key the clip opened with, while its playlists upload readable, each playlist naming that key and the multivariant playlist stating the clip's start, the
@@ -1267,10 +1464,11 @@ export class CMAFRecordingManagement {
 
   private readonly stack = new DisposableStack()
 
-  // Each clip by the hub's Session ID, an ended one kept for its tail, and the timer that forgets each ended one.
-  private readonly clips = new Map<bigint, ClipSession>()
+  // Every clip of every chain the management keeps, with its chain, which each verdict, boundary and destroy reaches, and every chain by each Session ID
+  // naming it.
+  private readonly clips = new Map<ClipSession, ClipChain>()
 
-  private readonly tails = new Map<bigint, ReturnType<typeof setTimeout>>()
+  private readonly chains = new Map<bigint, ClipChain>()
 
   private readonly clipContext: ClipContext
 
@@ -1319,6 +1517,7 @@ export class CMAFRecordingManagement {
     this.debug = options.reporter.writer(CMAF_RECORDING_DEBUG)
     this.clipContext = {
       allocate: () => this.allocate(),
+      cut: (clip, next) => this.clipCut(clip, next),
       debug: this.debug,
       enqueue: event => this.enqueue(event),
       ended: clip => this.clipEnded(clip),
@@ -1378,7 +1577,7 @@ export class CMAFRecordingManagement {
 
   /**
    * Takes the camera's accessory context. A context naming the identity held changes nothing; one with no username drops the package in memory, the event
-   * queue, every clip session and the pending key; one naming another identity drops them, loads that identity's package from the record, its clip mark
+   * queue, every chain of clips and the pending key; one naming another identity drops them, loads that identity's package from the record, its clip mark
    * passed by a margin, and builds its event queue.
    * @param context - The camera's accessory context.
    * @private
@@ -1398,7 +1597,7 @@ export class CMAFRecordingManagement {
     // username, which an accessory's destroy hands once its data is removed, writes nothing to the record.
     this.events = undefined
     this.cancelClips()
-    this.forgetClips()
+    this.forgetChains()
     this.identity = username === undefined
       ? undefined
       : { accessoryUUID, username }
@@ -1573,7 +1772,7 @@ export class CMAFRecordingManagement {
 
     const judged = this.feed.judged(start, record)
 
-    for (const clip of this.clips.values()) {
+    for (const clip of this.clips.keys()) {
       if (!record && judged !== undefined) {
         clip.holdBefore(judged.recording, judged.index)
       }
@@ -1584,25 +1783,34 @@ export class CMAFRecordingManagement {
     return {}
   }
 
-  /* Buffer Upload Command, keyed by the hub's Session ID. A Start with a new Session ID opens a clip, with a paused one's resumes it, and with any other
-   * known one answers its Clip ID; a Stop stops the clip it names, and StartAndStop opens a clip and stops it. An ended clip's Session ID answers its Clip
-   * ID for the tail.
+  /* Buffer Upload Command, through the hub's Session ID, which names a chain of clips the camera may cut, each clip at most five minutes of the hub's
+   * timeline. A Start under a new Session ID joins a clip the camera opened whose five minutes its place falls in, as join states, or opens a chain of one. A
+   * Stop, a Start or a StartAndStop under a known Session ID reaches the clip reached states: a Stop stops it, a Start resumes it where it is paused, and a
+   * StartAndStop also sets its stop; one that reaches no clip to act on is answered its own clip's Clip ID and changes nothing, but for a Stop or a
+   * StartAndStop that reaches a pending next open, whose stop the next clip takes as its own, a plain Start handing it nothing. A StartAndStop sets its stop
+   * on the clip it opens or joins as well. A chain's Session IDs answer for the tail once every clip of it has ended.
    */
   private async uploadCommand(request: BufferUploadCommandRequest): Promise<BufferUploadCommandResponse> {
     this.served()
 
     const { command, sessionID, start } = request
-    const clip = this.clips.get(sessionID)
+    const chain = this.chains.get(sessionID)
 
     if (command === BufferUploadCommandType.STOP) {
       const { action, place } = stopOf(request, this.debug)
 
-      if (clip === undefined) {
+      if (chain === undefined) {
         this.debug('stop-refused-no-session', () => ({ sentence: 'Buffer Upload Command refuses a Stop naming no session.' }))
         throw new HapStatusError(HAPStatus.RESOURCE_DOES_NOT_EXIST)
       }
 
-      clip.stopAt(place, action)
+      const { acts, clip, next } = this.reached(chain, sessionID, place)
+
+      if (acts) {
+        clip.stopAt(place, action)
+      } else if (next !== undefined) {
+        next.stop = { action, place }
+      }
 
       return { clipID: clip.clipID }
     }
@@ -1616,47 +1824,130 @@ export class CMAFRecordingManagement {
     const bound = command === BufferUploadCommandType.START_AND_STOP
       ? stopOf(request, this.debug)
       : undefined
+    let clip: ClipSession
 
-    if (clip?.state === 'paused') {
-      this.resume(clip, start)
+    if (chain === undefined) {
+      clip = this.join(sessionID, start) ?? await this.open({ kind: 'start', start }, (opened) => {
+        this.name(this.attach(new ClipChain(), opened), sessionID, opened, start)
+      })
+    } else {
+      const reached = this.reached(chain, sessionID, start)
+
+      if (!reached.acts) {
+        if (bound !== undefined && reached.next !== undefined) {
+          reached.next.stop = bound
+        }
+
+        return { clipID: reached.clip.clipID }
+      }
+
+      clip = reached.clip.state === 'paused'
+        ? await this.resume(chain, reached.clip, sessionID, start)
+        : reached.clip
     }
-
-    const opened = clip ?? await this.open(sessionID, start)
 
     if (bound !== undefined) {
-      opened.stopAt(bound.place, bound.action)
+      clip.stopAt(bound.place, bound.action)
     }
 
-    return { clipID: opened.clipID }
+    return { clipID: clip.clipID }
   }
 
-  /* Opens a clip at the fragment a Start names. It is refused while the camera holds no credential or no publishing point, while recording is disallowed
-   * or the accessory is unpublished, whatever the plugin states of the camera's source, while the camera holds no Camera Key a content key derives from, a
-   * refusal that also raises the problem refusalWarning states, and with no recording to draw on: a place that matches no fragment start within half a
-   * fragment across every recording the feed keeps, or one whose bytes are released. Its Clip ID is saved before the answer, and a save that fails opens
-   * and queues nothing. Video keeps arriving while the save is waited for, and the camera can be destroyed or handed another identity: the Start is
-   * checked again once its number is saved, and one refused then has spent its number. The clip's reader opens in this same turn as the check that found
-   * the fragment's bytes.
+  /* The clip a command under a known Session ID reaches at a place, and whether the command acts on it. A Session ID whose clip the camera never cut
+   * reaches that clip, ended or not, as at a chain of one. Once the camera has cut it, the command reaches the chain's open clip where its place lies past
+   * the hub's own cut, the Session ID's Start place plus the span limit and half the open clip's first fragment, which holds whatever the drift between
+   * the camera's cuts and the hub's; nearer, or with no open clip, it is answered its own clip's Clip ID and changes nothing. While the chain's next open is
+   * pending, a command past that place, read against the fragment the next clip opens at, is answered with that pending open, which a Stop or a
+   * StartAndStop sets its stop on for the next clip to take.
    */
-  private async open(sessionID: bigint, start: bigint): Promise<ClipSession> {
-    const identity = this.served()
+  private reached(chain: ClipChain, sessionID: bigint, place: bigint): { acts: boolean, clip: ClipSession, next?: NextOpen } {
+    const { clip, start } = chain.sessions.get(sessionID)!
+    const { next, open } = chain
 
-    this.startable(start)
+    if (!chain.cut(clip)) {
+      return { acts: true, clip }
+    }
+
+    // The fragment the open clip opened at, or the one the pending next open opens at while its recording still holds it.
+    const first = open?.first.duration ?? next?.recording.fragment(next.index)?.duration
+
+    if (first === undefined || distance(BigInt.asUintN(64, start + CLIP_SPAN_LIMIT + first / 2n), place) <= 0n) {
+      return { acts: false, clip }
+    }
+
+    return open === undefined
+      ? { acts: false, clip, next }
+      : { acts: true, clip: open }
+  }
+
+  /* The clip a Start under a new Session ID joins: one the camera opened that is its chain's open clip, named by no Start, holding no stop and no kept
+   * stop place, whose window holds the Start's place, from half its first fragment before its first place to its first place plus the span limit, where
+   * the feed finds no fragment start at the place or finds one on the clip's own recording at or after its first fragment; the clip whose first place
+   * lies nearest the Start's takes it where several qualify. A Start that joins is answered that clip's Clip ID and queues no event, and its Session ID
+   * names the chain from then on. Every clip a hub's Start opened is named, which is why a Start joins no clip a hub opened.
+   */
+  private join(sessionID: bigint, start: bigint): ClipSession | undefined {
+    const found = this.feed.fragmentAt(start, 'start')
+    let joined: { apart: bigint, chain: ClipChain, clip: ClipSession } | undefined
+
+    for (const [clip, chain] of this.clips) {
+      const offset = distance(clip.first.place, start)
+      const apart = offset < 0n
+        ? -offset
+        : offset
+
+      if (chain.open !== clip || chain.named(clip) || clip.bounded || offset * 2n < -clip.first.duration || offset > CLIP_SPAN_LIMIT
+        || (found !== undefined && !clip.reads(found)) || (joined !== undefined && joined.apart <= apart)) {
+        continue
+      }
+
+      joined = { apart, chain, clip }
+    }
+
+    if (joined === undefined) {
+      return undefined
+    }
+
+    const { chain, clip } = joined
+
+    this.name(chain, sessionID, clip, start)
+    this.debug('clip-joined', () => ({
+      clipID: String(clip.clipID),
+      sentence: `Buffer Upload Command joins a Start to clip ${clip.clipID}.`,
+    }))
+
+    return clip
+  }
+
+  /* Opens a clip at the fragment a hub's Start names, or at the fragment a cut names for the camera's own next clip. It is refused where the management
+   * stops serving the identity it was asked under or the chain it carries on is not live, while the camera holds no credential or no publishing point, while
+   * recording is disallowed or the accessory is unpublished, whatever the plugin states of the camera's source, while the camera holds no Camera Key a
+   * content key derives from, a refusal that also raises the problem refusalWarning states, and with no recording to draw on: for a Start, a place that
+   * matches no fragment start within half a fragment across every recording the feed keeps, and for a cut, a fragment the recording does not hold, each
+   * read as it stands, or one whose bytes are released. Its Clip ID is saved before the answer, and a save that fails opens and queues nothing. Video keeps
+   * arriving while the save is waited for, and the camera can be destroyed or handed another identity: the open is checked again once its number is
+   * saved, and one refused then has spent its number. The clip goes where adopt puts it in the turn it is made, and its reader opens in this same turn as
+   * the check that found the fragment's bytes.
+   */
+  private async open(at: OpenAt, adopt: (clip: ClipSession) => void): Promise<ClipSession> {
+    const identity = at.kind === 'cut'
+      ? at.next.identity
+      : this.served()
+
+    this.startable(at, identity)
 
     let clipID: bigint
 
     try {
       clipID = await this.allocate()
     } catch (error) {
-      this.storageFailed(`Buffer Upload Command could not save the clip number: ${errorMessage(error)}`, error)
+      this.storageFailed(at.kind === 'cut'
+        ? `The camera could not save the number of its own next clip, which carries its recording on past a clip's five minutes: ${errorMessage(error)}`
+        : `Buffer Upload Command could not save the clip number: ${errorMessage(error)}`, error)
       throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
     }
 
-    if (!this.serves(identity)) {
-      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-    }
-
-    const { found, readiness } = this.startable(start)
+    const { found, readiness } = this.startable(at, identity)
 
     this.enqueue({ cmafSessionID: clipID, type: CameraBufferEventType.CMAF_SESSION_START })
 
@@ -1672,10 +1963,9 @@ export class CMAFRecordingManagement {
         userAgent: this.userAgent(),
       },
       recording: found.recording,
-      sessionID,
     })
 
-    this.clips.set(sessionID, clip)
+    adopt(clip)
     this.debug('clip-opened', () => ({
       clipID: String(clipID),
       fragment: found.fragment.index,
@@ -1685,37 +1975,63 @@ export class CMAFRecordingManagement {
     return clip
   }
 
-  // The checks a Start passes before its number is taken and again once it is saved, each refusal written as its debug event: the camera provisioned,
-  // recording allowed and published, a Camera Key the camera can encrypt with, and a fragment whose bytes are served at the place it names.
-  private startable(start: bigint): { found: { fragment: ServedFragment, recording: ServedRecording }, readiness: Extract<UploadReadiness, { kind: 'ready' }> } {
+  /* The checks an open passes before its number is taken and again once it is saved, each refusal written as its debug event: the identity it was asked
+   * under still served and the chain it carries on still live, the camera provisioned, recording allowed and published, a Camera Key the camera can
+   * encrypt with, and a fragment whose bytes are served where it opens. A cut's fragment is read from its recording as it stands, never the copy the cut
+   * clip's reader yielded, which keeps its bytes past their release.
+   */
+  private startable(at: OpenAt, identity: Identity): {
+    found: { fragment: ServedFragment, recording: ServedRecording }
+    readiness: Extract<UploadReadiness, { kind: 'ready' }>
+  } {
     const { readiness } = this
 
+    if (!this.serves(identity) || (at.chain !== undefined && at.chain.state !== 'live')) {
+      this.refuse(at, 'ended')
+    }
+
     if (readiness.kind === 'unprovisioned' || !this.policy.recordingPublished()) {
-      this.debug('start-refused-not-ready', () => ({
-        sentence: 'Buffer Upload Command refuses a Start while the camera holds no credential or no publishing point, recording is disallowed or the '
-          + 'accessory is unpublished.',
-      }))
-      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      this.refuse(at, 'not-ready')
     }
 
     // A camera that cannot encrypt a clip's video and audio refuses before any fragment is read or any event queued, and at the first check before any
     // clip number is spent.
     if (readiness.kind !== 'ready') {
-      this.debug('start-refused-keyless', () => ({
-        sentence: 'Buffer Upload Command refuses a Start while the camera holds no Camera Key it can encrypt a clip\'s video and audio with.',
-      }))
       this.refusalWarning(readiness)
-      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      this.refuse(at, 'keyless')
     }
 
-    const found = this.feed.fragmentAt(start, 'start')
+    const found = at.kind === 'cut'
+      ? {
+          fragment: at.next.recording.fragment(at.next.index),
+          recording: at.next.recording,
+        }
+      : this.feed.fragmentAt(at.start, 'start')
 
-    if (found?.fragment.bytes === undefined) {
-      this.debug('start-refused-no-recording', () => ({ sentence: 'Buffer Upload Command refuses a Start with no recording to draw on.' }))
-      throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    if (found?.fragment?.bytes === undefined) {
+      this.refuse(at, 'no-recording')
     }
 
-    return { found, readiness }
+    return {
+      found: { fragment: found.fragment, recording: found.recording },
+      readiness,
+    }
+  }
+
+  // Writes the debug event of an open's refusal, a hub's Start's own or the one the camera's own next clip states, and refuses it.
+  private refuse(at: OpenAt, refusal: Refusal): never {
+    if (at.kind === 'cut') {
+      this.debug('next-clip-refused', () => ({
+        refusal,
+        sentence: `The camera opens no next clip at fragment ${at.next.index}, because ${NEXT_REFUSALS[refusal]}`,
+      }))
+    } else {
+      const { kind, sentence } = START_REFUSALS[refusal]
+
+      this.debug(kind, () => ({ sentence }))
+    }
+
+    throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
   }
 
   /* Raises an upload-refused problem for a Start refused for want of a Camera Key the camera can encrypt a clip with: at the first such refusal since the
@@ -1745,8 +2061,11 @@ export class CMAFRecordingManagement {
     this.refusalsSinceWarning = 0
   }
 
-  // Resumes a paused clip at the fragment a Start names, refusing while that fragment's bytes are gone, the clip staying paused with its stop.
-  private resume(clip: ClipSession, start: bigint): void {
+  /* Resumes a paused clip at the fragment a Start names, refusing while that fragment's bytes are gone, the clip staying paused with its stop. Where that
+   * fragment ends past the clip's bound, the fragment opens the next clip of the chain, the Start's Session ID naming it from then on, and the paused clip
+   * finalizes at its pause's stop, sending nothing of the resume; a refused open leaves it paused.
+   */
+  private async resume(chain: ClipChain, clip: ClipSession, sessionID: bigint, start: bigint): Promise<ClipSession> {
     const found = this.feed.fragmentAt(start, 'start')
 
     if (found?.fragment.bytes === undefined) {
@@ -1754,35 +2073,109 @@ export class CMAFRecordingManagement {
       throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
     }
 
-    clip.resume(found.recording, found.fragment.index)
+    if (!clip.pastBound(found.fragment)) {
+      clip.resume(found.recording, found.fragment.index)
+
+      return clip
+    }
+
+    return await this.open({ chain, kind: 'start', start }, (opened) => {
+      clip.stopAt(start, BufferUploadStopAction.FINALIZE)
+      this.name(this.attach(chain, opened), sessionID, opened, start)
+    })
   }
 
-  // Ends every open or paused clip with CMAF Error CANCELED, each queuing its event as any ended clip does.
+  /* The cut of a clip: the chain's next open, which holds where it opens, the Stop it takes and the identity the cut ran under, queued on the management's
+   * command queue behind every hub command before it and ahead of every one after it. A clip runs only while the management serves an identity and holds
+   * the clip in a chain. The open's every outcome settles the chain: its success adds the clip, applies the Stop handed on and clears the next open, and a
+   * refusal, a failed save or a throw clears the next open and starts the chain's tail where nothing of it runs. Its rejection is taken here, a refusal and
+   * a failed save having written their debug event or raised their problem.
+   */
+  private clipCut(clip: ClipSession, carried: CarriedOn): void {
+    const chain = this.clips.get(clip)!
+    const next: NextOpen = { ...carried, identity: this.identity! }
+
+    chain.next = next
+    void this.queue.run(async () => await this.open({ chain, kind: 'cut', next }, (opened) => {
+      this.attach(chain, opened)
+
+      if (next.stop !== undefined) {
+        opened.stopAt(next.stop.place, next.stop.action)
+      }
+
+      chain.next = undefined
+    })).catch((error: unknown) => {
+      chain.next = undefined
+      this.settle(chain)
+
+      if (!(error instanceof HapStatusError)) {
+        this.debug('next-clip-failed', () => ({
+          message: errorMessage(error),
+          sentence: `The camera opens no next clip at fragment ${next.index}, because it met a failure of its own: ${errorMessage(error)}`,
+        }))
+      }
+    })
+  }
+
+  // Puts a clip in a chain and among the clips held, answering the chain.
+  private attach(chain: ClipChain, clip: ClipSession): ClipChain {
+    chain.clips.push(clip)
+    this.clips.set(clip, chain)
+
+    return chain
+  }
+
+  // Names a chain by a Session ID, with the clip its Start opened or joined and the place that Start named.
+  private name(chain: ClipChain, sessionID: bigint, clip: ClipSession, start: bigint): void {
+    chain.sessions.set(sessionID, { clip, start })
+    this.chains.set(sessionID, chain)
+  }
+
+  // Ends every open or paused clip of every chain with CMAF Error CANCELED, each queuing its event as any ended clip does, and ends each chain, which means
+  // a camera's own open queued across the boundary opens nothing.
   private cancelClips(): void {
-    for (const clip of this.clips.values()) {
+    for (const [clip, chain] of this.clips) {
+      chain.state = 'ended'
       clip.end(CMAFError.CANCELED)
     }
   }
 
-  // Keeps an ended clip's Session ID answering its Clip ID for the tail, on an unreferenced timer.
-  private clipEnded({ sessionID }: ClipSession): void {
-    const tail = setTimeout(() => {
-      this.tails.delete(sessionID)
-      this.clips.delete(sessionID)
-    }, ENDED_TAIL)
-
-    tail.unref()
-    this.tails.set(sessionID, tail)
+  // An ended clip settles its chain.
+  private clipEnded(clip: ClipSession): void {
+    this.settle(this.clips.get(clip)!)
   }
 
-  // Forgets every clip and releases each tail's timer.
-  private forgetClips(): void {
-    for (const tail of this.tails.values()) {
-      clearTimeout(tail)
+  // Starts a chain's tail once every clip of it has ended with no next open pending: its Session IDs answer for the tail, on an unreferenced timer, and the
+  // chain is then forgotten.
+  private settle(chain: ClipChain): void {
+    if (chain.state === 'forgotten' || chain.tail !== undefined || chain.next !== undefined || chain.clips.some(({ state }) => state !== 'ended')) {
+      return
     }
 
-    this.tails.clear()
-    this.clips.clear()
+    chain.tail = setTimeout(() => this.forget(chain), ENDED_TAIL)
+    chain.tail.unref()
+  }
+
+  // Forgets a chain: its tail's timer released, its Session IDs dropped from the chains held, and its clips leaving the clips held.
+  private forget(chain: ClipChain): void {
+    clearTimeout(chain.tail)
+    chain.tail = undefined
+    chain.state = 'forgotten'
+
+    for (const sessionID of chain.sessions.keys()) {
+      this.chains.delete(sessionID)
+    }
+
+    for (const clip of chain.clips) {
+      this.clips.delete(clip)
+    }
+  }
+
+  // Forgets every chain at once, at a new context and a destroy.
+  private forgetChains(): void {
+    for (const chain of new Set(this.clips.values())) {
+      this.forget(chain)
+    }
   }
 
   // The User-Agent of a clip's requests, from the camera's Accessory Information as it reads when the clip opens.
@@ -1812,11 +2205,11 @@ export class CMAFRecordingManagement {
     this.pendingKey = undefined
 
     const clips = [
-      ...this.clips.values(),
+      ...this.clips.keys(),
     ]
 
     this.cancelClips()
-    this.forgetClips()
+    this.forgetChains()
     this.events = undefined
     this.stack.dispose()
     await Promise.all(clips.map(async clip => clip.settled()))

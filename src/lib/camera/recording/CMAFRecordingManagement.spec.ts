@@ -383,12 +383,13 @@ function begin(camera: ClipCamera, wallClock: number, sound = false): void {
   camera.recording.add(camera.writer.writePacket(initializationSegment(...tracksOf(sound)), wallClock))
 }
 
-// Serves fragments live on the camera's recording, each decode time counting on from the last.
-function serve(camera: ClipCamera, count = 1): void {
+// Serves fragments live on the camera's recording, each lasting the ticks given on the video's timescale, four seconds unless named, and each decode
+// time counting on from the last.
+function serve(camera: ClipCamera, count = 1, ticks = FRAGMENT_TICKS): void {
   for (let fragment = 0; fragment < count; fragment++) {
     const written = camera.writer.writePacket(mediaFragment({
-      decodeTime: BigInt(camera.served.length) * FRAGMENT_TICKS,
-      defaultDuration: SAMPLE_DURATION,
+      decodeTime: BigInt(camera.served.length) * ticks,
+      defaultDuration: Number(ticks) / SAMPLES,
       samples: SAMPLES,
       trackId: 1,
     }), camera.wallClock)
@@ -2069,6 +2070,8 @@ describe('cMAFRecordingManagement', () => {
 
     it('seals a later recording\'s initialization segment, sent after a discontinuity as a paused clip resumes on that recording, under the content key '
       + 'the clip opened with, the closing playlist\'s key line before its map', async () => {
+      const put = vi.spyOn(IngestSession.prototype, 'put')
+
       await using camera = await clipCamera()
 
       serve(camera, 2)
@@ -2080,6 +2083,7 @@ describe('cMAFRecordingManagement', () => {
 
       expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
       await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      await lastAnswered(put)
       older.end()
       begin(camera, WALL_CLOCK + 60 * 1000)
       serve(camera, 2)
@@ -4396,6 +4400,925 @@ describe('cMAFRecordingManagement', () => {
       expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, []))
       expect(body(camera, 'session_1/index.m3u8').toString()).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",'
         + 'URI="audio1/index.m3u8"\n')
+    })
+
+    describe('a clip\'s five minutes', () => {
+      // A fragment of seven seconds on the clip camera's video timescale, which does not divide five minutes.
+      const SEVEN_SECONDS = 7n * 90000n
+
+      // The place whole seconds after the place of a fragment of the camera's recording, its first unless named.
+      function after(camera: Pick<ClipCamera, 'recording'>, seconds: number, index = 0): bigint {
+        return BigInt.asUintN(64, placeOf(camera, index) + (BigInt(seconds) << 32n))
+      }
+
+      // Serves fragments one at a time, each judged Should Record once it is served, as a hub judges a recording it watches.
+      async function serveLive(camera: ClipCamera, count: number, ticks = FRAGMENT_TICKS): Promise<void> {
+        for (let fragment = 0; fragment < count; fragment++) {
+          serve(camera, 1, ticks)
+          await judge(camera, camera.served.length - 1)
+        }
+      }
+
+      // A clip a hub's Start opens at the camera's first fragment, the fragments after it served live through the index given.
+      async function liveClip(camera: ClipCamera, through: number, ticks = FRAGMENT_TICKS): Promise<bigint> {
+        serve(camera, 1, ticks)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await serveLive(camera, through, ticks)
+
+        return clipID
+      }
+
+      // Serves a clip opened at the first fragment its fragments live through the one before the crossing fragment, and that fragment unjudged: the cut
+      // queues the next clip's open as the clip reads it, and no verdict then waits behind that open on the management's queue.
+      async function cutUnjudged(camera: ClipCamera): Promise<void> {
+        await serveLive(camera, 74)
+        serve(camera)
+      }
+
+      // Each event a management queued, read through a spy on its private enqueue, which sees an event a boundary that drops the queue leaves unread.
+      function eventsOf(enqueue: MockInstance): unknown[] {
+        return enqueue.mock.calls.map(([event]) => event)
+      }
+
+      it('ends a clip before the fragment that would end past its five minutes and carries the recording on in the next clip there, under the next '
+        + 'number with its Session Start and its own start', async () => {
+        await using camera = await clipCamera()
+
+        expect(await liveClip(camera, 75)).toBe(1n)
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+
+        expect(paths(camera).filter(path => path.startsWith('session_1/'))).toEqual([
+          'session_1/index.m3u8',
+          'session_1/high/index.m3u8',
+          'session_1/high/high.init',
+          ...segmentsOf(1n, 75),
+          'session_1/high/index.m3u8',
+        ])
+        expect(segmentsOf(1n, 75).map(path => body(camera, path))).toEqual(camera.served.slice(0, 75))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(75))
+        expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
+        expect((await clipEvents(camera, 2n)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
+        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n)
+        expect(startOf(camera, 'session_2/index.m3u8')).toBe(new Date(WALL_CLOCK + 75 * 4 * 1000).toISOString())
+      })
+
+      it('never requests the fragment that crosses a clip\'s five minutes, even where a verdict lets it into the window before the clip reads it', async () => {
+        await using camera = await clipCamera()
+
+        serve(camera)
+        await judge(camera, 0)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+
+        // The fragments after the Start are served and judged at once, before the clip has read them.
+        serve(camera, 80)
+        await judge(camera, 80)
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(75))
+      })
+
+      it('answers the hub\'s Stop at five minutes under the cut clip\'s Session ID with its Clip ID, changing nothing, and joins its Start under a new '
+        + 'Session ID to the next clip, which that Session ID then stops', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+        expect(await stopAt(camera, after(camera, 300))).toBe(1n)
+        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+
+        await serveLive(camera, 2)
+
+        expect(await stopAt(camera, endOf(camera, 77), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
+        expect(segmentsOf(2n, 3).map(path => body(camera, path))).toEqual(camera.served.slice(75))
+        expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
+      })
+
+      it('routes the hub\'s commands at five minutes by Session ID over fragments of seven seconds, which do not divide five minutes', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 42, SEVEN_SECONDS)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+        // Fragment 42 would end at 301 seconds, which is why the first clip ends at fragment 41's end, 294 seconds, and the next opens at fragment 42.
+        expect(await stopAt(camera, after(camera, 300))).toBe(1n)
+        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+
+        await serveLive(camera, 1, SEVEN_SECONDS)
+
+        expect(await stopAt(camera, after(camera, 308), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(1n, 42).map(path => body(camera, path))).toEqual(camera.served.slice(0, 42))
+        expect(segmentsOf(2n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(42))
+        expect(paths(camera).filter(path => path.startsWith('session_2/high/segment_'))).toEqual(segmentsOf(2n, 2))
+      })
+
+      it('stops the next clip at a Stop under the cut clip\'s Session ID whose place lies past five minutes', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await serveLive(camera, 2)
+
+        expect(await stopAt(camera, endOf(camera, 77))).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(2n, 3).map(path => body(camera, path))).toEqual(camera.served.slice(75, 78))
+        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(3))
+      })
+
+      it('carries a hub that writes its Stop and Start every five minutes through a third clip over fragments of seven seconds', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 42, SEVEN_SECONDS)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+        expect(await stopAt(camera, after(camera, 300))).toBe(1n)
+        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+
+        // The second clip, opened at 294 seconds, ends at fragment 83's end, 588 seconds, since fragment 84 would end at 595.
+        await serveLive(camera, 42, SEVEN_SECONDS)
+        await eventually(() => expect(paths(camera)).toContain('session_3/index.m3u8'))
+
+        expect(await stopAt(camera, after(camera, 600), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
+        expect(await startAt(camera, after(camera, 600), SESSION + 2n)).toBe(3n)
+
+        await serveLive(camera, 1, SEVEN_SECONDS)
+
+        expect(await stopAt(camera, after(camera, 602), BufferUploadStopAction.FINALIZE, SESSION + 2n)).toBe(3n)
+        expect((await ended(camera, 3n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([1n, 2n, 3n].map(clip => paths(camera).filter(path => path.startsWith(`session_${clip}/high/segment_`)).length)).toEqual([42, 42, 2])
+        expect(segmentsOf(3n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(84))
+      })
+
+      it('answers a hub\'s Start at five minutes only once the next clip\'s number is on disk, with that clip\'s Clip ID, the first clip closing at its '
+        + 'bound meanwhile', async () => {
+        const key = RecordingProvisioning.persistKey(USERNAME)
+
+        await using held = await clipCamera()
+        let writes: ReturnType<typeof holdWrites> | undefined
+
+        await liveClip(held, 0)
+        // The Start's mark save lands before the record's writes are held.
+        await HAPStorage.storage().idle()
+
+        try {
+          writes = holdWrites(key)
+          await cutUnjudged(held)
+          await writes.reached
+
+          let answered = false
+          const start = startAt(held, after(held, 300), SESSION + 1n).finally(() => {
+            answered = true
+          })
+
+          // The first clip sends its closing playlist while the number waits, and the hub's Start waits on the queue behind the open, as an event's
+          // query would.
+          await eventually(() => expect(paths(held).filter(path => path === 'session_1/high/index.m3u8')).toHaveLength(2))
+          await settle()
+
+          expect(answered).toBe(false)
+          expect(paths(held).filter(path => path.startsWith('session_2/'))).toEqual([])
+
+          writes.release()
+
+          expect(await start).toBe(2n)
+        } finally {
+          writes?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        expect((await ended(held, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(held).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
+        await eventually(() => expect(paths(held)).toContain('session_2/high/segment_1001.m4s'))
+      })
+
+      it('leaves the first clip cut and the next unopened when the next clip\'s number cannot be saved, raising the storage problem, the hub\'s Start '
+        + 'opening a clip of its own and the chain answering for its tail', async () => {
+        vi.useFakeTimers({
+          shouldAdvanceTime: true,
+          toFake: ['setTimeout', 'clearTimeout'],
+        })
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const key = RecordingProvisioning.persistKey(USERNAME)
+        const { problems, reporter } = problemsOf(CAMERA)
+
+        await using failed = await clipCamera({ reporter })
+        let failing: ReturnType<typeof failWrites> | undefined
+
+        await liveClip(failed, 0)
+        await HAPStorage.storage().idle()
+
+        try {
+          failing = failWrites(key, 'ENOSPC')
+          await serveLive(failed, 75)
+
+          expect((await ended(failed, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+          await eventually(() => expect(problems).toEqual([
+            {
+              accessoryUUID: CAMERA,
+              error: expect.objectContaining({ code: 'ENOSPC' }),
+              kind: 'storage-failed',
+              level: 'warning',
+              sentence: expect.stringMatching(/^The camera could not save the number of its own next clip, /),
+            },
+          ]))
+        } finally {
+          failing?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        expect(paths(failed).filter(path => !path.startsWith('session_1/'))).toEqual([])
+
+        // The hub's Start opens a clip of its own, the number the failed save spent passed over.
+        expect(await startAt(failed, after(failed, 300), SESSION + 1n)).toBe(3n)
+        await eventually(() => expect(paths(failed)).toContain('session_3/high/segment_1001.m4s'))
+        await vi.advanceTimersByTimeAsync(60 * 1000)
+
+        await expect(stopAt(failed, after(failed, 300))).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
+      })
+
+      it('finalizes a paused clip at its pause\'s stop when its resume names a fragment ending past its five minutes, the Start opening the next clip '
+        + 'there under its own Session ID', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 49)
+
+        expect(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE)).toBe(1n)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1050.m4s'))
+        await lastAnswered(put)
+        await serveLive(camera, 26)
+
+        expect(await startAt(camera, after(camera, 300))).toBe(2n)
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+
+        expect(await stopAt(camera, endOf(camera, 75))).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 50))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(50))
+        expect(segmentsOf(2n, 1).map(path => body(camera, path))).toEqual([camera.served[75]])
+      })
+
+      it('cuts a clip at the bound and hands the next clip a Stop that came before the crossing fragment with its place past the bound', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 74)
+
+        // The Stop names 310 seconds while the fragments served end at 300, which is why the clip keeps its place until the cut hands it on.
+        expect(await stopAt(camera, after(camera, 310))).toBe(1n)
+        await serveLive(camera, 3)
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
+        expect(segmentsOf(2n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(75, 77))
+        expect(paths(camera).filter(path => path.startsWith('session_2/high/segment_'))).toEqual(segmentsOf(2n, 2))
+      })
+
+      it('hands the next clip a Stop that runs while that clip\'s open still waits on the queue, its place past the hub\'s own cut', async () => {
+        const key = RecordingProvisioning.persistKey(USERNAME)
+
+        await using camera = await clipCamera()
+        let writes: ReturnType<typeof holdWrites> | undefined
+
+        await liveClip(camera, 74)
+        // The Start's mark save lands before the record's writes are held.
+        await HAPStorage.storage().idle()
+
+        try {
+          writes = holdWrites(key)
+
+          // Another session's Start holds the queue on its number's save and the Stop waits behind it. The crossing fragment then cuts the clip, which
+          // queues the camera's own open behind the Stop.
+          const other = startAt(camera, placeOf(camera, 74), SESSION + 9n)
+
+          await writes.reached
+
+          const stop = stopAt(camera, after(camera, 310))
+
+          await settle()
+          serve(camera)
+          await settle()
+          writes.release()
+
+          expect(await other).toBe(2n)
+          expect(await stop).toBe(1n)
+        } finally {
+          writes?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        await serveLive(camera, 3)
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 3n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_3/high/segment_'))).toEqual(segmentsOf(3n, 2))
+      })
+
+      it.each([
+        [
+          'recording switched off',
+          (camera: ClipCamera): void => {
+            camera.recordingService.updateCharacteristic(Characteristic.Active, false)
+          },
+        ],
+        [
+          'a factory reset',
+          (camera: ClipCamera): void => {
+            camera.management.handleFactoryReset()
+            camera.feed.clear()
+          },
+        ],
+        [
+          'a context naming another identity',
+          (camera: ClipCamera): void => {
+            camera.management.handleAccessoryContext(context(OTHER_USERNAME))
+          },
+        ],
+        [
+          'a destroy',
+          async (camera: ClipCamera): Promise<void> => {
+            await camera.management.destroy()
+          },
+        ],
+      ] as const)('ends a cut clip still sending and its next clip with CMAF Error CANCELED at %s, each queuing its event, and settles both', async (_name, boundary) => {
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1075.m4s': [
+              { hold: true },
+            ],
+          }),
+        })
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1075.m4s', 'session_2/high/segment_1001.m4s'])))
+
+        const clips = [
+          // @ts-expect-error: private access
+          ...camera.management.clips.keys(),
+        ]
+        const enqueue = vi.spyOn(camera.management, 'enqueue')
+
+        expect(clips.map(({ state }) => state)).toEqual(['uploading', 'uploading'])
+        await boundary(camera)
+        await Promise.all(clips.map(async clip => await clip.settled()))
+
+        expect(clips.map(({ state }) => state)).toEqual(['ended', 'ended'])
+        expect(eventsOf(enqueue)).toEqual([1n, 2n].map(cmafSessionID => ({ cmafError: CMAFError.CANCELED, cmafSessionID, type: CameraBufferEventType.CMAF_ERROR })))
+      })
+
+      it('opens no next clip after a clip that ends on a failure, the hub\'s next Start opening one of its own', async () => {
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_2/high/segment_1001.m4s': [
+              { status: 400 },
+            ],
+          }),
+        })
+
+        await liveClip(camera, 75)
+
+        expect(await ended(camera, 2n)).toMatchObject({ cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
+
+        await serveLive(camera, 75)
+        await sleep(100)
+
+        expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
+        expect(await startAt(camera, after(camera, 600), SESSION + 1n)).toBe(3n)
+        await eventually(() => expect(paths(camera)).toContain('session_3/high/segment_1001.m4s'))
+        expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[150])
+      })
+
+      it('refuses a Stop under any of a chain\'s Session IDs sixty seconds after its last clip ended, its clips gone from the ones the management holds', async () => {
+        vi.useFakeTimers({
+          shouldAdvanceTime: true,
+          toFake: ['setTimeout', 'clearTimeout'],
+        })
+
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+        expect(await stopAt(camera, endOf(camera, 75), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        // @ts-expect-error: private access
+        expect(camera.management.clips.size).toBe(2)
+        expect(await stopAt(camera, endOf(camera, 75))).toBe(1n)
+
+        await vi.advanceTimersByTimeAsync(60 * 1000)
+
+        for (const sessionID of [SESSION, SESSION + 1n]) {
+          await expect(stopAt(camera, endOf(camera, 75), BufferUploadStopAction.FINALIZE, sessionID)).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
+        }
+
+        // @ts-expect-error: private access
+        expect(camera.management.clips.size).toBe(0)
+      })
+
+      it('answers the hub\'s Start at five minutes with the next clip\'s Clip ID once a 208 has moved that clip\'s folder', async () => {
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_2/index.m3u8': [
+              { status: 208 },
+            ],
+          }),
+        })
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_3/high/segment_1001.m4s'))
+
+        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+
+        await serveLive(camera, 1)
+
+        expect(await stopAt(camera, endOf(camera, 76), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(3n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(75))
+        expect(paths(camera).filter(path => path.startsWith('session_4/'))).toEqual([])
+      })
+
+      it('cuts a paused and resumed clip where its fragments pass five minutes from its first fragment\'s place, whatever the media it sent', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 24)
+
+        expect(await stopAt(camera, endOf(camera, 24), BufferUploadStopAction.PAUSE)).toBe(1n)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1025.m4s'))
+        await lastAnswered(put)
+        await serveLive(camera, 13)
+
+        expect(await startAt(camera, after(camera, 150))).toBe(1n)
+
+        await serveLive(camera, 38)
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+
+        // The clip sent fragments 0 to 24 and 37 to 74, 252 seconds of media, and fragment 75 would end at 304 seconds from its first place.
+        expect(segmentsOf(1n, 63).map(path => body(camera, path))).toEqual([
+          ...camera.served.slice(0, 25),
+          ...camera.served.slice(37, 75),
+        ])
+        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toHaveLength(63)
+        expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
+      })
+
+      it.each([
+        [
+          'a context naming another identity',
+          (camera: ClipCamera): void => {
+            camera.management.handleAccessoryContext(context(OTHER_USERNAME))
+          },
+        ],
+        [
+          'recording switched off and on',
+          (camera: ClipCamera): void => {
+            camera.recordingService.updateCharacteristic(Characteristic.Active, false)
+            camera.recordingService.updateCharacteristic(Characteristic.Active, true)
+          },
+        ],
+        [
+          'a destroy',
+          async (camera: ClipCamera): Promise<void> => {
+            await camera.management.destroy()
+          },
+        ],
+        [
+          'a factory reset',
+          (camera: ClipCamera): void => {
+            camera.management.handleFactoryReset()
+            camera.feed.clear()
+          },
+        ],
+        [
+          'a clear of the served recordings',
+          (camera: ClipCamera): void => {
+            camera.feed.clear()
+          },
+        ],
+      ] as const)('opens no next clip when %s comes while its number waits for the disk', async (_name, boundary) => {
+        await using camera = await clipCamera()
+        const key = RecordingProvisioning.persistKey(USERNAME)
+        let writes: ReturnType<typeof holdWrites> | undefined
+        const enqueue = vi.spyOn(camera.management, 'enqueue')
+
+        await liveClip(camera, 0)
+        // The Start's mark save lands before the record's writes are held.
+        await HAPStorage.storage().idle()
+
+        const rejections = await unhandledRejections(async () => {
+          try {
+            writes = holdWrites(key)
+            await cutUnjudged(camera)
+            await writes.reached
+            await boundary(camera)
+            writes.release()
+          } finally {
+            writes?.restore()
+            await HAPStorage.storage().settled(key)
+          }
+        })
+
+        expect(rejections).toEqual([])
+        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
+        expect(eventsOf(enqueue).filter(event => (event as { cmafSessionID?: bigint }).cmafSessionID === 2n)).toEqual([])
+        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n)
+      })
+
+      it('opens its own clip at a Start under a new Session ID that names a later recording inside the next clip\'s five minutes', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        begin(camera, WALL_CLOCK + 301 * 1000)
+        serve(camera)
+        await judge(camera, 0)
+
+        expect(await startAt(camera, placeOf(camera, 0), SESSION + 1n)).toBe(3n)
+        await eventually(() => expect(paths(camera)).toContain('session_3/high/segment_1001.m4s'))
+        expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[0])
+      })
+
+      it('stops the next clip at a Stop under the cut clip\'s Session ID at seven minutes, and opens a clip of its own at a later Start under a new '
+        + 'Session ID inside the stopped clip\'s five minutes', async () => {
+        // The next clip's first segment is answered late, which is why it still holds its stop when the later Start comes.
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_2/high/segment_1001.m4s': [
+              { delay: 1500, status: 201 },
+            ],
+          }),
+        })
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+        await serveLive(camera, 29)
+
+        expect(await stopAt(camera, after(camera, 420))).toBe(2n)
+
+        await serveLive(camera, 6)
+
+        expect(await startAt(camera, after(camera, 440), SESSION + 1n)).toBe(3n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(2n, 30).map(path => body(camera, path))).toEqual(camera.served.slice(75, 105))
+        expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[110])
+      })
+
+      it('opens the next clip holding the stop of a StartAndStop past five minutes with its action, finalizing there', async () => {
+        await using camera = await clipCamera()
+
+        serve(camera)
+        await judge(camera, 0)
+
+        expect(await command(camera, {
+          command: BufferUploadCommandType.START_AND_STOP,
+          sessionID: SESSION,
+          start: placeOf(camera, 0),
+          stop: after(camera, 320),
+          stopAction: BufferUploadStopAction.FINALIZE,
+        })).toBe(1n)
+
+        await serveLive(camera, 80)
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
+        expect(segmentsOf(2n, 5).map(path => body(camera, path))).toEqual(camera.served.slice(75, 80))
+        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(5))
+      })
+
+      it('pauses and resumes the next clip, joined by no Start, at commands under the cut clip\'s Session ID past five minutes', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await serveLive(camera, 29)
+
+        expect(await stopAt(camera, after(camera, 420), BufferUploadStopAction.PAUSE)).toBe(2n)
+        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1030.m4s'))
+        await lastAnswered(put)
+        await serveLive(camera, 6)
+
+        expect(await startAt(camera, after(camera, 440))).toBe(2n)
+        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1031.m4s'))
+        expect(await stopAt(camera, endOf(camera, 110))).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(2n, 31).map(path => body(camera, path))).toEqual([
+          ...camera.served.slice(75, 105),
+          camera.served[110],
+        ])
+      })
+
+      it('sets the stop of the next clip, joined by no Start, at a StartAndStop under the cut clip\'s Session ID past five minutes', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await serveLive(camera, 3)
+
+        expect(await command(camera, {
+          command: BufferUploadCommandType.START_AND_STOP,
+          sessionID: SESSION,
+          start: after(camera, 310),
+          stop: endOf(camera, 78),
+          stopAction: BufferUploadStopAction.FINALIZE,
+        })).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(2n, 4).map(path => body(camera, path))).toEqual(camera.served.slice(75, 79))
+        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(4))
+      })
+
+      it('joins a Start under a new Session ID to the clip the camera opened whose first place lies nearest it, of two open on one recording', async () => {
+        await using camera = await clipCamera()
+
+        serve(camera, 11)
+        await judge(camera, 0)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+
+        await judge(camera, 10)
+
+        expect(await startAt(camera, placeOf(camera, 10), SESSION + 1n)).toBe(2n)
+
+        await serveLive(camera, 75)
+        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_3/high/segment_1001.m4s', 'session_4/high/segment_1001.m4s'])))
+
+        expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[75])
+        expect(body(camera, 'session_4/high/segment_1001.m4s')).toEqual(camera.served[85])
+        expect(await startAt(camera, placeOf(camera, 85), SESSION + 2n)).toBe(4n)
+      })
+
+      it('joins a Start under a new Session ID a second before the next clip\'s first place, inside half that clip\'s first fragment, to the next clip, '
+        + 'opening no third', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+        // Fragment 75, the next clip's first, opens at 300 seconds and lasts four, which is why a Start at 299 seconds lies inside half of it.
+        expect(await startAt(camera, after(camera, 299), SESSION + 1n)).toBe(2n)
+
+        await serveLive(camera, 1)
+
+        expect(await stopAt(camera, endOf(camera, 76), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(2n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(75, 77))
+        expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
+      })
+
+      it('answers a Stop under the cut clip\'s Session ID a second past five minutes, inside half the next clip\'s first fragment, with the cut clip\'s '
+        + 'Clip ID, the next clip holding no stop', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+        expect(await stopAt(camera, after(camera, 301))).toBe(1n)
+
+        // @ts-expect-error: private access
+        const [, next] = camera.management.clips.keys()
+
+        expect(next.bounded).toBe(false)
+
+        // A Stop past the margin reaches the next clip, which has sent every fragment since its first.
+        await serveLive(camera, 2)
+
+        expect(await stopAt(camera, endOf(camera, 77))).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(2n, 3).map(path => body(camera, path))).toEqual(camera.served.slice(75, 78))
+        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(3))
+      })
+
+      it('answers a Stop under the cut clip\'s Session ID sixty seconds after the next clip failed while the cut clip still sends, and cancels the cut '
+        + 'clip at a destroy', async () => {
+        vi.useFakeTimers({
+          shouldAdvanceTime: true,
+          toFake: ['setTimeout', 'clearTimeout'],
+        })
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1075.m4s': [
+              { hold: true },
+            ],
+            'session_2/high/segment_1001.m4s': [
+              { status: 400 },
+            ],
+          }),
+        })
+
+        await liveClip(camera, 75)
+
+        expect(await ended(camera, 2n)).toMatchObject({ cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1075.m4s'))
+        // The chain's tail is sixty seconds, and a chain whose cut clip still sends has not begun it.
+        await vi.advanceTimersByTimeAsync(60 * 1000)
+
+        expect(await stopAt(camera, endOf(camera, 74))).toBe(1n)
+
+        const enqueue = vi.spyOn(camera.management, 'enqueue')
+
+        await camera.management.destroy()
+
+        expect(eventsOf(enqueue)).toEqual([
+          { cmafError: CMAFError.CANCELED, cmafSessionID: 1n, type: CameraBufferEventType.CMAF_ERROR },
+        ])
+      })
+
+      it('keeps a paused clip paused, sending no closing playlist, when its resume on a fragment ending past five minutes is refused for a clip number '
+        + 'that cannot be saved', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const key = RecordingProvisioning.persistKey(USERNAME)
+
+        await using camera = await clipCamera()
+        let failing: ReturnType<typeof failWrites> | undefined
+
+        await liveClip(camera, 49)
+
+        expect(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE)).toBe(1n)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1050.m4s'))
+        await lastAnswered(put)
+        await serveLive(camera, 26)
+        await HAPStorage.storage().idle()
+
+        try {
+          failing = failWrites(key, 'ENOSPC')
+          await expect(startAt(camera, after(camera, 300))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        } finally {
+          failing?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        await sleep(100)
+
+        // @ts-expect-error: private access
+        const [clip] = camera.management.clips.keys()
+
+        expect(clip.state).toBe('paused')
+        expect(paths(camera).filter(path => path === 'session_1/high/index.m3u8')).toHaveLength(1)
+        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
+      })
+
+      it('opens nothing at a resume on a fragment ending past five minutes when recording is switched off and on while the next clip\'s number waits '
+        + 'for the disk', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const key = RecordingProvisioning.persistKey(USERNAME)
+
+        await using camera = await clipCamera()
+        const enqueue = vi.spyOn(camera.management, 'enqueue')
+        let writes: ReturnType<typeof holdWrites> | undefined
+
+        await liveClip(camera, 49)
+
+        expect(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE)).toBe(1n)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1050.m4s'))
+        await lastAnswered(put)
+        await serveLive(camera, 26)
+        await HAPStorage.storage().idle()
+
+        try {
+          writes = holdWrites(key)
+
+          const start = startAt(camera, after(camera, 300))
+
+          await writes.reached
+          camera.recordingService.updateCharacteristic(Characteristic.Active, false)
+          camera.recordingService.updateCharacteristic(Characteristic.Active, true)
+          writes.release()
+
+          await expect(start).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        } finally {
+          writes?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        await sleep(100)
+
+        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
+        expect(eventsOf(enqueue).filter(event => (event as { cmafSessionID?: bigint }).cmafSessionID === 2n)).toEqual([])
+      })
+
+      it('joins a StartAndStop under a new Session ID at the next clip\'s first place to the next clip, which finalizes at its stop, opening no third', async () => {
+        await using camera = await clipCamera()
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+        // The stop names fragment 79's end, 320 seconds, before that fragment is served.
+        expect(await command(camera, {
+          command: BufferUploadCommandType.START_AND_STOP,
+          sessionID: SESSION + 1n,
+          start: placeOf(camera, 75),
+          stop: after(camera, 320),
+          stopAction: BufferUploadStopAction.FINALIZE,
+        })).toBe(2n)
+
+        await serveLive(camera, 4)
+
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(2n, 5).map(path => body(camera, path))).toEqual(camera.served.slice(75, 80))
+        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(5))
+        expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
+      })
+
+      it('keeps no fragment in a cut clip that ends with its last segment in flight, no field of the clip or of its tracks holding one', async () => {
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1075.m4s': [
+              { hold: true },
+            ],
+          }),
+        })
+
+        await liveClip(camera, 75)
+        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1075.m4s', 'session_2/high/segment_1001.m4s'])))
+
+        // @ts-expect-error: private access
+        const [clip] = camera.management.clips.keys()
+
+        camera.recordingService.updateCharacteristic(Characteristic.Active, false)
+        await clip.settled()
+
+        // A fragment's bytes, or a fragment the clip read with its segments, standing alone or in a list.
+        const holdsFragment = (value: unknown): boolean => Array.isArray(value)
+          ? value.some(holdsFragment)
+          : Buffer.isBuffer(value) || (typeof value === 'object' && value !== null && Object.hasOwn(value, 'fragment') && Object.hasOwn(value, 'segments'))
+        // @ts-expect-error: private access
+        const { pending, requested, tracks } = clip
+
+        expect(clip.state).toBe('ended')
+        expect([pending, requested]).toEqual([[], []])
+        expect([clip, ...tracks!].flatMap(holder => Object.entries(holder).filter(([, value]) => holdsFragment(value)).map(([name]) => name))).toEqual([])
+      })
+
+      it('hands the next clip the stop of a StartAndStop under the cut clip\'s Session ID that runs while that clip\'s open still waits on the queue, '
+        + 'the next clip finalizing there', async () => {
+        const key = RecordingProvisioning.persistKey(USERNAME)
+
+        await using camera = await clipCamera()
+        let writes: ReturnType<typeof holdWrites> | undefined
+
+        await liveClip(camera, 74)
+        // The Start's mark save lands before the record's writes are held.
+        await HAPStorage.storage().idle()
+
+        try {
+          writes = holdWrites(key)
+
+          // Another session's Start holds the queue on its number's save and the StartAndStop waits behind it, its place past the hub's own cut and its
+          // stop at fragment 79's end, 320 seconds. The crossing fragment then cuts the clip, which queues the camera's own open behind the StartAndStop.
+          const other = startAt(camera, placeOf(camera, 74), SESSION + 9n)
+
+          await writes.reached
+
+          const both = command(camera, {
+            command: BufferUploadCommandType.START_AND_STOP,
+            sessionID: SESSION,
+            start: after(camera, 304),
+            stop: after(camera, 320),
+            stopAction: BufferUploadStopAction.FINALIZE,
+          })
+
+          await settle()
+          serve(camera)
+          await settle()
+          writes.release()
+
+          expect(await other).toBe(2n)
+          expect(await both).toBe(1n)
+        } finally {
+          writes?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        await serveLive(camera, 4)
+
+        expect((await ended(camera, 3n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(3n, 5).map(path => body(camera, path))).toEqual(camera.served.slice(75, 80))
+        expect(body(camera, 'session_3/high/index.m3u8').toString()).toBe(closing(5))
+      })
     })
   })
 
