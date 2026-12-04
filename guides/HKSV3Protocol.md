@@ -66,7 +66,7 @@ It starts long before anything moves in front of the camera.
 
 **When the hub sees something worth keeping, it tells the camera to start uploading.** The command names a moment in time, usually the start of the fragment just before the interesting one. From there the camera sends the recording to its publishing point as an ordinary HTTP Live Streaming clip: a playlist, then the video and audio in pieces, then a closing playlist. Every piece of video and audio is encrypted before it leaves, under a key derived from the Camera Key. iCloud stores it without being able to read it.
 
-**When the hub loses interest, it tells the camera to stop and finish the clip.** The camera sends the closing playlist, and a moment later the clip is in your Home app's timeline. If the action just keeps going, the hub cuts the recording into clips of five minutes each and carries on.
+**When the hub loses interest, it tells the camera to stop and finish the clip.** The camera sends the closing playlist, and a moment later the clip is in your Home app's timeline. If the action just keeps going, the recording is cut into clips of five minutes each, and it carries on in the next.
 
 Two things about this surprised me, and both are worth knowing.
 
@@ -618,7 +618,8 @@ The recording is fragmented MP4, sent as HAP's data stream recordings always hav
 - The initialization segment is an `ftyp` box and a `moov` box.
 - Each fragment is a `prft` box, a `moof` box and an `mdat` box.
 - A fragment opens on a keyframe. Four-second fragments are what HAP asks for, and five-second fragments from a camera whose keyframes come five seconds apart were taken as well.
-- The recording starts before the motion does. The first fragment is the camera's prebuffer, and the first two fragments usually leave together.
+- The recording starts before the motion does where the camera keeps its recent video. The first fragment is the camera's prebuffer, and the first two
+  fragments usually leave together.
 - H.264 under the `avc1` sample entry and HEVC under `hvc1` are both judged, with AAC-LC or Opus sound.
 
 **The `prft` box is required**, and it's the single most important thing in this section that isn't written down anywhere. It's the producer reference time box of the ISO base media file format, and it tells the hub what time on the clock a fragment began. With it in front of every fragment, a hub analyzes each fragment and tells the camera what it thinks. Without it, a hub pulls the same recording to the same normal close, says nothing, and nothing is kept. Appendix A has its layout.
@@ -627,7 +628,7 @@ A hub takes the clock time of the **first** fragment from its box, and counts fo
 
 That time is **not required** to be the moment the video was taken. A recording whose box stated the moment it was sent, over video from several seconds earlier, was judged and kept, and one stamped with the time its first picture was taken was **accepted** the same way. State the true time. Every timestamp a hub writes back counts from it, and it's what lets a clip stand in the timeline where its video happened (section 8).
 
-**In HAP-NodeJS** a recording is stamped with the time its first picture was taken: the time the plugin's own stream states for it in a `prft` box where it carries one, and the moment the picture arrived otherwise.
+**In HAP-NodeJS** a recording is stamped with the time its first picture was taken, read on its stream's clock: from the times the plugin's own stream states in its `prft` boxes where it carries them, exactly as stated where they agree with its own times, and otherwise from the earliest its pictures arrived against their place in it.
 
 **A hub waits about 16 seconds for the first fragment.** A camera that answered the open and then sent nothing had its stream closed by the hub with the reason TIMEOUT, between 16 and 17 seconds after the open, on both of my hubs. A first fragment sent 15 seconds after the open was **accepted**, and its clip was kept like any other. One sent at 16 seconds was taken too, once, and I wouldn't count on it.
 
@@ -636,8 +637,11 @@ That time is **not required** to be the moment the video was taken. A recording 
 - A hub that timed out asked once more, 5 seconds after its close, while Motion Detected was still raised. After a second timeout it didn't ask again, and where motion had already cleared it didn't ask a second time at all.
 - A recording that starts late carries no video from before the motion. The hub judged it as usual, and its clip showed in the Home app's timeline and played.
 
-**In HAP-NodeJS** a camera that can't keep its stream open states the recording mode `'onDemand'`. The library asks for its stream at the hub's open, and the recording
-opens at the stream's first decodable keyframe. It carries the lead-up the plugin's stream brings, and nothing from before the open where the stream brings none.
+**In HAP-NodeJS** each tier a camera records is buffered or on demand. A tier is buffered where the camera states a prebuffer and the tier isn't marked on
+demand, and a camera that can't keep its streams open states no prebuffer, or marks the tiers it can't keep open. The library asks for each tier on demand at
+the hub's open. A hub's recording is pulled from the best buffered tier, and opens at once on its recent video. Where every tier is on demand it's pulled from
+the best tier and opens at that stream's first decodable keyframe, carrying the lead-up the plugin's stream brings, and nothing from before the open where the
+stream brings none.
 
 One recording was refused outright. Its samples had been nudged by a tick to keep their decode times apart, which left some composition offsets below zero, and more than one hub closed it at once with the reason UNEXPECTED_FAILURE. The same picture and sound, cut cleanly by duration, was taken. I didn't work out which detail the hubs objected to. Give every sample its true time.
 
@@ -671,6 +675,10 @@ So a clip is always a run of whole fragments of the recording the hub just pulle
 - If the camera ends the recording stream itself, the hub writes its upload command at once and the clip can still be finalized.
 - After Stop, a hub asks nothing more about the clip.
 
+**In HAP-NodeJS** the camera ends a clip itself where its next fragment would end more than 300 seconds after the clip's start, and carries the recording on at
+once in a new clip. A hub's Start under a new Session ID inside that new clip joins it, and is answered its Clip ID. A level's segment goes in the clip of
+the fragment its first picture falls in, and one that would end more than 300 seconds after its clip's start goes in neither clip.
+
 I've never seen a hub write the StartAndStop command or the Pause stop action, and no hub has ever read the event queue: none subscribed to Buffer Event Sequence Number or wrote Buffer Event Command.
 
 **A recording a hub pulled, judged and commanded leaves no clip unless the camera uploads one.** The pulled recording is the hub's analysis feed, and it supplies the picture you see in a notification and beside an event in the timeline. The clip itself is the upload.
@@ -700,25 +708,51 @@ A clip goes to the publishing point as HTTP Live Streaming over CMAF: playlists 
 
 #### The Objects
 
-Every clip lives in a folder of its own beneath the publishing point, `session_<N>/`. Here's a whole clip, in the order it's sent.
+Every clip lives in a folder of its own beneath the publishing point, `session_<N>/`. Here's a whole clip of three video levels and the sound, in the order each
+track sends its objects. The multivariant playlist goes first and alone. The tracks then go side by side, each sending its own media playlist, its
+initialization segment and its segments in that order, one object at a time, and the closing media playlists go last.
 
-| Order | Path Under `session_<N>/`      | What It Is                                                                   | Content Type                    |
-| ----- | ------------------------------ | ---------------------------------------------------------------------------- | ------------------------------- |
-| 1     | `index.m3u8`                   | The multivariant playlist.                                                   | `application/vnd.apple.mpegurl` |
-| 2     | `high/index.m3u8`              | The media playlist, listing no segments yet.                                 | `application/vnd.apple.mpegurl` |
-| 3     | `high/high.init`               | The initialization segment.                                                  | `video/mp4`                     |
-| 4     | `high/segment_1001.m4s` and on | The media segments, in order.                                                | `video/iso.segment`             |
-| 5     | `high/index.m3u8`              | The media playlist again, listing every segment and ending `#EXT-X-ENDLIST`. | `application/vnd.apple.mpegurl` |
+| Order | Path Under `session_<N>/`                                                                                 | What It Is                                                                            | Content Type                    |
+| ----- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------- |
+| 1     | `index.m3u8`                                                                                              | The multivariant playlist.                                                            | `application/vnd.apple.mpegurl` |
+| 2     | `high/index.m3u8`, `mid/index.m3u8`, `low/index.m3u8` and `audio1/index.m3u8`                             | Each track's media playlist, listing no segments yet.                                 | `application/vnd.apple.mpegurl` |
+| 3     | `high/high.init`, `mid/mid.init`, `low/low.init` and `audio1/audio1.init`                                 | Each track's initialization segment.                                                  | `video/mp4`                     |
+| 4     | `high/segment_1001.m4s`, `mid/segment_1001.m4s`, `low/segment_1001.m4s`, `audio1/segment_1001.m4s` and on | Each track's media segments by number, on that track's own count.                     | `video/iso.segment`             |
+| 5     | `high/index.m3u8`, `mid/index.m3u8`, `low/index.m3u8` and `audio1/index.m3u8`                             | Each track's media playlist again, listing every segment and ending `#EXT-X-ENDLIST`. | `application/vnd.apple.mpegurl` |
 
 Each of these is answered 201.
 
-- **The picture and the sound can share one track file**, as above, or go as a video track and an audio track with a playlist each. Both play.
+- **The picture and the sound can share one track file, or go as a video track and an audio track with a playlist each**, as above. Both play.
+- **A clip can carry several video levels**, each a track of its own with a stream line of its own in the multivariant playlist. A clip of several levels sent
+  this way, the tracks side by side and each track's objects in order, was accepted and plays, and so was a clip whose one video track was called `mid`.
+- **A level can leave a segment out.** A clip whose `mid` left out one segment, its closing playlist listing that segment's `#EXTINF` line, then `#EXT-X-GAP`,
+  then its name, was accepted, every object answered 201, and plays, the Home app moving among all three levels. I sent it by hand, the hole in one level alone
+  and every other track whole, the levels on one clock.
+- **Every track can leave out the same segment.** A clip whose every track left out its second segment, each closing playlist listing it as its `#EXTINF`
+  line, then `#EXT-X-GAP`, then its name, was accepted, every object answered 201, and plays past the hole. So did a clip whose every track left out four of
+  its eight segments, two of them in a row. I sent both by hand, the levels on one clock with shared segment boundaries, every track's hole covering the same
+  seconds. I haven't read what the Home app shows at a hole, or sent a clip whose first or last segment is missing from every track.
+- **In HAP-NodeJS** the picture and the sound each go as a track of their own, and each tier a camera records is a video level named by its quality: Highest,
+  High, Medium and Low as `highest`, `high`, `mid` and `low`. The tier a hub's recording is pulled from is listed first, then the others from Highest to Low, then
+  `audio1`. A camera that records one High tier without sound sends `high` alone.
+- **In HAP-NodeJS** a clip carries the tier a hub's recording is pulled from and each other level whose video is running when the clip's multivariant playlist
+  goes out. A level that hasn't begun by then joins a later clip. A tier the camera records on demand is started at the hub's open, and it's in that recording's
+  first clip where its stream brings a keyframe before the hub asks for the clip, which in testing a hub did 3.2 and 4.1 seconds after its open. A clip whose
+  best track begins after a lower one plays, though the move up to the best track isn't always smooth. A level that ends early lists what it sent, and any gap,
+  in its closing playlist, and the other tracks go on. A clip that a Pause stops and a Start resumes on a later recording carries no level past the resume: the
+  first video track carries on with a discontinuity, and every level ends for the rest of that clip. No hub has been seen to pause, and this is a rule of the
+  library's own.
+- **In HAP-NodeJS** a segment of any track the library let go before it was sent, as it does with the oldest video when its store is full, is listed in that
+  track's closing playlist under `#EXT-X-GAP` with its own duration, nothing is sent for it, and the clip goes on. A segment already on its way is sent whole.
+- **In HAP-NodeJS** a clip's tracks share one connection, with one object of each track in flight. Any failure of that connection, a 503 for one object among
+  them, fails every object in flight, and each of those tracks sends its object again on a new connection a second later. Each such repeat counts against its
+  own track, which repeats at most twice in a clip, and a failure past that, or one a repeat can't cure, such as a 400, ends the clip.
 - The names aren't fixed. Tracks called `video` and `audio`, and segments numbered from 1, were accepted. So were segments without the `x-extinf-duration` header my uploads carry, and playlists without `#EXT-X-PLAYLIST-TYPE:EVENT`.
 - **The media playlist's target duration can stand well above its segments' length.** Playlists that stated 15 and 40 over four-second segments were **accepted**, as were the playlists before them that stated 4 or 5, and their clips play. State one number, the same in the opening playlist and the closing one.
 - A segment may be the very bytes the camera served the hub: a `prft`, a `moof` and an `mdat`. Segments that open with `styp` and `sidx` boxes are accepted as well.
 - **A camera can upload while the hub is still pulling.** Send the playlists and the initialization segment at the Start, each segment as it's produced, and the closing playlist after the Stop. There's no need to hold a clip until it's whole.
 
-**In HAP-NodeJS** a clip's media playlist states one target duration, in its opening form and its closing form: the longest segment the camera's recording can cut, which is its prebuffer plus ten seconds: 15 at the default prebuffer, and 10 for a camera that records on demand.
+**In HAP-NodeJS** a clip's media playlists each state one target duration, the same for every track and in each playlist's opening form and its closing form: the longest segment the camera's recording can cut, which is its prebuffer plus ten seconds: 15 for a camera that buffers a tier at 5000 milliseconds, and 10 where every tier the camera records is on demand.
 
 The playlists are in appendix A.
 
@@ -770,7 +804,9 @@ The service also accepts a clip with no encryption at all, and the Home app play
 - **A clip is placed in the timeline at the time its sealed date line states**, to the second. Clips whose lines stated times ten, fifteen and twenty minutes before they were sent stood at those times, and a camera's own clips stood at the start of their video, lead-up included. _Inferred_: it's the Home app that reads the line. The service takes a clip that carries it as it takes any other.
 - **Without that line, a clip is placed at the moment its first object arrives**, and nothing else moves it: not the times in its `prft` boxes, not an `#EXT-X-PROGRAM-DATE-TIME` line, not the timestamps of the hub's command. A clip sent ten minutes after its command stood ten minutes late.
 - The Home app ties a hub's event to an uploaded recording that starts within 5.0 seconds of where it expects one. A clip with no date line is dated by its arrival, which puts it later than the hub's own reckoning of where the recording began, and one event whose expected start fell eight seconds before the upload arrived was dropped. State the clip's start, and start uploading the moment the Start comes.
-- Clips that overlap in time show as one clip, and so do two clips that meet end to end, as a hub's own cut at 300 seconds leaves them. Either way the one clip played with a brief stutter where its second clip begins.
+- Clips that overlap in time show as one clip, and so do two clips that meet end to end, as a cut at 300 seconds leaves them. Either way the one clip played with a brief stutter where its second clip begins.
+- **A clip of several video levels plays, and the Home app steps between them.** Levels whose keyframes and segment boundaries differ played on one clock, and
+  so did a clip whose other levels began after its first, which the Home app started on that first level, and one whose level ended early.
 - **A clip needs nothing from the camera to play.** It plays while the camera is switched off.
 - The timeline shows the clips of whichever recording path the camera's current services belong to. A camera that moves from HAP's older recording to HKSV3 seems to lose its old clips, and gets them back if it returns. They're hidden, not deleted.
 - **Before you doubt an upload, restart things.** More than once the Home app showed a fresh clip's event and played nothing until the app was restarted. Once a single phone showed a clip as a black picture, while another device played it, until that phone was restarted.
@@ -903,24 +939,36 @@ key address    = "hksv3:" || key identifier || ".key"
 
 #### The Playlists
 
-A multivariant playlist, for one track file that holds picture and sound:
+A multivariant playlist, for a clip of three video levels and an audio track:
 
 ```text
 #EXTM3U
-#EXT-X-VERSION:7
+#EXT-X-VERSION:11
 #EXT-X-INDEPENDENT-SEGMENTS
 #EXT-X-SESSION-KEY:METHOD=AES-256-GCM,URI="hksv3:3a94c1f07be24000.key"
 #EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="<the clip's start, sealed>"
 
-#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.b0,Opus"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",URI="audio1/index.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1824000,AVERAGE-BANDWIDTH=1724000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.b0,Opus",AUDIO="aud"
 high/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=824000,AVERAGE-BANDWIDTH=792000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L93.b0",AUDIO="aud"
+mid/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000,RESOLUTION=640x360,CODECS="hvc1.1.6.L63.b0",AUDIO="aud"
+low/index.m3u8
 ```
 
-Its media playlist, as it reads when the clip closes, with the initialization segment sealed. The opening one is the same down to the `#EXT-X-MAP` line, and stops there. With the initialization segment in the clear, the `#EXT-X-KEY` line follows the map.
+**In HAP-NodeJS** each video level has a stream line of its own, stating its own size and codec. In a clip with sound every line names the audio group,
+and the first alone names `Opus`. Each line states its tier's bitrates as the camera states them, its peak as `BANDWIDTH` and its average as
+`AVERAGE-BANDWIDTH`, each with the sound's stated bitrate added, as RFC 8216 sums them for a variant that names an audio group. Here the tiers state 1800
+and 1700, 800 and 768, and 190 and 180 kbps, and the sound 24 kbps. Every line's figures are known before any byte is sent.
+
+A video track's media playlist, as it reads when the clip closes, with the initialization segment sealed. The opening one is the same down to the `#EXT-X-MAP`
+line, and stops there. With the initialization segment in the clear, the `#EXT-X-KEY` line follows the map. A level's media playlist reads the same under its
+own name, listing its own segments and their own lengths.
 
 ```text
 #EXTM3U
-#EXT-X-VERSION:7
+#EXT-X-VERSION:11
 #EXT-X-TARGETDURATION:15
 #EXT-X-MEDIA-SEQUENCE:1001
 #EXT-X-PLAYLIST-TYPE:EVENT
@@ -1057,7 +1105,7 @@ All from my home, my network and my hubs. They show the pace of things and promi
 | The hub's request for a recording     | Its TIMEOUT close, when no fragment comes                         | 16 to 17 seconds                                          |
 | A recording that timed out            | The hub's second request, with motion still raised                | 5 seconds                                                 |
 | The hub closing a recording           | The Stop command                                                  | 5 to 38 milliseconds                                      |
-| A clip's Start                        | A forced cut to a new clip                                        | 300 seconds                                               |
+| A clip's Start                        | A forced cut to a new clip, the hub's or the camera's own         | The hub's at 300 seconds, the camera's at most 300        |
 | A viewer at home reading the database | Its Setup Endpoints write                                         | 50 to 70 milliseconds                                     |
 | A view's Start at home                | Its first keyframe request, when it isn't handed a keyframe first | 50 to 80 milliseconds                                     |
 | A lost packet at home                 | A keyframe request                                                | Usually within 0.1 seconds                                |
