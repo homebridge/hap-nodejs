@@ -46,7 +46,7 @@ import { callDelegate, logDelegateFailure, logDelegateRejection } from '../util/
 import * as tlv from '../util/tlv.js'
 import { debugChannel } from './diagnostics/debugChannels.js'
 import { AudioBitrate } from './index.js'
-import { OperatingModePolicy } from './OperatingModePolicy.js'
+import { OperatingModePolicy, writeSensorStatusActive } from './OperatingModePolicy.js'
 import { ProducerReferenceTimeWriter } from './recording/ProducerReferenceTimeWriter.js'
 import { isPictureSize, ResourceRequestReason } from './StreamingOptions.js'
 
@@ -732,9 +732,7 @@ export class RecordingManagement {
     // The policy marks its admin-only fields as it binds them: every projection of a field carries the mark.
     this.operatingMode.bindRecording(this.recordingManagementService, this.operatingModeService)
     this.operatingMode.subscribe('homeKitCameraActive', (active) => {
-      for (const service of this.sensorServices) {
-        service.setCharacteristic(Characteristic.StatusActive, active)
-      }
+      writeSensorStatusActive(this.sensorServices, active)
 
       if (!active && this.recordingStream) {
         this.recordingStream.close(HDSProtocolSpecificErrorReason.NOT_ALLOWED)
@@ -1267,9 +1265,7 @@ export class RecordingManagement {
     }
 
     this.operatingMode.restore(state)
-    for (const service of this.sensorServices) {
-      service.setCharacteristic(Characteristic.StatusActive, this.operatingMode.homeKitCameraActive)
-    }
+    writeSensorStatusActive(this.sensorServices, this.operatingMode.homeKitCameraActive)
 
     if (this.selectedConfiguration) {
       hksvDebug('deserialize: replaying updateRecordingConfiguration to delegate')
@@ -1324,9 +1320,7 @@ export class RecordingManagement {
     this.selectedConfiguration = undefined
     this.reportedRecordingActive = false
     this.operatingMode.reset()
-    for (const service of this.sensorServices) {
-      service.setCharacteristic(Characteristic.StatusActive, true)
-    }
+    writeSensorStatusActive(this.sensorServices, true)
 
     // Each call is guarded on its own: a delegate that fails at the first still hears the second. A management without the options never selects a
     // configuration, and its delegate hears no configuration call, the reset's included.

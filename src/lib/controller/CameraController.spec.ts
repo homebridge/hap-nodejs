@@ -5,7 +5,6 @@ import type { CameraReporter } from '../camera/diagnostics/CameraReporter.js'
 import type { CameraProblem } from '../camera/diagnostics/problems.js'
 import type { OperatingModeChange, OperatingModePolicy, StreamingEnabledChange } from '../camera/OperatingModePolicy.js'
 import type { BufferRecorder, RecordingAdmission } from '../camera/recording/BufferRecorder.js'
-import type { CMAFRecordingManagement } from '../camera/recording/CMAFRecordingManagement.js'
 import type { ServedRecording, ServedRecordings } from '../camera/recording/ServedRecording.js'
 import type { MultiTierStreamingDelegate, TalkbackSink, TierStream } from '../camera/StreamingOptions.js'
 import type { CharacteristicChange, CharacteristicProps } from '../Characteristic.js'
@@ -13,6 +12,7 @@ import type { RecordingProvisioningEntry } from '../model/RecordingProvisioning.
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type {
   CameraBufferRecordingOptions,
+  CameraControllerCapabilitiesOptions,
   CameraControllerOptions,
   CameraControllerServiceMap,
   CameraControllerState,
@@ -66,6 +66,8 @@ import { decodeCameraClientCertificateStatus } from '../camera/capabilities/prov
 import { CameraVideoQuality } from '../camera/capabilities/streamTiers.js'
 import { onCameraProblem } from '../camera/diagnostics/problems.js'
 import { CameraSensorIntent, EventTriggerOption } from '../camera/index.js'
+import { MotionZonesManagement } from '../camera/MotionZonesManagement.js'
+import { CMAFRecordingManagement } from '../camera/recording/CMAFRecordingManagement.js'
 import { TierTable } from '../camera/TierTable.js'
 import { Access, Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HDSProtocolSpecificErrorReason, HDSStatus, Protocols, Topics } from '../datastream/index.js'
@@ -221,8 +223,8 @@ describe('CameraController', () => {
         + 'option.')
       const needs = (member: string): TypeError => new TypeError(`A camera without the camera capabilities block needs its ${member} option, since it streams `
         + 'through its legacy stream management.')
-      const motion = new TypeError('A camera with the camera capabilities block needs a motion sensor in its sensors option, since a hub starts its '
-        + 'recordings at motion.')
+      const motion = new TypeError('A camera with the camera capabilities block that records needs a motion sensor in its sensors option, since a hub starts '
+        + 'its recordings at motion.')
       const legacyMode = new TypeError('A camera with the camera capabilities block takes no legacyMode, since it always publishes its Microphone.')
 
       // @ts-expect-error The types refuse the legacy streaming delegate beside the block.
@@ -233,7 +235,7 @@ describe('CameraController', () => {
       expect(() => new CameraController({ ...block, cameraStreamCount: 2 })).toThrow(beside('cameraStreamCount'))
       // @ts-expect-error The types refuse the top-level recording option beside the block.
       expect(() => new CameraController({ ...block, recording })).toThrow(new TypeError(
-        'A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.',
+        'A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.',
       ))
       expect(() => new CameraController(block, true)).toThrow(legacyMode)
 
@@ -685,6 +687,88 @@ describe('CameraController', () => {
       expect(Object.keys(JSON.parse(afterRun!).accessories[NUMBERED_ACCESSORY_UUID] as object)).toContain('certificate')
     })
 
+    // The camera with the block over the first and second video sensors, as blockCamera states it, whose recording option is false.
+    const silentCamera = (occupancy = true): CameraController => new CameraController({
+      ...capabilitiesCameraOptions({
+        recording: false,
+        streaming: {
+          delegate: scriptedTierDelegate(),
+        },
+        videoSensors: [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR],
+      }),
+      sensors: { motion: true, occupancy },
+    })
+
+    // The recording services a camera with the block publishes while it records, and the ids of those an accessory holds.
+    const RECORDING_SERVICES = [
+      Service.CameraRecordingManagement,
+      Service.CameraOperatingMode,
+      Service.DataStreamTransportManagement,
+      Service.CameraBufferManagement,
+      Service.CameraKeyManagement,
+      Service.CameraClientCertificateManagement,
+    ]
+
+    function recordingIdsOf(accessory: Accessory): string[] {
+      return accessory.services.filter(service => RECORDING_SERVICES.some(({ UUID }) => UUID === service.UUID)).map(service => service.getServiceId())
+    }
+
+    it.each(ORDERS)('removes every recording service of a camera with the block that records restored with recording false, keeping every other number, '
+      + 'its stored recording switch dropped and the configuration number raised once, the camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+      const first = await harness.run(blockCamera(), configure, (accessory) => {
+        accessory.getService(Service.CameraRecordingManagement)!.setCharacteristic(Characteristic.Active, Characteristic.Active.ACTIVE)
+      })
+      const held = numbersOf(first.accessory)
+      const removed = recordingIdsOf(first.accessory)
+      const silent = silentCamera()
+      const second = await harness.run(silent, configure)
+
+      expect(removed).toHaveLength(RECORDING_SERVICES.length)
+      expect(recordingIdsOf(second.accessory)).toEqual([])
+      expect(numbersOf(second.accessory)).toEqual(Object.fromEntries(Object.entries(held).filter(([id]) => !removed.some(service => id.startsWith(service)))))
+      expect(silent.recordingAllowed).toBe(false)
+      expect(silent.serialize()!.operatingMode).toMatchObject({ recordingActive: false })
+      expect([second.atPublish, second.afterPass]).toEqual(configure === 'before'
+        ? [first.afterPass + 1, first.afterPass + 1]
+        : [first.afterPass, first.afterPass + 1])
+    })
+
+    it.each(ORDERS)('adds every recording service above every number held to a camera with the block restored from recording false, recording reading '
+      + 'off and the configuration number raised once, the camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+      const first = await harness.run(silentCamera(), configure)
+      const held = numbersOf(first.accessory)
+      const recorder = blockCamera()
+      const second = await harness.run(recorder, configure)
+      const numbers = numbersOf(second.accessory)
+
+      expect(recordingIdsOf(first.accessory)).toEqual([])
+      expect(recordingIdsOf(second.accessory)).toHaveLength(RECORDING_SERVICES.length)
+      expect(numbers).toMatchObject(held)
+      expect(addedAbove(held, numbers)).toBe(true)
+      expect(recorder.recordingAllowed).toBe(false)
+      expect([second.atPublish, second.afterPass]).toEqual(configure === 'before'
+        ? [first.afterPass + 1, first.afterPass + 1]
+        : [first.afterPass, first.afterPass + 1])
+    })
+
+    it.each(ORDERS)('clears its own entry to its marks at a start with recording false, as a start without the block does, and reads its certificate as '
+      + 'needing an update when it records again, the camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+
+      await harness.run(blockCamera(), configure)
+      RecordingProvisioning.save(harness.username, NUMBERED_ACCESSORY_UUID, wholeEntry())
+      await harness.run(silentCamera(), configure)
+
+      const cleared = storedEntries(harness.username)[NUMBERED_ACCESSORY_UUID]
+      const back = await harness.run(blockCamera(), configure)
+      const status = back.accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificateStatus)
+
+      expect(cleared).toEqual({ clipMark: '9', sequenceMark: '5' })
+      expect(decodeCameraClientCertificateStatus(status.value as string)).toEqual({ needsUpdate: true })
+    })
+
     it.each(ORDERS)('clears nothing of a camera with the block at its first context, the camera configured %s', async (_, configure) => {
       const harness = restartHarness()
 
@@ -702,6 +786,8 @@ describe('CameraController', () => {
     it.each([
       ['a legacy camera restored with the block', legacyCamera, blockCamera],
       ['a camera with the block restored without it', blockCamera, legacyCamera],
+      ['a camera with the block that records restored with recording false', blockCamera, silentCamera],
+      ['a camera with the block restored from recording false', silentCamera, blockCamera],
     ])('moves nothing at a second restart in the same mode after %s, its sensors adopted and its numbers, its saved state and its configuration '
       + 'number kept', async (_, from, to) => {
       const harness = restartHarness()
@@ -1488,6 +1574,162 @@ describe('CameraController', () => {
     })
   })
 
+  describe('a camera with the block whose recording option is false', () => {
+    // The cameras a row builds, removed after it. No keeper or policy outlives its row.
+    const cameras: CameraController[] = []
+
+    afterEach(() => {
+      for (const camera of cameras.splice(0)) {
+        camera.handleControllerRemoved()
+      }
+
+      vi.restoreAllMocks()
+    })
+
+    function camera(options: CameraControllerOptions): CameraController {
+      const made = new CameraController(options)
+
+      cameras.push(made)
+
+      return made
+    }
+
+    // The keys of every recording service a camera with the block publishes while it records, the legacy keys and the HKSV3 recording management's.
+    const RECORDING_KEYS = [
+      'cameraEventRecordingManagement',
+      'cameraOperatingMode',
+      'dataStreamTransportManagement',
+      ...CMAFRecordingManagement.SERVICE_KEY_ORDER,
+    ]
+
+    // A camera with the block over the first and second video sensors, the first stating its motion zones, whose delegate takes talkback, with the
+    // controller's motion and occupancy sensors, its recording option the one given.
+    function options(recording?: false): CameraControllerCapabilitiesOptions {
+      return capabilitiesCameraOptions({
+        recording,
+        streaming: {
+          delegate: {
+            talkbackStarted: () => undefined,
+            tierDemandStarted: () => undefined,
+          },
+        },
+        videoSensors: [
+          {
+            ...FIRST_VIDEO_SENSOR,
+            motionZones: motionZonesFunction(),
+          },
+          SECOND_VIDEO_SENSOR,
+        ],
+      })
+    }
+
+    it('publishes none of its recording services, claiming no key of the HKSV3 recording management, and every other service a camera that records '
+      + 'publishes', () => {
+      const recorded = Object.keys(savedMapOf(camera(options())))
+      const silent = camera(options(false))
+      const keys = Object.keys(savedMapOf(silent))
+
+      expect(RECORDING_KEYS.filter(key => recorded.includes(key))).toEqual(RECORDING_KEYS)
+      expect(keys).toEqual(recorded.filter(key => !RECORDING_KEYS.includes(key)))
+      expect(keys).toEqual(expect.arrayContaining([
+        'microphone',
+        'speaker',
+        'motionService',
+        'occupancyService',
+      ]))
+      expect(silent.recordingManagement).toBeUndefined()
+    })
+
+    it('publishes a sensor\'s motion zones service where the sensor states its motionZones function, as a camera that records does', () => {
+      const keys = Object.keys(savedMapOf(camera(options(false))))
+
+      expect(keys).toContain(MotionZonesManagement.serviceKey(FIRST_VIDEO_SENSOR.uuid))
+      expect(keys).not.toContain(MotionZonesManagement.serviceKey(SECOND_VIDEO_SENSOR.uuid))
+    })
+
+    it('builds without a motion sensor, publishing none, where the same camera that records is refused for its missing motion sensor', () => {
+      const motion = new TypeError('A camera with the camera capabilities block that records needs a motion sensor in its sensors option, since a hub starts '
+        + 'its recordings at motion.')
+
+      for (const sensors of [
+        undefined,
+        { occupancy: true },
+        { motion: false },
+      ]) {
+        expect(Object.keys(savedMapOf(camera({
+          ...options(false),
+          sensors,
+        })))).not.toContain('motionService')
+        expect(() => new CameraController({
+          ...options(),
+          sensors,
+        })).toThrow(motion)
+      }
+    })
+
+    it('holds each tier marked keepRunning while streaming is allowed and the camera is in service, marking no tier recorded and starting no other', () => {
+      const delegate = scriptedTierDelegate()
+      const silent = camera(capabilitiesCameraOptions({
+        recording: false,
+        streaming: { delegate },
+        videoSensors: [
+          {
+            ...FIRST_VIDEO_SENSOR,
+            tiers: FIRST_VIDEO_SENSOR.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 2 })),
+          },
+          SECOND_VIDEO_SENSOR,
+        ],
+      }))
+
+      silent.constructServices()
+      silent.configureServices()
+      handPublishedContext(silent)
+
+      expect(delegate.tierDemandStarted.mock.calls.map(([stream]) => [
+        stream.tier.sensorUUID,
+        stream.tier.id,
+        stream.reason,
+        stream.tier.recorded,
+      ])).toEqual([
+        [
+          FIRST_VIDEO_SENSOR.uuid.toLowerCase(),
+          2,
+          'keepRunning',
+          false,
+        ],
+      ])
+    })
+
+    it('raises no recording event and no recording problem while motion comes and goes and the camera is switched off and on', () => {
+      const silent = camera(options(false))
+      const { problems } = problemsOf(NUMBERED_ACCESSORY_UUID)
+      const events: string[] = []
+      const global = silent.constructServices()['cameraCapabilities:globalOperatingMode']!
+
+      silent.configureServices()
+      handPublishedContext(silent)
+      silent.on(CameraControllerEvents.RECORDING_STARTED, () => events.push('started'))
+      silent.on(CameraControllerEvents.RECORDING_ENDED, () => events.push('ended'))
+      silent.updateMotionDetected(true)
+      global.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
+      global.updateCharacteristic(Characteristic.HomeKitCameraActive, true)
+      silent.updateMotionDetected(false)
+
+      expect(events).toEqual([])
+      expect(problems).toEqual([])
+      // @ts-expect-error: private access
+      expect([silent.bufferRecorder, silent.servedRecordings, silent.cmafRecordingManagement]).toEqual([undefined, undefined, undefined])
+    })
+
+    it('throws a TypeError for a top-level recording of false beside the block, as for any top-level recording', () => {
+      expect(() => new CameraController({
+        ...options(false),
+        // @ts-expect-error The types refuse a top-level recording option beside the block, false among its values.
+        recording: false,
+      })).toThrow(new TypeError('A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.'))
+    })
+  })
+
   describe('a camera that records from its camera buffer', () => {
     const USERNAME = 'AB:CD:EF:00:44:03'
     const ACCESSORY_UUID = uuid.generate('camera buffer recording')
@@ -1826,7 +2068,7 @@ describe('CameraController', () => {
           ...twoSensorCameraOptions(),
           cameraCapabilities: { ...block, recording: own },
           recording,
-        })).toThrow(new TypeError('A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.'))
+        })).toThrow(new TypeError('A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.'))
       }
 
       // An untyped caller alone can state a prebuffer that is no boolean and no number.
@@ -1868,7 +2110,7 @@ describe('CameraController', () => {
         ...bufferCamera().options,
         // @ts-expect-error The types refuse a top-level recording option without its options, which an untyped caller can still give beside the block.
         recording: { delegate },
-      })).toThrow(new TypeError('A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.'))
+      })).toThrow(new TypeError('A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.'))
     })
 
     it('records every tier of the block\'s first sensor in that sensor\'s order where its option names none, served from its best, and throws nothing for '
@@ -2082,7 +2324,7 @@ describe('CameraController', () => {
     })
 
     it('throws a TypeError naming the rule for a recording option that is not an object, a sensor the block does not list, a tiers that is no list of '
-      + 'objects with a numeric id, an empty list, an onDemand that is no boolean, a tier that sensor does not list, a tier named twice and '
+      + 'objects with a numeric id, one with a hole, an empty list, an onDemand that is no boolean, a tier that sensor does not list, a tier named twice and '
       + 'two recorded tiers of one quality, named or by default', () => {
       // The fixture's first sensor with its Medium tier restated as a second High tier.
       const twoHigh = (recording?: CameraBufferRecordingOptions): CameraControllerOptions => {
@@ -2142,6 +2384,16 @@ describe('CameraController', () => {
         [
           {
             tiers: [null],
+          },
+          notAList(SENSOR_UUID),
+        ],
+        [
+          // A list with a hole between its entries, the hole read as an entry that is no object.
+          {
+            tiers: Object.assign([], {
+              0: { id: 1 },
+              2: { id: 2 },
+            }),
           },
           notAList(SENSOR_UUID),
         ],
@@ -3536,10 +3788,20 @@ describe('CameraController', () => {
         allow(false)
         await settle()
 
+        // The served tier is the fixture's best, tier 1, which is held first where the plugin names it after another.
+        const named = await recordingTiers({
+          prebuffer: 2000,
+          tiers: [
+            { id: 3 },
+            { id: 1 },
+          ],
+        })
+
         expect([
           held,
           spans,
           [1, 2, 3].map(tierId => endsOf(delegate, tierId)),
+          startsOf(named.delegate),
         ]).toEqual([
           [
             [1, 'keepRunning', true],
@@ -3548,6 +3810,10 @@ describe('CameraController', () => {
           ],
           [2000, 2000, 2000],
           [1, 1, 1],
+          [
+            [1, 'keepRunning', true],
+            [3, 'keepRunning', true],
+          ],
         ])
       })
 
@@ -3622,10 +3888,23 @@ describe('CameraController', () => {
         client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.NORMAL, streamId: 2 })
         await settle()
 
+        // The served tier is the fixture's best, tier 1, which is started first where the plugin names it after another.
+        const named = await recordingTiers({
+          prebuffer: false,
+          tiers: [
+            { id: 3 },
+            { id: 1 },
+          ],
+        })
+
+        hubOpen(named.client, 1)
+        await settle()
+
         expect([
           declined,
           admitted,
           [1, 2, 3].map(tierId => endsOf(delegate, tierId)),
+          startsOf(named.delegate),
         ]).toEqual([
           [],
           [
@@ -3634,6 +3913,10 @@ describe('CameraController', () => {
             [3, 'recording', true],
           ],
           [1, 1, 1],
+          [
+            [1, 'recording', true],
+            [3, 'recording', true],
+          ],
         ])
       })
 

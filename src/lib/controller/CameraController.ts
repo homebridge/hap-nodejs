@@ -69,7 +69,7 @@ import {
 import { MotionAttribution } from '../camera/MotionAttribution.js'
 import { MotionZonesManagement } from '../camera/MotionZonesManagement.js'
 import { MultiTierStreamManagement } from '../camera/MultiTierStreamManagement.js'
-import { OperatingModePolicy } from '../camera/OperatingModePolicy.js'
+import { OperatingModePolicy, writeSensorStatusActive } from '../camera/OperatingModePolicy.js'
 import { BufferRecorder, validateBufferRecordingOptions } from '../camera/recording/BufferRecorder.js'
 import { CMAFRecordingManagement } from '../camera/recording/CMAFRecordingManagement.js'
 import { ServedRecordings } from '../camera/recording/ServedRecording.js'
@@ -269,7 +269,8 @@ export interface CameraRecordingTier {
  * `sensorUUID` and `tiers` name, by default every video tier of the first sensor, and each tier it records is buffered or on demand. A buffered tier is
  * kept running while recording is allowed, and each recording reaches back the camera's `prebuffer` on it. A tier on demand, for a camera that cannot keep
  * its streams open, has its stream started at a hub's recording open. A recorded tier is buffered where the camera states a prebuffer and the tier is not
- * marked `onDemand`, and is on demand otherwise. A block that leaves the option out, or gives it empty, records every tier on demand.
+ * marked `onDemand`, and is on demand otherwise. A block that leaves the option out, or gives it empty, records every tier on demand, and one that gives
+ * `false` in its place records nothing, as {@link CameraCapabilitiesOptions.recording} sets out.
  *
  * A hub's recording is served from the camera's served tier: the best buffered tier it records, or the best tier it records where none is buffered, the
  * best being the one with the most pixels, the higher bitrate deciding between two of one size. A camera with a buffered tier therefore always serves
@@ -277,9 +278,10 @@ export interface CameraRecordingTier {
  * decodable keyframe, the lead-up's first where the stream brings one, and carries that lead-up. A recording served from a buffered tier opens at once on
  * its camera buffer, and each tier it records on demand begins as its stream brings a keyframe.
  *
- * Such a camera uploads each clip a hub commands from its served tier's stream, and the stream of each tier it records carries the formats Apple's HomeKit
- * Secure Video guide requires: HEVC video, at up to 3840x2160 and 24 or 30 frames per second, and Opus audio captured at 16 or 24 kHz. The guide also gives
- * target bitrates, and says the maximums should not be exceeded: 4K at 4500 kbps average and 5000 maximum, 2K at 2800 and 3000, 1080p at 1700 and 1800.
+ * Such a camera uploads each clip a hub commands from the streams of the tiers it records, the served tier's first, and the stream of each tier it records
+ * carries the formats Apple's HomeKit Secure Video guide requires: HEVC video, at up to 3840x2160 and 24 or 30 frames per second, and Opus audio captured at
+ * 16 or 24 kHz. The guide also gives target bitrates, and says the maximums should not be exceeded: 4K at 4500 kbps average and 5000 maximum, 2K at 2800 and
+ * 3000, 1080p at 1700 and 1800.
  * Apple's service refuses a segment that is too large, and the rest of that clip is not uploaded. This testing shows 10 MB is the cap on a segment that
  * service takes, which is why the camera holds each segment under it: it cuts a segment at a keyframe before it reaches that cap, and a stretch from one
  * keyframe to the next that alone reaches the cap leaves as it stands, with a `segment-over-cap` problem on the camera's channel.
@@ -331,7 +333,8 @@ export interface CameraBufferRecordingOptions {
 
 /**
  * The options of a camera controller, in the form the camera capabilities block decides: a camera with the block takes
- * {@link CameraControllerCapabilitiesOptions}, streams through the block's multi-tier and WebRTC services and records from its camera buffer, and a
+ * {@link CameraControllerCapabilitiesOptions}, streams through the block's multi-tier and WebRTC services and records from its camera buffer unless the
+ * block's `recording` is `false`, and a
  * camera without it takes {@link CameraControllerLegacyOptions}, streams through its legacy stream management and records through a plugin's recording
  * delegate when it gives the top-level `recording` option. The types refuse a member of the other form, and so does the camera controller's constructor.
  *
@@ -387,8 +390,9 @@ export interface CameraSensorOptions {
    * {@link Characteristic.MotionDetected}: one a plugin puts in its place carries neither the library's motion listener nor the Motion Enabled guard,
    * and one stripped of its listeners keeps the guard alone.
    *
-   * A camera with the camera capabilities block needs this sensor, since a hub starts its recordings at motion, which is why the camera controller's constructor
-   * throws a `TypeError` for a camera with the block whose `motion` is missing or `false`, unless the camera is a doorbell, whose press starts them.
+   * A camera with the camera capabilities block that records needs this sensor, since a hub starts its recordings at motion, which is why the camera
+   * controller's constructor throws a `TypeError` for such a camera whose `motion` is missing or `false`, unless the camera is a doorbell, whose press
+   * starts them. A camera with the block whose own `recording` option is `false` needs none.
    */
   motion?: Service | boolean
   /**
@@ -441,9 +445,9 @@ export interface CameraControllerLegacyOptions {
    * NOTE: The controller only initializes the required characteristics for the {@link Service.CameraOperatingMode}.
    *   You may add optional characteristics, if required, by accessing the service directly `CameraController.recordingManagement.operatingModeService`.
    *
-   * A camera with the camera capabilities block takes no such option: it is advertised with these services and records from its camera buffer, as the
-   * block's own `recording` option sets out. The camera controller's constructor throws a `TypeError` for this option given beside the block, and for
-   * this option without its legacy recording options.
+   * A camera with the camera capabilities block takes no such option: it records from its camera buffer with these services, or records nothing and
+   * publishes none of them, as the block's own `recording` option sets out. The camera controller's constructor throws a `TypeError` for this option
+   * given beside the block, whatever its value, and for this option without its legacy recording options.
    */
   recording?: {
     /**
@@ -472,8 +476,9 @@ export interface CameraControllerLegacyOptions {
 
 /**
  * The options of a camera with the camera capabilities block, which streams through the block's multi-tier and WebRTC services and records from its camera
- * buffer. The camera controller's constructor throws a `TypeError` for a top-level `recording`, `delegate`, `streamingOptions` or `cameraStreamCount`
- * given beside the block, and for a camera with the block whose `sensors.motion` is missing or `false`, unless the camera is a doorbell.
+ * buffer unless the block's `recording` is `false`. The camera controller's constructor throws a `TypeError` for a top-level `recording`, whatever its
+ * value, `delegate`, `streamingOptions` or `cameraStreamCount` given beside the block, and for a camera with the block that records whose `sensors.motion`
+ * is missing or `false`, unless the camera is a doorbell.
  *
  * Such a camera reports through Node's diagnostics channels. Each of its problems, a failure of the plugin's code or of the library's own among them, is a
  * {@link CameraProblem} published on the camera's channel, which a plugin hears through {@link onCameraProblem} and a tool through the channel
@@ -497,15 +502,16 @@ export interface CameraControllerLegacyOptions {
  */
 export interface CameraControllerCapabilitiesOptions {
   /**
-   * The camera's Camera Capabilities feature set, which a hub discovers through the {@link Service.CameraCapabilities} service. A camera with it is always
-   * advertised with its recording services, among them the {@link Service.CameraBufferManagement}, {@link Service.CameraKeyManagement} and
-   * {@link Service.CameraClientCertificateManagement} services, through which a hub provisions the camera and commands the uploads of the recordings it
-   * serves, and it records from its camera buffer, as the block's own `recording` option sets out.
+   * The camera's Camera Capabilities feature set, which a hub discovers through the {@link Service.CameraCapabilities} service. A camera with it records
+   * from its camera buffer, as the block's own `recording` option sets out, and is advertised with its recording services, the
+   * {@link Service.CameraBufferManagement}, {@link Service.CameraKeyManagement} and {@link Service.CameraClientCertificateManagement} services among them,
+   * through which a hub provisions the camera and commands the uploads of the recordings it serves, unless that option is `false`, which records nothing
+   * and publishes none of them.
    */
   cameraCapabilities: CameraCapabilitiesOptions
 
   /**
-   * The camera's sensors, its motion sensor among them, which a camera with the block needs unless it is a doorbell.
+   * The camera's sensors, its motion sensor among them, which a camera with the block that records needs unless it is a doorbell.
    */
   sensors?: CameraSensorOptions
 
@@ -645,9 +651,19 @@ export interface CameraCapabilitiesOptions {
    * served tier is buffered before its camera buffer holds the prebuffer, is declined, and so is one its `shouldRecord` answers false or whose call
    * stopped the recorder, each decided once before the hub's open is answered and refused in that answer as busy. The controller tells of each recording
    * through the `recording-started` and `recording-ended` events, and raises the problems of each held tier and its buffer on the camera's channel. The
-   * camera controller's constructor throws a `TypeError` for a `recording` that is not an object and for a member its own documentation names.
+   * camera controller's constructor throws a `TypeError` for a `recording` that is neither `false` nor an object and for a member its own documentation
+   * names.
+   *
+   * `false` records nothing. The camera publishes none of its recording services, Camera Recording Management, Camera Operating Mode, Data Stream
+   * Transport Management, Camera Buffer Management, Camera Key Management and Camera Client Certificate Management, and everything else as a camera that
+   * records does: its sensors' stream services, its motion zones where a sensor states them, its microphone and speaker. It marks no tier `recorded`, holds
+   * only the tiers marked `keepRunning`, takes a shared sound from each sensor's best tier, raises no recording event or recording problem and needs no
+   * motion sensor, its sensors' Status Active following HomeKit Camera Active on its global service. At its start it clears its stored upload credentials,
+   * keeping its number marks, as a camera without the block does. A restart that moves a paired camera between `false` and recording removes or adds the
+   * recording services and raises the configuration number once, and a camera that returns to recording reads recording off, and its certificate as
+   * needing an update, until a hub writes each.
    */
-  recording?: CameraBufferRecordingOptions
+  recording?: CameraBufferRecordingOptions | false
 }
 
 /**
@@ -725,7 +741,8 @@ export interface CameraStreamingDelegate {
  *    {@link updateRecordingConfiguration}. The hub stores the recording.
  *
  * 2. A camera with the camera capabilities block, which takes no top-level `recording` option and has no recording delegate.
- *    The library records from its camera buffer, and your plugin builds no clip. Your plugin hands each video tier one fragmented MP4 stream of HEVC,
+ *    The library records from its camera buffer, unless the block's own `recording` option is `false`, which records nothing, and your plugin builds
+ *    no clip. Your plugin hands each video tier one fragmented MP4 stream of HEVC,
  *    with Opus in every tier's stream, or in the sound's tier's alone where the sensor's audio states its `source` `'shared'`, through the `TierStream`
  *    its multi-tier streaming delegate's `tierDemandStarted` is given.
  *    The library holds each tier the camera records itself and keeps its recent samples, each buffered tier while the user's switch allows recording
@@ -1284,8 +1301,8 @@ export class CameraController extends EventEmitter implements SerializableContro
   streamManagements: RTPStreamManagement[] = []
   /**
    * The {@link RecordingManagement} which is responsible for handling HomeKit Secure Video.
-   * This property is present on a camera that gives the `recording` option or the camera capabilities block, and its `options` read undefined on a
-   * camera with the block, which records from its camera buffer.
+   * This property is present on a camera that records, one that gives the `recording` option or the camera capabilities block whose own `recording`
+   * option is not `false`, and its `options` read undefined on a camera with the block, which records from its camera buffer.
    */
   recordingManagement?: RecordingManagement
 
@@ -1432,13 +1449,18 @@ export class CameraController extends EventEmitter implements SerializableContro
         },
       }
 
-      // The boundary settled the recording's tiers and their supply above, and its shouldRecord is read here.
-      this.bufferRecording = validateBufferRecordingOptions(capabilities.recording, sensors.recorded)
+      // The boundary settled the recording's tiers and their supply above, and its shouldRecord is read here. A camera whose recording option is false
+      // records nothing: the boundary settled no recorded tier for it, and no buffer recording is settled.
+      const { recording } = capabilities
+      this.bufferRecording = (recording === false) || (sensors.recorded === undefined)
+        ? undefined
+        : validateBufferRecordingOptions(recording, sensors.recorded)
 
       // The block's own members are validated first, which is why each member's error names that member whatever else the options lack. Every member of
-      // the other form an untyped caller can still give beside the block is validated after them.
-      if (options.recording) {
-        throw new TypeError('A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.')
+      // the other form an untyped caller can still give beside the block is validated after them, each by its presence, a top-level recording of false
+      // among them.
+      if (options.recording !== undefined) {
+        throw new TypeError('A camera with the camera capabilities block states its recording in the block and takes no top-level recording option.')
       }
 
       for (const member of ['delegate', 'streamingOptions', 'cameraStreamCount'] as const) {
@@ -1451,10 +1473,11 @@ export class CameraController extends EventEmitter implements SerializableContro
         throw new TypeError('A camera with the camera capabilities block takes no legacyMode, since it always publishes its Microphone.')
       }
 
+      // A hub starts a camera's recordings at motion, which is why only a camera that records needs a motion sensor.
       const motion = options.sensors?.motion
 
-      if (this.motionSensorRequired() && ((motion === undefined) || (motion === false))) {
-        throw new TypeError('A camera with the camera capabilities block needs a motion sensor in its sensors option, since a hub starts its recordings at '
+      if ((this.bufferRecording !== undefined) && this.motionSensorRequired() && ((motion === undefined) || (motion === false))) {
+        throw new TypeError('A camera with the camera capabilities block that records needs a motion sensor in its sensors option, since a hub starts its recordings at '
           + 'motion.')
       }
 
@@ -1524,10 +1547,11 @@ export class CameraController extends EventEmitter implements SerializableContro
   }
 
   /**
-   * Whether a camera with the camera capabilities block needs a motion sensor, which the constructor reads before any subclass field is set: a hub starts
-   * a camera's recordings at motion, and a doorbell, whose press starts them, overrides this to answer `false`.
+   * Whether a camera with the camera capabilities block that records needs a motion sensor, which the constructor reads before any subclass field is set: a
+   * hub starts a camera's recordings at motion, and a doorbell, whose press starts them, overrides this to answer `false`. A camera with the block that
+   * records nothing needs none, whatever this answers.
    *
-   * @returns Whether the constructor refuses a camera with the block that gives no motion sensor.
+   * @returns Whether the constructor refuses a camera with the block that records and gives no motion sensor.
    */
   protected motionSensorRequired(): boolean {
     return true
@@ -1941,13 +1965,20 @@ export class CameraController extends EventEmitter implements SerializableContro
 
   // The camera capabilities block's reconcilers in the order they run, none for a camera without the block: the surface, the advertisement, then every
   // video sensor's multi-tier stream service, WebRTC stream service and motion zones service, family by family, each family in the registry's order, and
-  // last the HKSV3 recording management's services, after the recording reconciler has made the feed it uploads from.
+  // last, on a camera that records, the HKSV3 recording management's services, after the recording reconciler has made the feed it uploads from. A camera
+  // that records nothing leaves that reconciler out, and the capability key sweep deletes those services where a restored map holds them.
   private capabilityReconcilers(): ServiceMapReconciler[] {
-    const { sensorRegistry } = this
+    const { bufferRecording, sensorRegistry } = this
 
     if (!sensorRegistry) {
       return []
     }
+
+    const recording: ServiceMapReconciler[] = bufferRecording
+      ? [
+          map => CMAFRecordingManagement.reconcile(map, services => this.createCMAFRecordingManagement(services)),
+        ]
+      : []
 
     return [
       map => GlobalOperatingMode.reconcile(map, service => this.createGlobalOperatingMode(service)),
@@ -1967,13 +1998,14 @@ export class CameraController extends EventEmitter implements SerializableContro
         this.motionZonesManagementOptions(),
         (options, service) => this.createMotionZonesManagement(options, service),
       ),
-      map => CMAFRecordingManagement.reconcile(map, services => this.createCMAFRecordingManagement(services)),
+      ...recording,
     ]
   }
 
   /* The camera capabilities block's keys, in the order every map this controller builds, and every restored map its reconcilers change, leads with them: Camera
    * Capabilities, Camera Global Operating Mode, then each video sensor's multi-tier stream service, WebRTC stream service and motion zones service, family by
-   * family, each family in the registry's order, then the HKSV3 recording management's services, and none for a camera without the block. The accessory
+   * family, each family in the registry's order, then the HKSV3 recording management's services on a camera that records, and none for a camera without
+   * the block. The accessory
    * adds the services a configure adds in map order and numbers each new service above every number it holds. The block's new services take lower
    * numbers than any other service the same configure adds.
    * Reordering alone is no update: a restored service keeps its number wherever its key stands, and a restore that changes nothing leaves the map as saved.
@@ -1989,7 +2021,9 @@ export class CameraController extends EventEmitter implements SerializableContro
       ...Array.from(this.multiTierStreamManagements.values(), management => management.serviceKey),
       ...Array.from(this.webRTCStreamManagements.values(), management => management.serviceKey),
       ...Array.from(this.motionZonesManagements.values(), management => management.serviceKey),
-      ...CMAFRecordingManagement.SERVICE_KEY_ORDER,
+      ...(this.bufferRecording
+        ? CMAFRecordingManagement.SERVICE_KEY_ORDER
+        : []),
     ]
   }
 
@@ -2121,9 +2155,9 @@ export class CameraController extends EventEmitter implements SerializableContro
 
   // Every key under the capability prefix that the configured block does not claim is deleted, and a camera restored without the block keeps no orphaned
   // service, whichever run of the camera saved the key. The block claims the surface's key, the advertisement's and the key of each per-sensor management
-  // the reconcile built, the WebRTC and motion zones managements among them. The services of a video sensor missing from the plugin's inventory are
-  // deleted, as is every zones key of a sensor whose entry gives no motionZones function, and a camera without the block claims none, its WebRTC keys
-  // among them.
+  // the reconcile built, the WebRTC and motion zones managements among them, and the HKSV3 recording management's keys on a camera that records. The
+  // services of a video sensor missing from the plugin's inventory are deleted, as is every zones key of a sensor whose entry gives no motionZones
+  // function and every HKSV3 recording key of a camera that records nothing, and a camera without the block claims none, its WebRTC keys among them.
   private reconcileCapabilityKeys(serviceMap: CameraControllerServiceMap): boolean {
     const claimed = this.capabilityServiceKeys()
     let modified = false
@@ -2232,12 +2266,17 @@ export class CameraController extends EventEmitter implements SerializableContro
         })
     }
 
-    // make the sensor services available to the RecordingManagement.
-    if (this.motionService) {
-      this.recordingManagement?.sensorServices.push(this.motionService)
-    }
-    if (this.occupancyService) {
-      this.recordingManagement?.sensorServices.push(this.occupancyService)
+    /* The sensors' Status Active follows HomeKit Camera Active: through the recording management, which holds the sensors, on a camera that records, and
+     * through this configuration's own policy on a camera with the block that records nothing, whose global service carries HomeKit Camera Active alone.
+     * The policy tells its subscriber of every value a restore and a factory reset write, unchanged values among them, which means the subscription
+     * alone keeps the sensors in step at a change, a restore and a factory reset.
+     */
+    const sensors = [this.motionService, this.occupancyService].filter(sensor => sensor !== undefined)
+
+    if (this.recordingManagement) {
+      this.recordingManagement.sensorServices.push(...sensors)
+    } else if (this.sensorRegistry) {
+      this.operatingMode.subscribe('homeKitCameraActive', active => writeSensorStatusActive(sensors, active))
     }
 
     // On a camera with the capabilities block the motion sensor, whoever built it, projects the policy's Motion Enabled, and the attribution keeps its
@@ -2485,7 +2524,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     this.keepers = { every, listed, recorded }
   }
 
-  /* A camera with the camera capabilities block records from its camera buffer: its recording management takes the recorder as its delegate, whose
+  /* A camera with the camera capabilities block that records does so from its camera buffer: its recording management takes the recorder as its delegate, whose
    * decision on each open it asks before it answers the open, and no legacy options. The recorder is this configuration's, handed the recorded tiers'
    * keepers in the lists the keepers' factory made, and goes on the ownership stack after the management: a removal drops it first. It reaches the served tier's
    * buffer through the sensor's tier table, by a lookup, since the tables are built after the recording reconciler, and reads the Motion Detected the
@@ -2836,12 +2875,13 @@ export class CameraController extends EventEmitter implements SerializableContro
       this.restoreCompleted = true
       this.recordingManagement?.handleRestoreComplete()
 
-      /* A camera that starts without the capabilities block clears its own entry of the recording provisioning record to its marks. The credentials
-       * and the Camera Key a run with the block left go, and a later run with the block reads Needs Update, while the marks stay so no number is used
-       * twice. It names its own accessory, since a bridged camera's username is its bridge's, which every camera of the bridge shares. The clear follows
-       * the restore's mark and report and is saved in the background, nothing waiting on it: a write that fails is the store's to warn of.
+      /* A camera that starts publishing no HKSV3 recording services, one without the capabilities block or one whose block's recording option is false,
+       * clears its own entry of the recording provisioning record to its marks. The credentials and the Camera Key a run that recorded with the block left
+       * go, and a later run that records with the block reads Needs Update, while the marks stay, which keeps any number from being used twice. It names
+       * its own accessory, since a bridged camera's username is its bridge's, which every camera of the bridge shares. The clear follows the restore's mark
+       * and report and is saved in the background, nothing waiting on it: a write that fails is the store's to warn of.
        */
-      if (this.legacy) {
+      if (this.bufferRecording === undefined) {
         void RecordingProvisioning.clearProvisioning(context.username, context.accessoryUUID)
       }
     }

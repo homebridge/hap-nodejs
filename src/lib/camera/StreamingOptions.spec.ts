@@ -74,7 +74,7 @@ const SMALLEST_FIRST: CameraVideoSensor = {
 const SOUND_CASES: {
   readonly name: string
   readonly sensors: CameraVideoSensor[]
-  readonly recording?: CameraBufferRecordingOptions
+  readonly recording?: CameraBufferRecordingOptions | false
   readonly read: number
   readonly audioSource: 'shared' | 'tier'
   readonly soundTierId: number
@@ -155,6 +155,17 @@ const SOUND_CASES: {
     ],
     soundTierId: 2,
     sounding: [2],
+  },
+  {
+    audioSource: 'shared',
+    name: 'is shared and records nothing',
+    read: 0,
+    recording: false,
+    sensors: [
+      sourced(SMALLEST_FIRST, 'shared'),
+    ],
+    soundTierId: 3,
+    sounding: [3],
   },
   {
     audioSource: 'tier',
@@ -674,7 +685,7 @@ describe('multi-tier streaming options', () => {
         sourced(SENSOR_A, 'shared'),
       ], idleStreaming(), false, recording)
 
-      return [recorded.served, tierSets[0].soundTierId]
+      return [recorded!.served, tierSets[0].soundTierId]
     }
 
     expect([
@@ -749,6 +760,20 @@ describe('multi-tier streaming options', () => {
         [true, false, true],
       ],
     ])
+  })
+
+  it('settles no recorded tier for a recording option of false, every tier\'s recorded mark false, and refuses true as an option that is not an object', () => {
+    const { recorded, tierSets } = validateVideoSensors([SENSOR_A, SENSOR_B], idleStreaming(), false, false)
+
+    expect(recorded).toBeUndefined()
+    expect(tierSets.map(({ tiers }) => Array.from(tiers.values(), entry => entry.recorded))).toEqual([
+      [false, false, false],
+      [false, false, false],
+    ])
+    // @ts-expect-error The types refuse a recording option of true, which an untyped caller can still give.
+    expect(() => validateVideoSensors([SENSOR_A], idleStreaming(), false, true)).toThrow(new TypeError(
+      'The recording option of the camera capabilities block is not an object.',
+    ))
   })
 
   it.each(SOUND_CASES)('settles on its tier set the source and the sound tier of a sensor that $name', ({ audioSource, read, recording, sensors, soundTierId }) => {
