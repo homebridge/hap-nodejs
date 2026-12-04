@@ -23,7 +23,7 @@ const HUB = {} as HAPConnection
 const START: CameraRecordingStart = {
   sensorUUID: 'a1b2c3d4-0000-4000-8000-000000000001',
   streamId: 1,
-  tierId: 1,
+  tierIds: [1],
 }
 
 afterEach(() => {
@@ -52,7 +52,7 @@ describe('eventDispatch', () => {
       heard.push(`once ${start.streamId}`)
     })
     camera.on(CameraControllerEvents.RECORDING_STARTED, (start) => {
-      heard.push(`last ${start.tierId}`)
+      heard.push(`last ${start.tierIds.join(' ')}`)
     })
     dispatchEvent(camera, CameraControllerEvents.RECORDING_STARTED, undefined, START)
     dispatchEvent(camera, CameraControllerEvents.RECORDING_STARTED, undefined, START)

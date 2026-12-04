@@ -15,8 +15,8 @@ const FIRST_WAIT = 1000
 const LONGEST_WAIT = 30 * 1000
 
 /**
- * Why the library holds a tier, in the words a tier's stream states its demand's reason in: `'recording'`, the recorded tier, held while the user's switch
- * allows recording in the prebuffered mode and while a recording is open or motion is detected in the on-demand mode, or `'keepRunning'`, a tier marked
+ * Why the library holds a tier, in the words a tier's stream states its demand's reason in: `'recording'`, each recorded tier, a buffered tier held while
+ * the user's switch allows recording and a tier on demand while a recording is open or motion is detected, or `'keepRunning'`, a tier marked
  * `keepRunning` while the user's switch allows streaming, each while the camera is in service, its accessory published and its source not stated away.
  */
 export type TierKeeperReason = Exclude<TierDemandReason, 'view'>
@@ -33,8 +33,8 @@ export interface TierKeeperOptions {
    */
   readonly gap?: () => void
   /**
-   * How far back the tier's buffer reaches while the keeper holds the tier for its recording, in milliseconds. A prebuffer of 0, the on-demand mode's, is
-   * also what has the keeper's join state `'recording'` for the demand it raises while the recording reason stands.
+   * How far back the tier's buffer reaches while the keeper holds the tier for its recording, in milliseconds, the tier's own. A prebuffer of 0, a tier on
+   * demand's, is also what has the keeper's join state `'recording'` for the demand it raises while the recording reason stands.
    */
   readonly prebuffer: number
   /**
@@ -310,8 +310,8 @@ export class TierKeeper implements Disposable {
   }
 
   // The reason the keeper's join states for a demand it raises, read from what the span reads, the recording reason and the prebuffer: 'recording' while
-  // the recording reason stands on a keeper of no prebuffer, the on-demand mode's, and 'keepRunning' otherwise, a prebuffered recording's hold among them,
-  // since its stream runs whether or not a hub records.
+  // the recording reason stands on a keeper of no prebuffer, a tier on demand's, and 'keepRunning' otherwise, a buffered tier's hold among them, since its
+  // stream runs whether or not a hub records.
   private get demandReason(): TierKeeperReason {
     return (this.reasons.has('recording') && (this.options.prebuffer === 0))
       ? 'recording'

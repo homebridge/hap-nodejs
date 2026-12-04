@@ -615,7 +615,7 @@ describe('tierKeeper', () => {
   })
 
   describe('the reason its join states', () => {
-    // A keeper of no prebuffer, the on-demand mode's, states recording while the recording reason stands, and one of a prebuffer states keepRunning.
+    // A keeper of no prebuffer, a tier on demand's, states recording while the recording reason stands, and one of a prebuffer states keepRunning.
     const KEEPERS = [
       { prebuffer: 0, recording: 'recording' },
       { prebuffer: 2000, recording: 'keepRunning' },

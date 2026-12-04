@@ -66,11 +66,19 @@ export interface WrittenPacket {
 
 // The contract each refused packet breaks. A fragment the writer cannot time would break the clock a hub counts from the recording's first box onward.
 const CONTRACT_ERRORS = {
+  beforeAnchor: 'The recording yielded a media fragment of a video level before the stream\'s first stamped fragment.',
   beforeInitialization: 'The recording yielded a media fragment before any initialization segment.',
   noVideoTrack: 'The recording yielded an initialization segment with no video track.',
   unreadable: 'The recording yielded a packet whose boxes cannot be read.',
   untimeable: 'The recording yielded a media fragment with no decode time for its video track.',
 } as const
+
+// What the writer reads of one stream of pictures from its latest initialization segment: the video track that times each fragment, and each track's
+// default sample duration, which its fragments' runs are read with.
+interface StampedTracks {
+  video?: { id: number, timescale: bigint }
+  trackDefaults: ReadonlyMap<number, number>
+}
 
 // Reads boxes through the box reader, whose refusal of a malformed box is the unreadable packet's contract error.
 function readable<T>(read: () => T): T {
@@ -119,11 +127,19 @@ function sampleEntriesOf(packet: Buffer, trackBoxes: readonly Mp4TrackBox[]): Ma
  *
  * The walk that writes a packet is the only walk of it on the stream, which is why it also answers what it read, for the served recording a camera keeps for its
  * clips: each initialization segment's tracks and each fragment's place in the written bytes, its time and its runs' durations.
+ *
+ * A camera that records several tiers writes each tier other than the served one as a video level beside the stream, never sent to a hub, and the writer
+ * stamps a level's packets on the stream's one anchor through {@link writeLevel}: each level's tracks are read from its own initialization segment and
+ * kept by its tier, since every writer names its picture track 1, and a level's fragment is timed by its own video track and read with its own track
+ * defaults. A level never sets the anchor, which means a level's fragment before the stream's first stamped fragment is refused.
  */
 export class ProducerReferenceTimeWriter {
-  private video?: { id: number, timescale: bigint }
+  // The stream's own tracks, and each level's by its tier.
+  private readonly stream: StampedTracks = {
+    trackDefaults: new Map(),
+  }
 
-  private trackDefaults: ReadonlyMap<number, number> = new Map()
+  private readonly levels = new Map<number, StampedTracks>()
 
   private anchor?: bigint
 
@@ -149,6 +165,34 @@ export class ProducerReferenceTimeWriter {
    * @throws Error naming the contract a packet breaks, as {@link write} does.
    */
   writePacket(packet: Buffer, wallClock: number): WrittenPacket {
+    return this.written(packet, this.stream, wallClock)
+  }
+
+  /**
+   * Writes a video level's packet as {@link writePacket} writes the stream's, on the stream's one anchor, with the level's own tracks: an initialization
+   * segment is read as the level's, kept by its tier, and a fragment is timed and read by the level's tracks.
+   * @param tierId - The level's tier.
+   * @param packet - The packet as the recorder wrote it.
+   * @returns The bytes the level keeps, and the initialization segment and fragments they hold; a packet passed as it came carries no reading.
+   * @throws Error naming the contract a packet breaks, as {@link write} does, and for a fragment before the stream's first stamped fragment, which sets the
+   * anchor.
+   */
+  writeLevel(tierId: number, packet: Buffer): WrittenPacket {
+    let tracks = this.levels.get(tierId)
+
+    if (tracks === undefined) {
+      tracks = {
+        trackDefaults: new Map(),
+      }
+      this.levels.set(tierId, tracks)
+    }
+
+    return this.written(packet, tracks)
+  }
+
+  // Writes a packet of the stream or of a level, reading an initialization segment into the tracks given, and stamping each fragment by them. A wall clock
+  // is handed with the stream's own packets alone, which set the anchor at its first stamped fragment.
+  private written(packet: Buffer, tracks: StampedTracks, wallClock?: number): WrittenPacket {
     const walk = walkBoxes(packet)
     const fragment = walk.boxes.some(box => box.type === 'moof')
     const moov = walk.boxes.find(box => box.type === 'moov')
@@ -177,14 +221,14 @@ export class ProducerReferenceTimeWriter {
         throw new Error(CONTRACT_ERRORS.noVideoTrack)
       }
 
-      this.video = {
+      tracks.video = {
         id: video.id,
         timescale: BigInt(video.timescale),
       }
-      this.trackDefaults = readable(() => readTrackDefaults(packet, moov))
+      tracks.trackDefaults = readable(() => readTrackDefaults(packet, moov))
       initialization = {
         sampleEntries: sampleEntriesOf(packet, trackBoxes),
-        trackDefaults: this.trackDefaults,
+        trackDefaults: tracks.trackDefaults,
         video,
       }
     }
@@ -198,7 +242,7 @@ export class ProducerReferenceTimeWriter {
 
     for (const box of walk.boxes) {
       if (box.type === 'moof') {
-        const { bytes, ntpTime, runs } = this.stamp(packet, box, wallClock)
+        const { bytes, ntpTime, runs } = this.stamp(packet, box, tracks, wallClock)
 
         open = { end: 0, ntpTime, runs, start: length }
         stamped.push(open)
@@ -240,16 +284,16 @@ export class ProducerReferenceTimeWriter {
     }
   }
 
-  // The box for one fragment, the anchor set at the stream's first, with the time it carries, reduced modulo 2^64 as the NTP time wraps with its era, and
-  // the fragment's runs.
-  private stamp(packet: Buffer, moof: Mp4Box, wallClock: number): { bytes: Buffer, ntpTime: bigint, runs: Mp4TrackFragment[] } {
-    const video = this.video
+  // The box for one fragment, timed and read by the tracks given, the anchor set at the stream's first, with the time it carries, reduced modulo 2^64 as
+  // the NTP time wraps with its era, and the fragment's runs. A level's fragment, handed no wall clock, is refused while no anchor is set.
+  private stamp(packet: Buffer, moof: Mp4Box, tracks: StampedTracks, wallClock?: number): { bytes: Buffer, ntpTime: bigint, runs: Mp4TrackFragment[] } {
+    const { trackDefaults, video } = tracks
 
     if (video === undefined) {
       throw new Error(CONTRACT_ERRORS.beforeInitialization)
     }
 
-    const runs = readable(() => readTrackFragments(packet, moof, this.trackDefaults))
+    const runs = readable(() => readTrackFragments(packet, moof, trackDefaults))
     const decodeTime = runs.find(run => run.trackId === video.id)?.baseMediaDecodeTime
 
     if (decodeTime === undefined) {
@@ -258,7 +302,13 @@ export class ProducerReferenceTimeWriter {
 
     const elapsed = ntpSpan(decodeTime, video.timescale)
 
-    this.anchor ??= ntpTime(wallClock) - elapsed
+    if (wallClock !== undefined) {
+      this.anchor ??= ntpTime(wallClock) - elapsed
+    }
+
+    if (this.anchor === undefined) {
+      throw new Error(CONTRACT_ERRORS.beforeAnchor)
+    }
 
     const time = BigInt.asUintN(64, this.anchor + elapsed)
 

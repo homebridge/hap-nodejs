@@ -23,6 +23,7 @@ import type {
   CameraControllerLegacyOptions,
   CameraControllerServiceMap,
   CameraRecordingDelegate,
+  CameraRecordingTierIds,
   CameraStreamingDelegate,
   SnapshotRequestCallback,
 } from '../lib/controller/index.js'
@@ -77,7 +78,8 @@ export interface ScriptedTierDelegate {
 
 /**
  * A camera that records from its camera buffer as a row builds it: its options, its scripted streaming delegate, and the stream that delegate's latest
- * demand handed out, the recorded tier's while the recorder alone holds a tier.
+ * demand handed out, the recorded tier's where the camera records one tier and the recorder alone holds a tier. A camera that records several, every tier
+ * by default, starts the served tier first, which is why a row that feeds the served tier reads that tier's stream by its tier.
  */
 export interface BufferCamera {
   readonly delegate: ScriptedTierDelegate
@@ -472,9 +474,9 @@ export interface TwoSensorZones {
   readonly second?: CameraVideoSensor['motionZones']
 }
 
-// A camera with the camera capabilities block over the first and the second video sensor, in that order, which records the primary sensor's best tier
-// from its camera buffer and which the motion sensor's and the zones' wiring rows drive as a camera with more than one video sensor, each sensor taking
-// the motionZones function given for it.
+// A camera with the camera capabilities block over the first and the second video sensor, in that order, which states no recording option, records every
+// tier of the first sensor on demand from its camera buffer, and which the motion sensor's and the zones' wiring rows drive as a camera with more than
+// one video sensor, each sensor taking the motionZones function given for it.
 export function twoSensorCameraOptions(zones: TwoSensorZones = {}): CameraControllerCapabilitiesOptions {
   return capabilitiesCameraOptions({
     videoSensors: [
@@ -485,12 +487,26 @@ export function twoSensorCameraOptions(zones: TwoSensorZones = {}): CameraContro
   })
 }
 
-// The two-sensor camera with its block's recording option the one given, by default the primary sensor's best tier with the default prebuffer, and its
-// streaming delegate a script.
+// The recording option's tiers a row states by their ids, in the order given, each listed as on demand marked onDemand. The ids are one to four, as the
+// option's type takes them, which is why the list is restated as that type.
+export function tiersOf(tierIds: CameraRecordingTierIds, onDemand: readonly number[] = []): NonNullable<CameraBufferRecordingOptions['tiers']> {
+  return tierIds.map(id => onDemand.includes(id)
+    ? { id, onDemand: true }
+    : { id }) as unknown as NonNullable<CameraBufferRecordingOptions['tiers']>
+}
+
+/* The two-sensor camera with its block's recording option the one given, and its streaming delegate a script. A row that states no prebuffer records
+ * buffered at the default: the option left out, and an object given without a prebuffer key, take a prebuffer of true, which by default records every
+ * tier of the first sensor buffered at 5000 milliseconds. Any other value goes through untouched, a prebuffer the row states and a value that is no
+ * object among them, which is how a row holds the refusal of a recording option that is not an object, and how a row states a camera on demand.
+ */
 export function bufferCamera(recording?: CameraBufferRecordingOptions): BufferCamera {
   const options = twoSensorCameraOptions()
   const block = options.cameraCapabilities!
   const delegate = scriptedTierDelegate()
+  const buffered = (recording === undefined) || ((typeof recording === 'object') && (recording !== null) && !('prebuffer' in recording))
+    ? { prebuffer: true, ...recording }
+    : recording
 
   return {
     delegate,
@@ -498,7 +514,7 @@ export function bufferCamera(recording?: CameraBufferRecordingOptions): BufferCa
       ...options,
       cameraCapabilities: {
         ...block,
-        recording,
+        recording: buffered,
         streaming: { ...block.streaming, delegate },
       },
     },

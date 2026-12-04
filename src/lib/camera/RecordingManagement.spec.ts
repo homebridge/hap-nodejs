@@ -2,7 +2,7 @@ import type { Mock, MockInstance } from 'vitest'
 
 import type { CameraControllerServiceMap, CameraRecordingDelegate, CameraRecordingEnd, CameraStreamingDelegate } from '../controller/index.js'
 import type { AccessoryInformation } from '../definitions/index.js'
-import type { BufferRecorder, RecordingAdmission } from './recording/BufferRecorder.js'
+import type { BufferRecorder, LevelPacket, RecorderPacket, RecordingAdmission } from './recording/BufferRecorder.js'
 import type { CameraRecordingConfiguration, RecordingManagementState, RecordingPacket } from './RecordingManagement.js'
 import type { CameraSnapshotRequest } from './StreamingOptions.js'
 
@@ -28,7 +28,7 @@ import {
 } from '../../test-utils/cameraFixtures.js'
 import { DataStreamClient } from '../../test-utils/dataStreamClient.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
-import { skeletonPackets, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
+import { initializationSegment, mediaFragment, skeletonPackets, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
 import { problemsOf, REPORTER_ACCESSORY_UUID } from '../../test-utils/reporterFixtures.js'
 import { deferred, settle } from '../../test-utils/settle.js'
 import { Characteristic } from '../Characteristic.js'
@@ -585,7 +585,9 @@ describe('RecordingManagement', () => {
         { admitted: false, reason: HDSProtocolSpecificErrorReason.BUSY },
         {
           admitted: true,
+          closing: () => [],
           hubClosed: vi.fn(),
+          levelRefused: vi.fn(),
           serve,
         },
       ]
@@ -669,7 +671,13 @@ describe('RecordingManagement', () => {
         yield packet(100, true)
       })
       const management = new RecordingManagement(undefined, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, {
-        admit: () => ({ admitted: true, hubClosed, serve }),
+        admit: () => ({
+          admitted: true,
+          closing: () => [],
+          hubClosed,
+          levelRefused: vi.fn(),
+          serve,
+        }),
         feed: new ServedRecordings({ reporter, sensorUUID: FIRST_VIDEO_SENSOR.uuid }),
         reporter,
       })
@@ -695,6 +703,103 @@ describe('RecordingManagement', () => {
 
       expect(hubClosed).toHaveBeenCalledOnce()
       expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(2, undefined)
+    })
+
+    it('hands its admission\'s video level packets to the served recording alone, drops one the stamp refuses through the admission\'s route with the '
+      + 'hub\'s stream going on, and carries the admission\'s last level packets at the stream\'s close ahead of the served recording\'s end', async () => {
+      const { reporter } = problemsOf()
+      const video = { handler: 'vide', id: 1, timescale: 90000 }
+      const levelRefused = vi.fn<(tierId: number, error: unknown) => void>()
+      const serve = vi.fn(async function* (signal?: AbortSignal): AsyncGenerator<RecorderPacket> {
+        yield {
+          data: initializationSegment(video),
+          isLast: false,
+          level: { settled: 0, tierId: 2 },
+        }
+        yield {
+          data: mediaFragment({ decodeTime: 0n, trackId: 1 }),
+          isLast: false,
+          level: { fragment: 0, settled: 0, tierId: 2 },
+        }
+        yield {
+          data: initializationSegment(video),
+          isLast: false,
+        }
+        yield {
+          data: mediaFragment({
+            decodeTime: 0n,
+            defaultDuration: 3000,
+            samples: 120,
+            trackId: 1,
+          }),
+          isLast: false,
+          wallClock: Date.parse('2026-12-01T00:00:00.000Z'),
+        }
+        yield {
+          data: Buffer.alloc(0),
+          isLast: false,
+          level: { settled: 1, tierId: 2 },
+        }
+        await aborted(signal!)
+      })
+      const feed = Object.assign(new ServedRecordings({ reporter, sensorUUID: FIRST_VIDEO_SENSOR.uuid }), { holding: true })
+      const begin = vi.spyOn(feed, 'begin')
+      const delegate = recordingDelegate(async function* () {
+        yield packet(100, true)
+      })
+      const last: LevelPacket[] = [
+        {
+          data: initializationSegment(video),
+          isLast: false,
+          level: { settled: 0, tierId: 3 },
+        },
+      ]
+      const management = new RecordingManagement(undefined, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, {
+        admit: () => ({
+          admitted: true,
+          closing: () => last,
+          hubClosed: vi.fn(),
+          levelRefused,
+          serve,
+        }),
+        feed,
+        reporter,
+      })
+
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).value = Characteristic.Active.ACTIVE
+
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client, 1)
+      await settle()
+
+      const served = begin.mock.results[0].value as ServedRecording
+
+      expect([
+        levelRefused.mock.calls.map(([tierId, error]) => [tierId, (error as Error).message]),
+        dataEvents(client).map(({ packets: [{ metadata }] }) => [metadata.dataType, metadata.dataSequenceNumber]),
+        closeEvents(client),
+        served.levels.get(2)!.map(({ fragments, settled }) => [fragments.length, settled]),
+      ]).toEqual([
+        [
+          [2, 'The recording yielded a media fragment of a video level before the stream\'s first stamped fragment.'],
+        ],
+        [
+          [PacketDataType.MEDIA_INITIALIZATION, 1],
+          [PacketDataType.MEDIA_FRAGMENT, 2],
+        ],
+        [],
+        [
+          [0, 1],
+        ],
+      ])
+
+      hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      expect([
+        ...served.levels.keys(),
+      ]).toEqual([2, 3])
     })
 
     it('saves no recording state', () => {
@@ -2157,7 +2262,7 @@ describe('RecordingManagement', () => {
         handleSnapshotRequest: vi.fn<SnapshotHandler>((_request, callback) => callback(undefined, picture)),
       })
       const snapshot = vi.fn<SnapshotFunction>(async () => picture)
-      const buffered = bufferCamera({ mode: 'onDemand' })
+      const buffered = bufferCamera({ prebuffer: false })
       const [recordedSensor] = buffered.options.cameraCapabilities.videoSensors
 
       recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))

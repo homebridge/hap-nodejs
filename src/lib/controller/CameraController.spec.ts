@@ -5,6 +5,7 @@ import type { CameraReporter } from '../camera/diagnostics/CameraReporter.js'
 import type { CameraProblem } from '../camera/diagnostics/problems.js'
 import type { OperatingModeChange, OperatingModePolicy, StreamingEnabledChange } from '../camera/OperatingModePolicy.js'
 import type { BufferRecorder, RecordingAdmission } from '../camera/recording/BufferRecorder.js'
+import type { CMAFRecordingManagement } from '../camera/recording/CMAFRecordingManagement.js'
 import type { ServedRecording, ServedRecordings } from '../camera/recording/ServedRecording.js'
 import type { MultiTierStreamingDelegate, TalkbackSink, TierStream } from '../camera/StreamingOptions.js'
 import type { CharacteristicChange, CharacteristicProps } from '../Characteristic.js'
@@ -15,6 +16,7 @@ import type {
   CameraControllerOptions,
   CameraControllerServiceMap,
   CameraControllerState,
+  CameraRecordingEnd,
   CameraSnapshotRefusal,
 } from './index.js'
 
@@ -30,6 +32,7 @@ import {
   endedOf,
   endsOf,
   FIRST_VIDEO_SENSOR,
+  frames,
   handPublishedContext,
   idleStreaming,
   MOCK_IMAGE,
@@ -60,6 +63,7 @@ import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
 import { Bridge } from '../Bridge.js'
 import { TierKeeper } from '../camera/buffer/TierKeeper.js'
 import { decodeCameraClientCertificateStatus } from '../camera/capabilities/provisioning.js'
+import { CameraVideoQuality } from '../camera/capabilities/streamTiers.js'
 import { onCameraProblem } from '../camera/diagnostics/problems.js'
 import { CameraSensorIntent, EventTriggerOption } from '../camera/index.js'
 import { TierTable } from '../camera/TierTable.js'
@@ -1811,8 +1815,8 @@ describe('CameraController', () => {
       }
     }
 
-    it('throws a TypeError naming the rule for a top-level recording option beside the block, with the block\'s own and without it, a prebuffer of 0 '
-      + 'and a prebuffer that is not a whole number from 1 to 30000', () => {
+    it('throws a TypeError naming the rule for a top-level recording option beside the block, with the block\'s own and without it, and a prebuffer that '
+      + 'is neither a boolean nor a whole number from 0 to 30000: a negative number, a fraction, a number above 30000, NaN, a string and null', () => {
       const block = bufferCamera().options.cameraCapabilities
       const { recording } = createCameraControllerOptions()
 
@@ -1825,14 +1829,18 @@ describe('CameraController', () => {
         })).toThrow(new TypeError('A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.'))
       }
 
-      expect(() => new CameraController(bufferCamera({ prebuffer: 0 }).options)).toThrow(new TypeError(
-        'The prebuffer of the camera capabilities block\'s recording option is 0, but a prebuffered recording reaches back at least 1 millisecond: a camera '
-        + 'that keeps no prebuffer states the mode \'onDemand\'.',
-      ))
-
-      for (const prebuffer of [-1, 1.5, 30001]) {
-        expect(() => new CameraController(bufferCamera({ prebuffer }).options)).toThrow(new TypeError(
-          `The prebuffer of the camera capabilities block's recording option, ${prebuffer}, is not a whole number of milliseconds from 1 to 30000.`,
+      // An untyped caller alone can state a prebuffer that is no boolean and no number.
+      for (const prebuffer of [
+        -1,
+        1.5,
+        30001,
+        Number.NaN,
+        '5000',
+        null,
+      ] as unknown[]) {
+        expect(() => new CameraController(bufferCamera({ prebuffer: prebuffer as number }).options)).toThrow(new TypeError(
+          `The prebuffer of the camera capabilities block's recording option, ${String(prebuffer)}, is neither a boolean nor a whole number of milliseconds `
+          + 'from 0 to 30000.',
         ))
       }
     })
@@ -1863,39 +1871,49 @@ describe('CameraController', () => {
       })).toThrow(new TypeError('A camera with the camera capabilities block records from its camera buffer and takes no top-level recording option.'))
     })
 
-    it('records by default the block\'s first sensor and its best tier with a prebuffer of 5000, and throws nothing for a block with no recording option',
-      () => {
-        const options = bufferCamera().options
-        const { cameraCapabilities: block } = options
-        // The first sensor's tiers stated smallest first.
-        const reordered = camera({
-          ...options,
-          cameraCapabilities: {
-            ...block,
-            videoSensors: block.videoSensors.map((sensor, index) => index === 0
-              ? {
-                  ...sensor,
-                  tiers: [...sensor.tiers].reverse(),
-                }
-              : sensor),
-          },
-        })
-
-        expect(() => camera(bufferCamera().options)).not.toThrow()
-        // @ts-expect-error: private access
-        expect(reordered.bufferRecording).toEqual({
-          mode: 'prebuffered',
-          prebuffer: 5000,
-          sensorUUID: SENSOR_UUID,
-          tierId: 1,
-        })
+    it('records every tier of the block\'s first sensor in that sensor\'s order where its option names none, served from its best, and throws nothing for '
+      + 'a block with no recording option', () => {
+      const options = bufferCamera().options
+      const { cameraCapabilities: block } = options
+      // The first sensor's tiers stated smallest first.
+      const reordered = camera({
+        ...options,
+        cameraCapabilities: {
+          ...block,
+          videoSensors: block.videoSensors.map((sensor, index) => index === 0
+            ? {
+                ...sensor,
+                tiers: [...sensor.tiers].reverse(),
+              }
+            : sensor),
+        },
       })
+
+      expect(() => camera({
+        ...options,
+        cameraCapabilities: { ...block, recording: undefined },
+      })).not.toThrow()
+      // @ts-expect-error: private access
+      expect(reordered.bufferRecording).toEqual({
+        prebuffer: 5000,
+        prebuffers: new Map([
+          [3, 5000],
+          [2, 5000],
+          [1, 5000],
+        ]),
+        sensorUUID: SENSOR_UUID,
+        served: 1,
+        tierIds: [3, 2, 1],
+      })
+    })
 
     it('records the sensor and tier its recording option names, the second sensor named in uppercase and its tier 2, holding that tier while recording '
       + 'is allowed and settling recorded on that tier\'s entry alone', async () => {
       const { delegate, options } = bufferCamera({
         sensorUUID: SECOND_VIDEO_SENSOR.uuid.toUpperCase(),
-        tierId: 2,
+        tiers: [
+          { id: 2 },
+        ],
       })
       const named = camera(options)
       const second = SECOND_VIDEO_SENSOR.uuid.toLowerCase()
@@ -1908,10 +1926,13 @@ describe('CameraController', () => {
 
       // @ts-expect-error: private access
       expect(named.bufferRecording).toEqual({
-        mode: 'prebuffered',
         prebuffer: 5000,
+        prebuffers: new Map([
+          [2, 5000],
+        ]),
         sensorUUID: second,
-        tierId: 2,
+        served: 2,
+        tierIds: [2],
       })
       expect(streamsOf(delegate).map(({ tier }) => [tier.sensorUUID, tier.id])).toEqual([
         [
@@ -1930,8 +1951,8 @@ describe('CameraController', () => {
       ])
     })
 
-    it('records the first sensor\'s tier its option names by tierId alone, and the best tier of the sensor it names by sensorUUID alone, that sensor\'s '
-      + 'tiers stated smallest first', () => {
+    it('records the first sensor\'s tier its option names by tiers alone, and every tier of the sensor it names by sensorUUID alone, that sensor\'s '
+      + 'tiers stated smallest first, served from its best', () => {
       const { options } = bufferCamera({ sensorUUID: SECOND_VIDEO_SENSOR.uuid })
       const block = options.cameraCapabilities
       const reordered = camera({
@@ -1946,25 +1967,148 @@ describe('CameraController', () => {
             : sensor),
         },
       })
+      const named = camera(bufferCamera({
+        tiers: [
+          { id: 3 },
+        ],
+      }).options)
 
       // @ts-expect-error: private access
-      expect(camera(bufferCamera({ tierId: 3 }).options).bufferRecording).toEqual({
-        mode: 'prebuffered',
+      expect(named.bufferRecording).toEqual({
         prebuffer: 5000,
+        prebuffers: new Map([
+          [3, 5000],
+        ]),
         sensorUUID: SENSOR_UUID,
-        tierId: 3,
+        served: 3,
+        tierIds: [3],
       })
       // @ts-expect-error: private access
       expect(reordered.bufferRecording).toEqual({
-        mode: 'prebuffered',
         prebuffer: 5000,
+        prebuffers: new Map([
+          [3, 5000],
+          [2, 5000],
+          [1, 5000],
+        ]),
         sensorUUID: SECOND_VIDEO_SENSOR.uuid.toLowerCase(),
-        tierId: 1,
+        served: 1,
+        tierIds: [3, 2, 1],
       })
     })
 
-    it('throws a TypeError naming the rule for a recording option that is not an object, a sensor the block does not list and a tier that sensor does '
-      + 'not list', () => {
+    it('settles a camera that states no prebuffer, an empty option, false or 0 as one on demand, every tier it records at a prebuffer of 0, true as one that '
+      + 'buffers them at 5000 milliseconds and a whole number up to 30000 as one that buffers them at that number', () => {
+      // The camera with its block's recording option exactly as given, the fixture's own prebuffer of true passed over.
+      const settled = (recording: CameraBufferRecordingOptions | undefined): unknown => {
+        const { options } = bufferCamera()
+        const made = camera({
+          ...options,
+          cameraCapabilities: { ...options.cameraCapabilities, recording },
+        })
+
+        // @ts-expect-error: private access
+        return made.bufferRecording
+      }
+      const supply = (prebuffer: number): unknown => ({
+        prebuffer,
+        prebuffers: new Map([
+          [1, prebuffer],
+          [2, prebuffer],
+          [3, prebuffer],
+        ]),
+        sensorUUID: SENSOR_UUID,
+        served: 1,
+        tierIds: [1, 2, 3],
+      })
+
+      expect([
+        settled(undefined),
+        settled({}),
+        settled({ prebuffer: false }),
+        settled({ prebuffer: 0 }),
+        settled({ prebuffer: true }),
+        settled({ prebuffer: 1 }),
+        settled({ prebuffer: 30000 }),
+      ]).toEqual([0, 0, 0, 0, 5000, 1, 30000].map(supply))
+    })
+
+    it('settles each tier it records buffered at the camera\'s prebuffer unless its entry is marked onDemand, and on demand where it is marked or the '
+      + 'camera states no prebuffer, an onDemand of false forcing nothing', () => {
+      // Each recorded tier's settled prebuffer, by its id, of a camera stating the prebuffer given over tier 1 unmarked, tier 2 marked false and tier 3
+      // marked true. The prebuffer is stated as given, undefined among them, which the fixture passes through.
+      const prebuffersOf = (prebuffer: boolean | number | undefined): [number, number][] => {
+        const made = camera(bufferCamera({
+          prebuffer,
+          tiers: [
+            { id: 1 },
+            { id: 2, onDemand: false },
+            { id: 3, onDemand: true },
+          ],
+        }).options)
+        // @ts-expect-error: private access
+        const { prebuffers }: { prebuffers: ReadonlyMap<number, number> } = made.bufferRecording
+
+        return [...prebuffers]
+      }
+
+      expect([undefined, false, 0, true, 2000].map(prebuffersOf)).toEqual([
+        [
+          [1, 0],
+          [2, 0],
+          [3, 0],
+        ],
+        [
+          [1, 0],
+          [2, 0],
+          [3, 0],
+        ],
+        [
+          [1, 0],
+          [2, 0],
+          [3, 0],
+        ],
+        [
+          [1, 5000],
+          [2, 5000],
+          [3, 0],
+        ],
+        [
+          [1, 2000],
+          [2, 2000],
+          [3, 0],
+        ],
+      ])
+    })
+
+    it('throws a TypeError naming the rule for a recording option that is not an object, a sensor the block does not list, a tiers that is no list of '
+      + 'objects with a numeric id, an empty list, an onDemand that is no boolean, a tier that sensor does not list, a tier named twice and '
+      + 'two recorded tiers of one quality, named or by default', () => {
+      // The fixture's first sensor with its Medium tier restated as a second High tier.
+      const twoHigh = (recording?: CameraBufferRecordingOptions): CameraControllerOptions => {
+        const { options } = bufferCamera(recording)
+        const block = options.cameraCapabilities
+
+        return {
+          ...options,
+          cameraCapabilities: {
+            ...block,
+            videoSensors: block.videoSensors.map((sensor, index) => index === 0
+              ? {
+                  ...sensor,
+                  tiers: sensor.tiers.map(tier => tier.id === 2
+                    ? {
+                        ...tier,
+                        quality: CameraVideoQuality.HIGH,
+                      }
+                    : tier),
+                }
+              : sensor),
+          },
+        }
+      }
+      const notAList = (sensorUUID: string): string => `The recording option of the camera capabilities block gives the video sensor "${sensorUUID}" a tiers `
+        + 'that is not a list of objects, each with a numeric id.'
       const refusals: [unknown, string][] = [
         [null, 'The recording option of the camera capabilities block is not an object.'],
         [5000, 'The recording option of the camera capabilities block is not an object.'],
@@ -1977,65 +2121,143 @@ describe('CameraController', () => {
           'The recording option of the camera capabilities block names the video sensor "7", which the block does not list.',
         ],
         [
-          { tierId: 9 },
+          { tiers: 1 },
+          notAList(SENSOR_UUID),
+        ],
+        [
+          {
+            sensorUUID: SECOND_VIDEO_SENSOR.uuid,
+            tiers: [1],
+          },
+          notAList(SECOND_VIDEO_SENSOR.uuid.toLowerCase()),
+        ],
+        [
+          {
+            tiers: [
+              { id: '1' },
+            ],
+          },
+          notAList(SENSOR_UUID),
+        ],
+        [
+          {
+            tiers: [null],
+          },
+          notAList(SENSOR_UUID),
+        ],
+        [
+          { tiers: [] },
+          `The recording option of the camera capabilities block gives the video sensor "${SENSOR_UUID}" a tiers that names no tier, but it names at least `
+          + 'one.',
+        ],
+        [
+          {
+            tiers: [
+              { id: 1 },
+              { id: 2, onDemand: 'yes' },
+            ],
+          },
+          `The recording option of the camera capabilities block gives the tier 2 of the video sensor "${SENSOR_UUID}" an onDemand that is not a boolean.`,
+        ],
+        [
+          {
+            tiers: [
+              { id: 1 },
+              { id: 9 },
+            ],
+          },
           `The recording option of the camera capabilities block names the tier 9 of the video sensor "${SENSOR_UUID}", which that sensor does not list.`,
         ],
         [
-          { sensorUUID: SECOND_VIDEO_SENSOR.uuid, tierId: '1' },
-          `The recording option of the camera capabilities block names the tier "1" of the video sensor "${SECOND_VIDEO_SENSOR.uuid.toLowerCase()}", `
-          + 'which that sensor does not list.',
+          {
+            tiers: [
+              { id: 2 },
+              { id: 1 },
+              { id: 2, onDemand: true },
+            ],
+          },
+          `The recording option of the camera capabilities block names the tier 2 of the video sensor "${SENSOR_UUID}" twice.`,
         ],
       ]
 
       for (const [recording, sentence] of refusals) {
         expect(() => new CameraController(bufferCamera(recording as CameraBufferRecordingOptions).options)).toThrow(new TypeError(sentence))
       }
+
+      expect(() => new CameraController(twoHigh({
+        tiers: [
+          { id: 3 },
+          { id: 2 },
+          { id: 1 },
+        ],
+      }))).toThrow(new TypeError('The recording option of the camera capabilities block '
+        + `names the tiers 2 and 1 of the video sensor "${SENSOR_UUID}", which share the quality CameraVideoQuality.HIGH, but a camera records no two tiers `
+        + 'of one quality: name the tiers to record, one of each quality.'))
+      expect(() => new CameraController(twoHigh())).toThrow(new TypeError(`The video sensor "${SENSOR_UUID}" has the tiers 1 and 2 of the quality `
+        + 'CameraVideoQuality.HIGH, and a camera records no two tiers of one quality: name the tiers to record in the tiers of the camera capabilities '
+        + 'block\'s recording option, which records every tier of the sensor where it names none.'))
+      expect(() => new CameraController(twoHigh({
+        tiers: [
+          { id: 1 },
+          { id: 3 },
+        ],
+      }))).not.toThrow()
     })
 
-    it('throws a TypeError naming the rule for a mode that is neither value, a prebuffer beside the mode onDemand and a prebuffer of 0, constructs a camera '
-      + 'in either mode, and settles the on-demand mode at a prebuffer of 0', () => {
-      const prebuffered = new TypeError('The prebuffer of the camera capabilities block\'s recording option is 0, but a prebuffered recording reaches back '
-        + 'at least 1 millisecond: a camera that keeps no prebuffer states the mode \'onDemand\'.')
-      const beside = new TypeError('The recording option of the camera capabilities block states a prebuffer beside the mode \'onDemand\', which keeps '
-        + 'none.')
+    it('throws the first refusal of a recording option in the order of its shape, its sensor, its prebuffer and its tiers, each before the block\'s '
+      + 'snapshot function and its shouldRecord after it, and the tiers\' own refusals in the order their rule reads them', () => {
+      // The camera with its block's recording option as given, the snapshot function left out where the row says.
+      const construct = (recording: unknown, snapshotted = true) => (): CameraController => {
+        const { options } = bufferCamera(recording as CameraBufferRecordingOptions)
 
-      expect(() => camera(bufferCamera({
-        // @ts-expect-error The types refuse a mode that is neither value, which an untyped caller can still give.
-        mode: 'later',
-      }).options)).toThrow(new TypeError('The mode of the camera capabilities block\'s recording option, later, is neither \'prebuffered\' nor '
-        + '\'onDemand\'.'))
-      expect(() => camera(bufferCamera({
-        mode: 'onDemand',
-        // @ts-expect-error The types refuse a prebuffer beside the mode 'onDemand', which an untyped caller can still give.
-        prebuffer: 5000,
-      }).options)).toThrow(beside)
-      expect(() => camera(bufferCamera({
-        mode: 'onDemand',
-        // @ts-expect-error The types refuse a prebuffer beside the mode 'onDemand', which is refused before a prebuffer of 0 is read.
-        prebuffer: 0,
-      }).options)).toThrow(beside)
-      expect(() => camera(bufferCamera({ mode: 'prebuffered', prebuffer: 0 }).options)).toThrow(prebuffered)
-      expect(() => camera(bufferCamera({ mode: 'prebuffered', prebuffer: 30001 }).options)).toThrow(new TypeError('The prebuffer of the camera '
-        + 'capabilities block\'s recording option, 30001, is not a whole number of milliseconds from 1 to 30000.'))
-      expect(() => camera(bufferCamera({ mode: 'prebuffered', prebuffer: 5000 }).options)).not.toThrow()
-      expect(() => camera(bufferCamera({ prebuffer: 5000 }).options)).not.toThrow()
-      expect(() => camera(bufferCamera({
-        mode: 'onDemand',
-        // @ts-expect-error The types refuse a prebuffer beside the mode 'onDemand', even undefined, which an untyped caller reads as none given.
-        prebuffer: undefined,
-      }).options)).not.toThrow()
-      // @ts-expect-error: private access
-      expect(camera(bufferCamera({ mode: 'onDemand' }).options).bufferRecording).toEqual({
-        mode: 'onDemand',
-        prebuffer: 0,
-        sensorUUID: SENSOR_UUID,
-        tierId: 1,
-      })
+        if (snapshotted) {
+          return new CameraController(options)
+        }
+
+        return new CameraController({
+          ...options,
+          // @ts-expect-error The types refuse a block whose snapshot is no function.
+          cameraCapabilities: { ...options.cameraCapabilities, snapshot: undefined },
+        })
+      }
+      const prebuffer = new TypeError('The prebuffer of the camera capabilities block\'s recording option, -1, is neither a boolean nor a whole number of '
+        + 'milliseconds from 0 to 30000.')
+      const tiers = new TypeError(`The recording option of the camera capabilities block gives the video sensor "${SENSOR_UUID}" a tiers that is not a `
+        + 'list of objects, each with a numeric id.')
+      const snapshot = new TypeError('The camera capabilities block has no snapshot function, which answers every snapshot a hub asks for.')
+
+      expect(construct({ prebuffer: -1, sensorUUID: 'E3000003-0000-4000-8000-000000000003' })).toThrow(new TypeError('The recording option of the camera '
+        + 'capabilities block names the video sensor "e3000003-0000-4000-8000-000000000003", which the block does not list.'))
+      expect(construct({ prebuffer: -1, tiers: 1 })).toThrow(prebuffer)
+      expect(construct({ prebuffer: -1 }, false)).toThrow(prebuffer)
+      expect(construct({ prebuffer: true, tiers: 1 }, false)).toThrow(tiers)
+      expect(construct({ prebuffer: true, shouldRecord: 1 }, false)).toThrow(snapshot)
+      expect(construct({
+        tiers: [
+          { id: 1, onDemand: 1 },
+          'x',
+        ],
+      })).toThrow(tiers)
+      expect(construct({
+        tiers: [
+          { id: 9 },
+          { id: 1, onDemand: 'yes' },
+        ],
+      })).toThrow(new TypeError('The recording option of the camera capabilities block '
+        + `gives the tier 1 of the video sensor "${SENSOR_UUID}" an onDemand that is not a boolean.`))
+      expect(construct({
+        tiers: [
+          { id: 2 },
+          { id: 2 },
+          { id: 9 },
+        ],
+      })).toThrow(new TypeError('The recording option of the camera capabilities block '
+        + `names the tier 9 of the video sensor "${SENSOR_UUID}", which that sensor does not list.`))
     })
 
     it('hands the snapshot function no keyframe of an on-demand camera before any open, and the keyframe of its recording\'s stream while it runs',
       async () => {
-        const { delegate, options } = bufferCamera({ mode: 'onDemand' })
+        const { delegate, options } = bufferCamera({ prebuffer: false })
         const made = camera(options)
         const snapshot = vi.mocked(options.cameraCapabilities.snapshot)
 
@@ -2108,11 +2330,19 @@ describe('CameraController', () => {
 
     it('raises its hold once published on a restored camera recording is allowed on, and raises and releases it with each move of recording allowed, a '
       + 'reset and a removal releasing it', async () => {
-      const saved = camera(bufferCamera().options).constructServices()
+      const saved = camera(bufferCamera({
+        tiers: [
+          { id: 1 },
+        ],
+      }).options).constructServices()
 
       saved.cameraEventRecordingManagement!.getCharacteristic(Characteristic.Active).value = Characteristic.Active.ACTIVE
 
-      const options = bufferCamera().options
+      const options = bufferCamera({
+        tiers: [
+          { id: 1 },
+        ],
+      }).options
       const { delegate } = options.cameraCapabilities.streaming
       const restored = camera(options)
       const active = (): Characteristic => restored.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active)
@@ -2247,7 +2477,12 @@ describe('CameraController', () => {
 
       it('raises no kept tier and no recorded tier while its accessory is not published, recording and streaming on, leaving each multi-tier status active '
         + 'on, and raises each once its accessory is published', async () => {
-        const { delegate, options } = bufferCamera({ prebuffer: 1 })
+        const { delegate, options } = bufferCamera({
+          prebuffer: 1,
+          tiers: [
+            { id: 1 },
+          ],
+        })
         const made = camera({
           ...options,
           cameraCapabilities: {
@@ -2393,7 +2628,12 @@ describe('CameraController', () => {
       // The two-sensor camera with its first sensor's tier 2 marked keepRunning, recording its first sensor's tier 1 at a prebuffer of 1 millisecond, and
       // an accessory for it, which the row configures it on, its delegate's starts read by their tiers.
       function keptCamera(): { accessory: Accessory, made: CameraController, starts: () => number[] } {
-        const { delegate, options } = bufferCamera({ prebuffer: 1 })
+        const { delegate, options } = bufferCamera({
+          prebuffer: 1,
+          tiers: [
+            { id: 1 },
+          ],
+        })
         const made = camera({
           ...options,
           cameraCapabilities: {
@@ -2698,7 +2938,11 @@ describe('CameraController', () => {
       // configured and handed a published context, whose accessory's problems it reads, its global Streaming Enabled turned off before the configure where a
       // row asks.
       function keeping(lists: readonly (number[] | undefined)[], { streamingEnabled = true }: { streamingEnabled?: boolean } = {}): Keeping {
-        const { delegate, options } = bufferCamera()
+        const { delegate, options } = bufferCamera({
+          tiers: [
+            { id: 1 },
+          ],
+        })
         const kept = camera({
           ...options,
           cameraCapabilities: {
@@ -3034,9 +3278,9 @@ describe('CameraController', () => {
         ])
       })
 
-      /* The camera recording the first sensor's tier 1 in the prebuffered mode, at the prebuffer the option gives, that tier marked keepRunning where the
-       * row says, on the fake clock, constructed, configured and handed a published context, recording allowed before that context where the row says: the
-       * reason each start of the recorded tier read, in the order of the starts, the latest start's stream, and the write that allows recording.
+      /* The camera recording the first sensor's tier 1 buffered, at the prebuffer the option gives, that tier marked keepRunning where the row says, on
+       * the fake clock, constructed, configured and handed a published context, recording allowed before that context where the row says: the reason each
+       * start of the recorded tier read, in the order of the starts, the latest start's stream, and the write that allows recording.
        */
       function recordedTier(recording: CameraBufferRecordingOptions, { allowFirst = false, marked = false }: { allowFirst?: boolean, marked?: boolean }): {
         readonly allow: () => void
@@ -3080,7 +3324,7 @@ describe('CameraController', () => {
         }
       }
 
-      it('states keepRunning for a prebuffered camera\'s recorded tier marked keepRunning at the start its context makes, at its join after a failure and '
+      it('states keepRunning for a buffered camera\'s recorded tier marked keepRunning at the start its context makes, at its join after a failure and '
         + 'at its join after a factory reset', async () => {
         const held = recordedTier({ prebuffer: 2000 }, { allowFirst: true, marked: true })
 
@@ -3093,7 +3337,7 @@ describe('CameraController', () => {
         expect(held.reasons()).toEqual(['keepRunning', 'keepRunning', 'keepRunning'])
       })
 
-      it('states keepRunning for a prebuffered camera\'s recorded tier left unmarked at the start allowing recording makes and at its join after a failure',
+      it('states keepRunning for a buffered camera\'s recorded tier left unmarked at the start allowing recording makes and at its join after a failure',
         async () => {
           const held = recordedTier({}, {})
 
@@ -3166,6 +3410,776 @@ describe('CameraController', () => {
         ],
         [],
       ])
+    })
+
+    describe('the tiers it records', () => {
+      interface Recording {
+        readonly alerts: CameraProblem[]
+        readonly client: DataStreamClient
+        readonly delegate: ScriptedTierDelegate
+        readonly ends: CameraRecordingEnd[]
+        readonly made: CameraController
+        readonly recorder: BufferRecorder
+        // Writes Recording Active, which with HomeKit Camera Active on decides whether recording is allowed, and the global Streaming Enabled.
+        allow: (allowed: boolean) => void
+        streaming: (enabled: boolean) => void
+      }
+
+      // Each start the delegate heard on the first sensor, as its tier, its reason and its recorded mark, in the order of the starts.
+      function startsOf(delegate: ScriptedTierDelegate): [number, string, boolean][] {
+        return streamsOf(delegate).filter(({ tier }) => tier.sensorUUID === SENSOR_UUID).map(({ reason, tier }) => [tier.id, reason, tier.recorded])
+      }
+
+      // The span of the buffer of the first sensor's tier given.
+      function spanOf(made: CameraController, tierId: number): number {
+        // @ts-expect-error: private access
+        return (made.tierTables as Map<string, TierTable>).get(SENSOR_UUID)!.videoTiers.get(tierId)!.buffer.span
+      }
+
+      // Writes a tier stream's initialization segment and its first frames, a second and a half of them.
+      function begin(stream: TierStream): void {
+        stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+        frames(stream, 0, 45)
+      }
+
+      // A hub's recording open of the stream given.
+      function hubOpen(client: DataStreamClient, streamId: number): void {
+        client.request(Protocols.DATA_SEND, Topics.OPEN, {
+          reason: 'motion',
+          streamId,
+          target: 'controller',
+          type: 'ipcamera.recording',
+        })
+      }
+
+      /* The two-sensor camera recording the tiers of its first sensor its option names, every tier where it names none, its first sensor's tiers given
+       * marked keepRunning, its global Streaming Enabled turned off before its configure where the row asks, constructed, configured and handed a
+       * published context, whose accessory's problems it reads, its recording allowed unless the row says otherwise, and a hub's client connected to its
+       * recording management. The start of the tier the row names runs the row's act inside its call, ahead of the delegate's own start.
+       */
+      async function recordingTiers(recording: CameraBufferRecordingOptions, { allowed = true, inside, kept = [], streaming = true }: {
+        allowed?: boolean
+        inside?: { readonly act: (made: CameraController) => void, readonly tierId: number }
+        kept?: readonly number[]
+        streaming?: boolean
+      } = {}): Promise<Recording> {
+        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const { delegate, options } = bufferCamera(recording)
+        const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+        recordedSensor.tiers = recordedSensor.tiers.map(tier => ({
+          ...tier,
+          keepRunning: kept.includes(tier.id),
+        }))
+
+        const made = camera(options)
+        const { problems: alerts } = problemsOf(NUMBERED_ACCESSORY_UUID)
+        const ends: CameraRecordingEnd[] = []
+        const map = made.constructServices()
+        const operatingMode = map['cameraCapabilities:globalOperatingMode']!
+        const start = delegate.tierDemandStarted.getMockImplementation()!
+
+        if (inside !== undefined) {
+          delegate.tierDemandStarted.mockImplementation(async (stream, signal) => {
+            if (stream.tier.id === inside.tierId) {
+              inside.act(made)
+            }
+
+            await start(stream, signal)
+          })
+        }
+
+        if (!streaming) {
+          operatingMode.updateCharacteristic(Characteristic.StreamingEnabled, false)
+        }
+
+        made.configureServices()
+        handPublishedContext(made)
+        made.on('recording-ended', end => ends.push(end))
+
+        const { dataStreamManagement, recordingManagementService } = made.recordingManagement!
+        const allow = (value: boolean): void => {
+          recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(value
+            ? Characteristic.Active.ACTIVE
+            : Characteristic.Active.INACTIVE)
+        }
+
+        if (allowed) {
+          allow(true)
+        }
+
+        await settle()
+
+        return {
+          alerts,
+          allow,
+          client: await DataStreamClient.connect(dataStreamManagement),
+          delegate,
+          ends,
+          made,
+          // @ts-expect-error: private access
+          recorder: made.bufferRecorder as BufferRecorder,
+          streaming: (enabled) => {
+            operatingMode.updateCharacteristic(Characteristic.StreamingEnabled, enabled)
+          },
+        }
+      }
+
+      it('holds every tier it records while recording is allowed on a camera that buffers them, the served tier first, each start reading keepRunning and '
+        + 'recorded, each buffer spanning the prebuffer, and releases each as recording is turned off', async () => {
+        const { allow, delegate, made } = await recordingTiers({ prebuffer: 2000 })
+        const held = startsOf(delegate)
+        const spans = [1, 2, 3].map(tierId => spanOf(made, tierId))
+
+        allow(false)
+        await settle()
+
+        expect([
+          held,
+          spans,
+          [1, 2, 3].map(tierId => endsOf(delegate, tierId)),
+        ]).toEqual([
+          [
+            [1, 'keepRunning', true],
+            [2, 'keepRunning', true],
+            [3, 'keepRunning', true],
+          ],
+          [2000, 2000, 2000],
+          [1, 1, 1],
+        ])
+      })
+
+      it('raises no later tier it buffers once a start of an earlier one states the source away inside its call', async () => {
+        const { allow, delegate } = await recordingTiers({ prebuffer: 2000 }, {
+          allowed: false,
+          inside: {
+            act: made => made.updateSourceState('away'),
+            tierId: 2,
+          },
+        })
+
+        allow(true)
+        await settle()
+
+        expect(startsOf(delegate).map(([tierId]) => tierId)).toEqual([1, 2])
+      })
+
+      it('holds a tier marked keepRunning that it does not record for streaming alone, its start reading keepRunning and not recorded and its buffer '
+        + 'spanning nothing, and takes one keeper for a recorded tier marked keepRunning', async () => {
+        const { delegate, made, streaming } = await recordingTiers({
+          prebuffer: 2000,
+          tiers: [
+            { id: 1 },
+          ],
+        }, {
+          kept: [1, 3],
+          streaming: false,
+        })
+        const recorded = startsOf(delegate)
+
+        streaming(true)
+        await settle()
+
+        expect([
+          recorded,
+          startsOf(delegate),
+          [
+            spanOf(made, 1),
+            spanOf(made, 3),
+          ],
+        ]).toEqual([
+          [
+            [1, 'keepRunning', true],
+          ],
+          [
+            [1, 'keepRunning', true],
+            [3, 'keepRunning', false],
+          ],
+          [2000, 0],
+        ])
+      })
+
+      it('starts every tier it records at an open it admits on demand, the served tier first, each start reading recording, none at an open it declines, '
+        + 'and ends each demand after the recording\'s end with motion not raised', async () => {
+        const answers = [false, true]
+        const { client, delegate } = await recordingTiers({
+          prebuffer: false,
+          shouldRecord: () => answers.shift()!,
+        })
+
+        hubOpen(client, 1)
+        await settle()
+
+        const declined = startsOf(delegate)
+
+        hubOpen(client, 2)
+        await settle()
+
+        const admitted = startsOf(delegate)
+
+        client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.NORMAL, streamId: 2 })
+        await settle()
+
+        expect([
+          declined,
+          admitted,
+          [1, 2, 3].map(tierId => endsOf(delegate, tierId)),
+        ]).toEqual([
+          [],
+          [
+            [1, 'recording', true],
+            [2, 'recording', true],
+            [3, 'recording', true],
+          ],
+          [1, 1, 1],
+        ])
+      })
+
+      it('raises no later tier it records on demand once a start of an earlier one ends the recording inside its call', async () => {
+        const { client, delegate } = await recordingTiers({ prebuffer: false }, {
+          inside: {
+            act: (made) => {
+              made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.INACTIVE)
+            },
+            tierId: 2,
+          },
+        })
+
+        hubOpen(client, 1)
+        await settle()
+
+        expect(startsOf(delegate).map(([tierId]) => tierId)).toEqual([1, 2])
+      })
+
+      it('admits a buffered open on the served tier\'s ready buffer alone, every other tier it records empty, raising no recording-declined', async () => {
+        const { alerts, delegate, recorder } = await recordingTiers({ prebuffer: 1000 })
+
+        begin(streamsOf(delegate, 1)[0])
+
+        expect([
+          recorder.admit(1).admitted,
+          alerts.filter(({ kind }) => kind === 'recording-declined'),
+        ]).toEqual([true, []])
+      })
+
+      it('leaves an open on demand waiting on the served tier alone, the pictures of every other tier it records opening nothing, until its failsafe ends '
+        + 'it', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        })
+        onTestFinished(() => {
+          vi.useRealTimers()
+        })
+
+        const { client, delegate, ends } = await recordingTiers({ prebuffer: false })
+
+        hubOpen(client, 1)
+        await settle()
+
+        for (const tierId of [2, 3]) {
+          begin(streamsOf(delegate, tierId)[0])
+        }
+
+        await vi.advanceTimersByTimeAsync(29999)
+
+        const waiting = ends.length
+
+        await vi.advanceTimersByTimeAsync(1)
+        await settle()
+
+        expect([
+          waiting,
+          client.events(Protocols.DATA_SEND, Topics.DATA).length,
+          ends.map(({ outcome, segments, tierIds }) => [outcome, segments, tierIds]),
+        ]).toEqual([
+          0,
+          0,
+          [
+            [
+              'failed',
+              0,
+              [1, 2, 3],
+            ],
+          ],
+        ])
+      })
+
+      it('ends no recording at the long gap of a tier it records other than the served one, the recording running on and telling of no end', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        })
+        onTestFinished(() => {
+          vi.useRealTimers()
+        })
+
+        const { delegate, ends, recorder } = await recordingTiers({ prebuffer: 1000 })
+        const served = streamsOf(delegate, 1)[0]
+
+        for (const tierId of [1, 2, 3]) {
+          begin(streamsOf(delegate, tierId)[0])
+        }
+
+        const admission = recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+        const packets: { readonly isLast: boolean }[] = []
+
+        void (async () => {
+          for await (const packet of admission.serve()) {
+            packets.push(packet)
+          }
+        })()
+
+        // The served tier hands over its pictures a second at a time while every other tier stays silent past the long-gap time.
+        for (let second = 0; second < 12; second++) {
+          frames(served, 45 + (second * 30), 75 + (second * 30))
+          await vi.advanceTimersByTimeAsync(1000)
+        }
+
+        // @ts-expect-error: private access
+        const open: unknown = recorder.recording
+
+        expect([
+          ends,
+          open !== undefined,
+          packets.length > 1,
+          packets.some(({ isLast }) => isLast),
+        ]).toEqual([[], true, true, false])
+      })
+
+      it('names the served tier on a declined open\'s and a TIMEOUT close\'s problem and the recorded tiers on a shouldRecord throw\'s', async () => {
+        const { alerts, client, delegate } = await recordingTiers({
+          prebuffer: 1000,
+          shouldRecord: () => {
+            throw new Error('The plugin\'s shouldRecord failed.')
+          },
+          tiers: [
+            { id: 3 },
+            { id: 2 },
+          ],
+        })
+
+        hubOpen(client, 1)
+        await settle()
+        begin(streamsOf(delegate, 2)[0])
+        hubOpen(client, 2)
+        await settle()
+        client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.TIMEOUT, streamId: 2 })
+        await settle()
+
+        expect(alerts.filter(({ kind }) => ['plugin-failure', 'recording-declined', 'recording-timed-out'].includes(kind))
+          .map(({ kind, tierId, tierIds }: Partial<Record<string, unknown>>) => [kind, tierId, tierIds])).toEqual([
+          ['recording-declined', 2, undefined],
+          [
+            'plugin-failure',
+            undefined,
+            [3, 2],
+          ],
+          ['recording-timed-out', 2, undefined],
+        ])
+      })
+
+      // A camera that buffers its best tier, tier 1, at a prebuffer of a second and records its other tiers on demand, named in the plugin's order 3 and then
+      // 2: its served tier is tier 1, the best buffered tier, and its tiers on demand start in that order.
+      const MIXED: CameraBufferRecordingOptions = {
+        prebuffer: 1000,
+        tiers: [
+          { id: 3, onDemand: true },
+          { id: 1 },
+          { id: 2, onDemand: true },
+        ],
+      }
+
+      // Each start the delegate hears from here on, as its tier and its reason, written to the moments given in the order the starts run.
+      function heardStarts(delegate: ScriptedTierDelegate, moments: string[]): void {
+        const start = delegate.tierDemandStarted.getMockImplementation()!
+
+        delegate.tierDemandStarted.mockImplementation(async (stream, signal) => {
+          moments.push(`start ${stream.tier.id} ${stream.reason}`)
+          await start(stream, signal)
+        })
+      }
+
+      it('holds the buffered tier alone while recording is allowed on a camera that records its other tiers on demand, at the configure and as recording is '
+        + 'turned on, and releases every tier it records as recording is turned off, at a factory reset, each tier on demand there before the reset turns '
+        + 'recording off with Motion Detected raised, and at the removal', async () => {
+        const configured = await recordingTiers(MIXED)
+        const turnedOn = await recordingTiers(MIXED, { allowed: false })
+        const before = startsOf(turnedOn.delegate)
+
+        turnedOn.allow(true)
+        await settle()
+
+        // A recording holds each tier on demand too, as each of these ends it and releases every tier.
+        const ended = await Promise.all([0, 1, 2].map(async () => {
+          const made = await recordingTiers(MIXED)
+
+          begin(streamsOf(made.delegate, 1)[0])
+          hubOpen(made.client, 1)
+          await settle()
+
+          return made
+        }))
+        const [turnedOff, reset, removed] = ended
+        // Each tier's ends at the moment the reset's policy turns recording off, read as it writes Recording Active. Motion Detected raised keeps the
+        // recording's end from releasing any tier on demand, which leaves each such release to the reset alone.
+        const atOff: number[][] = []
+
+        reset.made.updateMotionDetected(true)
+        reset.made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).on(CharacteristicEventTypes.CHANGE, () => {
+          atOff.push([1, 2, 3].map(tierId => endsOf(reset.delegate, tierId)))
+        })
+        turnedOff.allow(false)
+        reset.made.handleFactoryReset()
+        removed.made.handleControllerRemoved()
+        await settle()
+
+        expect([
+          startsOf(configured.delegate),
+          before,
+          startsOf(turnedOn.delegate),
+          ended.map(({ delegate }) => [1, 2, 3].map(tierId => endsOf(delegate, tierId))),
+          atOff,
+        ]).toEqual([
+          [
+            [1, 'keepRunning', true],
+          ],
+          [],
+          [
+            [1, 'keepRunning', true],
+          ],
+          [
+            [1, 1, 1],
+            [1, 1, 1],
+            [1, 1, 1],
+          ],
+          [
+            [1, 1, 1],
+          ],
+        ])
+      })
+
+      it('declines an open of a camera that records its other tiers on demand while its buffered served tier\'s buffer is not ready, raising one '
+        + 'recording-declined naming that tier and starting no tier on demand', async () => {
+        const { alerts, client, delegate } = await recordingTiers(MIXED)
+
+        hubOpen(client, 1)
+        await settle()
+
+        expect([
+          alerts.filter(({ kind }) => kind === 'recording-declined').map(({ tierId }: Partial<Record<string, unknown>>) => tierId),
+          startsOf(delegate),
+        ]).toEqual([
+          [1],
+          [
+            [1, 'keepRunning', true],
+          ],
+        ])
+      })
+
+      it('admits an open of a camera that records its other tiers on demand at once on its buffered served tier, asking its shouldRecord first, telling '
+        + 'recording-started and then starting each tier on demand in the plugin\'s order, and starts none at an open its shouldRecord declines', async () => {
+        const moments: string[] = []
+        const answers = [false, true]
+        const { client, delegate, made } = await recordingTiers({
+          ...MIXED,
+          shouldRecord: () => {
+            moments.push('asked')
+
+            return answers.shift()!
+          },
+        })
+
+        heardStarts(delegate, moments)
+        made.on('recording-started', ({ tierIds }) => moments.push(`started ${tierIds.join(' ')}`))
+        begin(streamsOf(delegate, 1)[0])
+        hubOpen(client, 1)
+        await settle()
+        hubOpen(client, 2)
+        await settle()
+
+        expect(moments).toEqual([
+          'asked',
+          'asked',
+          'started 3 1 2',
+          'start 3 recording',
+          'start 2 recording',
+        ])
+      })
+
+      it('starts no later tier on demand of a camera that buffers its served tier once a start of an earlier one ends the recording inside its call, and '
+        + 'none once a recording-started listener ends it', async () => {
+        const inside = await recordingTiers(MIXED, {
+          inside: {
+            act: (made) => {
+              made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.INACTIVE)
+            },
+            tierId: 3,
+          },
+        })
+
+        begin(streamsOf(inside.delegate, 1)[0])
+        hubOpen(inside.client, 1)
+        await settle()
+
+        const listened = await recordingTiers(MIXED)
+
+        listened.made.on('recording-started', () => listened.allow(false))
+        begin(streamsOf(listened.delegate, 1)[0])
+        hubOpen(listened.client, 1)
+        await settle()
+
+        expect([
+          startsOf(inside.delegate).map(([tierId]) => tierId),
+          startsOf(listened.delegate).map(([tierId]) => tierId),
+        ]).toEqual([
+          [1, 3],
+          [1],
+        ])
+      })
+
+      it('ends each tier on demand after a recording\'s end with motion not raised and at motion\'s fall with no recording open, holding its buffered '
+        + 'tier throughout', async () => {
+        const { client, delegate, made } = await recordingTiers(MIXED)
+        const ends = (): number[] => [1, 2, 3].map(tierId => endsOf(delegate, tierId))
+
+        begin(streamsOf(delegate, 1)[0])
+        hubOpen(client, 1)
+        await settle()
+        client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.NORMAL, streamId: 1 })
+        await settle()
+
+        const afterEnd = ends()
+
+        // A recording that ends while Motion Detected reads raised leaves each tier on demand held until the fall.
+        made.updateMotionDetected(true)
+        hubOpen(client, 2)
+        await settle()
+        client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.NORMAL, streamId: 2 })
+        await settle()
+
+        const whileRaised = ends()
+
+        made.updateMotionDetected(false)
+        await settle()
+
+        expect([
+          afterEnd,
+          whileRaised,
+          ends(),
+        ]).toEqual([
+          [0, 1, 1],
+          [0, 1, 1],
+          [0, 2, 2],
+        ])
+      })
+
+      it('holds every tier at motion\'s fall while a recording served from its buffered tier is open, and arms no failsafe for that recording, which runs '
+        + 'on past 30 seconds', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        })
+        onTestFinished(() => {
+          vi.useRealTimers()
+        })
+
+        const { client, delegate, ends, made } = await recordingTiers(MIXED)
+        const served = streamsOf(delegate, 1)[0]
+
+        begin(served)
+        made.updateMotionDetected(true)
+        hubOpen(client, 1)
+        await settle()
+        made.updateMotionDetected(false)
+        await settle()
+
+        const held = [1, 2, 3].map(tierId => endsOf(delegate, tierId))
+
+        // The served tier hands over its pictures a second at a time past the failsafe's 30 seconds.
+        for (let second = 0; second < 31; second++) {
+          frames(served, 45 + (second * 30), 75 + (second * 30))
+          await vi.advanceTimersByTimeAsync(1000)
+        }
+
+        expect([
+          held,
+          ends,
+        ]).toEqual([
+          [0, 0, 0],
+          [],
+        ])
+      })
+
+      it('ends no recording served from its buffered tier at the long gap or the failure of a tier it records on demand, the recording running on and '
+        + 'telling of no end', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        })
+        onTestFinished(() => {
+          vi.useRealTimers()
+        })
+
+        const { client, delegate, ends, recorder } = await recordingTiers(MIXED)
+        const served = streamsOf(delegate, 1)[0]
+
+        begin(served)
+        hubOpen(client, 1)
+        await settle()
+
+        // Tier 3 hands over its first pictures and falls silent past the long-gap time, and tier 2's stream fails.
+        begin(streamsOf(delegate, 3)[0])
+        streamsOf(delegate, 2)[0].fail('The camera went away.')
+
+        for (let second = 0; second < 12; second++) {
+          frames(served, 45 + (second * 30), 75 + (second * 30))
+          await vi.advanceTimersByTimeAsync(1000)
+        }
+
+        // @ts-expect-error: private access
+        const open: unknown = recorder.recording
+
+        expect([
+          ends,
+          open !== undefined,
+        ]).toEqual([[], true])
+      })
+
+      it('states recording on each start of a tier it records on demand and keepRunning on its buffered tier\'s, each buffer spanning its own tier\'s '
+        + 'prebuffer while a recording holds it', async () => {
+        const { client, delegate, made } = await recordingTiers(MIXED)
+
+        begin(streamsOf(delegate, 1)[0])
+        hubOpen(client, 1)
+        await settle()
+
+        expect([
+          startsOf(delegate),
+          [1, 2, 3].map(tierId => spanOf(made, tierId)),
+        ]).toEqual([
+          [
+            [1, 'keepRunning', true],
+            [3, 'recording', true],
+            [2, 'recording', true],
+          ],
+          [1000, 0, 0],
+        ])
+      })
+
+      it('records a camera that states a prebuffer and marks every tier it records onDemand as one on demand: no tier held before an open, no decline on '
+        + 'an empty buffer, each tier started at the open, the recording waiting until its failsafe ends it, and a target duration of 10 seconds', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        })
+        onTestFinished(() => {
+          vi.useRealTimers()
+        })
+
+        const { alerts, client, delegate, ends, made } = await recordingTiers({
+          prebuffer: 5000,
+          tiers: [
+            { id: 1, onDemand: true },
+            { id: 2, onDemand: true },
+            { id: 3, onDemand: true },
+          ],
+        })
+        const configured = startsOf(delegate)
+
+        hubOpen(client, 1)
+        await settle()
+
+        const opened = startsOf(delegate)
+
+        await vi.advanceTimersByTimeAsync(30000)
+        await settle()
+
+        expect([
+          configured,
+          opened,
+          alerts.filter(({ kind }) => kind === 'recording-declined'),
+          ends.map(({ outcome, segments }) => [outcome, segments]),
+          // @ts-expect-error: private access
+          (made.cmafRecordingManagement as CMAFRecordingManagement).clipContext.targetDuration,
+        ]).toEqual([
+          [],
+          [
+            [1, 'recording', true],
+            [2, 'recording', true],
+            [3, 'recording', true],
+          ],
+          [],
+          [
+            ['failed', 0],
+          ],
+          10,
+        ])
+      })
+
+      it('builds one keeper for each tier it holds at each configure, none again at a restore, and none once removed', () => {
+        const { options } = bufferCamera()
+        const kept = {
+          ...options,
+          cameraCapabilities: {
+            ...options.cameraCapabilities,
+            videoSensors: options.cameraCapabilities.videoSensors.map((sensor, index) => ({
+              ...sensor,
+              tiers: sensor.tiers.map(tier => ({ ...tier, keepRunning: (index === 1) && (tier.id === 2) })),
+            })),
+          },
+        }
+        // Each keeper the camera holds, as its sensor, the first or the second, and its tier.
+        const keepersOf = (made: CameraController): TierKeeper[] => {
+          // @ts-expect-error: private access
+          return [...made.keepers.every]
+        }
+        const named = (keepers: readonly TierKeeper[]): [string, number][] => keepers.map((keeper) => {
+          // @ts-expect-error: private access
+          const { sensorUUID, tierId } = keeper.options
+
+          return [
+            sensorUUID === SENSOR_UUID
+              ? 'first'
+              : 'second',
+            tierId,
+          ]
+        })
+        // Each configure's build of its keepers, a restore's among them.
+        const createKeepers = vi.spyOn(CameraController.prototype as unknown as { createKeepers: () => void }, 'createKeepers')
+        const made = camera(kept)
+        const saved = made.constructServices()
+
+        made.configureServices()
+
+        const first = keepersOf(made)
+
+        made.handleControllerRemoved()
+
+        const removed = keepersOf(made)
+
+        made.constructServices()
+        made.configureServices()
+
+        const again = keepersOf(made)
+        const restored = camera(kept)
+
+        restored.initWithServices(saved)
+        restored.configureServices()
+
+        const held = [
+          ['first', 1],
+          ['first', 2],
+          ['first', 3],
+          ['second', 2],
+        ]
+
+        expect([
+          named(first),
+          removed,
+          named(again),
+          again.some(keeper => first.includes(keeper)),
+          named(keepersOf(restored)),
+          createKeepers.mock.calls.length,
+        ]).toEqual([held, [], held, false, held, 3])
+      })
     })
 
     describe('its problems', () => {

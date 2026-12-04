@@ -13,7 +13,8 @@ import type { DelegateFailureReport } from '../util/promise-utils.js'
 import type { CameraReporter, DebugWriter } from './diagnostics/CameraReporter.js'
 import type { VideoCodecType } from './index.js'
 import type { OperatingModeState } from './OperatingModePolicy.js'
-import type { RecorderPacket, RecordingAdmission } from './recording/BufferRecorder.js'
+import type { RecorderLevel, RecorderPacket, RecordingAdmission } from './recording/BufferRecorder.js'
+import type { WrittenPacket } from './recording/ProducerReferenceTimeWriter.js'
 import type { ServedRecording, ServedRecordings } from './recording/ServedRecording.js'
 import type { H264CodecParameters, H264Level, H264Profile, Resolution } from './RTPStreamManagement.js'
 import type { SnapshotFetchRequest, SnapshotRefusal } from './StreamingOptions.js'
@@ -1552,6 +1553,16 @@ class CameraRecordingStream extends EventEmitter {
       this.served = served
       this.stack.defer(() => served.end())
     }
+
+    // The recording's last video level packets pass in the close itself, since the loop's abort, which the stack disposes first, leaves the recording's
+    // queue unread: deferred after the served recording's end and before the loop's abort, the stack takes them between the two.
+    if (admission) {
+      this.stack.defer(() => {
+        for (const { data, level } of admission.closing()) {
+          this.carry(data, level)
+        }
+      })
+    }
   }
 
   private get closed(): boolean {
@@ -1602,11 +1613,24 @@ class CameraRecordingStream extends EventEmitter {
       const clockOf: (packet: RecorderPacket) => number = this.admission === undefined
         ? () => Date.now()
         : packet => packet.wallClock ?? Date.now()
+      // The video level a packet carries on the serve path, and none for a delegate's packet, whatever members a plugin's own object carries.
+      const levelOf: (packet: RecorderPacket) => RecorderLevel | undefined = this.admission === undefined
+        ? () => undefined
+        : packet => packet.level
 
       for await (const packet of recording.iterable) {
         if (this.closed) {
           debug('[HDS %s] Delegate yielded fragment after stream %d was already closed.', this.connection.remoteAddress, this.streamId)
           break
+        }
+
+        // A video level's packet goes to the served recording alone, never chunked to the hub nor counted in its sequence, which leaves the hub's stream the
+        // served packets alone. It comes ahead of the empty packet's skip, which a level's settled mark carrying no bytes would otherwise meet.
+        const level = levelOf(packet)
+
+        if (level !== undefined) {
+          this.carry(packet.data, level)
+          continue
         }
 
         // An empty packet that is not the last has nothing to send and uses up no sequence number.
@@ -1769,10 +1793,35 @@ class CameraRecordingStream extends EventEmitter {
     this.handleClosed(() => this.delegate.closeRecordingStream(this.streamId, undefined))
   }
 
+  /* Hands a video level's packet to the writer's level stamp and the served recording, as the loop and the close do, never to the hub. A packet the stamp
+   * refuses is dropped with one library-failure naming its tier and is never thrown into the loop, whose catch would close the hub's stream: nothing a level
+   * does ends a hub's recording.
+   */
+  private carry(data: Buffer, level: RecorderLevel): void {
+    const { admission, served, writer } = this
+
+    if ((admission === undefined) || (served === undefined) || (writer === undefined)) {
+      return
+    }
+
+    let written: WrittenPacket
+
+    try {
+      written = writer.writeLevel(level.tierId, data)
+    } catch (error) {
+      admission.levelRefused(level.tierId, error)
+
+      return
+    }
+
+    served.add(written, level)
+  }
+
   /* The one close routine, which every close takes, its first step disposing the stack, which is why it runs once. The stack releases what the stream holds: the
    * loop's abort, which lets a delegate with abortable work stop at once rather than yield to a closed stream, or the close wait's timer once the loop
-   * has exited, and the end of the recording it serves. Then the recording is asked to stop if the loop still runs, the delegate hears the close, unless
-   * the stream ends before the delegate was asked for anything, and the route and the management let the stream go.
+   * has exited, the recording's last video level packets, and the end of the recording it serves. Then the recording is asked to stop if the loop still
+   * runs, the delegate hears the close, unless the stream ends before the delegate was asked for anything, and the route and the management let the
+   * stream go.
    */
   private handleClosed(closure?: () => void): void {
     if (this.closed) {

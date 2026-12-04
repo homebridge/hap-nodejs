@@ -2,6 +2,7 @@ import type { Buffer } from 'node:buffer'
 
 import type { CameraReporter, DebugWriter } from '../diagnostics/CameraReporter.js'
 import type { Mp4SampleEntry, Mp4Track, Mp4TrackFragment } from '../mp4/mp4Boxes.js'
+import type { RecorderLevel } from './BufferRecorder.js'
 import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
 
 import { distance, ntpSpan } from '../../util/ntp.js'
@@ -17,7 +18,8 @@ const SERVED_RECORDING_DEBUG = debugChannel('HAP-NodeJS:Camera:ServedRecording')
 export const SERVED_RECORDING_GRACE = 15 * 1000
 
 /**
- * The most octets a camera's served recordings hold across every recording, counted on each fragment's bytes: 100 MB, read as 100,000,000 octets.
+ * The most octets a camera's served recordings hold across every recording, counted on each fragment's bytes, a video level's among them: 100 MB, read as
+ * 100,000,000 octets.
  */
 export const SERVED_RECORDINGS_CEILING = 100 * 1000 * 1000
 
@@ -82,6 +84,66 @@ export interface ServedFragment {
    */
   readonly bytes?: Buffer
 }
+
+/**
+ * One fragment of a video level, kept on the served fragment it hangs from.
+ */
+export interface ServedLevelFragment {
+  /**
+   * The index of the served fragment the level's fragment hangs from, the one its first picture falls in.
+   */
+  readonly hangsFrom: number
+  /**
+   * The fragment's decode time in its run's video timescale.
+   */
+  readonly decodeTime: bigint
+  /**
+   * The fragment's duration in its run's video timescale.
+   */
+  readonly timescaleDuration: bigint
+  /**
+   * The fragment's bytes as the level's stamp wrote them, from its `prft` box to the end of its `mdat`, absent once they are released with the served
+   * fragment it hangs from, and from the start for a fragment that arrived after the ceiling released that served fragment.
+   */
+  readonly bytes?: Buffer
+}
+
+/**
+ * One run of a video level beside a served recording: the level's video alone from one initialization segment, its fragments in order, each hung from a
+ * served fragment, and how far it is settled.
+ */
+export interface ServedLevelRun {
+  /**
+   * The level's tier.
+   */
+  readonly tierId: number
+  /**
+   * The run's initialization segment as the level's stamp wrote it.
+   */
+  readonly initialization: Buffer
+  /**
+   * The run's video track.
+   */
+  readonly video: Mp4Track
+  /**
+   * Each track's first sample entry, by track identifier, as {@link ServedRun} keys them.
+   */
+  readonly sampleEntries: ReadonlyMap<number, Mp4SampleEntry | undefined>
+  /**
+   * The run's fragments in order, each with its bytes while the served fragment it hangs from holds its own, one that arrived after the ceiling released
+   * that served fragment among them with none.
+   */
+  readonly fragments: readonly ServedLevelFragment[]
+  /**
+   * How far the run is settled: every served fragment whose index stands below it is settled for the run, each of the run's fragments that hangs from
+   * one having arrived, and every served fragment is once the run has ended, its mark then `Infinity`.
+   */
+  readonly settled: number
+}
+
+// A level's fragment as the recording keeps it, its bytes released with the served fragment it hangs from, and a level's run as the recording keeps it.
+type KeptLevelFragment = ServedLevelFragment & { bytes?: Buffer }
+type KeptLevelRun = ServedLevelRun & { readonly fragments: KeptLevelFragment[], settled: number }
 
 /**
  * One reader of a served recording: an async iterable of its fragments from an index, as they arrive, which ends at the recording's end, at a fragment
@@ -187,6 +249,16 @@ export class ServedReader implements AsyncIterable<ServedFragment & { readonly b
  * the one before it: while the feed holds, a recording keeps every fragment until its first verdict and, after it, every fragment from the one before
  * its latest judged fragment onward. No count of fragments or figure of bytes enters the rule, which is read again at each change that could move it. The
  * feed's ceiling stands over it, releasing the oldest bytes of every recording past that ceiling whoever needs them.
+ *
+ * Beside the served fragments it keeps each video level's runs, by tier, as the recorder's level packets reach it behind the served fragments they hang
+ * from: each run's initialization segment, its fragments each hung from the served fragment its first picture falls in, and its settled mark, which moves
+ * only forward. A level's fragment keeps its bytes while the served fragment it hangs from holds its own, its bytes tallied under the feed's one ceiling,
+ * which a level's add reads again as a served add does, and released with that served fragment by the release rule and by the ceiling's release alike,
+ * the release answering the level's bytes with the served fragment's, the fragment staying in its run with no bytes. One that arrives after the ceiling
+ * released its served fragment, which the release rule still keeps, joins its run the same way, a record with no bytes tallied nowhere, which is how a clip
+ * reads a level's segment the ceiling took whenever it arrived. One whose served fragment the release rule released, or that the recording never placed, is
+ * dropped. A level's packet before its run's initialization segment is dropped, counted nowhere, and a settled mark that carries no bytes is taken.
+ * Initialization segments are not counted. The recording's end, its unusability and its drop settle every run.
  */
 export class ServedRecording {
   private readonly feed: ServedRecordings
@@ -194,6 +266,11 @@ export class ServedRecording {
   private servedRun?: ServedRun
 
   private readonly fragments: (ServedFragment & { bytes?: Buffer })[] = []
+
+  // Each level's runs by tier, the last the run its packets reach, and the level fragments that hang from each served fragment, by its index.
+  private readonly levelRuns = new Map<number, KeptLevelRun[]>()
+
+  private readonly hanging = new Map<number, KeptLevelFragment[]>()
 
   private readonly readers = new Set<ServedReader>()
 
@@ -254,6 +331,13 @@ export class ServedRecording {
   }
 
   /**
+   * Each video level's runs as they stand, by tier, in the order they began.
+   */
+  get levels(): ReadonlyMap<number, readonly ServedLevelRun[]> {
+    return this.levelRuns
+  }
+
+  /**
    * A fragment of the recording.
    * @param index - The fragment's index.
    * @returns The fragment, its bytes absent once released.
@@ -264,11 +348,24 @@ export class ServedRecording {
 
   /**
    * Records what the writer read of one packet. A packet with no reading is skipped, the end marker among them. A fragment before any initialization
-   * segment, or one whose video run has no duration, marks the recording unusable, which takes no more fragments. Never throws.
-   * @param written - The packet as the writer wrote it.
+   * segment, or one whose video run has no duration, marks the recording unusable, which takes no more fragments. A video level's packet goes to the level's
+   * runs, a settled mark that carries no bytes among them. Never throws.
+   * @param written - The packet as the writer wrote it, or as its stamp wrote a level's.
+   * @param level - What a level's packet carries beside its bytes, absent for the stream's own packets.
    */
-  add(written: WrittenPacket): void {
-    if (this.closed || (written.initialization === undefined && written.fragments.length === 0)) {
+  add(written: WrittenPacket, level?: RecorderLevel): void {
+    if (this.closed) {
+      return
+    }
+
+    if (level !== undefined) {
+      this.addLevel(written, level)
+      this.reconcile()
+
+      return
+    }
+
+    if (written.initialization === undefined && written.fragments.length === 0) {
       return
     }
 
@@ -289,6 +386,7 @@ export class ServedRecording {
           : 'no duration for its video run'
 
         this.unusable = true
+        this.settleLevels()
         this.feed.debug('recording-unusable', () => ({
           cause,
           sentence: `A served recording turned unusable at a fragment it cannot place: ${cause}.`,
@@ -316,7 +414,7 @@ export class ServedRecording {
   }
 
   /**
-   * Marks the recording's stream ended, and it takes no more fragments. Safe to call more than once.
+   * Marks the recording's stream ended, and it takes no more fragments, every level's run settled. Safe to call more than once.
    */
   end(): void {
     if (this.ended) {
@@ -324,6 +422,7 @@ export class ServedRecording {
     }
 
     this.ended = true
+    this.settleLevels()
     this.reconcile()
   }
 
@@ -516,6 +615,8 @@ export class ServedRecording {
 
     this.cut.clear()
     this.fragments.length = 0
+    this.settleLevels()
+    this.levelRuns.clear()
     this.servedRun = undefined
     this.lowestHeld = 0
     this.latestJudged = undefined
@@ -546,14 +647,96 @@ export class ServedRecording {
     return false
   }
 
-  // Releases a fragment's bytes, which the feed stops counting.
+  // Releases a fragment's bytes with those of every level fragment that hangs from it, which the feed stops counting, and answers them together.
   private release(fragment: ServedFragment & { bytes?: Buffer }): number {
-    const length = fragment.bytes?.length ?? 0
+    let length = fragment.bytes?.length ?? 0
 
     fragment.bytes = undefined
+
+    for (const level of this.hanging.get(fragment.index) ?? []) {
+      length += level.bytes?.length ?? 0
+      level.bytes = undefined
+    }
+
+    this.hanging.delete(fragment.index)
     this.feed.tally(-length)
 
     return length
+  }
+
+  /* Takes a level's packet: an initialization segment begins the tier's next run, a fragment joins the run its packets reach on the served fragment it hangs
+   * from, and the packet's mark moves the run's settled mark forward. A fragment whose served fragment the ceiling released while the release rule still
+   * keeps it joins its run as a record with no bytes, hung from no index and tallied nowhere, which is how a clip reads a segment the ceiling took the same
+   * way whether it arrived before the release or after it. A packet with no run to reach, before its tier's first initialization segment or after its
+   * run's end, is dropped, and so is a fragment whose served fragment the release rule released, or never placed where the stream closed before it, and one
+   * whose video run states no decode time or no length.
+   */
+  private addLevel({ fragments, initialization }: WrittenPacket, { fragment: hangsFrom, settled, tierId }: RecorderLevel): void {
+    const runs = this.levelRuns.get(tierId) ?? []
+
+    if (initialization !== undefined) {
+      const { bytes, sampleEntries, video } = initialization
+
+      runs.push({
+        fragments: [],
+        initialization: bytes,
+        sampleEntries,
+        settled,
+        tierId,
+        video,
+      })
+      this.levelRuns.set(tierId, runs)
+    }
+
+    const run = runs.at(-1)
+
+    if ((run === undefined) || (run.settled === Infinity)) {
+      return
+    }
+
+    for (const { bytes, runs: trackRuns } of fragments) {
+      const { baseMediaDecodeTime: decodeTime, duration: timescaleDuration } = trackRuns.find(({ trackId }) => trackId === run.video.id) ?? {}
+
+      const served = (hangsFrom === undefined)
+        ? undefined
+        : this.fragments[hangsFrom]
+
+      if ((hangsFrom === undefined) || (served === undefined) || (decodeTime === undefined) || (timescaleDuration === undefined)) {
+        continue
+      }
+
+      if (served.bytes === undefined) {
+        if (this.cut.has(hangsFrom) && this.keeps(hangsFrom)) {
+          run.fragments.push({ decodeTime, hangsFrom, timescaleDuration })
+        }
+
+        continue
+      }
+
+      const kept: KeptLevelFragment = {
+        bytes,
+        decodeTime,
+        hangsFrom,
+        timescaleDuration,
+      }
+      const hung = this.hanging.get(hangsFrom) ?? []
+
+      run.fragments.push(kept)
+      hung.push(kept)
+      this.hanging.set(hangsFrom, hung)
+      this.feed.tally(bytes.length)
+    }
+
+    run.settled = Math.max(run.settled, settled)
+  }
+
+  // Settles every level's run, as the recording's end, its unusability and its drop each do.
+  private settleLevels(): void {
+    for (const runs of this.levelRuns.values()) {
+      for (const run of runs) {
+        run.settled = Infinity
+      }
+    }
   }
 
   // Moves the lowest index that may hold bytes past every fragment released.

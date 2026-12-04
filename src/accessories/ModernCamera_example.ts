@@ -3,12 +3,18 @@
  * accessory. Its picture and sound are ffmpeg's test pattern and tone, encoded as each tier is asked for, which is why it needs ffmpeg on the PATH with the
  * libx265 and libopus encoders, and a home on iOS 27 or later to add it to.
  *
+ * Its recording option states `prebuffer: true` so each recording carries the seconds before the motion that started it: every tier of its sensor is
+ * buffered at the default prebuffer of 5 seconds, which each recording reaches back before a hub asks for it, and each clip it uploads carries each tier
+ * as a video track of its own. The cost is every tier's encoder kept running while recording is allowed, whether or not anyone is watching. A camera that
+ * states no prebuffer records on demand, starting each tier's encoder at a hub's recording open, and naming fewer tiers in the option's `tiers` records
+ * less.
+ *
  * Run `npm run build`, then `node dist/accessories/ModernCamera_example.js`, and add the camera in the Home app with the setup code it prints. An interrupt
  * unpublishes it and the process ends by itself. The pairing is kept in `persist` under the directory it runs from, and a later run from there reuses it...
  * removing `persist` lets the camera be added afresh.
  *
  * It leaves out what a camera adds only where it needs it: talkback, a doorbell, a second sensor, motion zones, shared sound, a tier marked `keepRunning`,
- * recording on demand and `strict`.
+ * a tier marked `onDemand` and `strict`.
  */
 import type { CameraSnapshotRequest, TierStream } from '../index.js'
 
@@ -120,6 +126,7 @@ async function main(): Promise<void> {
 
   const camera = new CameraController({
     cameraCapabilities: {
+      recording: { prebuffer: true },
       snapshot,
       streaming: {
         delegate: { tierDemandStarted },
