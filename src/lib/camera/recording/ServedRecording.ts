@@ -146,10 +146,12 @@ type KeptLevelFragment = ServedLevelFragment & { bytes?: Buffer }
 type KeptLevelRun = ServedLevelRun & { readonly fragments: KeptLevelFragment[], settled: number }
 
 /**
- * One reader of a served recording: an async iterable of its fragments from an index, as they arrive, which ends at the recording's end, at a fragment
- * whose bytes are released, or at the reader's end. Until its clip ends it, the reader keeps every fragment from its start it has not reported sent.
+ * One reader of a served recording: an async iterable of the recording's own record of each fragment from an index, as they arrive, which ends at the
+ * recording's end or at the reader's end, and yields a record whose bytes are released as it yields any other. A clip holds what it reads as these
+ * records, with no bytes of its own but those a segment in flight carries, which is why the ceiling's release frees a fragment's bytes whoever has read it.
+ * Until its clip ends it, the reader keeps every fragment from its start it has not reported sent, through its clip's stop once the clip bounds it there.
  */
-export class ServedReader implements AsyncIterable<ServedFragment & { readonly bytes: Buffer }>, Disposable {
+export class ServedReader implements AsyncIterable<ServedFragment>, Disposable {
   private readonly recording: ServedRecording
 
   private readonly from: number
@@ -157,6 +159,9 @@ export class ServedReader implements AsyncIterable<ServedFragment & { readonly b
   private readonly signal?: AbortSignal
 
   private readonly reported = new Set<number>()
+
+  // The last index the reader's clip still needs, its stop as the clip last bounded it, none while the clip has bounded nothing.
+  private through?: number
 
   private ended = false
 
@@ -177,10 +182,11 @@ export class ServedReader implements AsyncIterable<ServedFragment & { readonly b
   /**
    * Whether the reader still needs a fragment's bytes.
    * @param index - The fragment's index.
-   * @returns Whether the fragment is at or past the reader's start and not yet reported sent, while the reader runs.
+   * @returns Whether the fragment is at or past the reader's start, not yet reported sent and at or before the last index its clip needs, while the reader
+   * runs.
    */
   needs(index: number): boolean {
-    return !this.ended && index >= this.from && !this.reported.has(index)
+    return !this.ended && index >= this.from && !this.reported.has(index) && (this.through === undefined || index <= this.through)
   }
 
   /**
@@ -193,6 +199,20 @@ export class ServedReader implements AsyncIterable<ServedFragment & { readonly b
     }
 
     this.reported.add(index)
+    this.recording.reconcile()
+  }
+
+  /**
+   * Bounds the fragments the reader needs at the last its clip can still send, its stop, or lifts the bound where none is given, and reads the recording's
+   * release rule again, as a fragment reported sent does. Does nothing once the reader has ended.
+   * @param index - The last index the clip can still send, or none to lift the bound.
+   */
+  needThrough(index?: number): void {
+    if (this.ended || this.through === index) {
+      return
+    }
+
+    this.through = index
     this.recording.reconcile()
   }
 
@@ -213,19 +233,14 @@ export class ServedReader implements AsyncIterable<ServedFragment & { readonly b
     this.end()
   }
 
-  async* [Symbol.asyncIterator](): AsyncGenerator<ServedFragment & { readonly bytes: Buffer }> {
+  async* [Symbol.asyncIterator](): AsyncGenerator<ServedFragment> {
     let index = this.from
 
     while (!this.ended) {
       const fragment = this.recording.fragment(index)
 
       if (fragment !== undefined) {
-        // A fragment whose bytes are gone ends the reader's run, as its recording's end does.
-        if (fragment.bytes === undefined) {
-          return
-        }
-
-        yield Object.freeze({ ...fragment, bytes: fragment.bytes })
+        yield fragment
         index++
 
         continue
@@ -248,7 +263,8 @@ export class ServedReader implements AsyncIterable<ServedFragment & { readonly b
  * can still ask for them: a reader that needs it, or the hub's next Start. Every Start a hub writes names the fragment a verdict just judged or
  * the one before it: while the feed holds, a recording keeps every fragment until its first verdict and, after it, every fragment from the one before
  * its latest judged fragment onward. No count of fragments or figure of bytes enters the rule, which is read again at each change that could move it. The
- * feed's ceiling stands over it, releasing the oldest bytes of every recording past that ceiling whoever needs them.
+ * feed's ceiling stands over it, releasing the oldest bytes of every recording past that ceiling whoever needs them. A clip holds what it reads as this
+ * recording's own record of each fragment, and no bytes apart from it but those a segment in flight carries, which is why that release frees them.
  *
  * Beside the served fragments it keeps each video level's runs, by tier, as the recorder's level packets reach it behind the served fragments they hang
  * from: each run's initialization segment, its fragments each hung from the served fragment its first picture falls in, and its settled mark, which moves
@@ -769,7 +785,9 @@ export class ServedRecording {
  * The bytes every recording holds stay at or under {@link SERVED_RECORDINGS_CEILING}, read again at each reading of a recording's release rule and at each
  * drop. Past it the oldest bytes held go, the oldest recording's lowest fragment first, whoever needs them, and the episode raises one `store-full`
  * problem. The episode ends at a reading that releases nothing once the bytes the release rules keep, those the ceiling released among them, stand at or
- * under the ceiling again, which is why a store the rules keep full is told of once however many fragments it releases. Under the ceiling every release is the rule's.
+ * under the ceiling again, which is why a store the rules keep full is told of once however many fragments it releases. A clip holds no fragment's bytes
+ * but those of the one object each of its tracks has in flight, which is why a release frees what it takes and the ceiling bounds the served video a
+ * camera holds. Under the ceiling every release is the rule's.
  */
 export class ServedRecordings implements Disposable {
   // Every recording kept, oldest first.
@@ -943,7 +961,7 @@ export class ServedRecordings implements Disposable {
       level: 'warning',
       sensorUUID,
       sentence: `The camera that records the video sensor "${sensorUUID}" held more than the ceiling of ${SERVED_RECORDINGS_CEILING} octets in the recordings `
-        + 'it served: the library released their oldest bytes, and an upload that reaches them ends at its last whole segment.',
+        + 'it served: the library released their oldest bytes, and a clip that had not begun to send them skips them and goes on.',
     })
   }
 }

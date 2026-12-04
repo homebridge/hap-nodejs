@@ -280,9 +280,9 @@ export function openingMediaPlaylist({ keyAttributes, targetDuration, track }: {
 
 /**
  * A track's media playlist in its closing form, listing every segment of the track in its place and ending the playlist: each the clip sent, and each it
- * lost as a gap, its `#EXTINF` line, then `#EXT-X-GAP`, then the name its segment would have gone under, which keeps every later segment's number. A
- * segment that follows a later initialization segment of its track opens a discontinuity with the key line and that segment's map, and a gap, which
- * carries its track's order as a segment does, opens none of its own.
+ * lost as a gap, its `#EXTINF` line, then `#EXT-X-GAP`, then the name its segment would have gone under, which keeps every later segment's number. An
+ * entry, a segment or a gap, whose order differs from the one before it opens a discontinuity with the key line and its order's map, and a gap opens none
+ * for being a gap.
  * @param options - The playlist's attributes.
  * @param options.keyAttributes - The key's attributes, which the key line before each map carries.
  * @param options.segments - Each segment of the track in order, the clip's gaps among them.

@@ -122,28 +122,29 @@ export function splitInitialization(initialization: Buffer): SplitTrack[] {
 }
 
 /**
- * Splits a served fragment by track: each `traf` in the `moof`'s order answers its track's segment, and a track with no run in the fragment answers none.
- * A run of one track answers one segment whose one part is the very fragment handed in. Otherwise a segment's parts are a head of a box, a `moof` of the
- * served `mfhd` and the track's `traf` copied with its `trun`'s data offset written again from the new `moof`'s first octet, and an `mdat` header of the
- * run's octets, then a view of the track's run in the served `mdat`. The video's box is the served one as it stands. The sound's names its own track and
- * its run's decode time on the stream's one anchor, the served box's NTP time less the video run's decode time on the video's timescale, which is the
- * anchor the video's box was stamped from.
+ * Splits one track's segment from a served fragment: the track's `traf` answers its segment, and a track with no run in the fragment answers none. A run of
+ * one track answers a segment whose one part is the very fragment handed in. Otherwise the segment's parts are a head of a box, a `moof` of the served
+ * `mfhd` and the track's `traf` copied with its `trun`'s data offset written again from the new `moof`'s first octet, and an `mdat` header of the run's
+ * octets, then a view of the track's run in the served `mdat`, and no other track's part is built. The video's box is the served one as it stands. The
+ * sound's names its own track and its run's decode time on the stream's one anchor, the served box's NTP time less the video run's decode time on the
+ * video's timescale, which is the anchor the video's box was stamped from.
  * @param fragment - The fragment as served, from its `prft` box to the end of its `mdat`.
  * @param tracks - The run's tracks, as {@link splitInitialization} answers them.
  * @param runs - The fragment's runs, as the writer's walk read them.
- * @returns Each track's segment, in the order of the `traf` boxes.
- * @throws RangeError for a fragment not laid out as the recorder writes one, a run of a track the run's tracks do not hold, a run outside the `mdat`, a
- * run with no decode time, or a malformed box.
+ * @param id - The identifier of the track whose segment is asked for, one of the run's tracks.
+ * @returns The track's segment, or `undefined` where the fragment holds no run of it.
+ * @throws RangeError for a fragment not laid out as the recorder writes one, a run of a track the run's tracks do not hold, the asked track's run outside
+ * the `mdat`, a run with no decode time, or a malformed box.
  */
-export function splitFragment(fragment: Buffer, tracks: readonly SplitTrack[], runs: readonly Mp4TrackFragment[]): SplitSegment[] {
+export function splitFragment(fragment: Buffer, tracks: readonly SplitTrack[], runs: readonly Mp4TrackFragment[], id: number): SplitSegment | undefined {
   if (tracks.length === 1) {
-    return [
-      {
-        id: tracks[0].id,
-        length: fragment.length,
-        parts: [fragment],
-      },
-    ]
+    return (tracks[0].id === id)
+      ? {
+          id,
+          length: fragment.length,
+          parts: [fragment],
+        }
+      : undefined
   }
 
   const walk = walkBoxes(fragment)
@@ -161,50 +162,59 @@ export function splitFragment(fragment: Buffer, tracks: readonly SplitTrack[], r
     throw new RangeError(UNSPLITTABLE)
   }
 
-  return trafs.map((traf) => {
-    const { length, offset } = readTrackRunData(fragment, traf)
-    const start = moof.start + offset
-
-    if ((start < mdat.payload) || (start + length > mdat.end)) {
-      throw new RangeError('A served fragment holds a run outside its mdat.')
-    }
+  // Every traf's run is read and names one of the run's tracks, and the asked track's alone is cut.
+  const asked = trafs.map((traf) => {
+    const run = readTrackRunData(fragment, traf)
 
     // The run's data reader has read the traf's tfhd and its one trun stating a data offset.
     const children = walkBoxes(fragment, traf.payload, traf.end).boxes
     const tfhd = children.find(({ type }) => type === 'tfhd')!
     const trun = children.find(({ type }) => type === 'trun')!
-    const id = fragment.readUInt32BE(tfhd.payload + 4)
-    const track = tracks.find(candidate => candidate.id === id)
+    const trackId = fragment.readUInt32BE(tfhd.payload + 4)
+    const track = tracks.find(candidate => candidate.id === trackId)
 
     if (track === undefined) {
       throw new RangeError('A served fragment holds a run of a track its initialization segment does not hold.')
     }
 
-    const reference = track.medium === 'video'
-      ? fragment.subarray(prft.start, prft.end)
-      : soundReference(track, decodeTimeOf(runs, id), anchorOf(served.ntpTime, tracks, runs))
+    return { run, track, traf, trun }
+  }).find(({ track }) => track.id === id)
 
-    // The run's octets follow the segment's own moof and its mdat header, which is where the copied trun's data offset points.
-    const trackFragment = Buffer.from(fragment.subarray(traf.start, traf.end))
-    const moofLength = HEADER + (mfhd.end - mfhd.start) + trackFragment.length
+  if (asked === undefined) {
+    return undefined
+  }
 
-    trackFragment.writeInt32BE(moofLength + HEADER, trun.payload + TRUN_DATA_OFFSET_AT - traf.start)
+  const { run: { length, offset }, track, traf, trun } = asked
+  const start = moof.start + offset
 
-    const head = Buffer.concat([
-      reference,
-      box('moof', fragment.subarray(mfhd.start, mfhd.end), trackFragment),
-      mediaDataHeader(length),
-    ])
+  if ((start < mdat.payload) || (start + length > mdat.end)) {
+    throw new RangeError('A served fragment holds a run outside its mdat.')
+  }
 
-    return {
-      id,
-      length: head.length + length,
-      parts: [
-        head,
-        fragment.subarray(start, start + length),
-      ],
-    }
-  })
+  const reference = track.medium === 'video'
+    ? fragment.subarray(prft.start, prft.end)
+    : soundReference(track, decodeTimeOf(runs, id), anchorOf(served.ntpTime, tracks, runs))
+
+  // The run's octets follow the segment's own moof and its mdat header, which is where the copied trun's data offset points.
+  const trackFragment = Buffer.from(fragment.subarray(traf.start, traf.end))
+  const moofLength = HEADER + (mfhd.end - mfhd.start) + trackFragment.length
+
+  trackFragment.writeInt32BE(moofLength + HEADER, trun.payload + TRUN_DATA_OFFSET_AT - traf.start)
+
+  const head = Buffer.concat([
+    reference,
+    box('moof', fragment.subarray(mfhd.start, mfhd.end), trackFragment),
+    mediaDataHeader(length),
+  ])
+
+  return {
+    id,
+    length: head.length + length,
+    parts: [
+      head,
+      fragment.subarray(start, start + length),
+    ],
+  }
 }
 
 // A track's medium, from its handler.

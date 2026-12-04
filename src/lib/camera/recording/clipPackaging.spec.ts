@@ -273,8 +273,9 @@ describe('clipPackaging', () => {
     }
   })
 
-  it('lists a gap in a track\'s closing playlist as its EXTINF line, EXT-X-GAP and its name, under its own number in place, first, between two segments '
-    + 'and after a segment of the track\'s later initialization segment, opening no discontinuity of its own', () => {
+  it('lists a gap in a track\'s closing playlist as its EXTINF line, EXT-X-GAP and its name, under its own number in place, first, between two segments, '
+    + 'after a segment of the track\'s later initialization segment and first under a later order, a gap under a later order opening that order\'s '
+    + 'discontinuity with its key line and map', () => {
     expect(closingMediaPlaylist({
       keyAttributes: KEY,
       segments: [
@@ -285,6 +286,8 @@ describe('clipPackaging', () => {
         { initialization: 2, seconds: 4 },
         { gap: true, initialization: 2, seconds: 1 },
         { initialization: 2, seconds: 4 },
+        { gap: true, initialization: 3, seconds: 2 },
+        { initialization: 3, seconds: 4 },
       ],
       targetDuration: TARGET_DURATION,
       track: ClipTrack.mid,
@@ -310,6 +313,14 @@ describe('clipPackaging', () => {
       'segment_1006.m4s',
       '#EXTINF:4.000000,',
       'segment_1007.m4s',
+      '#EXT-X-DISCONTINUITY',
+      `#EXT-X-KEY:${KEY}`,
+      '#EXT-X-MAP:URI="mid_3.init"',
+      '#EXTINF:2.000000,',
+      '#EXT-X-GAP',
+      'segment_1008.m4s',
+      '#EXTINF:4.000000,',
+      'segment_1009.m4s',
       '#EXT-X-ENDLIST',
       '',
     ].join('\n'))

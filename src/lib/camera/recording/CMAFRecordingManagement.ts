@@ -272,29 +272,29 @@ interface ClipContext {
   readonly targetDuration: number
 }
 
-// One track's segment of a fragment a clip read: the parts it is sent as, read as they stand, and its duration in seconds.
+// One track's segment of a fragment as its lane takes it: the parts it is sent as, read from the bytes as they stand then, and its duration in seconds.
 interface TrackSegment {
   readonly parts: readonly Buffer[]
   readonly seconds: number
 }
 
-// One fragment a clip read, with the reader and recording it came from, its run with that run's tracks as the split cut them, each served track's segment
-// of the fragment by the medium of the track it is cut from, the served stream holding one picture track and at most one sound track as the recorder writes
-// it, and the clip's served tracks whose segment of it is answered. The fragment holds that set, and no track refers to a fragment, which means the
-// fragment's bytes are let go once the clip drops it.
+// One fragment a clip read, as its recording's own record, with the reader and recording it came from, its run with that run's tracks as the split cut its
+// initialization segment, the served stream holding one picture track and at most one sound track as the recorder writes it, and the clip's served tracks
+// whose segment of it is answered or listed as a gap. It holds no bytes of its own: a served track's segment is cut from the record's bytes when that
+// track's lane takes it, which is why the ceiling's release frees them. The fragment holds that set, and no track refers to a fragment.
 interface ReadFragment {
   readonly answered: Set<ClipTrackState>
-  readonly fragment: ServedFragment & { readonly bytes: Buffer }
+  readonly fragment: ServedFragment
   readonly reader: ServedReader
   readonly recording: ServedRecording
   readonly run: ServedRun
   readonly tracks: readonly SplitTrack[]
-  readonly segments: ReadonlyMap<SplitTrack['medium'], TrackSegment>
 }
 
-/* Where a track's objects come from: a served track's from each fragment the clip reads, split by the medium of its track; a video level's from its run
- * on the clip's recording, read as it stands whenever the clip asks, never copied at a read, with the index of the run's first fragment the clip has not
- * sent, listed as a gap or passed, and whether the level has ended in the clip, which sends no more of it.
+/* Where a track's objects come from: a served track's from each fragment the clip reads, its segment cut by the medium of its track from the fragment's
+ * bytes as they stand when its lane takes it; a video level's from its run on the clip's recording, read as it stands whenever the clip asks, never copied
+ * at a read, with the index of the run's first fragment the clip has not sent, listed as a gap or passed, and whether the level has ended in the clip,
+ * which sends no more of it.
  */
 type TrackSource
   = | { readonly kind: 'served', readonly medium: SplitTrack['medium'] }
@@ -310,8 +310,8 @@ interface LevelSource {
 
 /* One track a clip sends and what the clip has sent of it: its name, its medium, where its objects come from, the sample entry the multivariant playlist
  * reads its codecs and its picture size from, the bit rates its stream line states, and its first initialization segment with the served run it begins,
- * absent for a level's; then each segment its closing playlist lists, in the order answered or listed, a level's gaps among them, its initialization
- * segments' count, whether its opening and closing playlists are answered, the served run its last initialization segment came from, and its repeats.
+ * absent for a level's; then each segment its closing playlist lists, in the order answered or listed, its gaps among them, its initialization segments'
+ * count, whether its opening and closing playlists are answered, the served run its last initialization segment came from, and its repeats.
  */
 interface ClipTrackState {
   readonly name: ClipTrack
@@ -413,24 +413,30 @@ function secondsOf(fragment: ServedFragment, track: SplitTrack): number {
 
 /* The objects a clip owes, in the order it owes them: the multivariant playlist; each track's opening media playlist and first initialization segment, in
  * the order of the clip's tracks; for each fragment, each track's segments of it in that order, a served track's later initialization segment, with the
- * served run it begins, before its first segment of a later run, and a level's segment the served recordings' ceiling let go before it was sent as a gap
- * of that segment's seconds, which the level's own lane lists in its closing playlist with nothing sent; and each track's closing media playlist in that
- * order.
+ * served run it begins, before its first segment of a later run, and in place of any track's segment the served recordings let go before its lane took it,
+ * a gap of that segment's seconds, which the track's own lane lists in its closing playlist with nothing sent; and each track's closing media playlist in
+ * that order. The walk owes a served track's segment as the fragment and the track alone, with no parts, which the track's lane cuts when it takes it.
  */
 type ClipObject
   = | { kind: 'multivariant' }
     | { kind: 'opening', track: ClipTrackState }
     | { initialization: Buffer, kind: 'initialization', run?: ServedRun, track: ClipTrackState }
+    | { kind: 'served', read: ReadFragment, track: ClipTrackState }
     | { kind: 'segment', read: ReadFragment, segment: TrackSegment, track: ClipTrackState }
-    | { kind: 'gap', level: LevelSource, seconds: number, track: ClipTrackState }
+    | { kind: 'gap', read: ReadFragment, seconds: number, track: ClipTrackState }
     | { kind: 'closing', track: ClipTrackState }
 
-// The objects a clip sends: every object it owes but a gap.
-type SentObject = Exclude<ClipObject, { kind: 'gap' }>
+// The objects a lane takes, each object a clip owes with a served segment as its lane cuts it, and the objects it sends, every one it takes but a gap.
+type LaneObject = Exclude<ClipObject, { kind: 'served' }>
+type SentObject = Exclude<LaneObject, { kind: 'gap' }>
 
-/* The next object a fragment owes its clip, walking the clip's tracks in their order: a served track's segment of it not yet answered, that track's later
- * initialization segment before it where the fragment's run is not the one its last came from, or a level's next segment hanging from the fragment or
- * the gap in its place, or none once every such segment is answered or listed. A level's segments are read from its run as it stands, which is why one
+/* The next object a fragment owes its clip, walking the clip's tracks in their order: for a served track whose run the fragment carries, its segment of it
+ * not yet answered, that track's later initialization segment before it where the fragment's run is not the one its last came from, or, where the
+ * fragment's bytes are gone, the gap in its place of that segment's seconds with no initialization segment before it; for a level, its next segment
+ * hanging from the fragment or the gap in its place; or none once every such segment is answered or listed. The walk cuts no segment and reads whether the
+ * record still holds its bytes, never the bytes, because release takes it at every lane's turn: a served segment is cut when its own lane takes it. A lane
+ * never walks while its object is in flight, which is why a segment in flight whose bytes the ceiling released reads as a gap only to another lane, which
+ * lists nothing and holds the fragment until the segment's own lane has its answer. A level's segments are read from its run as it stands, which is why one
  * that has not arrived yet is not owed until it does: what holds the fragment until then is its settled mark, read by settledFor.
  */
 function owedOf(read: ReadFragment, tracks: readonly ClipTrackState[], pastBound: (end: bigint) => boolean): ClipObject | undefined {
@@ -447,21 +453,25 @@ function owedOf(read: ReadFragment, tracks: readonly ClipTrackState[], pastBound
       continue
     }
 
-    const segment = read.segments.get(source.medium)
+    const split = servedTrackOf(read, source.medium)
 
-    if ((segment === undefined) || read.answered.has(track)) {
+    if ((split === undefined) || read.answered.has(track)) {
       continue
     }
 
+    if (read.fragment.bytes === undefined) {
+      return {
+        kind: 'gap',
+        read,
+        seconds: secondsOf(read.fragment, split),
+        track,
+      }
+    }
+
     return read.run === track.sentRun
-      ? {
-          kind: 'segment',
-          read,
-          segment,
-          track,
-        }
+      ? { kind: 'served', read, track }
       : {
-          initialization: read.tracks.find(({ medium }) => medium === source.medium)!.initialization,
+          initialization: split.initialization,
           kind: 'initialization',
           run: read.run,
           track,
@@ -471,11 +481,37 @@ function owedOf(read: ReadFragment, tracks: readonly ClipTrackState[], pastBound
   return undefined
 }
 
+// The run's track of a medium whose run a fragment carries, by the fragment's own runs: the one track of a run of one track always, and a track the run
+// does not hold never.
+function servedTrackOf({ fragment, tracks }: ReadFragment, medium: SplitTrack['medium']): SplitTrack | undefined {
+  const track = tracks.find(candidate => candidate.medium === medium)
+
+  return (track !== undefined) && ((tracks.length === 1) || fragment.runs.some(({ trackId }) => trackId === track.id))
+    ? track
+    : undefined
+}
+
+// A served track's segment of a fragment, cut for that track alone from the fragment's bytes as they stand, which its walk read present in this same turn.
+// A cut that answers none is a failure of the clip's own, which the fragment's runs and its traf boxes, read from one moof, rule out.
+function servedSegment(read: ReadFragment, medium: SplitTrack['medium']): TrackSegment {
+  const { fragment, tracks } = read
+  const track = servedTrackOf(read, medium)!
+  const segment = splitFragment(fragment.bytes!, tracks, fragment.runs, track.id)
+
+  if (segment === undefined) {
+    throw new Error(`A served fragment holds no run of track ${track.id}, which its runs name.`)
+  }
+
+  return {
+    parts: segment.parts,
+    seconds: secondsOf(fragment, track),
+  }
+}
+
 /* A level's next segment hanging from a fragment, its bytes read from the level's run as it stands and its seconds its own run's duration on the level's
- * timescale, or the gap in its place of those seconds where the served recordings' ceiling let that segment go before it was sent, its record in the run
- * holding no bytes. The walk writes nothing for a gap: the level's own lane lists it, and every other lane reads it as owed, which holds the fragment as a
- * segment in flight holds it. A lane never walks while its object is in flight, which is why a segment in flight whose bytes the ceiling released is read
- * as a gap only by another lane, which lists nothing. The fragments of the run that hang from a fragment before this one lie outside the clip, before its
+ * timescale, or the gap in its place of those seconds where the served recordings let that segment go before it was sent, its record in the run holding
+ * no bytes. The walk writes nothing for a gap: the level's own lane lists it, and every other lane reads it as owed, which holds the fragment, as owedOf
+ * states of a segment of any track in flight. The fragments of the run that hang from a fragment before this one lie outside the clip, before its
  * first fragment or skipped between a pause and a resume, and are passed over, lost or not. The level ends in the clip, the segments it sent and the gaps
  * it listed in its closing playlist and no other track changed, where the clip reads a recording other than its run's, which a resume on a later
  * recording brings, and where its next segment would end past the clip's bound, lost or not, which leaves that segment in no clip.
@@ -516,7 +552,7 @@ function levelOwed(read: ReadFragment, track: ClipTrackState, level: LevelSource
   if (fragment.bytes === undefined) {
     return {
       kind: 'gap',
-      level,
+      read,
       seconds,
       track,
     }
@@ -547,6 +583,16 @@ function settledFor({ fragment }: ReadFragment, tracks: readonly ClipTrackState[
   return tracks.every(({ source }) => (source.kind === 'served') || source.ended || (source.run.settled > fragment.index))
 }
 
+// Moves a track past its segment of a fragment, answered or listed as a gap: a served track is marked answered for the fragment, and a level's run moves to
+// its next fragment, the one then owed.
+function passSegment({ read, track }: Extract<LaneObject, { kind: 'gap' | 'segment' }>): void {
+  if (track.source.kind === 'level') {
+    track.source.next++
+  } else {
+    read.answered.add(track)
+  }
+}
+
 // How one send of an object went: answered with a 2xx status, its session ended idle with every object it sent answered, or its session failed or could not
 // be opened. An attempt that was not answered names the session it ran on, none where the open failed, which is the one session its lane may discard.
 type Attempt
@@ -555,6 +601,9 @@ type Attempt
     | { error: unknown, kind: 'failed', session?: IngestSession }
 
 type ClipState = 'uploading' | 'paused' | 'ended'
+
+// Whether a write of a clip's stop bounds its reader's need at the stop, or leaves that need as it stands, which a cut alone does.
+type ReaderNeed = 'bounded' | 'open'
 
 // Why a session a clip could not send on ended: idle, with none of its objects lost, or with its one failure, which finish rejects with.
 async function sessionEnd(session: IngestSession): Promise<Attempt> {
@@ -578,20 +627,22 @@ function userAgentField(value: unknown): string {
 
 /* One clip session: a span of a served recording that a hub's Start or the camera's own cut opened, one link of the chain a hub's Session ID names,
  * uploaded as an HLS session folder under the clip number the camera allocated. The clip reads fragments from its reader as they arrive, before it knows
- * which it will send: it notices its recording's end, its unusability, a released fragment or its reader's end even while it waits on a verdict. It
- * requests a fragment it read only once that fragment is known to lie inside its window: the fragment its Start names at once, a later one once a Should
- * Record verdict on it or on a fragment after it arrives, or once a Stop puts it inside. A Should Not Record verdict on a fragment of its recording holds
- * the clip at the fragment before that one, and until its Stop it sends nothing past the hold whatever later verdicts read; a later rejection only lowers
- * the hold, and a Stop that reaches past it sends what it includes. A stop, once set, bounds the clip whatever later verdicts read. Every fragment
- * requested is sent, in order, as a segment of each of the clip's served tracks that holds one and each segment of a video level that hangs from it, but
- * a level's segment the served recordings' ceiling let go before it was sent, which that level's closing playlist lists in its place as a gap and the clip
- * never sends: each track's folder holds every segment its closing playlist lists but its gaps, and the level goes on. A fragment leaves the clip, and its
- * reader hears it sent, once every level is settled for it and every segment of it is answered or listed as a gap, which is why a level whose segment of a
- * fragment arrives late holds that fragment, and that level's later segments, until it arrives. The clip's tracks are one ordered list fixed when its
- * multivariant playlist is sent: the served tier's video track, then each video level open on its recording, Highest first, then its audio track where its
- * recording states sound, each video track named by its tier's quality, and each track with its own playlists, initialization segments, segment numbers
- * and repeats. A level that ends, in its stream or in the clip, ends that track alone, and the clip never waits for a level whose run is not open when the
- * list is made.
+ * which it will send: it notices its recording's end, its unusability or its reader's end even while it waits on a verdict, and it holds each fragment as
+ * its recording's record, whose bytes the served recordings can release before a track's lane takes its segment. It requests a fragment it read only once
+ * that fragment is known to lie inside its window: the fragment its Start names at once, a later one once a Should Record verdict on it or on a fragment
+ * after it arrives, or once a Stop puts it inside. A Should Not Record verdict on a fragment of its recording holds the clip at the fragment before that
+ * one, and until its Stop it sends nothing past the hold whatever later verdicts read; a later rejection only lowers the hold, and a Stop that reaches past
+ * it sends what it includes. A stop, once set, bounds the clip whatever later verdicts read, and its reader needs nothing past it: the clip still reads and
+ * keeps the record of each fragment past it, which a later Stop can take in, and leaves its bytes to the store's release rule. A cut's stop alone leaves
+ * the reader's need as it stands, as the clip's five minutes below state. Every fragment requested is sent, in order, as a segment of each of the clip's served
+ * tracks whose run it carries and each segment of a video level that hangs from it, but a segment of any track the served recordings let go before that
+ * track's lane took it, which the track's closing playlist lists in its place as a gap and the clip never sends: each track's folder holds every segment
+ * its closing playlist lists but its gaps, and the clip goes on. A fragment leaves the clip, and its reader hears it sent, once every level is settled for
+ * it and every segment of it is answered or listed as a gap, which is why a level whose segment of a fragment arrives late holds that fragment, and that
+ * level's later segments, until it arrives. The clip's tracks are one ordered list fixed when its multivariant playlist is sent: the served tier's video
+ * track, then each video level open on its recording, Highest first, then its audio track where its recording states sound, each video track named by its
+ * tier's quality, and each track with its own playlists, initialization segments, segment numbers and repeats. A level that ends, in its stream or in the
+ * clip, ends that track alone, and the clip never waits for a level whose run is not open when the list is made.
  *
  * The multivariant playlist goes first and alone. Each track then sends its own objects in order in a lane of its own, one object in flight a track and
  * the lanes beside each other, as Matter's HLS upload rules recommend, all on the clip's one ingest session, whose window is the clip's track count. The
@@ -601,10 +652,11 @@ function userAgentField(value: unknown): string {
  *
  * A clip covers at most five minutes of the hub's timeline, counted from its first fragment's place across a pause and a resume. Where a fragment it reads
  * would end past that bound and no stop of the clip falls before that fragment, the clip stops at the fragment before with a Finalize, as a hub's Stop
- * does, its hold yielding, and asks its management for the next clip at that fragment, handing on any Stop the bound cut short. The bound is read before
- * the fragment that crosses it is requested, which means a clip never sends it, even where a verdict already lets it in, and a clip's first fragment is
- * always sent. A level's segment that would end past the bound is in no clip: the level ends in its clip at the segment before, and the next clip's level
- * begins at its next fragment.
+ * does, its hold yielding, and asks its management for the next clip at that fragment, handing on any Stop the bound cut short. It reads no further, and
+ * the cut leaves its reader's need as it stands, which keeps that fragment and the recording past it while the cut clip runs, ordinarily past the next
+ * clip's open, whose reader then needs them on its own. The bound is read before the fragment that crosses it is requested, which means a clip never
+ * sends it, even where a verdict already lets it in, and a clip's first fragment is always requested. A level's segment that would end past the bound is
+ * in no clip: the level ends in its clip at the segment before, and the next clip's level begins at its next fragment.
  *
  * A clip's end is one routine guarded by its first step, which every path that ends it runs: a finalize, a failure, a disallow or an unpublish, a reset
  * and a removal.
@@ -621,7 +673,7 @@ class ClipSession {
 
   private readonly controller = new AbortController()
 
-  // The fragments read and not yet requested, and those requested and not yet sent whole, each in order.
+  // The fragments read and not yet requested, and those requested and not yet sent or listed whole, each in order.
   private readonly pending: ReadFragment[] = []
 
   private readonly requested: ReadFragment[] = []
@@ -647,14 +699,15 @@ class ClipSession {
 
   private readerStart: number
 
-  // Whether the reader's iterator has ended on its own, at its recording's end, its unusability or a released fragment.
+  // Whether the reader's iterator has ended on its own, at its recording's end, its unusability or its drop.
   private readEnded = false
 
   private lastRead?: number
 
   private lastRequested?: number
 
-  // The stop, a fragment index on the reader's recording, or the place of a Stop whose fragment end is not yet served, and what the Stop does there.
+  // The stop, a fragment index on the reader's recording, which bounds what the reader needs, or the place of a Stop whose fragment end is not yet served,
+  // and what the Stop does there.
   private stop?: number
 
   private stopPlace?: bigint
@@ -663,6 +716,9 @@ class ClipSession {
 
   // The latest Stop the clip took, as its command named it, which a cut hands on where the bound falls before that Stop's fragment.
   private named?: NamedStop
+
+  // Whether the camera cut the clip before a fragment past its bound, which holds from the cut to the clip's end.
+  private wasCut = false
 
   // The hold, a fragment index on the reader's recording past which the clip sends nothing while no stop is set, lowered by each Should Not Record verdict
   // on that recording and ended by a Stop or a resume.
@@ -719,6 +775,13 @@ class ClipSession {
   }
 
   /**
+   * Whether the camera cut the clip before a fragment past its bound. A cut clip finalizes at its cut, whatever becomes of its next clip's open.
+   */
+  get cut(): boolean {
+    return this.wasCut
+  }
+
+  /**
    * Whether a fragment ends past the clip's bound, more than the span limit after its first fragment's place by serial arithmetic modulo 2^64.
    * @param fragment - The fragment.
    * @returns Whether the clip may not send the fragment.
@@ -758,7 +821,7 @@ class ClipSession {
    */
   resume(recording: ServedRecording, from: number): void {
     this.clipState = 'uploading'
-    this.stop = undefined
+    this.writeStop(undefined)
     this.stopPlace = undefined
     this.action = undefined
     this.named = undefined
@@ -816,7 +879,7 @@ class ClipSession {
     } else if (this.readEnded) {
       this.setStop(this.lastRead ?? this.readerStart)
     } else {
-      this.stop = undefined
+      this.writeStop(undefined)
       this.stopPlace = place
     }
 
@@ -899,10 +962,11 @@ class ClipSession {
     await Promise.all(this.readings)
   }
 
-  /* Reads a reader's fragments as they arrive, requesting each the window lets in. Each fragment is split by track once, as it is read, its run's
-   * initialization segment split once at the first fragment of that run. A fragment that ends past the clip's bound is read against it before it is split
-   * or requested, and a clip it cuts reads no further. An iterator that ends on its own, rather than at the clip's end of its reader, starts the grace.
-   * Nothing observes a reading, which is why a throw here, a fragment the split refuses among them, ends the clip rather than rejecting.
+  /* Reads a reader's fragments as they arrive, each its recording's own record, requesting each the window lets in. It cuts no segment and holds no bytes:
+   * a run's initialization segment is split once at the first fragment of that run, and a served segment is cut when its lane takes it. A fragment that
+   * ends past the clip's bound is read against it before it is requested, and a clip it cuts reads no further. An iterator that ends on its own, rather
+   * than at the clip's end of its reader, starts the grace. Nothing observes a reading, which is why a throw here, an initialization segment the split
+   * refuses among them, ends the clip rather than rejecting.
    */
   private async read(reader: ServedReader, recording: ServedRecording): Promise<void> {
     try {
@@ -924,26 +988,13 @@ class ClipSession {
           }
         }
 
-        const { tracks } = this.split
-        const segments = new Map<SplitTrack['medium'], TrackSegment>()
-
-        for (const { id, parts } of splitFragment(fragment.bytes, tracks, fragment.runs)) {
-          const track = tracks.find(split => split.id === id)!
-
-          segments.set(track.medium, {
-            parts,
-            seconds: secondsOf(fragment, track),
-          })
-        }
-
         this.pending.push({
           answered: new Set(),
           fragment,
           reader,
           recording,
           run,
-          segments,
-          tracks,
+          tracks: this.split.tracks,
         })
         this.lastRead = fragment.index
         this.reconsider()
@@ -959,7 +1010,7 @@ class ClipSession {
 
   /* Cuts the clip before a fragment that ends past its bound where no stop of the clip falls before that fragment, a kept Stop place first read again
    * against the fragments served: the clip stops at the fragment before with a Finalize, its hold yielding as at a hub's Stop, and its management opens
-   * the next clip at the fragment, handed the Stop the bound cut short. The reader's first fragment never cuts: a clip's first is always sent, and a
+   * the next clip at the fragment, handed the Stop the bound cut short. The reader's first fragment never cuts: a clip's first is always requested, and a
    * resume whose fragment ends past the bound opens the next clip before this clip reads it.
    */
   private cutAt(fragment: ServedFragment): boolean {
@@ -977,9 +1028,13 @@ class ClipSession {
       ? this.named
       : undefined
 
+    this.wasCut = true
     this.action = BufferUploadStopAction.FINALIZE
     this.hold = undefined
-    this.setStop(fragment.index - 1)
+
+    // A cut sets the stop and leaves the reader's need as it stands: the recording past it is the next clip's, and this clip's reader keeps it while this
+    // clip runs, which is ordinarily past that clip's open.
+    this.setStop(fragment.index - 1, 'open')
     this.context.debug('clip-cut', () => ({
       clipID: String(this.clipID),
       fragment: fragment.index,
@@ -1037,14 +1092,25 @@ class ClipSession {
     return latest !== undefined && index <= latest && (this.hold === undefined || index <= this.hold)
   }
 
-  // Sets the stop at a fragment, never before the latest fragment requested and never past the last one a finished reader read.
-  private setStop(index: number): void {
+  // Sets the stop at a fragment, never before the latest fragment requested and never past the last one a finished reader read, bounding the reader's need
+  // at it or, for a cut, leaving that need open.
+  private setStop(index: number, need: ReaderNeed = 'bounded'): void {
     const stop = Math.max(index, this.lastRequested ?? this.readerStart)
 
-    this.stop = this.readEnded && this.lastRead !== undefined
+    this.writeStop(this.readEnded && this.lastRead !== undefined
       ? Math.min(stop, this.lastRead)
-      : stop
+      : stop, need)
     this.stopPlace = undefined
+  }
+
+  // Writes the stop and bounds the reader's need at it: every write of the stop goes through here, which is why no write leaves the reader's bound behind.
+  // A stop cleared lifts the bound, and a cut alone writes the stop and leaves the reader's need as it stands.
+  private writeStop(stop: number | undefined, need: ReaderNeed = 'bounded'): void {
+    this.stop = stop
+
+    if (need === 'bounded') {
+      this.reader?.needThrough(stop)
+    }
   }
 
   // A kept Stop place sets the stop once a fragment's end matches it, or at the last fragment read once the reader has finished.
@@ -1074,14 +1140,15 @@ class ClipSession {
     return this.stop !== undefined && this.lastRequested === this.stop && this.requested.length === 0
   }
 
-  /* The next object a track's lane sends, or none while the lane waits on a fragment, a level, a verdict, a command or another lane: the track's opening
-   * playlist and first initialization segment, then its segments of each requested fragment in order, a served track's later initialization segment before
-   * its first segment of a later run, a level's gap in place of a segment it lost, which its lane lists, a level waiting at the first fragment it is not
-   * settled for; and once the clip has drained to a Finalize, every track's opening playlist and first initialization segment answered, its closing
-   * playlist, which is why the closing playlists go after every other object of the clip. The requested fragments every lane is done with leave the clip
-   * first.
+  /* The next object a track's lane sends or lists, or none while the lane waits on a fragment, a level, a verdict, a command or another lane: the track's
+   * opening playlist and first initialization segment, then its segments of each requested fragment in order, a served track's later initialization segment
+   * before its first segment of a later run, a gap in place of a segment the track lost, which its lane lists, a level waiting at the first fragment it is
+   * not settled for; and once the clip has drained to a Finalize, every track's opening playlist and first initialization segment answered, its closing
+   * playlist, which is why the closing playlists go after every other object of the clip. A served segment is cut here, for the lane's own track alone, from
+   * the fragment's bytes as they stand, and the object the lane takes carries its parts until it is answered, across its repeats. The requested fragments
+   * every lane is done with leave the clip first.
    */
-  private next(track: ClipTrackState): ClipObject | undefined {
+  private next(track: ClipTrackState): LaneObject | undefined {
     if (this.clipState !== 'uploading') {
       return undefined
     }
@@ -1098,6 +1165,15 @@ class ClipSession {
 
     for (const read of this.requested) {
       const owed = owedOf(read, [track], end => this.endsPastBound(end))
+
+      if (owed?.kind === 'served') {
+        return {
+          kind: 'segment',
+          read,
+          segment: servedSegment(read, track.medium),
+          track,
+        }
+      }
 
       if (owed !== undefined) {
         return owed
@@ -1180,10 +1256,10 @@ class ClipSession {
     await this.discardSession(this.session).catch(error => this.failed(error))
   }
 
-  /* Sends one track's objects in turn until the clip ends, pausing the clip once it has drained to a Pause's stop. A level's gap is its own lane's to list,
+  /* Sends one track's objects in turn until the clip ends, pausing the clip once it has drained to a Pause's stop. A track's gap is its own lane's to list,
    * with nothing sent, in the turn its walk hands it over, as an answer would: no object of the track is in flight then, while one can be at any other
-   * lane's turn, which is why only the level's own lane lists it. A throw here ends the clip, and with it every other lane, which is why a lane never
-   * rejects and the upload waits for every lane before it closes the session.
+   * lane's turn, which is why only the track's own lane lists it. A throw here, a cut of a served segment among them, ends the clip, and with it every
+   * other lane, which is why a lane never rejects and the upload waits for every lane before it closes the session.
    */
   private async lane(track: ClipTrackState): Promise<void> {
     try {
@@ -1439,7 +1515,7 @@ class ClipSession {
 
   // Takes what a 2xx answer settles on the object's track, or a gap's listing, and the last closing playlist's answer finalizing the clip. Every answer and
   // every listing wakes each waiting lane, whose next object can wait on another lane's answer: a fragment's release, or the closing playlists.
-  private answered(object: ClipObject): void {
+  private answered(object: LaneObject): void {
     switch (object.kind) {
       case 'multivariant':
         this.multivariantSent = true
@@ -1454,22 +1530,16 @@ class ClipSession {
         object.track.initializations++
         break
 
-      // A served track's segment of a fragment is answered once, and a level's run moves past its answered segment, the next of the run the one owed.
+      // A track's segment of a fragment is answered once, and the track moves past it.
       case 'segment':
         object.track.segments.push({ initialization: object.track.initializations, seconds: object.segment.seconds })
-
-        if (object.track.source.kind === 'level') {
-          object.track.source.next++
-        } else {
-          object.read.answered.add(object.track)
-        }
-
+        passSegment(object)
         break
 
-      // A level's gap is listed where its segment would stand, under that segment's number, and its run moves past it as past an answered segment.
+      // A gap is listed where its segment would stand, under that segment's number, and its track moves past it as past an answered segment.
       case 'gap':
         object.track.segments.push({ gap: true, initialization: object.track.initializations, seconds: object.seconds })
-        object.level.next++
+        passSegment(object)
         break
 
       case 'closing': {
@@ -1479,8 +1549,8 @@ class ClipSession {
           break
         }
 
-        // The clip's length is the durations its first video track's media playlist states for the segments it uploaded, summed.
-        const { segments } = this.firstVideo
+        // The clip's length is the durations its first video track's media playlist states for the segments it uploaded, summed, its gaps left out.
+        const segments = this.firstVideo.segments.filter(({ gap }) => gap !== true)
 
         this.context.debug('clip-finalized', () => {
           const { length } = segments
@@ -1600,8 +1670,9 @@ interface NextOpen extends CarriedOn {
 /* A chain of clips: the clips one hub session's commands reach, in order, the first opened by a hub's Start and each later one at the fragment the camera
  * cut the clip before it at, and each Session ID naming the chain with the clip its Start opened or joined and the place that Start named. Every clip but
  * the last is cut, and the last is the chain's open clip until it ends or the camera cuts it, the next open then pending until it settles, which means a
- * chain holds at most one open clip and one pending open. A chain is live until a boundary ends its clips or forgets it, and an open for a chain that is
- * not live opens nothing.
+ * chain holds at most one open clip and one pending open. A clip the camera cut stays cut where its next open opens no clip: the chain then holds no open
+ * clip, and a command reaches none to act on. A chain is live until a boundary ends its clips or forgets it, and an open for a chain that is not live opens
+ * nothing.
  */
 class ClipChain {
   readonly clips: ClipSession[] = []
@@ -1616,23 +1687,24 @@ class ClipChain {
   tail?: ReturnType<typeof setTimeout>
 
   /**
-   * The chain's open clip: its last, while it has not ended and no next open is pending.
+   * The chain's open clip: its last, while it has not ended and the camera has not cut it.
    */
   get open(): ClipSession | undefined {
     const last = this.clips.at(-1)
 
-    return this.next === undefined && last !== undefined && last.state !== 'ended'
+    return last !== undefined && last.state !== 'ended' && !last.cut
       ? last
       : undefined
   }
 
   /**
-   * Whether the camera cut a clip of the chain: every clip but the last, and the last while the next open is pending.
+   * Whether the camera cut a clip of the chain: every clip but the last, and the last once the camera has cut it, its next open pending or settled with no
+   * clip.
    * @param clip - The clip.
    * @returns Whether it is cut.
    */
   cut(clip: ClipSession): boolean {
-    return clip !== this.clips.at(-1) || this.next !== undefined
+    return clip !== this.clips.at(-1) || clip.cut
   }
 
   /**
@@ -2266,8 +2338,8 @@ export class CMAFRecordingManagement {
 
   /* The checks an open passes before its number is taken and again once it is saved, each refusal written as its debug event: the identity it was asked
    * under still served and the chain it carries on still live, the camera provisioned, recording allowed and published, a Camera Key the camera can
-   * encrypt with, and a fragment whose bytes are served where it opens. A cut's fragment is read from its recording as it stands, never the copy the cut
-   * clip's reader yielded, which keeps its bytes past their release.
+   * encrypt with, and a fragment whose bytes are served where it opens. A cut's fragment is read from its recording as it stands, its bytes absent once
+   * released.
    */
   private startable(at: OpenAt, identity: Identity): {
     found: { fragment: ServedFragment, recording: ServedRecording }
