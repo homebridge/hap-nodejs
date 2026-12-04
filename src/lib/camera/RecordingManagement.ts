@@ -1619,7 +1619,7 @@ class CameraRecordingStream extends EventEmitter {
         }
 
         // A video level's packet goes to the served recording alone, never chunked to the hub nor counted in its sequence, which leaves the hub's stream the
-        // served packets alone. It comes ahead of the empty packet's skip, which a level's settled mark carrying no bytes would otherwise meet.
+        // served packets alone. It comes ahead of the empty packet's skip, which a level's end packet, carrying no bytes, would otherwise meet.
         const level = levelOf(packet)
 
         if (level !== undefined) {

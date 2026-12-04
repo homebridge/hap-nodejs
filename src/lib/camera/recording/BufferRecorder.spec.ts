@@ -38,6 +38,7 @@ import {
 import { DataStreamClient } from '../../../test-utils/dataStreamClient.js'
 import { captureDebugEvents } from '../../../test-utils/engineDebug.js'
 import {
+  prft,
   sampleFragment,
   soundSample,
   TIER_STREAM_PARAMETER_SETS,
@@ -4539,26 +4540,21 @@ describe('bufferRecorder', () => {
       return (reading.packets as RecorderPacket[]).filter((packet): packet is LevelPacket => packet.level !== undefined)
     }
 
-    // Each level packet a recording yielded of a tier as its kind, the served fragment it hangs from and its settled mark.
-    function marksOf(reading: Reading, tierId = 2): [string, number | undefined, number][] {
-      return levelsOf(reading).filter(({ level }) => level.tierId === tierId).map(({ data, level }) => [
-        (data.length === 0)
-          ? 'mark'
-          : (level.fragment === undefined)
-              ? 'initialization'
-              : 'fragment',
-        level.fragment,
-        level.settled,
-      ])
+    // Each level packet a recording yielded of a tier as its kind, and for the end of a run where it ends.
+    function marksOf(reading: Reading, tierId = 2): (['end', bigint] | ['fragment'] | ['initialization'])[] {
+      return levelsOf(reading).filter(({ level }) => level.tierId === tierId).map(({ data, level }) => (level.end !== undefined)
+        ? ['end', level.end]
+        : walkBoxes(data).boxes.some(({ type }) => type === 'moov')
+          ? ['initialization']
+          : ['fragment'])
     }
 
-    // Each level fragment a recording yielded of a tier: the served fragment it hangs from, its first picture's decode time and its pictures' durations.
-    function fragmentsOf(reading: Reading, tierId = 2): [number, bigint, bigint][] {
-      return levelsOf(reading).filter(({ level }) => (level.tierId === tierId) && (level.fragment !== undefined)).map(({ data, level }) => {
+    // Each level fragment a recording yielded of a tier: its first picture's decode time and its pictures' durations.
+    function fragmentsOf(reading: Reading, tierId = 2): [bigint, bigint][] {
+      return levelsOf(reading).filter(({ data, level }) => (level.tierId === tierId) && walkBoxes(data).boxes.some(({ type }) => type === 'moof')).map(({ data }) => {
         const { video } = segmentOf(data)
 
         return [
-          level.fragment!,
           video[0].decodeTime,
           video.reduce((total, { duration }) => total + BigInt(duration!), 0n),
         ]
@@ -4598,8 +4594,47 @@ describe('bufferRecorder', () => {
       return (served.levels.get(tierId)?.at(-1)?.fragments ?? []).map(({ decodeTime, hangsFrom, timescaleDuration }) => [hangsFrom, decodeTime, timescaleDuration])
     }
 
-    it('begins a level at its first keyframe at or after the recording\'s first picture on the wall clock, buffered with its buffer holding keyframes '
-      + 'half a second either side of it, and on demand at its next keyframe where its first lands just before it', async () => {
+    // Each run of a tier's level a served recording keeps: each of its fragments as the served fragment it hangs from and its decode time, and its settled
+    // mark.
+    function runsOf(served: ServedRecording, tierId = 2): [[number, bigint][], number][] {
+      return (served.levels.get(tierId) ?? []).map(({ fragments, settled }) => [
+        fragments.map(({ decodeTime, hangsFrom }) => [hangsFrom, decodeTime]),
+        settled,
+      ])
+    }
+
+    // The cause of each level-ended debug event a rig's camera told, in order.
+    function causesOf(events: readonly Partial<Record<string, unknown>>[], { accessoryUUID }: Rig): unknown[] {
+      return events.filter(event => (event.accessoryUUID === accessoryUUID) && (event.kind === 'level-ended')).map(({ cause }) => cause)
+    }
+
+    // Writes a tier stream's pictures alone from one index up to another, each lasting the ticks given on the timescale given, a keyframe every gop
+    // pictures, each fragment behind a producer reference time box that states the synthetic start as its picture's decode time zero.
+    function timescaled(stream: TierStream, from: number, to: number, { gop, ticks, timescale }: { gop: number, ticks: number, timescale: number }): void {
+      for (let index = from; index < to; index++) {
+        const pictureTime = BigInt(index * ticks)
+
+        stream.write(Buffer.concat([
+          prft({
+            mediaTime: pictureTime,
+            ntpTime: ntpTime(START) + (pictureTime << 32n) / BigInt(timescale),
+            trackId: TIER_STREAM_PICTURE,
+          }),
+          tierStreamFragment({
+            picture: [
+              {
+                ...tierPicture({ keyframe: index % gop === 0 }),
+                duration: ticks,
+              },
+            ],
+            pictureTime,
+          }),
+        ]))
+      }
+    }
+
+    it('begins a level at its first keyframe a decoder can read dated at or after the served run\'s opening keyframe, less half its picture, buffered '
+      + 'with its buffer holding keyframes half a second either side of it, and on demand at its next keyframe where its first lands just before it', async () => {
       const kept = rig({
         prebuffer: 1000,
         tierIds: [1, 2],
@@ -4635,13 +4670,13 @@ describe('bufferRecorder', () => {
         fragmentsOf(buffered)[0],
         fragmentsOf(onDemand)[0],
       ]).toEqual([
-        [0, 45000n, 360000n],
-        [0, 81000n, 360000n],
+        [45000n, 360000n],
+        [81000n, 360000n],
       ])
     })
 
-    it('closes each level fragment at its first keyframe at or after the close of the served fragment its first picture falls in, and hangs it from that '
-      + 'fragment, where a cut by the served rule on the level\'s own clock would differ', async () => {
+    it('cuts each level fragment at its first keyframe 4 seconds or more from the one it opened on, where the served fragments close at keyframes of their '
+      + 'own', async () => {
       const made = rig({
         prebuffer: 1000,
         tierIds: [1, 2],
@@ -4658,16 +4693,15 @@ describe('bufferRecorder', () => {
       clocked(tierStream(made, 2), 45, 400, 700, 90)
       await settle()
 
-      // Keyframes every 3 seconds from 0.7 against served fragments cut every 4: 0.7 to 6.7, 6.7 to 9.7 and 9.7 to 12.7.
-      expect(fragmentsOf(reading).slice(0, 3)).toEqual([
-        [0, 63000n, 540000n],
-        [1, 603000n, 270000n],
-        [2, 873000n, 270000n],
+      // Level keyframes every 3 seconds from 0.7 against served fragments cut every 4: the level closes at 6.7 and 12.7.
+      expect(fragmentsOf(reading)).toEqual([
+        [63000n, 540000n],
+        [603000n, 540000n],
       ])
     })
 
-    it('places a level that begins late at the picture time of the served fragment its first picture falls in plus the wall clock from that fragment\'s '
-      + 'opening keyframe, in its own timescale', async () => {
+    it('places a level that begins late at a keyframe the served tier does not share by the distance from the served run\'s opening keyframe\'s date to '
+      + 'its own, in its own timescale, and cuts its fragment by its own keyframes', async () => {
       const made = rig({
         prebuffer: 1000,
         tierIds: [1, 2],
@@ -4679,12 +4713,370 @@ describe('bufferRecorder', () => {
       const reading = read(made.recorder.handleRecordingStreamRequest(1))
 
       initialize(tierStream(made, 2))
-      clocked(tierStream(made, 2), 0, 120, 5300, 30)
+      clocked(tierStream(made, 2), 0, 150, 5300, 30)
       clocked(tierStream(made, 1), 45, 300, 0, 30)
       await settle()
 
-      // The level's first keyframe at 5.3 seconds falls in the served fragment from 4 to 8: its picture time plus 1.3 seconds.
-      expect(fragmentsOf(reading)[0]).toEqual([1, 477000n, 270000n])
+      // The level's first keyframe, dated 5.3 seconds after the served run's opening keyframe, stands 5.3 seconds into the recording.
+      expect(fragmentsOf(reading)[0]).toEqual([477000n, 360000n])
+    })
+
+    it.each([
+      ['buffered', 1000],
+      ['on demand', undefined],
+    ])('places a level %s once, its fragments cut at its own keyframes and carried on by their durations, each hung where its decode time falls, while '
+      + 'the served tier is fed late with its stamps late alike and then steps its stamps earlier', async (_supply, prebuffer) => {
+      const made = rig({
+        prebuffer,
+        tierIds: [1, 2],
+      })
+      const served = tierStream(made, 1)
+
+      initialize(served)
+
+      // The level's stream runs a fifth of a second after the served tier's on the wall clock, and shares none of its keyframes.
+      let level: TierStream
+
+      if (prebuffer === undefined) {
+        clocked(served, 0, 1, 0, 30)
+      } else {
+        level = tierStream(made, 2)
+        initialize(level)
+        clocked(served, 0, 45, 0, 30)
+        clocked(level, 0, 45, 200, 30)
+      }
+
+      const { served: recording } = await hubLevels(made)
+
+      if (prebuffer === undefined) {
+        level = tierStream(made, 2)
+        initialize(level)
+        clocked(level, 0, 45, 200, 30)
+        clocked(served, 1, 45, 0, 30)
+      }
+
+      // The level places its run as its first fragment closes, before the served tier's next pictures arrive, stamped 300 ms late: its clock moves later
+      // by no more than its allowance. Its stamps then step 500 ms earlier, which moves its clock at once, and the level's later fragments close after it.
+      clocked(level!, 45, 130, 200, 30)
+      clocked(served, 45, 200, 300, 30)
+      clocked(served, 200, 300, -500, 30)
+      clocked(level!, 130, 400, 200, 30)
+      clocked(served, 300, 500, -500, 30)
+      await settle()
+
+      expect(keptOf(recording)).toEqual([
+        [0, 18000n, 360000n],
+        [1, 378000n, 360000n],
+        [2, 738000n, 360000n],
+      ])
+    })
+
+    it('keeps waiting in the served recording a level fragment that closes before the served fragment its decode time falls in is sent, hangs it there as '
+      + 'that fragment is added, and reports a level packet the stream refuses as one library-failure naming its tier', async () => {
+      const made = rig({
+        tierIds: [1, 2],
+      })
+
+      initialize(tierStream(made, 1))
+      clocked(tierStream(made, 1), 0, 1, 0, 240)
+
+      const { served } = await hubLevels(made)
+
+      // Level fragments of 5 seconds from 0.5 against served fragments of 8: the third, from 10.5 seconds, closes while the served tier has sent its first
+      // fragment alone.
+      initialize(tierStream(made, 2))
+      clocked(tierStream(made, 2), 0, 301, 500, 150)
+      clocked(tierStream(made, 1), 1, 250, 0, 240)
+      await settle()
+
+      const placed = keptOf(served)
+
+      clocked(tierStream(made, 2), 301, 451, 500, 150)
+      await settle()
+
+      const waiting = keptOf(served)
+
+      clocked(tierStream(made, 1), 250, 500, 0, 240)
+      await settle()
+
+      const refusal = new Error('A level packet the stamp refused.')
+      const admission = made.recorder.admit(2) as Extract<RecordingAdmission, { admitted: true }>
+
+      admission.levelRefused(2, refusal)
+
+      // Each library-failure's sentence is read to its first line, the error's stack left out.
+      const failures = fieldsOf(made).filter(({ kind }) => kind === 'library-failure').map(fields => ({ ...fields, sentence: String(fields.sentence).split('\n')[0] }))
+
+      expect([
+        placed,
+        waiting,
+        keptOf(served),
+        failures,
+      ]).toEqual([
+        [
+          [0, 45000n, 450000n],
+          [0, 495000n, 450000n],
+        ],
+        [
+          [0, 45000n, 450000n],
+          [0, 495000n, 450000n],
+        ],
+        [
+          [0, 45000n, 450000n],
+          [0, 495000n, 450000n],
+          [1, 945000n, 450000n],
+        ],
+        [
+          {
+            kind: 'library-failure',
+            level: 'error',
+            sensorUUID: SENSOR_UUID,
+            sentence: `The recording stream of stream 2 refused a packet of the video level of the video tier 2 of the video sensor "${SENSOR_UUID}", and `
+              + 'dropped it: Error: A level packet the stamp refused.',
+            tierId: 2,
+          },
+        ],
+      ])
+    })
+
+    it('places a level whose keyframes the served tier shares exactly on them though its dates stand a millisecond off, every level fragment\'s bounds '
+      + 'those of the served fragment it hangs from', async () => {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 45, 1, 30)
+
+      const { served: recording } = await hubLevels(made)
+
+      clocked(served, 45, 400, 0, 30)
+      clocked(level, 45, 400, 1, 30)
+      await settle()
+
+      expect(keptOf(recording)).toEqual([0, 1, 2].map((index) => {
+        const { runs, timescaleDuration } = recording.fragment(index)!
+
+        return [index, runs.find(({ trackId }) => trackId === TIER_STREAM_PICTURE)!.baseMediaDecodeTime, timescaleDuration]
+      }))
+    })
+
+    it('begins a level whose keyframes the served tier shares at the keyframe the served opening shares though its dates stand 5 milliseconds before '
+      + 'them, inside half a picture, and places it exactly on them, every level fragment\'s bounds those of the served fragment it hangs from', async () => {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 45, -5, 30)
+
+      const { served: recording } = await hubLevels(made)
+
+      clocked(served, 45, 400, 0, 30)
+      clocked(level, 45, 400, -5, 30)
+      await settle()
+
+      expect(keptOf(recording)).toEqual([0, 1, 2].map((index) => {
+        const { runs, timescaleDuration } = recording.fragment(index)!
+
+        return [index, runs.find(({ trackId }) => trackId === TIER_STREAM_PICTURE)!.baseMediaDecodeTime, timescaleDuration]
+      }))
+    })
+
+    it('begins a level whose keyframes the served tier shares at the keyframe after the one the served opening shares where its dates stand 25 '
+      + 'milliseconds before them, past half a picture and inside a whole one, and places it by its dates, 25 milliseconds before each served keyframe', async () => {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 45, -25, 30)
+
+      const { served: recording } = await hubLevels(made)
+
+      clocked(served, 45, 400, 0, 30)
+      clocked(level, 45, 400, -25, 30)
+      await settle()
+
+      // A picture lasts 3000 ticks of the 90000 in a second, so half a picture is 1500 ticks and the level's 25 milliseconds are 2250: its second keyframe
+      // stands 87750 ticks after the served opening by its dates, and each fragment after it 360000 on.
+      expect(keptOf(recording)).toEqual([
+        [0, 87750n, 360000n],
+        [1, 447750n, 360000n],
+        [2, 807750n, 360000n],
+      ])
+    })
+
+    it('ends a level run whose reach stands more than 30 seconds of picture behind what the served tier has sent with one level-ended of cause limit and an '
+      + 'end packet at its reach, its fragment in progress going, and begins again at its first keyframe inside the limit', async () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 45, 0, 30)
+
+      const reading = read(made.recorder.handleRecordingStreamRequest(1))
+
+      // The level's stream stops after its first fragment while the served tier sends on to 40 seconds: the send through 36 seconds leaves the level's
+      // reach of 4 seconds 32 behind. Its stream then runs on, and its first keyframe inside the limit stands at 10 seconds.
+      clocked(level, 45, 130, 0, 30)
+      clocked(served, 45, 1300, 0, 30)
+      clocked(level, 130, 450, 0, 30)
+      await settle()
+
+      expect([
+        marksOf(reading).slice(0, 5),
+        fragmentsOf(reading)[1],
+        causesOf(events, made),
+      ]).toEqual([
+        [
+          ['initialization'],
+          ['fragment'],
+          ['end', 360000n],
+          ['initialization'],
+          ['fragment'],
+        ],
+        [900000n, 360000n],
+        ['limit'],
+      ])
+    })
+
+    it('queues nothing of a level run before the served run\'s first segment, its initialization segment and fragments going behind that segment in order, '
+      + 'and ends with nothing queued a run that holds more than 30 seconds of picture behind a gate that does not open', async () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const gated = rig({
+        tierIds: [1, 2],
+      })
+
+      initialize(tierStream(gated, 1))
+      clocked(tierStream(gated, 1), 0, 1, 0, 30)
+
+      const reading = read(gated.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+      initialize(tierStream(gated, 2))
+      clocked(tierStream(gated, 2), 0, 150, 0, 30)
+      clocked(tierStream(gated, 1), 1, 150, 0, 30)
+      await settle()
+
+      // A served tier that sends nothing past its opening keyframe beside a level whose stream runs 33 seconds.
+      const held = rig({
+        tierIds: [1, 2],
+      })
+
+      initialize(tierStream(held, 1))
+      clocked(tierStream(held, 1), 0, 1, 0, 30)
+
+      const { served } = await hubLevels(held)
+
+      initialize(tierStream(held, 2))
+      clocked(tierStream(held, 2), 0, 1000, 0, 30)
+      await settle()
+
+      expect([
+        (reading.packets as RecorderPacket[]).slice(0, 4).map(({ data, level }) => (level === undefined)
+          ? 'served'
+          : walkBoxes(data).boxes.some(({ type }) => type === 'moov')
+            ? 'initialization'
+            : 'fragment'),
+        causesOf(events, held),
+        served.levels.get(2),
+      ]).toEqual([
+        [
+          'served',
+          'served',
+          'initialization',
+          'fragment',
+        ],
+        ['limit'],
+        undefined,
+      ])
+    })
+
+    it('queues behind the served run\'s first segment, in order, every whole fragment a level\'s buffer holds as a recording opens on the longest '
+      + 'prebuffer, though they write more than 30 seconds of picture, telling no level-ended, and keeps its run on the served recording from its begin', async () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      // Two cameras alike on the longest prebuffer, the served tier's keyframes 20 seconds apart beside the level's every 7, each stream written to 36.9
+      // seconds before the open and nothing after it, which means every packet read was queued in the open's own turn. Each buffer keeps from its keyframe
+      // at or before 30 seconds behind its newest picture, the one at 0: the served tier opens there and sends its first segment through 20 seconds, and the
+      // level's buffer holds five whole fragments of 7 seconds from its own keyframe there, 35 seconds of picture.
+      const [kept, hub] = [0, 1].map(() => {
+        const made = rig({
+          prebuffer: 30000,
+          tierIds: [1, 2],
+        })
+
+        initialize(tierStream(made, 1))
+        initialize(tierStream(made, 2))
+        clocked(tierStream(made, 1), 0, 1107, 0, 600)
+        clocked(tierStream(made, 2), 0, 1107, 0, 210)
+
+        return made
+      })
+      const reading = read(kept.recorder.handleRecordingStreamRequest(1))
+      const { served } = await hubLevels(hub)
+
+      await settle()
+
+      // The served recording places the fragments that start inside its first fragment's 20 seconds, and the rest wait for the served fragments to come.
+      expect([
+        (reading.packets as RecorderPacket[]).findIndex(({ level }) => level !== undefined),
+        marksOf(reading),
+        fragmentsOf(reading),
+        [
+          causesOf(events, kept),
+          causesOf(events, hub),
+        ],
+        runsOf(served),
+      ]).toEqual([
+        2,
+        [
+          ['initialization'],
+          ...Array.from({ length: 5 }, () => ['fragment']),
+        ],
+        Array.from({ length: 5 }, (_, index) => [BigInt(index) * 630000n, 630000n]),
+        [[], []],
+        [
+          [
+            [
+              [0, 0n],
+              [0, 630000n],
+              [0, 1260000n],
+            ],
+            1,
+          ],
+        ],
+      ])
     })
 
     it('writes a level\'s initialization segment and fragments with its video alone, its stream\'s own sound left out', async () => {
@@ -4741,8 +5133,7 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('closes a level fragment on demand at its last keyframe once its newest picture stands within half a second of the reach, its run going on, two '
-      + 'such fragments hanging from one served fragment', async () => {
+    it('cuts a level on demand at its own keyframes 5 seconds apart against served fragments of 8, its run going on', async () => {
       const made = rig({
         tierIds: [1, 2],
       })
@@ -4758,16 +5149,52 @@ describe('bufferRecorder', () => {
       clocked(tierStream(made, 2), 0, 601, 500, 150)
       await settle()
 
-      // Served fragments of 8 seconds and level keyframes 5 seconds apart from 0.5, at a reach of 10 seconds: each level fragment 5 seconds long.
       expect(fragmentsOf(reading).slice(0, 4)).toEqual([
-        [0, 45000n, 450000n],
-        [0, 495000n, 450000n],
-        [1, 945000n, 450000n],
-        [1, 1395000n, 450000n],
+        [45000n, 450000n],
+        [495000n, 450000n],
+        [945000n, 450000n],
+        [1395000n, 450000n],
       ])
     })
 
-    it('ends a level\'s run at its stream\'s run end and at a new description, each settled, each later keyframe opening a new run with its own '
+    it('closes a level fragment on demand at its last keyframe once its newest picture stands within half a second of the reach, where a keyframe under '
+      + 'the segment target stands behind its opening one, and goes on with no end', async () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const made = rig({
+        tierIds: [1, 2],
+      })
+
+      initialize(tierStream(made, 1))
+      clocked(tierStream(made, 1), 0, 1, 0, 60)
+
+      const reading = read(made.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+      initialize(tierStream(made, 2))
+
+      // Level keyframes at 0, 3.9 and 13.9 seconds at a reach of 10: the keyframe at 0 would leave the buffer before the one at 13.9 arrives.
+      for (let frame = 0; frame < 420; frame++) {
+        clocked(tierStream(made, 2), frame, frame + 1, 0, [0, 117, 417].includes(frame)
+          ? 1
+          : 1000000)
+      }
+
+      clocked(tierStream(made, 1), 1, 450, 0, 60)
+      await settle()
+
+      expect([
+        fragmentsOf(reading),
+        causesOf(events, made),
+      ]).toEqual([
+        [
+          [0n, 351000n],
+          [351000n, 900000n],
+        ],
+        [],
+      ])
+    })
+
+    it('ends a level\'s run at its stream\'s run end and at a new description, each at its reach, each later keyframe opening a new run with its own '
       + 'initialization segment, and tells each end once', async () => {
       const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
       const made = rig({
@@ -4797,16 +5224,16 @@ describe('bufferRecorder', () => {
       await settle()
 
       expect(marksOf(reading)).toEqual([
-        ['initialization', undefined, 0],
-        ['fragment', 0, 1],
-        ['fragment', 1, 1],
-        ['mark', undefined, Infinity],
-        ['initialization', undefined, 1],
-        ['fragment', 1, 2],
-        ['fragment', 2, 2],
-        ['mark', undefined, Infinity],
-        ['initialization', undefined, 2],
-        ['fragment', 2, 3],
+        ['initialization'],
+        ['fragment'],
+        ['fragment'],
+        ['end', 468000n],
+        ['initialization'],
+        ['fragment'],
+        ['fragment'],
+        ['end', 918000n],
+        ['initialization'],
+        ['fragment'],
       ])
       expect(events.filter(({ accessoryUUID, kind }) => (accessoryUUID === made.accessoryUUID) && (kind === 'level-ended')).map(({ cause, tierId }) => [
         tierId,
@@ -4817,7 +5244,8 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('closes a level\'s fragment in progress as it stands where the recording\'s end closes its own, every picture in it, and settles the run', async () => {
+    it('closes a level\'s fragment in progress at the recording\'s end with the pictures placed before the picture time the served tier sent through, and '
+      + 'ends its run there', async () => {
       const made = rig({
         prebuffer: 1000,
         tierIds: [1, 2],
@@ -4835,6 +5263,7 @@ describe('bufferRecorder', () => {
       made.camera.updateSourceState('away')
       await settle()
 
+      // The served tier closes its segment from 4 seconds as it stands at 5, which leaves the level's fragment from 4.2 its pictures through 4.967.
       expect([
         reading.done,
         fragmentsOf(reading),
@@ -4842,10 +5271,10 @@ describe('bufferRecorder', () => {
       ]).toEqual([
         true,
         [
-          [0, 18000n, 360000n],
-          [1, 378000n, 90000n],
+          [18000n, 360000n],
+          [378000n, 72000n],
         ],
-        ['mark', undefined, Infinity],
+        ['end', 450000n],
       ])
     })
 
@@ -4880,21 +5309,21 @@ describe('bufferRecorder', () => {
         fragmentsOf(reading).at(-1),
       ]).toEqual([
         [
-          ['initialization', undefined, 0],
-          ['fragment', 0, 1],
-          ['fragment', 1, 1],
-          ['mark', undefined, Infinity],
-          ['initialization', undefined, 2],
-          ['fragment', 2, 3],
+          ['initialization'],
+          ['fragment'],
+          ['fragment'],
+          ['end', 450000n],
+          ['initialization'],
+          ['fragment'],
         ],
-        [2, 468000n, 360000n],
+        [468000n, 360000n],
       ])
       expect(events.filter(({ accessoryUUID, kind }) => (accessoryUUID === made.accessoryUUID) && (kind === 'level-ended')).map(({ cause }) => cause))
         .toEqual(['served-run-ended'])
     })
 
-    it('closes a level\'s fragment in progress at a hub\'s close as it stands with no picture taken after the close of its sent served fragment, and keeps '
-      + 'it on the served recording, the level ending where the served track ends', async () => {
+    it('closes a level\'s fragment in progress at a hub\'s close as it stands with no picture placed past the served track\'s end, and keeps it on the '
+      + 'served recording, the level ending where the served track ends', async () => {
       const made = rig({
         prebuffer: 1000,
         tierIds: [1, 2],
@@ -4928,7 +5357,7 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('settles every served fragment for a level run that ends with no fragment to queue, its settled mark carrying no bytes passing the stream\'s loop, '
+    it('ends a level run that closed no fragment with an end packet carrying no bytes past the stream\'s loop, which settles every served fragment for it, '
       + 'while the recording goes on', async () => {
       const made = rig({
         prebuffer: 1000,
@@ -4944,6 +5373,8 @@ describe('bufferRecorder', () => {
 
       const { served } = await hubLevels(made)
 
+      // The served run's first segment goes, which queues the level's initialization segment, and the level's lone picture of no length then ends its run.
+      clocked(tierStream(made, 1), 45, 150, 0, 30)
       tierStream(made, 2).discontinuity()
       clocked(tierStream(made, 2), 1, 2, 200, 30, {
         stated: () => 0,
@@ -4961,89 +5392,54 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('queues a level fragment its reach rule closes before its served fragment is sent behind that fragment, stamped, and reports a level packet the '
-      + 'stream refuses as one library-failure naming its tier', async () => {
+    it('keeps the run of a level on demand beside a buffered served tier whose place\'s keyframe is followed by one inside the segment target and then by '
+      + 'none for more than 10 seconds, the level reaching by its own tier\'s prebuffer of nothing and telling no level-ended', async () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
       const made = rig({
-        tierIds: [1, 2],
-      })
-
-      initialize(tierStream(made, 1))
-      clocked(tierStream(made, 1), 0, 1, 0, 240)
-
-      const { served } = await hubLevels(made)
-
-      initialize(tierStream(made, 2))
-      clocked(tierStream(made, 2), 0, 301, 500, 150)
-      clocked(tierStream(made, 1), 1, 300, 0, 240)
-      await settle()
-
-      const refusal = new Error('A level packet the stamp refused.')
-      const admission = made.recorder.admit(2) as Extract<RecordingAdmission, { admitted: true }>
-
-      admission.levelRefused(2, refusal)
-
-      // Each library-failure's sentence is read to its first line, the error's stack left out.
-      const failures = fieldsOf(made).filter(({ kind }) => kind === 'library-failure').map(fields => ({ ...fields, sentence: String(fields.sentence).split('\n')[0] }))
-
-      expect([
-        keptOf(served),
-        failures,
-      ]).toEqual([
-        [
-          [0, 45000n, 450000n],
-          [0, 495000n, 450000n],
-        ],
-        [
-          {
-            kind: 'library-failure',
-            level: 'error',
-            sensorUUID: SENSOR_UUID,
-            sentence: `The recording stream of stream 2 refused a packet of the video level of the video tier 2 of the video sensor "${SENSOR_UUID}", and `
-              + 'dropped it: Error: A level packet the stamp refused.',
-            tierId: 2,
-          },
-        ],
-      ])
-    })
-
-    it('queues a settled mark of its own for a level whose stream runs ahead where a served fragment\'s send moves its mark and nothing waits to carry '
-      + 'it', async () => {
-      const made = rig({
+        onDemand: [2],
         prebuffer: 1000,
         tierIds: [1, 2],
       })
-      const [served, level] = [
-        tierStream(made, 1),
-        tierStream(made, 2),
-      ]
+      const served = tierStream(made, 1)
 
       initialize(served)
-      initialize(level)
-      clocked(served, 0, 60, 0, 30)
-      clocked(level, 0, 90, 200, 270)
+      clocked(served, 0, 45, 0, 30)
 
       const reading = read(made.recorder.handleRecordingStreamRequest(1))
+      const level = tierStream(made, 2)
+      // The level's keyframes stand at 0, 2, 11 and 15 seconds. Its reach of 10 seconds presses its first fragment at 9.5 seconds, which closes it at the
+      // keyframe of 2 seconds before its buffer, which spans nothing, trims the keyframe its place holds at 10 seconds.
+      const keyframes = new Set([0, 60, 330, 450])
 
-      // The level's stream runs a second ahead of the served one, its keyframes 9 seconds apart from 0.2 against served fragments of 4: its first fragment
-      // closes at 9.2 before the served fragment closing at 8 is sent, whose send then settles the level through it with a mark of its own.
-      for (let frame = 60; frame < 840; frame += 30) {
-        clocked(level, frame + 30, frame + 60, 200, 270)
-        clocked(served, frame, frame + 30, 0, 30)
+      initialize(level)
+
+      for (let index = 0; index < 480; index++) {
+        clocked(level, index, index + 1, 200, keyframes.has(index)
+          ? 1
+          : 480)
       }
 
+      clocked(served, 45, 480, 0, 30)
       await settle()
 
-      expect(marksOf(reading)).toEqual([
-        ['initialization', undefined, 0],
-        ['fragment', 0, 1],
-        ['mark', undefined, 2],
-        ['fragment', 2, 4],
-        ['fragment', 4, 6],
+      expect([
+        reading.done,
+        marksOf(reading),
+        causesOf(events, made),
+      ]).toEqual([
+        false,
+        [
+          ['initialization'],
+          ['fragment'],
+          ['fragment'],
+          ['fragment'],
+        ],
+        [],
       ])
     })
 
-    it('ends a level whose keyframes stand past the reach where the trim takes its place off, queuing its end mark and telling one level-ended of cause '
-      + 'displaced, the recording going on', async () => {
+    it('ends a level whose keyframes stand past the reach where the trim takes its place off, queuing its end packet at its reach and telling one '
+      + 'level-ended of cause displaced, the recording going on', async () => {
       const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
       const made = rig({
         prebuffer: 1000,
@@ -5076,8 +5472,8 @@ describe('bufferRecorder', () => {
       ]).toEqual([
         false,
         [
-          ['initialization', undefined, 0],
-          ['mark', undefined, Infinity],
+          ['initialization'],
+          ['end', 18000n],
         ],
         [
           [2, 'displaced'],
@@ -5085,7 +5481,7 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('ends a level whose own reading throws in a step the served writer asks of it with one library-failure naming its tier, its end mark and one '
+    it('ends a level whose own reading throws in a step the served writer asks of it with one library-failure naming its tier, its end packet and one '
       + 'level-ended of cause failed, the recording going on', async () => {
       const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
       const made = rig({
@@ -5105,13 +5501,15 @@ describe('bufferRecorder', () => {
       const reading = read(made.recorder.handleRecordingStreamRequest(1))
 
       clocked(level, 45, 100, 200, 30)
+      clocked(served, 45, 150, 0, 30)
 
-      // The level's walk of its buffer throws from here on, which the served writer's send of its first fragment asks of the level outside its buffer's step.
+      // The level's walk of its buffer throws from here on, which the served run's end asks of the level outside its buffer's step as it closes the level's
+      // fragment in progress.
       // @ts-expect-error: private access
       vi.spyOn(made.recorder.options.tierTable(SENSOR_UUID)!.videoTiers.get(2)!.buffer, 'walk').mockImplementation(() => {
         throw new Error('A level\'s reading failed.')
       })
-      clocked(served, 45, 150, 0, 30)
+      initialize(served)
       await settle()
 
       // Each library-failure's sentence is read to its first line, the error's stack left out.
@@ -5128,8 +5526,8 @@ describe('bufferRecorder', () => {
       ]).toEqual([
         false,
         [
-          ['initialization', undefined, 0],
-          ['mark', undefined, Infinity],
+          ['initialization'],
+          ['end', 18000n],
         ],
         [
           {
@@ -5147,8 +5545,8 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('drops at the served run\'s end a level fragment its reach rule closed early that hangs from a served segment closed with no span and never sent, '
-      + 'queuing the level\'s end mark and a later run after it', async () => {
+    it('tells the served recording nothing of a level run behind a gate that never opens, its served run\'s lone segment spanning no time, and holds the '
+      + 'next run behind its own served run\'s gate', async () => {
       const made = rig({
         tierIds: [1, 2],
       })
@@ -5163,9 +5561,8 @@ describe('bufferRecorder', () => {
 
       await settle()
 
-      // The served run holds its opening keyframe alone, a picture that states no duration. The level's fragment from 0.5 to 5.5 seconds closes early at
-      // 10 seconds by the reach rule and waits on the served segment it hangs from, which at the served run's end closes with no span and is dropped,
-      // never sent.
+      // The served run holds its opening keyframe alone, a picture that states no duration, whose segment at the run's end spans no time and is never sent.
+      // The level's fragments wait behind that run's gate, and the next run opens at 8 seconds with no segment sent.
       const level = tierStream(made, 2)
 
       initialize(level)
@@ -5179,12 +5576,301 @@ describe('bufferRecorder', () => {
         marksOf(reading),
       ]).toEqual([
         false,
+        [],
+      ])
+    })
+
+    it('drops at its served run\'s end a level run held behind a gate that never opened, and once the next served run sends, carries that run\'s level '
+      + 'packets and nothing of the dropped run', async () => {
+      const made = rig({
+        tierIds: [1, 2],
+      })
+      const served = tierStream(made, 1)
+
+      initialize(served)
+      clocked(served, 0, 1, 0, 240, {
+        stated: () => 0,
+      })
+
+      const reading = read(made.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+
+      // The served run holds its opening keyframe alone, whose segment spans no time and is never sent, and the level's run waits behind that run's gate
+      // until a new description of the served stream ends the served run, the next opening at 8 seconds.
+      const level = tierStream(made, 2)
+
+      initialize(level)
+      clocked(level, 0, 301, 500, 150)
+      initialize(served)
+      clocked(served, 240, 400, 0, 240)
+      await settle()
+
+      // The served and level streams then run on together from where they stopped, and the next run's first served segment opens its gate: that run's
+      // level begins at its keyframe dated 10.5 seconds, 2.5 seconds into the recording after the served opening keyframe dated 8.
+      for (let frame = 400; frame < 800; frame++) {
+        clocked(served, frame, frame + 1, 0, 240)
+        clocked(level, frame - 99, frame - 98, 500, 150)
+      }
+
+      await settle()
+
+      expect([
+        marksOf(reading),
+        fragmentsOf(reading),
+      ]).toEqual([
         [
-          ['initialization', undefined, 0],
-          ['mark', undefined, Infinity],
-          ['initialization', undefined, 0],
+          ['initialization'],
+          ['fragment'],
+          ['fragment'],
+        ],
+        [
+          [225000n, 450000n],
+          [675000n, 450000n],
         ],
       ])
+    })
+
+    it('drops at the served run\'s end each level fragment that waits in the served recording at or past the served end, none placed on the next run\'s '
+      + 'fragments', async () => {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 45, 200, 30)
+
+      const { served: recording } = await hubLevels(made)
+
+      // The served tier sends its first fragment and the level runs on to 13.3 seconds, its fragments from 4.2 and 8.2 seconds waiting. The served run then
+      // ends at 4.333 seconds: the fragment from 4.2 hangs from its last fragment, and the end drops the one from 8.2, which the next run's first fragment
+      // would otherwise hold.
+      clocked(served, 45, 130, 0, 30)
+      clocked(level, 45, 400, 200, 30)
+      initialize(served)
+      clocked(served, 130, 400, 0, 30)
+      await settle()
+
+      expect([
+        recording.length,
+        runsOf(recording),
+      ]).toEqual([
+        4,
+        [
+          [
+            [
+              [0, 18000n],
+              [1, 378000n],
+            ],
+            Infinity,
+          ],
+          [[], 0],
+        ],
+      ])
+    })
+
+    it('places later each level fragment that waits in the served recording as its stream\'s run ends, the run settled once none waits', async () => {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 45, 200, 30)
+
+      const { served: recording } = await hubLevels(made)
+
+      clocked(served, 45, 130, 0, 30)
+      clocked(level, 45, 400, 200, 30)
+      level.discontinuity()
+      clocked(level, 400, 401, 200, 30)
+      await settle()
+
+      const ended = runsOf(recording)
+
+      clocked(served, 130, 500, 0, 30)
+      await settle()
+
+      expect([
+        ended,
+        runsOf(recording),
+      ]).toEqual([
+        [
+          [
+            [
+              [0, 18000n],
+            ],
+            1,
+          ],
+        ],
+        [
+          [
+            [
+              [0, 18000n],
+              [1, 378000n],
+              [2, 738000n],
+              [3, 1098000n],
+            ],
+            Infinity,
+          ],
+        ],
+      ])
+    })
+
+    it('drops a level\'s first fragment that reads as before the served opening as it closes, and places the next by its own reading', async () => {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 60, 200, 30)
+
+      const reading = read(made.recorder.handleRecordingStreamRequest(1))
+
+      // The level's stamps step half a second earlier at 2 seconds, which moves its clock at once: its opening keyframe then reads 0.3 seconds before the
+      // served opening, and its keyframe at 4 seconds 3.7 after it.
+      clocked(level, 60, 250, -300, 30)
+      clocked(served, 45, 300, 0, 30)
+      await settle()
+
+      expect([
+        marksOf(reading),
+        fragmentsOf(reading),
+      ]).toEqual([
+        [
+          ['initialization'],
+          ['fragment'],
+        ],
+        [
+          [333000n, 360000n],
+        ],
+      ])
+    })
+
+    it('places, opens and hangs a level on a timescale that does not divide the served tier\'s, the served tier on 15360 ticks and the level on 12800, in '
+      + 'the level\'s ticks through a served run reopened at a picture time the ratio leaves a part of, no first fragment dropped and each keyframe the '
+      + 'two share hung from its own served fragment', async () => {
+      const made = rig({
+        tierIds: [1, 2],
+      })
+      const served = tierStream(made, 1)
+      const servedFrames = { gop: 30, ticks: 512, timescale: 15360 }
+      const levelFrames = { gop: 25, ticks: 512, timescale: 12800 }
+
+      served.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: false, timescale: 15360 }))
+      timescaled(served, 0, 1, servedFrames)
+
+      const { served: recording } = await hubLevels(made)
+      const level = tierStream(made, 2)
+
+      // The served run ends after 101 pictures, 51712 ticks that stand at 43093 and a third on the level's timescale, and reopens at 4 seconds, where the
+      // level's keyframe of 4 seconds joins it.
+      level.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: false, timescale: 12800 }))
+      timescaled(level, 0, 110, levelFrames)
+      timescaled(served, 1, 101, servedFrames)
+      served.discontinuity()
+      timescaled(served, 101, 300, servedFrames)
+      timescaled(level, 110, 310, levelFrames)
+      timescaled(served, 300, 400, servedFrames)
+      await settle()
+
+      expect(runsOf(recording)).toEqual([
+        [
+          [
+            [0, 0n],
+          ],
+          Infinity,
+        ],
+        [
+          [
+            [1, 43093n],
+            [2, 94293n],
+          ],
+          3,
+        ],
+      ])
+    })
+
+    it('places a level that begins later at a keyframe the served tier shares exactly on that keyframe, its dates a millisecond off, and one that begins at '
+      + 'a keyframe the served tier does not share by its dates', async () => {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2, 3],
+      })
+
+      initialize(tierStream(made, 1))
+      clocked(tierStream(made, 1), 0, 45, 0, 30)
+
+      const reading = read(made.recorder.handleRecordingStreamRequest(1))
+
+      // Both levels' streams begin at 5 seconds, the first's dates a millisecond after the served tier's and the second's half a second after.
+      clocked(tierStream(made, 1), 45, 300, 0, 30)
+      initialize(tierStream(made, 2))
+      initialize(tierStream(made, 3))
+      clocked(tierStream(made, 2), 150, 300, 1, 30)
+      clocked(tierStream(made, 3), 150, 300, 500, 30)
+      await settle()
+
+      expect([
+        fragmentsOf(reading, 2)[0],
+        fragmentsOf(reading, 3)[0],
+      ]).toEqual([
+        [450000n, 360000n],
+        [495000n, 360000n],
+      ])
+    })
+
+    it('tells level-ended once at each end of a run while its recording goes on, the limit\'s among them, and none at the recording\'s own end', async () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 45, 0, 30)
+      read(made.recorder.handleRecordingStreamRequest(1))
+
+      // A run ends at its stream's restart and the next at a new description. The third, begun at 7 seconds, falls more than the limit behind the served
+      // tier's 40 seconds, and the level's stream leaps to 40 seconds, where a fourth run begins and stands open at the recording's end.
+      clocked(served, 45, 130, 0, 30)
+      clocked(level, 45, 100, 0, 30)
+      level.discontinuity()
+      clocked(level, 100, 200, 0, 30)
+      initialize(level)
+      clocked(level, 200, 260, 0, 30)
+      clocked(served, 130, 1300, 0, 30)
+      clocked(level, 1200, 1260, 0, 30)
+      made.recorder.closeRecordingStream(1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      expect(causesOf(events, made)).toEqual(['run-ended', 'description', 'limit'])
     })
 
     it('writes no level of a camera that records one tier, and tells the recording-ended debug event the served recording\'s seconds and segments alone '
