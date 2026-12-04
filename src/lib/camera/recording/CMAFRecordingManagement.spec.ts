@@ -21,6 +21,8 @@ import { createDecipheriv, randomBytes, verify, X509Certificate } from 'node:cry
 import http2 from 'node:http2'
 import process from 'node:process'
 import { setTimeout as sleep } from 'node:timers/promises'
+import v8 from 'node:v8'
+import vm from 'node:vm'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -98,6 +100,7 @@ import { CameraVideoQuality } from '../capabilities/streamTiers.js'
 import { MotionAttribution } from '../MotionAttribution.js'
 import { readProducerReferenceTime, readTrackSamples, walkBoxes } from '../mp4/mp4Boxes.js'
 import { splitInitialization } from '../mp4/mp4TrackSplit.js'
+import { box } from '../mp4/mp4Writer.js'
 import { OperatingModePolicy } from '../OperatingModePolicy.js'
 import { EventTriggerOption, PacketDataType } from '../RecordingManagement.js'
 import { BufferRecorder } from './BufferRecorder.js'
@@ -107,7 +110,7 @@ import { contentKeyOf, keyAttributes } from './clipSealing.js'
 import { CMAFRecordingManagement } from './CMAFRecordingManagement.js'
 import { IngestError, IngestSession } from './IngestSession.js'
 import { ProducerReferenceTimeWriter } from './ProducerReferenceTimeWriter.js'
-import { SERVED_RECORDING_GRACE, ServedReader, ServedRecordings } from './ServedRecording.js'
+import { SERVED_RECORDING_GRACE, SERVED_RECORDINGS_CEILING, ServedReader, ServedRecordings } from './ServedRecording.js'
 
 const USERNAME = '0E:AE:FC:45:7B:93'
 const OTHER_USERNAME = '0E:AE:FC:45:7B:94'
@@ -733,6 +736,14 @@ function closing(count: number): string {
     targetDuration: TARGET_DURATION,
     track: ClipTrack.high,
   })
+}
+
+// A track's segments as its closing playlist lists them, each of the seconds given under the track's first initialization segment, those at the indexes
+// given listed as gaps.
+function entriesOf(seconds: readonly number[], gaps: readonly number[]): PlaylistSegment[] {
+  return seconds.map((length, index) => (gaps.includes(index)
+    ? { gap: true, initialization: 1, seconds: length }
+    : { initialization: 1, seconds: length }))
 }
 
 // Every rejection no handler took while a call ran, as the process reports one once the turn that made it ends unhandled.
@@ -5422,6 +5433,831 @@ describe('cMAFRecordingManagement', () => {
       })
     })
 
+    describe('a clip\'s served gaps', () => {
+      // A camera that records its High tier, served, and its Medium tier as a level, and the Medium level's track, 1280x720 at HEVC level 3.1.
+      const HIGH_AND_MEDIUM = recordedOf([
+        [1, CameraVideoQuality.HIGH],
+        [2, CameraVideoQuality.MEDIUM],
+      ])
+      const MEDIUM_TRACK = levelTrack(1280, 720)
+
+      // The octets of a block a quarter of the store's ceiling: four fragments of such blocks fill the store.
+      const QUARTER_BLOCK = SERVED_RECORDINGS_CEILING / 4
+
+      // The refusal of a fragment the split cannot cut, as the split states it.
+      const UNSPLITTABLE = 'A served fragment is not laid out as the recorder writes one: a prft box, a moof of an mfhd and a traf for each track, then one mdat.'
+
+      // Releases the bytes of a recording's fragments through the index given, the oldest held first, as the feed's ceiling releases them.
+      function releaseThrough(recording: ServedRecording, index: number): void {
+        while (held(recording)[index]) {
+          recording.releaseOldest()
+        }
+      }
+
+      // The octets a feed counts.
+      function octetsOf(feed: ServedRecordings): number {
+        // @ts-expect-error: private access
+        return feed.octets as number
+      }
+
+      // Each segment path a clip camera's mock read, by track folder.
+      function segmentFolders(camera: ClipCamera): Record<string, string[]> {
+        return foldersOf(paths(camera).filter(path => path.includes('/segment_')))
+      }
+
+      it('lists in each served track a gap of its own seconds for a fragment read and not yet requested that the ceiling releases, sending nothing for it, '
+        + 'each track\'s next segment going under the number after the gap and the clip finalizing', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({ sound: true })
+
+        serveWithSound(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await answeredAt(put, 'session_1/high/segment_1001.m4s')
+        await answeredAt(put, 'session_1/audio1/segment_1001.m4s')
+
+        // The clip reads the second fragment, which waits on its verdict while the ceiling takes it.
+        serveWithSound(camera, 2)
+        await settle()
+        releaseThrough(camera.recording, 1)
+        await judge(camera, 1)
+        await judge(camera, 2)
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentFolders(camera)).toEqual({
+          'session_1/audio1': ['session_1/audio1/segment_1001.m4s', 'session_1/audio1/segment_1003.m4s'],
+          'session_1/high': ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1003.m4s'],
+        })
+        expect(samplesIn(body(camera, 'session_1/high/segment_1003.m4s'), VIDEO.id)).toEqual(picturesOf(2).map(({ data }) => data))
+        expect(samplesIn(body(camera, 'session_1/audio1/segment_1003.m4s'), SOUND.id)).toEqual(soundsOf(2).map(({ data }) => data))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])))
+        expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS, SOUND_SECONDS], [1])))
+      })
+
+      it('lists a gap in every track, a level\'s of its own seconds, for a fragment the ceiling releases before any track takes its segment', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM, sound: true })
+
+        serveWithSound(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (const track of ['high', 'mid', 'audio1']) {
+          await answeredAt(put, `session_1/${track}/segment_1001.m4s`)
+        }
+
+        // The level's fragment of the second served fragment lasts three seconds, and the ceiling takes that fragment once the clip has read it.
+        serveWithSound(camera)
+        serveLevel(camera, 2, {
+          decodeTime: FRAGMENT_TICKS,
+          hangsFrom: 1,
+          seconds: [1, 1, 1],
+        })
+        serveWithSound(camera)
+
+        const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
+
+        await settle()
+        releaseThrough(camera.recording, 1)
+        await judge(camera, 1)
+        await judge(camera, 2)
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentFolders(camera)).toEqual(Object.fromEntries(['high', 'mid', 'audio1'].map(track => [
+          `session_1/${track}`,
+          [`session_1/${track}/segment_1001.m4s`, `session_1/${track}/segment_1003.m4s`],
+        ])))
+        expect(body(camera, 'session_1/mid/segment_1003.m4s')).toEqual(third.bytes)
+        expect([ClipTrack.high, ClipTrack.mid, ClipTrack.audio].map(track => body(camera, `session_1/${track}/index.m3u8`).toString())).toEqual([
+          closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])),
+          closingOf(ClipTrack.mid, entriesOf([4, 3, 4], [1])),
+          closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS, SOUND_SECONDS], [1])),
+        ])
+      })
+
+      it('sends once and lists once with no gap a served segment in flight when the ceiling releases its fragment and a Stop lands, while another track\'s '
+        + 'lane walks the clip, no closing playlist going before its answer', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const pictureHeld = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1002.m4s': [
+              { status: 201, until: pictureHeld.promise },
+            ],
+          }),
+          sound: true,
+        })
+
+        serveWithSound(camera, 3)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await judge(camera, 1)
+        await judge(camera, 2)
+
+        // The picture's segment of the second fragment waits on its answer, the sound's answered, while the ceiling releases through that fragment and a
+        // Stop lands at the third's end, which wakes the sound's lane to walk the clip.
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await answeredAt(put, 'session_1/audio1/segment_1003.m4s')
+        releaseThrough(camera.recording, 1)
+        await stopAt(camera, endOf(camera, 2))
+        await settle()
+
+        const before = put.mock.calls.map(([path]) => path)
+
+        pictureHeld.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          before.filter(path => path.endsWith('index.m3u8')).toSorted(),
+          segmentFolders(camera)['session_1/high'],
+          samplesIn(body(camera, 'session_1/high/segment_1002.m4s'), VIDEO.id),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+          body(camera, 'session_1/audio1/index.m3u8').toString(),
+        ]).toEqual([
+          ['session_1/audio1/index.m3u8', 'session_1/high/index.m3u8', 'session_1/index.m3u8'],
+          segmentsOf(1n, 3),
+          picturesOf(1).map(({ data }) => data),
+          closingOf(ClipTrack.high, [4, 4, 4].map(seconds => ({ initialization: 1, seconds }))),
+          closingOf(ClipTrack.audio, [0, 1, 2].map(() => ({ initialization: 1, seconds: SOUND_SECONDS }))),
+        ])
+      })
+
+      it('repeats under its own number, with the bytes it took and no gap, a served segment whose fragment the ceiling releases during its repeat delay '
+        + 'after a 503', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const soundDone = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1002.m4s': [
+              { status: 503, until: soundDone.promise },
+              { status: 201 },
+            ],
+          }),
+          sound: true,
+        })
+
+        serveWithSound(camera, 3)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await judge(camera, 1)
+        await judge(camera, 2)
+
+        // The picture's segment of the second fragment is answered 503 once the sound has sent every segment, and the ceiling releases its fragment during
+        // the repeat delay that follows.
+        await answeredAt(put, 'session_1/audio1/segment_1003.m4s')
+        soundDone.resolve()
+        await answeredAt(put, 'session_1/high/segment_1002.m4s')
+        releaseThrough(camera.recording, 1)
+        await settle()
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          segmentFolders(camera)['session_1/high'],
+          samplesIn(body(camera, 'session_1/high/segment_1002.m4s'), VIDEO.id),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          [
+            'session_1/high/segment_1001.m4s',
+            'session_1/high/segment_1002.m4s',
+            'session_1/high/segment_1002.m4s',
+            'session_1/high/segment_1003.m4s',
+          ],
+          picturesOf(1).map(({ data }) => data),
+          closingOf(ClipTrack.high, [4, 4, 4].map(seconds => ({ initialization: 1, seconds }))),
+        ])
+      })
+
+      it('sends whole the sound\'s segment in flight when the ceiling releases through the next fragment, whose picture is answered, and lists a gap of '
+        + 'the sound\'s own seconds in the sound alone', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const soundHeld = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/audio1/segment_1001.m4s': [
+              { status: 201, until: soundHeld.promise },
+            ],
+          }),
+          sound: true,
+        })
+
+        serveWithSound(camera, 3)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await judge(camera, 1)
+        await judge(camera, 2)
+
+        // The picture's segment of the second fragment is answered while the sound's of the first waits, and the ceiling then releases through the second.
+        await answeredAt(put, 'session_1/high/segment_1002.m4s')
+        releaseThrough(camera.recording, 1)
+        soundHeld.resolve()
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          segmentFolders(camera),
+          samplesIn(body(camera, 'session_1/audio1/segment_1001.m4s'), SOUND.id),
+          body(camera, 'session_1/audio1/index.m3u8').toString(),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          {
+            'session_1/audio1': ['session_1/audio1/segment_1001.m4s', 'session_1/audio1/segment_1003.m4s'],
+            'session_1/high': segmentsOf(1n, 3),
+          },
+          soundsOf(0).map(({ data }) => data),
+          closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS, SOUND_SECONDS], [1])),
+          closingOf(ClipTrack.high, [4, 4, 4].map(seconds => ({ initialization: 1, seconds }))),
+        ])
+      })
+
+      it('lists a gap in each served track for each fragment the ceiling releases in one turn, none in the sound for a fragment carrying no sound, each '
+        + 'track sending the next fragment\'s segment under the number after its gaps', async () => {
+        const firstHeld = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/audio1/segment_1001.m4s': [
+              { status: 201, until: firstHeld.promise },
+            ],
+            'session_1/high/segment_1001.m4s': [
+              { status: 201, until: firstHeld.promise },
+            ],
+          }),
+          sound: true,
+        })
+
+        // The third fragment is served without sound.
+        serveWithSound(camera, 2)
+        serveWithSound(camera, 1, { sound: false })
+        serveWithSound(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (const index of [1, 2, 3]) {
+          await judge(camera, index)
+        }
+
+        // Each track's segment of the first fragment waits on its answer while the ceiling releases through the third fragment in one turn.
+        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1001.m4s', 'session_1/audio1/segment_1001.m4s'])))
+        releaseThrough(camera.recording, 2)
+        firstHeld.resolve()
+        await stopAt(camera, endOf(camera, 3))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          segmentFolders(camera),
+          samplesIn(body(camera, 'session_1/high/segment_1004.m4s'), VIDEO.id),
+          samplesIn(body(camera, 'session_1/audio1/segment_1003.m4s'), SOUND.id),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+          body(camera, 'session_1/audio1/index.m3u8').toString(),
+        ]).toEqual([
+          {
+            'session_1/audio1': ['session_1/audio1/segment_1001.m4s', 'session_1/audio1/segment_1003.m4s'],
+            'session_1/high': ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1004.m4s'],
+          },
+          picturesOf(3).map(({ data }) => data),
+          soundsOf(3).map(({ data }) => data),
+          closingOf(ClipTrack.high, entriesOf([4, 4, 4, 4], [1, 2])),
+          closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS, SOUND_SECONDS], [1])),
+        ])
+      })
+
+      it('lists once as a gap a fragment the ceiling releases while a Should Not Record verdict holds the clip before it, once a Stop past it takes it in',
+        async () => {
+          const put = vi.spyOn(IngestSession.prototype, 'put')
+
+          await using camera = await clipCamera()
+
+          serve(camera, 3)
+          await judge(camera, 0)
+
+          const clipID = await startAt(camera, placeOf(camera, 0))
+
+          await judge(camera, 1, false)
+          await answeredAt(put, 'session_1/high/segment_1001.m4s')
+
+          // The hold keeps the second fragment read and unrequested while the ceiling releases it, and the Stop at the third's end takes it in.
+          releaseThrough(camera.recording, 1)
+          await stopAt(camera, endOf(camera, 2))
+
+          expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+          expect([
+            segmentFolders(camera)['session_1/high'],
+            body(camera, 'session_1/high/segment_1003.m4s'),
+            body(camera, 'session_1/high/index.m3u8').toString(),
+          ]).toEqual([
+            ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1003.m4s'],
+            camera.served[2],
+            closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])),
+          ])
+        })
+
+      it('yields to the clip a fragment served and released before its reader reads it, which a verdict takes in and the clip lists as a gap, going on to '
+        + 'the next and finalizing at a Stop', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera()
+
+        serve(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await answeredAt(put, 'session_1/high/segment_1001.m4s')
+
+        // The second fragment is served and released in one turn, before the reader reads it, and the third follows.
+        serve(camera)
+        releaseThrough(camera.recording, 1)
+        serve(camera)
+        await judge(camera, 1)
+        await judge(camera, 2)
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          segmentFolders(camera)['session_1/high'],
+          body(camera, 'session_1/high/segment_1003.m4s'),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1003.m4s'],
+          camera.served[2],
+          closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])),
+        ])
+      })
+
+      // A clip paused at the end of the camera's first recording, whose second fragment it sent, and a later recording begun with two fragments judged.
+      async function pausedAtFirstRecording(camera: ClipCamera, put: MockInstance<IngestSession['put']>): Promise<bigint> {
+        serve(camera, 2)
+        await judge(camera, 0)
+        await judge(camera, 1)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
+        await answeredAt(put, 'session_1/high/segment_1002.m4s')
+        camera.recording.end()
+        begin(camera, WALL_CLOCK + 60 * 1000)
+        serve(camera, 2)
+        await judge(camera, 0)
+        await judge(camera, 1)
+
+        return clipID
+      }
+
+      it('lists as a gap under the first order, with no initialization segment for it, a later recording\'s first fragment released at the resumed reader\'s '
+        + 'first read of it, that recording\'s initialization segment going once before its next segment, the discontinuity after the gap', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera()
+
+        const clipID = await pausedAtFirstRecording(camera, put)
+        const later = camera.recording
+        const start = placeOf(camera, 0)
+        const read = later.fragment.bind(later)
+
+        // The resume's own check finds the fragment's bytes, and the ceiling releases them at the resumed reader's first read of it, in the same turn.
+        const reads = vi.spyOn(later, 'fragment').mockImplementationOnce((index) => {
+          releaseThrough(later, index)
+
+          return read(index)
+        })
+
+        expect(await startAt(camera, start)).toBe(clipID)
+        expect(reads).toHaveBeenNthCalledWith(1, 0)
+        await stopAt(camera, endOf(camera, 1))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => !path.endsWith('.m3u8')),
+          body(camera, 'session_1/high/high_2.init'),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          [
+            'session_1/high/high.init',
+            'session_1/high/segment_1001.m4s',
+            'session_1/high/segment_1002.m4s',
+            'session_1/high/high_2.init',
+            'session_1/high/segment_1004.m4s',
+          ],
+          later.run!.initialization,
+          closingOf(ClipTrack.high, [
+            { initialization: 1, seconds: 4 },
+            { initialization: 1, seconds: 4 },
+            { gap: true, initialization: 1, seconds: 4 },
+            { initialization: 2, seconds: 4 },
+          ]),
+        ])
+      })
+
+      it('lists under the later order, after its discontinuity and map, a later recording\'s first fragment the ceiling releases while that recording\'s '
+        + 'initialization segment is in flight, sent once', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const initializationHeld = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/high_2.init': [
+              { status: 201, until: initializationHeld.promise },
+            ],
+          }),
+        })
+
+        const clipID = await pausedAtFirstRecording(camera, put)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/high_2.init'))
+        releaseThrough(camera.recording, 0)
+        initializationHeld.resolve()
+        await stopAt(camera, endOf(camera, 1))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => !path.endsWith('.m3u8')),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          [
+            'session_1/high/high.init',
+            'session_1/high/segment_1001.m4s',
+            'session_1/high/segment_1002.m4s',
+            'session_1/high/high_2.init',
+            'session_1/high/segment_1004.m4s',
+          ],
+          closingOf(ClipTrack.high, [
+            { initialization: 1, seconds: 4 },
+            { initialization: 1, seconds: 4 },
+            { gap: true, initialization: 2, seconds: 4 },
+            { initialization: 2, seconds: 4 },
+          ]),
+        ])
+      })
+
+      it('holds the store at or under its ceiling for an upload slower than its stream, listing a gap for each fragment the ceiling released before its '
+        + 'lane took it, sending every other whole and raising one store-full', async () => {
+        const problem = vi.spyOn(QUIET_FEED.reporter, 'problem')
+        const firstHeld = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1001.m4s': [
+              { status: 201, until: firstHeld.promise },
+            ],
+          }),
+        })
+
+        const octets: number[] = []
+        const fillOf = (index: number): number => 0x40 + index
+
+        // Serves the camera's fragment at an index whose bytes are a block of a quarter of the ceiling, every octet its own fill, and reads the store's count.
+        const serveBlock = (index: number): void => {
+          const written = camera.writer.writePacket(mediaFragment({
+            decodeTime: BigInt(index) * FRAGMENT_TICKS,
+            defaultDuration: SAMPLE_DURATION,
+            samples: SAMPLES,
+            trackId: VIDEO.id,
+          }), camera.wallClock)
+
+          camera.recording.add({
+            ...written,
+            fragments: written.fragments.map(fragment => ({
+              ...fragment,
+              bytes: Buffer.alloc(QUARTER_BLOCK, fillOf(index)),
+            })),
+          })
+          octets.push(octetsOf(camera.feed))
+        }
+
+        serveBlock(0)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+
+        // Six more fragments are served and judged while the first segment waits on its answer, and the ceiling releases the oldest past four blocks.
+        for (let index = 1; index < 7; index++) {
+          serveBlock(index)
+          await judge(camera, index)
+        }
+
+        firstHeld.resolve()
+        await stopAt(camera, endOf(camera, 6))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(octets).toEqual([1, 2, 3, 4, 4, 4, 4].map(blocks => blocks * QUARTER_BLOCK))
+        expect(segmentFolders(camera)['session_1/high']).toEqual([1001, 1004, 1005, 1006, 1007].map(number => `session_1/high/segment_${number}.m4s`))
+        expect([0, 3, 4, 5, 6].map((index, at) => body(camera, `session_1/high/segment_${[1001, 1004, 1005, 1006, 1007][at]}.m4s`)
+          .equals(Buffer.alloc(QUARTER_BLOCK, fillOf(index))))).toEqual([true, true, true, true, true])
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, entriesOf([4, 4, 4, 4, 4, 4, 4], [1, 2])))
+        expect(problem.mock.calls.filter(([{ kind }]) => kind === 'store-full')).toEqual([
+          [
+            expect.objectContaining({ kind: 'store-full', level: 'warning' }),
+          ],
+        ])
+      })
+
+      it('publishes a finalized clip\'s finalized debug event over the segments its first video track sent, its gaps left out', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        // The camera is disposed as its block ends: every event its end publishes is read below.
+        {
+          await using camera = await clipCamera()
+
+          serve(camera)
+          await judge(camera, 0)
+
+          const clipID = await startAt(camera, placeOf(camera, 0))
+
+          await answeredAt(put, 'session_1/high/segment_1001.m4s')
+          serve(camera, 2)
+          await settle()
+          releaseThrough(camera.recording, 1)
+          await judge(camera, 1)
+          await judge(camera, 2)
+          await stopAt(camera, endOf(camera, 2))
+
+          expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+          expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])))
+        }
+
+        expect(events.filter(({ kind }) => kind === 'clip-finalized')).toEqual([
+          {
+            clipID: '1',
+            kind: 'clip-finalized',
+            seconds: 8,
+            segments: 2,
+            sentence: 'Clip 1 finalized with 2 segments, 8.000 seconds long.',
+          },
+        ])
+      })
+
+      // Serves a fragment of picture and sound at the index given whose pictures are large enough that its bytes own their memory, past the pool the
+      // suites' small fragments share, keeping no reference to them, and answers a weak reference to that memory.
+      function serveLarge(camera: ClipCamera, index: number): WeakRef<ArrayBufferLike> {
+        const written = camera.writer.writePacket(sampleFragment(
+          {
+            decodeTime: BigInt(index) * FRAGMENT_TICKS,
+            samples: picturesOf(index).map(picture => ({
+              ...picture,
+              data: Buffer.alloc(1024, picture.data[0]),
+            })),
+            trackId: VIDEO.id,
+          },
+          {
+            decodeTime: BigInt(index) * SOUND_TICKS,
+            samples: soundsOf(index),
+            trackId: SOUND.id,
+          },
+        ), camera.wallClock)
+
+        camera.recording.add(written)
+
+        return new WeakRef(written.fragments[0].bytes.buffer)
+      }
+
+      it('lets the memory of a fragment\'s bytes go once the ceiling releases a fragment the clip has read and not requested, listing it as a gap', async () => {
+        // The collector's switch, turned on for this process, reaches the collector through a context made after it.
+        v8.setFlagsFromString('--expose_gc')
+
+        const collect = vm.runInNewContext('gc') as () => void
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({ sound: true })
+
+        serveWithSound(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await answeredAt(put, 'session_1/high/segment_1001.m4s')
+        await answeredAt(put, 'session_1/audio1/segment_1001.m4s')
+
+        // The clip reads the large fragment and it waits on its verdict while the ceiling releases it.
+        const memory = serveLarge(camera, 1)
+
+        await settle()
+        releaseThrough(camera.recording, 1)
+
+        // A reference read keeps its target until the turn that read it ends, which is why the rounds read none.
+        for (let round = 0; round < 4; round++) {
+          collect()
+          await settle()
+        }
+
+        expect(memory.deref()).toBeUndefined()
+
+        await judge(camera, 1)
+        await stopAt(camera, endOf(camera, 1))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          body(camera, 'session_1/high/index.m3u8').toString(),
+          body(camera, 'session_1/audio1/index.m3u8').toString(),
+        ]).toEqual([
+          closingOf(ClipTrack.high, entriesOf([4, 4], [1])),
+          closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS], [1])),
+        ])
+      })
+
+      it('ends a clip with CMAF Error UNKNOWN, naming the library\'s own failure, at a fragment the split refuses, after the whole one before it is sent',
+        async () => {
+          const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+          const put = vi.spyOn(IngestSession.prototype, 'put')
+
+          await using camera = await clipCamera({ sound: true })
+
+          serveWithSound(camera)
+          await judge(camera, 0)
+
+          const clipID = await startAt(camera, placeOf(camera, 0))
+
+          await answeredAt(put, 'session_1/high/segment_1001.m4s')
+          await answeredAt(put, 'session_1/audio1/segment_1001.m4s')
+
+          // The second fragment holds a box between its moof and its mdat, where the recorder writes none.
+          const fragment = sampleFragment(
+            {
+              decodeTime: FRAGMENT_TICKS,
+              samples: picturesOf(1),
+              trackId: VIDEO.id,
+            },
+            {
+              decodeTime: SOUND_TICKS,
+              samples: soundsOf(1),
+              trackId: SOUND.id,
+            },
+          )
+          const [, mdat] = walkBoxes(fragment).boxes
+
+          camera.recording.add(camera.writer.writePacket(Buffer.concat([
+            fragment.subarray(0, mdat.start),
+            box('free'),
+            fragment.subarray(mdat.start),
+          ]), camera.wallClock))
+          await judge(camera, 1)
+          await stopAt(camera, endOf(camera, 1))
+
+          expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
+          expect(segmentFolders(camera)).toEqual({
+            'session_1/audio1': ['session_1/audio1/segment_1001.m4s'],
+            'session_1/high': ['session_1/high/segment_1001.m4s'],
+          })
+          expect(warn.mock.calls).toEqual([
+            [`A clip's upload failed. The library met a failure of its own: ${UNSPLITTABLE}`],
+          ])
+        })
+    })
+
+    describe('a clip\'s stop bound', () => {
+      // A clip camera whose segment of its clip's second fragment waits in flight until the promise given settles, which keeps the clip from draining.
+      async function heldCamera(until: Promise<unknown>): Promise<ClipCamera> {
+        return await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1002.m4s': [
+              { status: 201, until },
+            ],
+          }),
+        })
+      }
+
+      // A clip a hub's Start opens at the camera's first fragment, served with the fragments given, the second judged and its segment in flight.
+      async function startedWith(camera: ClipCamera, count: number): Promise<bigint> {
+        serve(camera, count)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await judge(camera, 1)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+
+        return clipID
+      }
+
+      it('lets the fragments past a Stop go by the release rule in the Stop\'s own turn, keeping every one through it the clip still sends', async () => {
+        const second = deferred()
+
+        await using camera = await heldCamera(second.promise)
+
+        // Should Not Record verdicts on the third to fifth fragments hold the clip before the third and move the release rule's floor past it.
+        const clipID = await startedWith(camera, 5)
+
+        for (const index of [2, 3, 4]) {
+          await judge(camera, index, false)
+        }
+
+        expect(held(camera.recording)).toEqual([false, true, true, true, true])
+
+        await stopAt(camera, endOf(camera, 1))
+
+        expect(held(camera.recording)).toEqual([false, true, false, true, true])
+
+        second.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(1n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(0, 2))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      })
+
+      it('lifts the bound where a later Stop names a place past the fragments served, keeping every fragment the clip read until a fragment\'s end matches '
+        + 'that place', async () => {
+        const second = deferred()
+
+        await using camera = await heldCamera(second.promise)
+
+        const clipID = await startedWith(camera, 5)
+
+        // The second Stop's place lies five fragments past the first's, beyond the fragments served, and Should Not Record verdicts then move the floor
+        // past the third fragment.
+        await stopAt(camera, endOf(camera, 1))
+        await stopAt(camera, BigInt.asUintN(64, endOf(camera, 1) + 5n * FRAGMENT))
+
+        for (const index of [2, 3, 4]) {
+          await judge(camera, index, false)
+        }
+
+        expect(held(camera.recording)).toEqual([false, true, true, true, true])
+
+        serve(camera, 2)
+        second.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(1n, 7).map(path => body(camera, path))).toEqual(camera.served)
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(7))
+      })
+
+      it('lists as gaps what the release rule let go past a Stop once a later Stop takes it in, sending what still stands', async () => {
+        const second = deferred()
+
+        await using camera = await heldCamera(second.promise)
+
+        const clipID = await startedWith(camera, 6)
+
+        // Should Not Record verdicts through the sixth fragment move the floor past the fourth, and the rule lets the third and the fourth go.
+        await stopAt(camera, endOf(camera, 1))
+
+        for (const index of [2, 3, 4, 5]) {
+          await judge(camera, index, false)
+        }
+
+        expect(held(camera.recording)).toEqual([false, true, false, false, true, true])
+
+        await stopAt(camera, endOf(camera, 4))
+        second.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => path.startsWith('session_1/high/segment_')),
+          body(camera, 'session_1/high/segment_1005.m4s'),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1002.m4s', 'session_1/high/segment_1005.m4s'],
+          camera.served[4],
+          closingOf(ClipTrack.high, entriesOf([4, 4, 4, 4, 4], [2, 3])),
+        ])
+      })
+
+      it('keeps for the next clip the fragment that crosses a clip\'s five minutes and the recording past it, the next clip opening there with the verdicts '
+        + 'standing past it', async () => {
+        const second = deferred()
+
+        await using camera = await heldCamera(second.promise)
+
+        serve(camera)
+        await judge(camera, 0)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+
+        // The fragments after the Start are served and the eightieth judged at once, which moves the floor past the crossing fragment before the cut.
+        serve(camera, 80)
+        await judge(camera, 80)
+        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+        second.resolve()
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
+        expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
+      })
+    })
+
     describe('a clip\'s tracks in parallel', () => {
       // A camera that records its High tier, served, and its Medium and Low tiers as levels, with sound, and the tracks of its clips, each recorded tier's
       // video track and the audio track.
@@ -6285,6 +7121,54 @@ describe('cMAFRecordingManagement', () => {
         await vi.advanceTimersByTimeAsync(60 * 1000)
 
         await expect(stopAt(failed, after(failed, 300))).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
+      })
+
+      it.each([
+        ['a Finalize', BufferUploadStopAction.FINALIZE],
+        ['a Pause', BufferUploadStopAction.PAUSE],
+      ] as const)('finalizes a cut clip at its cut when the next clip\'s number cannot be saved and a Stop with %s past five minutes under its Session ID '
+        + 'comes while it still sends, the Stop answered its Clip ID and changing nothing', async (_name, action) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        const key = RecordingProvisioning.persistKey(USERNAME)
+        const { problems, reporter } = problemsOf(CAMERA)
+        const answered = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1075.m4s': [
+              { status: 201, until: answered.promise },
+            ],
+          }),
+          reporter,
+        })
+        let failing: ReturnType<typeof failWrites> | undefined
+
+        await liveClip(camera, 0)
+        await HAPStorage.storage().idle()
+
+        try {
+          failing = failWrites(key, 'ENOSPC')
+          await serveLive(camera, 76)
+
+          // The storage problem is the next open's refusal, after which the chain holds no pending open and the cut clip is its last.
+          await eventually(() => expect(problems.map(({ kind }) => kind)).toEqual(['storage-failed']))
+        } finally {
+          failing?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        // The cut clip's last segment waits for its answer, and the Stop names the end of the fragment after the one the next clip would have opened at.
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1075.m4s'))
+
+        expect(await stopAt(camera, endOf(camera, 76), action)).toBe(1n)
+
+        answered.resolve()
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(75))
+        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
       })
 
       it('finalizes a paused clip at its pause\'s stop when its resume names a fragment ending past its five minutes, the Start opening the next clip '

@@ -1,6 +1,6 @@
 import type { WrittenFragment } from '../recording/ProducerReferenceTimeWriter.js'
 import type { Mp4Box } from './mp4Boxes.js'
-import type { SplitSegment } from './mp4TrackSplit.js'
+import type { SplitSegment, SplitTrack } from './mp4TrackSplit.js'
 import type { SegmentRun } from './mp4Writer.js'
 
 import { Buffer } from 'node:buffer'
@@ -12,7 +12,7 @@ import { ntpSpan } from '../../util/ntp.js'
 import { ProducerReferenceTimeWriter } from '../recording/ProducerReferenceTimeWriter.js'
 import { readProducerReferenceTime, readTrackBoxEntryBytes, readTrackBoxes, readTrackSamples, walkBoxes } from './mp4Boxes.js'
 import { splitFragment, splitInitialization } from './mp4TrackSplit.js'
-import { writeInitializationSegment, writeSegment } from './mp4Writer.js'
+import { box, writeInitializationSegment, writeSegment } from './mp4Writer.js'
 
 const WALL_CLOCK = Date.parse('2026-11-12T00:00:00.000Z')
 
@@ -68,6 +68,21 @@ function only(data: Buffer, type: string): Mp4Box {
 // The children of a box.
 function childrenOf(data: Buffer, parent: Mp4Box): Mp4Box[] {
   return walkBoxes(data, parent.payload, parent.end).boxes
+}
+
+// The child of a type a box holds.
+function childOf(data: Buffer, parent: Mp4Box, type: string): Mp4Box {
+  return childrenOf(data, parent).find(candidate => candidate.type === type)!
+}
+
+// The trafs of a fragment's moof, in its order.
+function trafsOf(fragment: Buffer): Mp4Box[] {
+  return childrenOf(fragment, only(fragment, 'moof')).filter(({ type }) => type === 'traf')
+}
+
+// Each track's segment of a fragment, asked for track by track in the run's order, a track with no run in the fragment answering none.
+function segmentsOf(fragment: Buffer, tracks: readonly SplitTrack[], runs: WrittenFragment['runs']): SplitSegment[] {
+  return tracks.flatMap(({ id }) => splitFragment(fragment, tracks, runs, id) ?? [])
 }
 
 // A segment's parts joined, as the sealing reads them.
@@ -134,7 +149,7 @@ describe('mp4TrackSplit', () => {
     + 'sound under its own track\'s box at its decode time on the stream\'s anchor, and each segment\'s run a view of the served mdat', () => {
     const { fragment, initialization, runs } = stamped({ audio: SOUNDS, video: PICTURES })
     const tracks = splitInitialization(initialization)
-    const segments = splitFragment(fragment, tracks, runs)
+    const segments = segmentsOf(fragment, tracks, runs)
     const mdat = only(fragment, 'mdat')
     const servedBox = readProducerReferenceTime(fragment, only(fragment, 'prft'))!
 
@@ -173,7 +188,7 @@ describe('mp4TrackSplit', () => {
   it('answers segments whose lengths are their parts\' summed, together the fragment\'s and the second segment\'s own box, moof header, mfhd and mdat '
     + 'header', () => {
     const { fragment, initialization, runs } = stamped({ audio: SOUNDS, video: PICTURES })
-    const segments = splitFragment(fragment, splitInitialization(initialization), runs)
+    const segments = segmentsOf(fragment, splitInitialization(initialization), runs)
 
     for (const segment of segments) {
       expect(segment.length).toBe(segment.parts.reduce((total, part) => total + part.length, 0))
@@ -184,7 +199,7 @@ describe('mp4TrackSplit', () => {
 
   it('answers a fragment of a run of picture alone with one segment whose one part is the very fragment handed in', () => {
     const { fragment, initialization, runs } = stamped({ sound: false, video: PICTURES })
-    const segments = splitFragment(fragment, splitInitialization(initialization), runs)
+    const segments = segmentsOf(fragment, splitInitialization(initialization), runs)
 
     expect(segments).toHaveLength(1)
     expect(segments[0]).toMatchObject({ id: 1, length: fragment.length })
@@ -194,9 +209,56 @@ describe('mp4TrackSplit', () => {
 
   it('answers a fragment that holds no sound run, in a run with sound, with the picture\'s segment alone', () => {
     const { fragment, initialization, runs } = stamped({ video: PICTURES })
-    const segments = splitFragment(fragment, splitInitialization(initialization), runs)
+    const tracks = splitInitialization(initialization)
+
+    expect(splitFragment(fragment, tracks, runs, tracks[1].id)).toBeUndefined()
+
+    const segments = segmentsOf(fragment, tracks, runs)
 
     expect(segments.map(({ id }) => id)).toEqual([1])
     expect(sampleOctets(joined(segments[0]), 1)).toEqual(PICTURES.samples.map(({ data }) => data))
+  })
+
+  it.each([
+    [
+      'a fragment not laid out as the recorder writes one',
+      // A box between the moof and the mdat, where the recorder writes none.
+      (fragment: Buffer): Buffer => Buffer.concat([
+        fragment.subarray(0, only(fragment, 'mdat').start),
+        box('free'),
+        fragment.subarray(only(fragment, 'mdat').start),
+      ]),
+      1,
+      'A served fragment is not laid out as the recorder writes one: a prft box, a moof of an mfhd and a traf for each track, then one mdat.',
+    ],
+    [
+      'a traf of a track the run\'s tracks do not hold, the picture asked for whose own traf comes first',
+      // The sound's traf names a track of its own.
+      (fragment: Buffer): Buffer => {
+        fragment.writeUInt32BE(3, childOf(fragment, trafsOf(fragment)[1], 'tfhd').payload + 4)
+
+        return fragment
+      },
+      1,
+      'A served fragment holds a run of a track its initialization segment does not hold.',
+    ],
+    [
+      'the asked track\'s run outside the mdat',
+      // The sound's trun states a data offset past the mdat's end.
+      (fragment: Buffer): Buffer => {
+        fragment.writeInt32BE(fragment.length, childOf(fragment, trafsOf(fragment)[1], 'trun').payload + 8)
+
+        return fragment
+      },
+      2,
+      'A served fragment holds a run outside its mdat.',
+    ],
+  ] as const)('refuses %s, asked for one track, with a RangeError of its sentence', (_name, write, id, sentence) => {
+    const { fragment, initialization, runs } = stamped({ audio: SOUNDS, video: PICTURES })
+    const tracks = splitInitialization(initialization)
+    const written = write(Buffer.from(fragment))
+
+    expect(() => splitFragment(written, tracks, runs, id)).toThrow(RangeError)
+    expect(() => splitFragment(written, tracks, runs, id)).toThrow(new RangeError(sentence))
   })
 })

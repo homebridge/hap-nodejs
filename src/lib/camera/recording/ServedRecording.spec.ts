@@ -24,7 +24,7 @@ const CAMERA = uuid.generate('served recordings spec camera')
 // One block every large fragment's bytes view, a quarter of the store's ceiling. A few fragments reach the ceiling without the memory for each.
 const QUARTER = Buffer.alloc(SERVED_RECORDINGS_CEILING / 4)
 const STORE_FULL = `The camera that records the video sensor "${SENSOR}" held more than the ceiling of 100000000 octets in the recordings it served: the `
-  + 'library released their oldest bytes, and an upload that reaches them ends at its last whole segment.'
+  + 'library released their oldest bytes, and a clip that had not begun to send them skips them and goes on.'
 
 // Each fragment's samples sum to FRAGMENT_TICKS at 90 kHz, a whole number of seconds, and its NTP duration D is those seconds in 32.32.
 const SAMPLES = 120
@@ -347,7 +347,8 @@ describe('servedRecording', () => {
       await expect(drain(reader)).resolves.toEqual([])
     })
 
-    it('ends a reader at a fragment whose next one another reader reported sent and released', async () => {
+    it('yields a reader the recording\'s own record of a fragment another reader reported sent and released, with no bytes, and ends it at the '
+      + 'recording\'s end', async () => {
       const feed = quietFeed()
       const packets = stream(3)
       const recording = recorded(packets.slice(0, 1), feed)
@@ -359,8 +360,48 @@ describe('servedRecording', () => {
       first.sent(2)
 
       expect(held(recording)).toEqual([false, true, false])
-      await expect(drain(recording.read(1))).resolves.toEqual([1])
+
+      const yielded: ServedFragment[] = []
+      const second = recording.read(1)
+
+      recording.end()
+
+      for await (const fragment of second) {
+        yielded.push(fragment)
+      }
+
+      expect(yielded.map(({ index }) => index)).toEqual([1, 2])
+      expect(yielded[1]).toBe(recording.fragment(2))
+      expect(yielded[1].bytes).toBeUndefined()
       first.end()
+    })
+
+    it('keeps for a reader bounded at a fragment every one through it not reported sent and none past it, releasing those past it as the bound moves, '
+      + 'and needs them again once the bound is lifted', () => {
+      const feed = quietFeed()
+      const packets = stream(5)
+      const recording = recorded(packets.slice(0, 1), feed)
+      const reader = recording.read(0)
+
+      for (const packet of packets.slice(1, 5)) {
+        recording.add(packet)
+      }
+
+      reader.sent(0)
+
+      expect(held(recording)).toEqual([false, true, true, true])
+
+      reader.needThrough(1)
+
+      expect([0, 1, 2, 3].map(index => reader.needs(index))).toEqual([false, true, false, false])
+      expect(held(recording)).toEqual([false, true, false, false])
+
+      reader.needThrough()
+      recording.add(packets[5])
+
+      expect([0, 1, 2, 3, 4].map(index => reader.needs(index))).toEqual([false, true, true, true, true])
+      expect(held(recording)).toEqual([false, true, false, false, true])
+      reader.end()
     })
 
     it('keeps no fragment\'s bytes with no reader while the feed does not hold, and keeps them from the moment it holds', () => {
@@ -445,7 +486,8 @@ describe('servedRecording', () => {
   })
 
   describe('the ceiling', () => {
-    it('releases the oldest bytes past the ceiling, the older recording\'s first, needed or not, with one alert, and a reader reaching them ends', async () => {
+    it('releases the oldest bytes past the ceiling, the older recording\'s first, needed or not, with one alert, and a reader yields their record with no '
+      + 'bytes', async () => {
       const { alerts, feed } = alertingFeed()
       const newerPackets = largeStream(5, { wallClock: WALL_CLOCK + 60000 })
       const older = recorded(largeStream(2), feed)
@@ -506,8 +548,13 @@ describe('servedRecording', () => {
         },
       ])
 
-      // The reader had yielded the first fragment, and ends at the second, whose bytes the ceiling released.
-      await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined })
+      // The reader had yielded the first fragment, and yields the recording's own record of the second, whose bytes the ceiling released, without ending.
+      const { done, value } = await iterator.next()
+
+      expect(done).toBe(false)
+      expect(value).toBe(older.fragment(1))
+      expect(older.fragment(1)?.bytes).toBeUndefined()
+      await iterator.return(undefined)
     })
 
     it('keeps an episode open while the rules keep the bytes it released, ends it once they keep the store under the ceiling, and alerts the next', () => {
