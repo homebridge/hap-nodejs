@@ -1,0 +1,202 @@
+import type { WrittenFragment } from '../recording/ProducerReferenceTimeWriter.js'
+import type { Mp4Box } from './mp4Boxes.js'
+import type { SplitSegment } from './mp4TrackSplit.js'
+import type { SegmentRun } from './mp4Writer.js'
+
+import { Buffer } from 'node:buffer'
+
+import { describe, expect, it } from 'vitest'
+
+import { streamTracksOf, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../../test-utils/mp4Fixtures.js'
+import { ntpSpan } from '../../util/ntp.js'
+import { ProducerReferenceTimeWriter } from '../recording/ProducerReferenceTimeWriter.js'
+import { readProducerReferenceTime, readTrackBoxEntryBytes, readTrackBoxes, readTrackSamples, walkBoxes } from './mp4Boxes.js'
+import { splitFragment, splitInitialization } from './mp4TrackSplit.js'
+import { writeInitializationSegment, writeSegment } from './mp4Writer.js'
+
+const WALL_CLOCK = Date.parse('2026-11-12T00:00:00.000Z')
+
+// A plugin's stream of an hvc1 picture whose hvcC holds its parameter sets, beside an Opus sound.
+const STREAM = streamTracksOf(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+
+// A picture run of synthetic samples whose decode time lies past 2^32 at 90 kHz, and a sound run of synthetic Opus packets at 48 kHz, each sample's
+// octets its own.
+const PICTURES: SegmentRun = {
+  decodeTime: 2n ** 32n + 9000n,
+  samples: [0x11, 0x22, 0x33].map((octet, index) => ({
+    compositionOffset: 0,
+    data: Buffer.alloc(2000 + index, octet),
+    duration: 3000,
+    sync: index === 0,
+  })),
+}
+const SOUNDS: SegmentRun = {
+  decodeTime: 96960n,
+  samples: [0x44, 0x55].map(octet => ({
+    compositionOffset: 0,
+    data: Buffer.alloc(160, octet),
+    duration: 960,
+    sync: true,
+  })),
+}
+
+// What a served recording keeps of a run: its initialization segment, and a fragment with its runs as the writer's walk read them.
+interface StampedRun {
+  fragment: Buffer
+  initialization: Buffer
+  runs: WrittenFragment['runs']
+}
+
+// A run in the recorder's form as the writer stamps it: its initialization segment, of the stream's sound unless told otherwise, and one fragment of the
+// runs given.
+function stamped({ audio, sound = true, video }: { audio?: SegmentRun, sound?: boolean, video: SegmentRun }): StampedRun {
+  const writer = new ProducerReferenceTimeWriter()
+  const opened = writer.writePacket(writeInitializationSegment({
+    audio: sound ? STREAM.audio : undefined,
+    video: STREAM.video!,
+  }), WALL_CLOCK)
+  const [{ bytes, runs }] = writer.writePacket(writeSegment({ audio, sequenceNumber: 7, video }), WALL_CLOCK).fragments
+
+  return { fragment: bytes, initialization: opened.initialization!.bytes, runs }
+}
+
+// The one top-level box of a type a buffer holds.
+function only(data: Buffer, type: string): Mp4Box {
+  return walkBoxes(data).boxes.find(candidate => candidate.type === type)!
+}
+
+// The children of a box.
+function childrenOf(data: Buffer, parent: Mp4Box): Mp4Box[] {
+  return walkBoxes(data, parent.payload, parent.end).boxes
+}
+
+// A segment's parts joined, as the sealing reads them.
+function joined(segment: SplitSegment): Buffer {
+  return Buffer.concat(segment.parts)
+}
+
+// The octets of each sample of a track a segment holds, read at its offset from its moof, which follows the segment's box.
+function sampleOctets(segment: Buffer, trackId: number): Buffer[] {
+  const moof = only(segment, 'moof')
+  const { samples } = readTrackSamples(segment, moof, { limit: 4096, trackId })
+
+  return samples.map(({ offset, size }) => segment.subarray(moof.start + offset, moof.start + offset + size))
+}
+
+describe('mp4TrackSplit', () => {
+  it('splits a run of picture and sound into each track as served, its initialization segment the served ftyp and a moov of every child but the other '
+    + 'track\'s trak and trex, the sound\'s Opus entry carried whole under the stream\'s track identifier', () => {
+    const { initialization } = stamped({ audio: SOUNDS, video: PICTURES })
+    const servedMoov = only(initialization, 'moov')
+    const servedChildren = childrenOf(initialization, servedMoov)
+    const [servedVideo, servedAudio] = readTrackBoxes(initialization, servedMoov)
+    const tracks = splitInitialization(initialization)
+
+    expect(tracks.map(({ id, medium, timescale }) => ({ id, medium, timescale }))).toEqual([
+      { id: 1, medium: 'video', timescale: 90000 },
+      { id: 2, medium: 'audio', timescale: 48000 },
+    ])
+
+    for (const [track, servedTrack] of [
+      [tracks[0], servedVideo],
+      [tracks[1], servedAudio],
+    ] as const) {
+      const segment = track.initialization
+      const moov = only(segment, 'moov')
+      const children = childrenOf(segment, moov)
+      const trackBoxes = readTrackBoxes(segment, moov)
+      const mvex = children.find(({ type }) => type === 'mvex')!
+      const trexes = childrenOf(segment, mvex)
+
+      expect(walkBoxes(segment).complete).toBe(true)
+      expect(segment.subarray(0, servedMoov.start)).toEqual(initialization.subarray(0, servedMoov.start))
+      expect(children.map(({ type }) => type)).toEqual(['mvhd', 'trak', 'mvex'])
+      expect(segment.subarray(children[0].start, children[0].end)).toEqual(initialization.subarray(servedChildren[0].start, servedChildren[0].end))
+      expect(trackBoxes.map(({ track }) => track.id)).toEqual([track.id])
+      expect(segment.subarray(trackBoxes[0].trak.start, trackBoxes[0].trak.end)).toEqual(initialization.subarray(servedTrack.trak.start, servedTrack.trak.end))
+      expect(trexes.map(({ payload }) => segment.readUInt32BE(payload + 4))).toEqual([track.id])
+    }
+
+    expect(readTrackBoxEntryBytes(tracks[1].initialization, readTrackBoxes(tracks[1].initialization, only(tracks[1].initialization, 'moov'))[0]))
+      .toEqual(readTrackBoxEntryBytes(initialization, servedAudio))
+  })
+
+  it('answers a run of picture alone with its one track and the very initialization segment handed in', () => {
+    const { initialization } = stamped({ sound: false, video: PICTURES })
+    const [track, ...others] = splitInitialization(initialization)
+
+    expect(others).toEqual([])
+    expect(track).toMatchObject({ id: 1, medium: 'video', timescale: 90000 })
+    expect(track.initialization).toBe(initialization)
+  })
+
+  it('splits a fragment of picture and sound into a segment of each, each parsing whole to its samples\' octets, the picture under the served box, the '
+    + 'sound under its own track\'s box at its decode time on the stream\'s anchor, and each segment\'s run a view of the served mdat', () => {
+    const { fragment, initialization, runs } = stamped({ audio: SOUNDS, video: PICTURES })
+    const tracks = splitInitialization(initialization)
+    const segments = splitFragment(fragment, tracks, runs)
+    const mdat = only(fragment, 'mdat')
+    const servedBox = readProducerReferenceTime(fragment, only(fragment, 'prft'))!
+
+    expect(segments.map(({ id }) => id)).toEqual([1, 2])
+
+    for (const segment of segments) {
+      const bytes = joined(segment)
+      const [run] = segment.parts.slice(1)
+      const written = segment.id === 1
+        ? PICTURES
+        : SOUNDS
+
+      expect(walkBoxes(bytes)).toMatchObject({ complete: true })
+      expect(walkBoxes(bytes).boxes.map(({ type }) => type)).toEqual(['prft', 'moof', 'mdat'])
+      expect(childrenOf(bytes, only(bytes, 'moof')).map(({ type }) => type)).toEqual(['mfhd', 'traf'])
+      expect(sampleOctets(bytes, segment.id)).toEqual(written.samples.map(({ data }) => data))
+
+      // The run is the served mdat's own memory, which a copy cannot be even where the buffer pool hands it the same backing store.
+      expect(segment.parts).toHaveLength(2)
+      expect(run.buffer).toBe(fragment.buffer)
+      expect(run.byteOffset).toBeGreaterThanOrEqual(fragment.byteOffset + mdat.payload)
+      expect(run.byteOffset + run.length).toBeLessThanOrEqual(fragment.byteOffset + mdat.end)
+    }
+
+    const [picture, sound] = segments.map(joined)
+
+    expect(picture.subarray(0, 32)).toEqual(fragment.subarray(0, 32))
+    expect(readProducerReferenceTime(sound, only(sound, 'prft'))).toEqual({
+      mediaTime: SOUNDS.decodeTime,
+      ntpTime: BigInt.asUintN(64, servedBox.ntpTime - ntpSpan(PICTURES.decodeTime, 90000n) + ntpSpan(SOUNDS.decodeTime, 48000n)),
+      trackId: 2,
+      version: 1,
+    })
+  })
+
+  it('answers segments whose lengths are their parts\' summed, together the fragment\'s and the second segment\'s own box, moof header, mfhd and mdat '
+    + 'header', () => {
+    const { fragment, initialization, runs } = stamped({ audio: SOUNDS, video: PICTURES })
+    const segments = splitFragment(fragment, splitInitialization(initialization), runs)
+
+    for (const segment of segments) {
+      expect(segment.length).toBe(segment.parts.reduce((total, part) => total + part.length, 0))
+    }
+
+    expect(segments.reduce((total, { length }) => total + length, 0)).toBe(fragment.length + 32 + (8 + 16) + 8)
+  })
+
+  it('answers a fragment of a run of picture alone with one segment whose one part is the very fragment handed in', () => {
+    const { fragment, initialization, runs } = stamped({ sound: false, video: PICTURES })
+    const segments = splitFragment(fragment, splitInitialization(initialization), runs)
+
+    expect(segments).toHaveLength(1)
+    expect(segments[0]).toMatchObject({ id: 1, length: fragment.length })
+    expect(segments[0].parts).toHaveLength(1)
+    expect(segments[0].parts[0]).toBe(fragment)
+  })
+
+  it('answers a fragment that holds no sound run, in a run with sound, with the picture\'s segment alone', () => {
+    const { fragment, initialization, runs } = stamped({ video: PICTURES })
+    const segments = splitFragment(fragment, splitInitialization(initialization), runs)
+
+    expect(segments.map(({ id }) => id)).toEqual([1])
+    expect(sampleOctets(joined(segments[0]), 1)).toEqual(PICTURES.samples.map(({ data }) => data))
+  })
+})

@@ -486,7 +486,14 @@ describe('mp4Boxes', () => {
       // An Opus Specific Box: its version, channel count, pre-skip, input sample rate, output gain and channel mapping family.
       const opus = audioSampleEntry('Opus', box('dOps', Buffer.from([0, 1, 0x01, 0x38]), uint32(16000), Buffer.from([0, 0, 0])))
 
-      expect(entryOf(opus, 'soun')).toStrictEqual({ codec: 'Opus', type: 'Opus' })
+      expect(entryOf(opus, 'soun')).toStrictEqual({ channels: 1, codec: 'Opus', type: 'Opus' })
+    })
+
+    it('reads an Opus entry\'s output channel count from its dOps, the octet after the box\'s version, and none from an entry holding no dOps', () => {
+      const stereo = audioSampleEntry('Opus', box('dOps', Buffer.from([0, 2, 0x01, 0x38]), uint32(48000), Buffer.from([0, 0, 0])))
+
+      expect(entryOf(stereo, 'soun')).toStrictEqual({ channels: 2, codec: 'Opus', type: 'Opus' })
+      expect(entryOf(audioSampleEntry('Opus'), 'soun')).toStrictEqual({ codec: 'Opus', type: 'Opus' })
     })
 
     it('reads an entry of another type with its size and no codec', () => {
@@ -543,6 +550,12 @@ describe('mp4Boxes', () => {
         audioSampleEntry('mp4a', fullBox('esds', 0, 0, Buffer.from([0x03, 0x05, 0, 1, 0, 0x04, 0x0D]))),
         'soun',
         'An MP4 esds box is too short for its fields.',
+      ],
+      [
+        'a dOps too short for its channel count',
+        audioSampleEntry('Opus', box('dOps', Buffer.from([0]))),
+        'soun',
+        'An MP4 dOps box is too short for its fields.',
       ],
     ])('refuses %s', (_name, sampleEntry, handler, message) => {
       expect(() => entryOf(sampleEntry, handler)).toThrow(new RangeError(message))

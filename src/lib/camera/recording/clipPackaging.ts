@@ -1,17 +1,25 @@
 /* A clip's packaging as an HLS session folder over CMAF: its paths beneath the publishing point, the content type of each object, and the text of its
- * playlists. Every function is pure. The forms are those of a clip the service accepts and plays back: HLS version 7, one rendition
- * named `high` holding the recording's tracks as the camera served them, segments numbered from 1001, `#EXT-X-PLAYLIST-TYPE:EVENT` in each media playlist
- * and each segment's duration in an `x-extinf-duration` header. A later initialization segment, after a discontinuity, is named by its order in the clip.
+ * playlists. Every function is pure. The forms are those of a clip the service accepts and plays back: HLS version 11, a multivariant playlist naming
+ * each of the clip's video tracks on a stream line of its own and, for a clip with sound, its audio track in the audio group every stream line names. Each
+ * track has its own folder, media playlist and initialization segments, its segments numbered from 1001 on its own count, `#EXT-X-PLAYLIST-TYPE:EVENT` in
+ * its media playlist and each segment's duration in an `x-extinf-duration` header. A track's later initialization segment, after a discontinuity, is
+ * named by its order in that track.
  */
 import type { Mp4SampleEntry } from '../mp4/mp4Boxes.js'
 
 /**
- * The one rendition of a clip.
+ * The name of each track a clip sends, which names the track's folder, its media playlist's path and its initialization segments: the video track, and
+ * the audio track of a clip with sound.
  */
-export const RENDITION = 'high'
+export const ClipTrack = { audio: 'audio1', video: 'high' } as const
 
 /**
- * The number of a clip's first segment.
+ * A track a clip sends, by its name.
+ */
+export type ClipTrack = (typeof ClipTrack)[keyof typeof ClipTrack]
+
+/**
+ * The number of a track's first segment.
  */
 export const FIRST_SEGMENT = 1001
 
@@ -30,17 +38,19 @@ export const CONTENT_TYPES = Object.freeze({
 export const MULTIVARIANT_PLAYLIST = 'index.m3u8'
 
 /**
- * The media playlist's path within a session folder.
- */
-export const MEDIA_PLAYLIST = `${RENDITION}/index.m3u8`
-
-/**
  * The header carrying a segment's duration.
  */
 export const EXTINF_DURATION_HEADER = 'x-extinf-duration'
 
+// The version line every playlist states.
+const VERSION_LINE = '#EXT-X-VERSION:11'
+
+// The audio group every stream line of a clip with sound names, and the name its media line gives the sound.
+const AUDIO_GROUP = 'aud'
+const AUDIO_NAME = 'Camera Audio'
+
 /**
- * One segment as the closing media playlist lists it.
+ * One segment as a track's closing media playlist lists it.
  */
 export interface PlaylistSegment {
   /**
@@ -48,9 +58,61 @@ export interface PlaylistSegment {
    */
   seconds: number
   /**
-   * The order in the clip of the initialization segment the segment follows, from 1.
+   * The order in its track of the initialization segment the segment follows, from 1.
    */
   initialization: number
+}
+
+/**
+ * A video track as the multivariant playlist names it on its stream line.
+ */
+export interface PlaylistVideoTrack {
+  /**
+   * The track's average bit rate.
+   */
+  readonly average: number
+  /**
+   * The track's codecs, left out when absent.
+   */
+  readonly codecs?: string
+  /**
+   * The track's peak bit rate.
+   */
+  readonly peak: number
+  /**
+   * The track's picture size, left out when absent.
+   */
+  readonly resolution?: { height: number, width: number }
+  /**
+   * The track.
+   */
+  readonly track: ClipTrack
+}
+
+/**
+ * The audio track as the multivariant playlist names it on its media line, its bit rates added to each stream line's and its codecs named on the first.
+ */
+export interface PlaylistAudioTrack {
+  /**
+   * The track's average bit rate.
+   */
+  readonly average: number
+  /**
+   * The sound's channel count, left out when absent.
+   */
+  readonly channels?: number
+  /**
+   * The track's codecs, absent when unknown.
+   */
+  readonly codecs?: string
+  /**
+   * The track's peak bit rate.
+   */
+  readonly peak: number
+  /**
+   * The track.
+   */
+  readonly track: ClipTrack
 }
 
 /**
@@ -63,27 +125,38 @@ export function sessionFolder(clip: bigint): string {
 }
 
 /**
- * An initialization segment's name within the rendition, as its media playlist names it.
- * @param order - The segment's order in the clip, from 1.
- * @returns `high.init` for the first, `high_<k>.init` for the k-th from the second.
+ * A track's media playlist's path within a session folder.
+ * @param track - The track.
+ * @returns `<track>/index.m3u8`.
  */
-export function initializationName(order: number): string {
+export function mediaPlaylistPath(track: ClipTrack): string {
+  return `${track}/index.m3u8`
+}
+
+/**
+ * An initialization segment's name within its track's folder, as the track's media playlist names it.
+ * @param track - The track.
+ * @param order - The segment's order in its track, from 1.
+ * @returns `<track>.init` for the first, `<track>_<k>.init` for the k-th from the second.
+ */
+export function initializationName(track: ClipTrack, order: number): string {
   return order === 1
-    ? `${RENDITION}.init`
-    : `${RENDITION}_${order}.init`
+    ? `${track}.init`
+    : `${track}_${order}.init`
 }
 
 /**
  * An initialization segment's path within a session folder.
- * @param order - The segment's order in the clip, from 1.
+ * @param track - The track.
+ * @param order - The segment's order in its track, from 1.
  * @returns The path.
  */
-export function initializationPath(order: number): string {
-  return `${RENDITION}/${initializationName(order)}`
+export function initializationPath(track: ClipTrack, order: number): string {
+  return `${track}/${initializationName(track, order)}`
 }
 
 /**
- * A segment's name within the rendition, as its media playlist names it.
+ * A segment's name within its track's folder, as the track's media playlist names it.
  * @param sequence - The segment's number, from {@link FIRST_SEGMENT}.
  * @returns The name.
  */
@@ -93,11 +166,12 @@ export function segmentName(sequence: number): string {
 
 /**
  * A segment's path within a session folder.
- * @param sequence - The segment's number, from {@link FIRST_SEGMENT}.
+ * @param track - The track.
+ * @param sequence - The segment's number in its track, from {@link FIRST_SEGMENT}.
  * @returns The path.
  */
-export function segmentPath(sequence: number): string {
-  return `${RENDITION}/${segmentName(sequence)}`
+export function segmentPath(track: ClipTrack, sequence: number): string {
+  return `${track}/${segmentName(sequence)}`
 }
 
 /**
@@ -110,10 +184,10 @@ export function extinfDuration(seconds: number): string {
 }
 
 /**
- * The rendition's codecs as the multivariant playlist's `CODECS` attribute names them, read from the initialization segment's sample entries.
- * @param entries - Each track's sample entry, or none for a track whose entry is absent or does not read.
- * @returns Every entry's codec, or `undefined` when a track holds no entry or an entry has no codec, which means the attribute is left out rather than naming the
- * rendition in part.
+ * A track's codecs as a stream line's `CODECS` attribute names them, read from the sample entries of its initialization segment.
+ * @param entries - Each sample entry, or none for an entry that is absent or does not read.
+ * @returns Every entry's codec, or `undefined` when an entry is absent or has no codec, which means the attribute is left out rather than naming the track
+ * in part.
  */
 export function codecsOf(entries: Iterable<Mp4SampleEntry | undefined>): string | undefined {
   const codecs: string[] = []
@@ -132,7 +206,7 @@ export function codecsOf(entries: Iterable<Mp4SampleEntry | undefined>): string 
 }
 
 /**
- * A rendition's peak and average bit rates over segments, as the multivariant playlist's `BANDWIDTH` and `AVERAGE-BANDWIDTH` state them.
+ * A track's peak and average bit rates over its segments, the figures a stream line's `BANDWIDTH` and `AVERAGE-BANDWIDTH` sum.
  * @param segments - Each segment's size in bytes and duration in seconds.
  * @returns The peak, the largest of each segment's size over its duration, and the average, the total size over the total duration, each in bits per
  * second rounded up.
@@ -157,73 +231,70 @@ export function bandwidthsOf(segments: Iterable<{ bytes: number, seconds: number
 }
 
 /**
- * The multivariant playlist, naming the one rendition and stating the clip's start, sealed, in its date line.
- * @param options - The rendition's attributes.
- * @param options.average - Its average bit rate.
- * @param options.codecs - Its codecs, left out when absent.
+ * The multivariant playlist, stating the clip's start, sealed, in its date line. Each video track is named on a stream line of its own in the order
+ * handed, its media playlist's path after it, and a clip with sound names its audio track on a media line before them, in the audio group every stream
+ * line names. A stream line's bit rates are its video track's with the sound's added, as RFC 8216 defines them for a variant that names an audio group,
+ * the largest sum of segment bit rates any playable combination of its renditions gives. Its codecs are its video track's, the first line naming the
+ * sound's after them. An attribute whose value is absent is left out, and `CODECS` wherever a codec it would name is absent.
+ * @param options - The clip's tracks, its key and its start.
+ * @param options.audio - The clip's audio track, absent for a clip without sound.
  * @param options.keyAttributes - The key's attributes, which the session key line after `#EXT-X-INDEPENDENT-SEGMENTS` carries.
- * @param options.peak - Its peak bit rate.
- * @param options.resolution - Its picture's size, left out when absent.
- * @param options.resolution.height - The picture's height in pixels.
- * @param options.resolution.width - The picture's width in pixels.
  * @param options.sealedStart - The clip's start sealed under its content key, which the date line after the session key line carries.
+ * @param options.video - The clip's video tracks, in the order their stream lines are written.
  * @returns The playlist, every line ending in a newline.
  */
-export function multivariantPlaylist({ average, codecs, keyAttributes, peak, resolution, sealedStart }: {
-  average: number
-  codecs?: string
+export function multivariantPlaylist({ audio, keyAttributes, sealedStart, video }: {
+  audio?: PlaylistAudioTrack
   keyAttributes: string
-  peak: number
-  resolution?: { height: number, width: number }
   sealedStart: string
+  video: readonly PlaylistVideoTrack[]
 }): string {
-  const attributes = [
-    `BANDWIDTH=${peak}`,
-    `AVERAGE-BANDWIDTH=${average}`,
-    ...(resolution === undefined
-      ? []
-      : [`RESOLUTION=${resolution.width}x${resolution.height}`]),
-    ...(codecs === undefined
-      ? []
-      : [`CODECS="${codecs}"`]),
-  ]
-
   return lines([
     '#EXTM3U',
-    '#EXT-X-VERSION:7',
+    VERSION_LINE,
     '#EXT-X-INDEPENDENT-SEGMENTS',
     `#EXT-X-SESSION-KEY:${keyAttributes}`,
     `#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="${sealedStart}"`,
     '',
-    `#EXT-X-STREAM-INF:${attributes.join(',')}`,
-    MEDIA_PLAYLIST,
+    ...(audio === undefined
+      ? []
+      : [`#EXT-X-MEDIA:${mediaAttributes(audio).join(',')}`]),
+    ...video.flatMap((track, index) => [
+      `#EXT-X-STREAM-INF:${streamAttributes(track, audio, index === 0).join(',')}`,
+      mediaPlaylistPath(track.track),
+    ]),
   ])
 }
 
 /**
- * The media playlist's opening form, sent before any segment: its header and its first initialization segment's key line and map.
+ * A track's media playlist in its opening form, sent before any segment: its header and its first initialization segment's key line and map.
  * @param options - The playlist's attributes.
  * @param options.keyAttributes - The key's attributes, which the key line before the map carries.
- * @param options.targetDuration - The longest segment the camera's recording can cut, in whole seconds, which the closing form states too.
+ * @param options.targetDuration - The longest segment the camera's recording can cut, in whole seconds, which every media playlist of the clip states in
+ * each form.
+ * @param options.track - The track.
  * @returns The playlist, every line ending in a newline.
  */
-export function openingMediaPlaylist({ keyAttributes, targetDuration }: { keyAttributes: string, targetDuration: number }): string {
-  return lines(mediaHeader(targetDuration, keyAttributes))
+export function openingMediaPlaylist({ keyAttributes, targetDuration, track }: { keyAttributes: string, targetDuration: number, track: ClipTrack }): string {
+  return lines(mediaHeader(track, targetDuration, keyAttributes))
 }
 
 /**
- * The media playlist's closing form, listing every segment the clip sent and ending the playlist. A segment that follows a later initialization segment
- * opens a discontinuity with the key line and that segment's map.
+ * A track's media playlist in its closing form, listing every segment of the track the clip sent and ending the playlist. A segment that follows a later
+ * initialization segment of its track opens a discontinuity with the key line and that segment's map.
  * @param options - The playlist's attributes.
  * @param options.keyAttributes - The key's attributes, which the key line before each map carries.
- * @param options.segments - Each segment the clip sent, in order.
- * @param options.targetDuration - The longest segment the camera's recording can cut, in whole seconds, which the opening form states too.
+ * @param options.segments - Each segment of the track the clip sent, in order.
+ * @param options.targetDuration - The longest segment the camera's recording can cut, in whole seconds, which every media playlist of the clip states in
+ * each form.
+ * @param options.track - The track.
  * @returns The playlist, every line ending in a newline.
  */
-export function closingMediaPlaylist({ keyAttributes, segments, targetDuration }: {
+export function closingMediaPlaylist({ keyAttributes, segments, targetDuration, track }: {
   keyAttributes: string
   segments: readonly PlaylistSegment[]
   targetDuration: number
+  track: ClipTrack
 }): string {
   const body: string[] = []
   let initialization = 1
@@ -231,37 +302,75 @@ export function closingMediaPlaylist({ keyAttributes, segments, targetDuration }
   for (const [index, segment] of segments.entries()) {
     if (segment.initialization !== initialization) {
       initialization = segment.initialization
-      body.push('#EXT-X-DISCONTINUITY', ...mapLines(initialization, keyAttributes))
+      body.push('#EXT-X-DISCONTINUITY', ...mapLines(track, initialization, keyAttributes))
     }
 
     body.push(`#EXTINF:${segment.seconds.toFixed(6)},`, segmentName(FIRST_SEGMENT + index))
   }
 
   return lines([
-    ...mediaHeader(targetDuration, keyAttributes),
+    ...mediaHeader(track, targetDuration, keyAttributes),
     ...body,
     '#EXT-X-ENDLIST',
   ])
 }
 
-// A media playlist's header, through its first initialization segment's key line and map.
-function mediaHeader(targetDuration: number, keyAttributes: string): string[] {
+// The audio track's media line: the sound in the audio group, the default, with its channel count where it is known and its media playlist's path.
+function mediaAttributes({ channels, track }: PlaylistAudioTrack): string[] {
+  return [
+    'TYPE=AUDIO',
+    `GROUP-ID="${AUDIO_GROUP}"`,
+    `NAME="${AUDIO_NAME}"`,
+    'DEFAULT=YES',
+    ...(channels === undefined
+      ? []
+      : [`CHANNELS="${channels}"`]),
+    `URI="${mediaPlaylistPath(track)}"`,
+  ]
+}
+
+// A video track's stream line: its bit rates with the sound's added, its picture size, its codecs with the sound's after them on the first line, and the
+// audio group for a clip with sound.
+function streamAttributes({ average, codecs, peak, resolution }: PlaylistVideoTrack, audio: PlaylistAudioTrack | undefined, first: boolean): string[] {
+  const named = first && (audio !== undefined)
+    ? (codecs === undefined) || (audio.codecs === undefined)
+        ? undefined
+        : `${codecs},${audio.codecs}`
+    : codecs
+
+  return [
+    `BANDWIDTH=${peak + (audio?.peak ?? 0)}`,
+    `AVERAGE-BANDWIDTH=${average + (audio?.average ?? 0)}`,
+    ...(resolution === undefined
+      ? []
+      : [`RESOLUTION=${resolution.width}x${resolution.height}`]),
+    ...(named === undefined
+      ? []
+      : [`CODECS="${named}"`]),
+    ...(audio === undefined
+      ? []
+      : [`AUDIO="${AUDIO_GROUP}"`]),
+  ]
+}
+
+// A track's media playlist's header, through its first initialization segment's key line and map.
+function mediaHeader(track: ClipTrack, targetDuration: number, keyAttributes: string): string[] {
   return [
     '#EXTM3U',
-    '#EXT-X-VERSION:7',
+    VERSION_LINE,
     `#EXT-X-TARGETDURATION:${targetDuration}`,
     `#EXT-X-MEDIA-SEQUENCE:${FIRST_SEGMENT}`,
     '#EXT-X-PLAYLIST-TYPE:EVENT',
     '#EXT-X-INDEPENDENT-SEGMENTS',
-    ...mapLines(1, keyAttributes),
+    ...mapLines(track, 1, keyAttributes),
   ]
 }
 
 // The key line, then an initialization segment's map: a key line applies to the map after it, which states that the initialization segment is sealed.
-function mapLines(order: number, keyAttributes: string): string[] {
+function mapLines(track: ClipTrack, order: number, keyAttributes: string): string[] {
   return [
     `#EXT-X-KEY:${keyAttributes}`,
-    `#EXT-X-MAP:URI="${initializationName(order)}"`,
+    `#EXT-X-MAP:URI="${initializationName(track, order)}"`,
   ]
 }
 

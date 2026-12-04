@@ -3,12 +3,13 @@ import { describe, expect, it } from 'vitest'
 import { hvc1SampleEntry, initializationSegment, mp4aSampleEntry } from '../../../test-utils/mp4Fixtures.js'
 import {
   bandwidthsOf,
+  ClipTrack,
   closingMediaPlaylist,
   codecsOf,
   CONTENT_TYPES,
   extinfDuration,
   initializationPath,
-  MEDIA_PLAYLIST,
+  mediaPlaylistPath,
   MULTIVARIANT_PLAYLIST,
   multivariantPlaylist,
   openingMediaPlaylist,
@@ -25,137 +26,262 @@ const SEALED_START = 'c2VhbGVkIHN0YXJ0'
 // The longest segment a camera's recording can cut, which a media playlist states as its target duration in its opening and its closing form.
 const TARGET_DURATION = 15
 
+// A multivariant playlist's lines through the empty line after its date line.
+const MULTIVARIANT_HEADER = [
+  '#EXTM3U',
+  '#EXT-X-VERSION:11',
+  '#EXT-X-INDEPENDENT-SEGMENTS',
+  `#EXT-X-SESSION-KEY:${KEY}`,
+  `#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="${SEALED_START}"`,
+  '',
+]
+
+// A track's media playlist's lines through its first map, which names the track's first initialization segment.
+function mediaHeader(track: ClipTrack): string[] {
+  return [
+    '#EXTM3U',
+    '#EXT-X-VERSION:11',
+    '#EXT-X-TARGETDURATION:15',
+    '#EXT-X-MEDIA-SEQUENCE:1001',
+    '#EXT-X-PLAYLIST-TYPE:EVENT',
+    '#EXT-X-INDEPENDENT-SEGMENTS',
+    `#EXT-X-KEY:${KEY}`,
+    `#EXT-X-MAP:URI="${track}.init"`,
+  ]
+}
+
+// The sound of a clip with sound as the multivariant playlist takes it, of the channel count given.
+function sound(channels?: number): { average: number, channels?: number, codecs: string, peak: number, track: ClipTrack } {
+  return {
+    average: 40000,
+    channels,
+    codecs: 'Opus',
+    peak: 50000,
+    track: ClipTrack.audio,
+  }
+}
+
 describe('clipPackaging', () => {
-  it('writes the multivariant playlist with its session key line and its date line after it, naming the one rendition with its bit rates, picture and '
-    + 'codecs, leaving out any it lacks', () => {
-    const [named, partial] = [
-      multivariantPlaylist({
-        average: 400000,
-        codecs: 'avc1.4d0028,mp4a.40.2',
-        keyAttributes: KEY,
-        peak: 450000,
+  it('names the tracks a clip sends: its video track high and its audio track audio1', () => {
+    expect(ClipTrack).toEqual({ audio: 'audio1', video: 'high' })
+  })
+
+  it('writes the multivariant playlist of a clip with sound: the media line of its audio track in the audio group without the attribute Apple\'s line '
+    + 'leaves out, and its video track\'s stream line with the sound\'s bit rates added, the sound\'s codec after its own and the audio group, its channel '
+    + 'count left out where unknown', () => {
+    const video = [
+      {
+        average: 360000,
+        codecs: 'hvc1.1.6.L120.90',
+        peak: 400000,
         resolution: { height: 1080, width: 1920 },
-        sealedStart: SEALED_START,
-      }),
-      multivariantPlaylist({
-        average: 1,
-        keyAttributes: KEY,
-        peak: 2,
-        sealedStart: SEALED_START,
-      }),
+        track: ClipTrack.video,
+      },
     ]
-    const header = [
-      '#EXTM3U',
-      '#EXT-X-VERSION:7',
-      '#EXT-X-INDEPENDENT-SEGMENTS',
-      `#EXT-X-SESSION-KEY:${KEY}`,
-      `#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="${SEALED_START}"`,
+    const stream = [
+      '#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=400000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.90,Opus",AUDIO="aud"',
+      'high/index.m3u8',
       '',
     ]
 
+    expect(multivariantPlaylist({
+      audio: sound(1),
+      keyAttributes: KEY,
+      sealedStart: SEALED_START,
+      video,
+    })).toBe([
+      ...MULTIVARIANT_HEADER,
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",URI="audio1/index.m3u8"',
+      ...stream,
+    ].join('\n'))
+    expect(multivariantPlaylist({
+      audio: sound(),
+      keyAttributes: KEY,
+      sealedStart: SEALED_START,
+      video,
+    })).toBe([
+      ...MULTIVARIANT_HEADER,
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,URI="audio1/index.m3u8"',
+      ...stream,
+    ].join('\n'))
+    expect(multivariantPlaylist({
+      audio: sound(2),
+      keyAttributes: KEY,
+      sealedStart: SEALED_START,
+      video,
+    })).toContain(
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="2",URI="audio1/index.m3u8"\n',
+    )
+  })
+
+  it('writes the multivariant playlist of a clip without sound with its session key line and its date line after it, naming its video track with its bit '
+    + 'rates, picture and codecs, leaving out any it lacks, and naming no audio group', () => {
+    const [named, partial] = [
+      multivariantPlaylist({
+        keyAttributes: KEY,
+        sealedStart: SEALED_START,
+        video: [
+          {
+            average: 400000,
+            codecs: 'avc1.4d0028,mp4a.40.2',
+            peak: 450000,
+            resolution: { height: 1080, width: 1920 },
+            track: ClipTrack.video,
+          },
+        ],
+      }),
+      multivariantPlaylist({
+        keyAttributes: KEY,
+        sealedStart: SEALED_START,
+        video: [
+          {
+            average: 1,
+            peak: 2,
+            track: ClipTrack.video,
+          },
+        ],
+      }),
+    ]
+
     expect(named).toBe([
-      ...header,
+      ...MULTIVARIANT_HEADER,
       '#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=400000,RESOLUTION=1920x1080,CODECS="avc1.4d0028,mp4a.40.2"',
       'high/index.m3u8',
       '',
     ].join('\n'))
     expect(partial).toBe([
-      ...header,
+      ...MULTIVARIANT_HEADER,
       '#EXT-X-STREAM-INF:BANDWIDTH=2,AVERAGE-BANDWIDTH=1',
       'high/index.m3u8',
       '',
     ].join('\n'))
+
+    for (const playlist of [named, partial]) {
+      expect(playlist).not.toContain('#EXT-X-MEDIA:')
+      expect(playlist).not.toContain('AUDIO=')
+    }
   })
 
-  it('writes the opening media playlist as an event from segment 1001 with its key line, and its first map after the key line', () => {
-    expect(openingMediaPlaylist({ keyAttributes: KEY, targetDuration: TARGET_DURATION })).toBe([
-      '#EXTM3U',
-      '#EXT-X-VERSION:7',
-      '#EXT-X-TARGETDURATION:15',
-      '#EXT-X-MEDIA-SEQUENCE:1001',
-      '#EXT-X-PLAYLIST-TYPE:EVENT',
-      '#EXT-X-INDEPENDENT-SEGMENTS',
-      `#EXT-X-KEY:${KEY}`,
-      '#EXT-X-MAP:URI="high.init"',
-      '',
-    ].join('\n'))
-  })
-
-  it('writes the closing media playlist listing every segment at six decimals, stating the target it is given whatever its segments last, and its end', () => {
-    expect(closingMediaPlaylist({
+  it('writes a stream line for each video track in the order handed, each of its own bit rates with the sound\'s added, its own picture and codecs, '
+    + 'and the sound\'s codec on the first alone', () => {
+    const playlist = multivariantPlaylist({
+      audio: sound(1),
       keyAttributes: KEY,
-      segments: [
-        { initialization: 1, seconds: 4 },
-        { initialization: 1, seconds: 3.9666666 },
-        { initialization: 1, seconds: 4.1 },
+      sealedStart: SEALED_START,
+      video: [
+        {
+          average: 1600000,
+          codecs: 'hvc1.1.6.L120.90',
+          peak: 1750000,
+          resolution: { height: 1080, width: 1920 },
+          track: ClipTrack.video,
+        },
+        {
+          average: 700000,
+          codecs: 'hvc1.1.6.L93.90',
+          peak: 780000,
+          resolution: { height: 720, width: 1280 },
+          track: ClipTrack.video,
+        },
       ],
-      targetDuration: TARGET_DURATION,
-    })).toBe([
-      '#EXTM3U',
-      '#EXT-X-VERSION:7',
-      '#EXT-X-TARGETDURATION:15',
-      '#EXT-X-MEDIA-SEQUENCE:1001',
-      '#EXT-X-PLAYLIST-TYPE:EVENT',
-      '#EXT-X-INDEPENDENT-SEGMENTS',
-      `#EXT-X-KEY:${KEY}`,
-      '#EXT-X-MAP:URI="high.init"',
-      '#EXTINF:4.000000,',
-      'segment_1001.m4s',
-      '#EXTINF:3.966667,',
-      'segment_1002.m4s',
-      '#EXTINF:4.100000,',
-      'segment_1003.m4s',
-      '#EXT-X-ENDLIST',
+    })
+
+    expect(playlist.split('\n').slice(MULTIVARIANT_HEADER.length + 1)).toEqual([
+      '#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1640000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.90,Opus",AUDIO="aud"',
+      'high/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=830000,AVERAGE-BANDWIDTH=740000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L93.90",AUDIO="aud"',
+      'high/index.m3u8',
       '',
-    ].join('\n'))
+    ])
   })
 
-  it('opens a discontinuity with the key line, and after it the later initialization segment\'s map named by its order', () => {
-    expect(closingMediaPlaylist({
-      keyAttributes: KEY,
-      segments: [
-        { initialization: 1, seconds: 4 },
-        { initialization: 2, seconds: 4 },
-        { initialization: 2, seconds: 2.5 },
-      ],
-      targetDuration: TARGET_DURATION,
-    })).toBe([
-      '#EXTM3U',
-      '#EXT-X-VERSION:7',
-      '#EXT-X-TARGETDURATION:15',
-      '#EXT-X-MEDIA-SEQUENCE:1001',
-      '#EXT-X-PLAYLIST-TYPE:EVENT',
-      '#EXT-X-INDEPENDENT-SEGMENTS',
-      `#EXT-X-KEY:${KEY}`,
-      '#EXT-X-MAP:URI="high.init"',
-      '#EXTINF:4.000000,',
-      'segment_1001.m4s',
-      '#EXT-X-DISCONTINUITY',
-      `#EXT-X-KEY:${KEY}`,
-      '#EXT-X-MAP:URI="high_2.init"',
-      '#EXTINF:4.000000,',
-      'segment_1002.m4s',
-      '#EXTINF:2.500000,',
-      'segment_1003.m4s',
-      '#EXT-X-ENDLIST',
-      '',
-    ].join('\n'))
+  it('writes each track\'s opening media playlist as an event from segment 1001 at version 11 with its key line, and its first map, the track\'s own, '
+    + 'after the key line', () => {
+    for (const track of [ClipTrack.video, ClipTrack.audio]) {
+      expect(openingMediaPlaylist({ keyAttributes: KEY, targetDuration: TARGET_DURATION, track })).toBe([
+        ...mediaHeader(track),
+        '',
+      ].join('\n'))
+    }
   })
 
-  it('names every path and type, a segment\'s duration header at five decimals, and the codecs and bit rates read from the media', () => {
+  it('writes each track\'s closing media playlist listing every segment at six decimals, stating the target it is given whatever its segments last, and '
+    + 'its end', () => {
+    for (const track of [ClipTrack.video, ClipTrack.audio]) {
+      expect(closingMediaPlaylist({
+        keyAttributes: KEY,
+        segments: [
+          { initialization: 1, seconds: 4 },
+          { initialization: 1, seconds: 3.9666666 },
+          { initialization: 1, seconds: 4.1 },
+        ],
+        targetDuration: TARGET_DURATION,
+        track,
+      })).toBe([
+        ...mediaHeader(track),
+        '#EXTINF:4.000000,',
+        'segment_1001.m4s',
+        '#EXTINF:3.966667,',
+        'segment_1002.m4s',
+        '#EXTINF:4.100000,',
+        'segment_1003.m4s',
+        '#EXT-X-ENDLIST',
+        '',
+      ].join('\n'))
+    }
+  })
+
+  it('opens a discontinuity in a track\'s playlist with the key line, and after it the track\'s later initialization segment\'s map named by its order', () => {
+    for (const track of [ClipTrack.video, ClipTrack.audio]) {
+      expect(closingMediaPlaylist({
+        keyAttributes: KEY,
+        segments: [
+          { initialization: 1, seconds: 4 },
+          { initialization: 2, seconds: 4 },
+          { initialization: 2, seconds: 2.5 },
+        ],
+        targetDuration: TARGET_DURATION,
+        track,
+      })).toBe([
+        ...mediaHeader(track),
+        '#EXTINF:4.000000,',
+        'segment_1001.m4s',
+        '#EXT-X-DISCONTINUITY',
+        `#EXT-X-KEY:${KEY}`,
+        `#EXT-X-MAP:URI="${track}_2.init"`,
+        '#EXTINF:4.000000,',
+        'segment_1002.m4s',
+        '#EXTINF:2.500000,',
+        'segment_1003.m4s',
+        '#EXT-X-ENDLIST',
+        '',
+      ].join('\n'))
+    }
+  })
+
+  it('names every path under its track\'s folder and every type, a segment\'s duration header at five decimals, and the codecs and bit rates read from the '
+    + 'media', () => {
     expect(sessionFolder(17n)).toBe('session_17/')
     expect([
       MULTIVARIANT_PLAYLIST,
-      MEDIA_PLAYLIST,
-      initializationPath(1),
-      initializationPath(2),
-      segmentPath(1001),
+      mediaPlaylistPath(ClipTrack.video),
+      initializationPath(ClipTrack.video, 1),
+      initializationPath(ClipTrack.video, 2),
+      segmentPath(ClipTrack.video, 1001),
+      mediaPlaylistPath(ClipTrack.audio),
+      initializationPath(ClipTrack.audio, 1),
+      initializationPath(ClipTrack.audio, 2),
+      segmentPath(ClipTrack.audio, 1001),
     ]).toEqual([
       'index.m3u8',
       'high/index.m3u8',
       'high/high.init',
       'high/high_2.init',
       'high/segment_1001.m4s',
+      'audio1/index.m3u8',
+      'audio1/audio1.init',
+      'audio1/audio1_2.init',
+      'audio1/segment_1001.m4s',
     ])
     expect(CONTENT_TYPES).toEqual({ initialization: 'video/mp4', playlist: 'application/vnd.apple.mpegurl', segment: 'video/iso.segment' })
     expect([
@@ -176,7 +302,7 @@ describe('clipPackaging', () => {
     ])).toEqual({ average: 342858, peak: 400000 })
   })
 
-  it('names an HEVC rendition\'s codecs in the multivariant playlist as its initialization segment\'s sample entries read', () => {
+  it('names an HEVC track\'s codecs in the multivariant playlist as its initialization segment\'s sample entries read', () => {
     const { initialization } = new ProducerReferenceTimeWriter().writePacket(initializationSegment(
       {
         handler: 'vide',
@@ -193,11 +319,16 @@ describe('clipPackaging', () => {
     ), Date.parse('2026-11-12T00:00:00.000Z'))
 
     expect(multivariantPlaylist({
-      average: 400000,
-      codecs: codecsOf(initialization!.sampleEntries.values()),
       keyAttributes: KEY,
-      peak: 450000,
       sealedStart: SEALED_START,
+      video: [
+        {
+          average: 400000,
+          codecs: codecsOf(initialization!.sampleEntries.values()),
+          peak: 450000,
+          track: ClipTrack.video,
+        },
+      ],
     })).toContain('#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=400000,CODECS="hvc1.1.6.L120.90,mp4a.40.2"\n')
   })
 

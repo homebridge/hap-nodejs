@@ -36,6 +36,34 @@ describe('clipSealing', () => {
     ])).toEqual(segment)
   })
 
+  it('seals a segment handed in parts as the parts joined, under a fresh IV each time, and a segment of one part as a segment whole', () => {
+    const contentKey = contentKeyOf(CAMERA_KEY)
+    // A sealed segment's plaintext, read with no additional data under the IV before its ciphertext.
+    const opened = (sealed: Buffer): Buffer => {
+      const decipher = createDecipheriv('aes-256-gcm', contentKey.key, sealed.subarray(0, 16), { authTagLength: 16 })
+
+      decipher.setAuthTag(sealed.subarray(-16))
+
+      return Buffer.concat([
+        decipher.update(sealed.subarray(16, -16)),
+        decipher.final(),
+      ])
+    }
+    const parts = [
+      Buffer.from('a box, a moof and an mdat header, '),
+      Buffer.from('a view of a run, '),
+      Buffer.from('and its last octets'),
+    ]
+    const whole = Buffer.concat(parts)
+    const sealed = seal(contentKey, ...parts)
+
+    expect(sealed).toHaveLength(whole.length + 32)
+    expect(opened(sealed)).toEqual(whole)
+    expect(seal(contentKey, ...parts).subarray(0, 16)).not.toEqual(sealed.subarray(0, 16))
+    expect(seal(contentKey, whole)).toHaveLength(whole.length + 32)
+    expect(opened(seal(contentKey, whole))).toEqual(whole)
+  })
+
   it('takes a fresh IV for every seal', () => {
     const contentKey = contentKeyOf(CAMERA_KEY)
     const segment = Buffer.alloc(64, 0x2A)

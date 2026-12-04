@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 
 import { ntpSpan, ntpTime } from '../../util/ntp.js'
 import { readTrackBoxEntry, readTrackBoxes, readTrackDefaults, readTrackFragments, readVideoTrackBox, walkBoxes } from '../mp4/mp4Boxes.js'
+import { writeProducerReferenceTime } from '../mp4/mp4Writer.js'
 
 /**
  * What the writer read of an initialization segment in the walk that wrote it.
@@ -62,10 +63,6 @@ export interface WrittenPacket {
    */
   fragments: WrittenFragment[]
 }
-
-// The box written before each fragment: version 1 with flags 24, then the video track's identifier, the NTP time and the media time, 32 bytes in all.
-const PRFT_SIZE = 32
-const PRFT_VERSION_AND_FLAGS = 0x01000018
 
 // The contract each refused packet breaks. A fragment the writer cannot time would break the clock a hub counts from the recording's first box onward.
 const CONTRACT_ERRORS = {
@@ -243,8 +240,8 @@ export class ProducerReferenceTimeWriter {
     }
   }
 
-  // The box for one fragment, the anchor set at the stream's first, with the time it carries and the fragment's runs. Each 64-bit word is written modulo
-  // 2^64: the NTP time wraps with its era.
+  // The box for one fragment, the anchor set at the stream's first, with the time it carries, reduced modulo 2^64 as the NTP time wraps with its era, and
+  // the fragment's runs.
   private stamp(packet: Buffer, moof: Mp4Box, wallClock: number): { bytes: Buffer, ntpTime: bigint, runs: Mp4TrackFragment[] } {
     const video = this.video
 
@@ -264,15 +261,11 @@ export class ProducerReferenceTimeWriter {
     this.anchor ??= ntpTime(wallClock) - elapsed
 
     const time = BigInt.asUintN(64, this.anchor + elapsed)
-    const box = Buffer.alloc(PRFT_SIZE)
 
-    box.writeUInt32BE(PRFT_SIZE, 0)
-    box.write('prft', 4, 'latin1')
-    box.writeUInt32BE(PRFT_VERSION_AND_FLAGS, 8)
-    box.writeUInt32BE(video.id, 12)
-    box.writeBigUInt64BE(time, 16)
-    box.writeBigUInt64BE(BigInt.asUintN(64, decodeTime), 24)
-
-    return { bytes: box, ntpTime: time, runs }
+    return {
+      bytes: writeProducerReferenceTime(video.id, time, decodeTime),
+      ntpTime: time,
+      runs,
+    }
   }
 }

@@ -5,9 +5,12 @@
  * the reader on a real muxer's box set, with what no hand-built box carries: its user data, and a track fragment header that names a default sample size
  * and default sample flags beside its default duration.
  */
+import type { Mp4StreamTracks } from '../lib/camera/mp4/Mp4StreamReader.js'
 import type { StreamTierMedium, TierFrame, TierStream } from '../lib/camera/StreamingOptions.js'
 
 import { Buffer } from 'node:buffer'
+
+import { Mp4StreamReader } from '../lib/camera/mp4/Mp4StreamReader.js'
 
 export function uint16(value: number): Buffer {
   const buffer = Buffer.alloc(2)
@@ -249,6 +252,24 @@ export function initializationSegment(...tracks: TrackFixture[]): Buffer {
           box('mvex', ...defaults),
         ])),
   ])
+}
+
+// The tracks a stream reader reads from an initialization segment.
+export function streamTracksOf(initialization: Buffer): Mp4StreamTracks {
+  let read: Mp4StreamTracks = {}
+
+  new Mp4StreamReader({
+    fail: (reason) => {
+      throw new Error(reason)
+    },
+    fragmentEnd: () => undefined,
+    sample: () => undefined,
+    tracks: (tracks) => {
+      read = tracks
+    },
+  }).write(initialization)
+
+  return read
 }
 
 export interface TrackFragmentFixture {
