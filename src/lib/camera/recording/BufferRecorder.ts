@@ -21,7 +21,7 @@ import { Buffer } from 'node:buffer'
 
 import { HDSProtocolError, HDSProtocolSpecificErrorReason } from '../../datastream/DataStreamServer.js'
 import { counted } from '../../util/counted.js'
-import { longestReach, takenAt } from '../buffer/CameraBuffer.js'
+import { longestReach } from '../buffer/CameraBuffer.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
 import { readSampleEntryBoxes } from '../mp4/mp4Boxes.js'
 import { segmentLength, writeKeyframeInitializationSegment, writeSegment } from '../mp4/mp4Writer.js'
@@ -185,7 +185,7 @@ export interface RecorderLevel {
  */
 export interface RecorderPacket extends RecordingPacket {
   /**
-   * The wall clock the segment's first picture was taken at, in whole milliseconds since the Unix epoch.
+   * The wall clock the segment's first picture was taken at, dated on its run's clock, in whole milliseconds since the Unix epoch.
    */
   readonly wallClock?: number
   /**
@@ -674,7 +674,7 @@ class LevelWriter implements BufferPlace {
       return false
     }
 
-    const wall = takenAt(sample)
+    const wall = this.buffer.takenAt(sample)
 
     if (wall < openedAt) {
       return false
@@ -741,7 +741,7 @@ class LevelWriter implements BufferPlace {
         return this.cutAt(pictures, index, true)
       }
 
-      if ((bound !== undefined) && (takenAt(keyframe) >= bound)) {
+      if ((bound !== undefined) && (this.buffer.takenAt(keyframe) >= bound)) {
         return this.cutAt(pictures, index, false)
       }
 
@@ -759,7 +759,7 @@ class LevelWriter implements BufferPlace {
     const cut = pictures.slice(0, close)
 
     return {
-      closed: takenAt(next),
+      closed: this.buffer.takenAt(next),
       durations: pictureDurations(cut, this.run!.pictureDuration),
       next,
       overCap,
@@ -774,7 +774,7 @@ class LevelWriter implements BufferPlace {
     const { pictures: walked } = this.buffer.walk(this.keyframe!)
     const after = (bound === Infinity)
       ? -1
-      : walked.findIndex((picture, index) => (index > 0) && (takenAt(picture) >= bound))
+      : walked.findIndex((picture, index) => (index > 0) && (this.buffer.takenAt(picture) >= bound))
     const before = (after === -1)
       ? walked
       : walked.slice(0, after)
@@ -1516,7 +1516,7 @@ class OpenRecording implements BufferPlace {
         video: { decodeTime: pictureTime, samples: video },
       }),
       isLast: false,
-      wallClock: takenAt(open),
+      wallClock: this.buffer.takenAt(open),
     })
     // The segment is counted and its pictures' time taken together, once it is queued: the length the end reports is that of the segments it counts.
     this.pictureTime = pictureTime + BigInt(durations.reduce((total, duration) => total + duration, 0))
@@ -1524,7 +1524,7 @@ class OpenRecording implements BufferPlace {
     // The levels learn the segment's close on the wall clock, which a segment closed as it stands reads as Infinity, and queue behind it what hangs from it.
     const close = (next === undefined)
       ? Infinity
-      : takenAt(next)
+      : this.buffer.takenAt(next)
 
     this.timeline.sent({
       close,
@@ -1550,7 +1550,7 @@ class OpenRecording implements BufferPlace {
 
   // The place takes the keyframe a served run opens at, on the wall clock read once here, and each level waiting begins where that run lets it.
   private opensRun(keyframe: BufferedSample): void {
-    this.keyframeWall = takenAt(keyframe)
+    this.keyframeWall = this.buffer.takenAt(keyframe)
     this.timeline.open(this.segments, this.keyframeWall)
 
     for (const level of this.levels) {

@@ -1226,19 +1226,28 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    // Each NTP time is the writer's vector for 2026-11-12T00:00:00.000Z, the moment the row's first picture arrives, or five minutes before it.
+    // Each NTP time is the writer's vector for 2026-11-12T00:00:00.000Z, the moment the row's first picture arrives, a second and a half before it, or
+    // five minutes before it.
     it.each([
       [
         'that opens on its prebuffer with the wall clock its first picture arrived at, and not the moment its first segment is written',
         0xEE9F800000000000n,
         {},
+        true,
+      ],
+      [
+        'whose stream hands its video over ahead of its own times with the earliest its pictures arrived against their times',
+        0xEE9F800000000000n - (3n << 31n),
+        {},
+        false,
       ],
       [
         'whose stream states its pictures\' wall clock with the wall clock it states',
         0xEE9F800000000000n - (300n << 32n),
         { clock: 0xEE9F800000000000n - (300n << 32n) },
+        false,
       ],
-    ] as const)('stamps a recording %s', async (_name, stamped, options) => {
+    ] as const)('stamps a recording %s', async (_name, stamped, options, paced) => {
       vi.useFakeTimers({
         now: Date.parse('2026-11-12T00:00:00.000Z'),
         toFake: [
@@ -1252,20 +1261,41 @@ describe('bufferRecorder', () => {
       const opened = rig({ prebuffer: 2000 })
       const { camera } = opened
       const stream = opened.stream()
+      // Hands each frame from one index up to another over at its own time, the first whole millisecond of the steady clock at or after it.
+      const handPaced = (from: number, to: number): void => {
+        for (let index = from; index < to; index++) {
+          vi.advanceTimersByTime(Math.ceil(index * 100 / 3) - performance.now())
+          frames(stream, index, index + 1, options)
+        }
+      }
 
       initialize(stream)
-      frames(stream, 0, 30, options)
-      vi.advanceTimersByTime(1000)
-      frames(stream, 30, 61, options)
-      // The hub opens the recording a second and a half after its prebuffer's newest picture, and the first segment leaves once the keyframe at the segment
-      // target from its first picture arrives.
-      vi.advanceTimersByTime(1500)
+
+      // A paced stream's hub opens the recording as its prebuffer's newest picture arrives. Otherwise each second of the prebuffer arrives at once, the
+      // second a second after the first, and the hub opens the recording a second and a half after the prebuffer's newest picture, the rest arriving at
+      // once then, which brings the picture at four seconds in two and a half seconds after the first: it stood earliest against its time, which dates
+      // the first picture a second and a half before it arrived. The first segment leaves once the keyframe at the segment target from its first picture
+      // arrives.
+      if (paced) {
+        handPaced(0, 61)
+      } else {
+        frames(stream, 0, 30, options)
+        vi.advanceTimersByTime(1000)
+        frames(stream, 30, 61, options)
+        vi.advanceTimersByTime(1500)
+      }
 
       const client = await DataStreamClient.connect(camera.recordingManagement!.dataStreamManagement)
 
       openRecording(client, 1)
       await settle()
-      frames(stream, 61, 121, options)
+
+      if (paced) {
+        handPaced(61, 121)
+      } else {
+        frames(stream, 61, 121, options)
+      }
+
       await settle()
 
       const [, first] = client.events(Protocols.DATA_SEND, Topics.DATA).map(({ packets: [{ data }] }) => data as Buffer)

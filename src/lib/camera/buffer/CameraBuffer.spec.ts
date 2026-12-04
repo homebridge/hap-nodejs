@@ -19,8 +19,9 @@ import {
   tierStreamInitialization,
 } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, problemsOf, REPORTER_ACCESSORY_UUID } from '../../../test-utils/reporterFixtures.js'
+import { ntpSpan, ntpTime } from '../../util/ntp.js'
 import { Mp4StreamReader } from '../mp4/Mp4StreamReader.js'
-import { longestReach, takenAt, TierBuffer } from './CameraBuffer.js'
+import { longestReach, TierBuffer } from './CameraBuffer.js'
 
 const SENSOR_UUID = 'a1b2c3d4-0000-4000-8000-000000000001'
 
@@ -875,8 +876,8 @@ describe('cameraBuffer', () => {
       ]).toEqual([4500, true])
     })
 
-    it('reads the wall clock its stream states for a kept sample, and for one it states none the wall clock less the steady clock\'s time since it '
-      + 'arrived, rounded to a whole millisecond', () => {
+    it('dates the keyframe of a run that states its wall clock as its stream states it, and a picture its stream states none for on the run\'s clock, '
+      + 'its presentation time on from the keyframe\'s, never its arrival', () => {
       vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-12T00:00:10.000Z'))
       vi.spyOn(performance, 'now').mockReturnValue(10000.6)
 
@@ -899,16 +900,425 @@ describe('cameraBuffer', () => {
         pictureTime: 3000n,
       }), 7499.9)
 
-      const [stated, arrived] = buffer.samples
+      const [stated, unstated] = buffer.samples
 
-      expect([stated, arrived].map(sample => Object.hasOwn(sample, 'wallClock'))).toEqual([true, false])
+      expect([stated, unstated].map(sample => Object.hasOwn(sample, 'wallClock'))).toEqual([true, false])
       expect([
-        takenAt(stated),
-        takenAt(arrived),
+        buffer.takenAt(stated),
+        buffer.takenAt(unstated),
       ]).toEqual([
         Date.parse('2026-11-12T00:00:00.000Z'),
-        Date.parse('2026-11-12T00:00:07.499Z'),
+        Date.parse('2026-11-12T00:00:00.033Z'),
       ])
+    })
+
+    describe('on its run\'s clock', () => {
+      // The wall clock a row's stated stream reads at its time zero, and the ticks of a picture at 25 a second on the picture's 90 kHz track.
+      const EPOCH = Date.parse('2026-11-12T00:00:00.000Z')
+      const STEP = 3600
+
+      /* One fragment of the picture at the index given, a step of the track's ticks apart from time zero, a keyframe every 25th unless the row says, with
+       * the composition offset given in the track's ticks, a sound timed at its decode time where the row asks, and, where the row gives how many
+       * milliseconds late its stated time stands against the stream's own, a producer reference time box stating EPOCH that much late at time zero, moved
+       * on to the picture's decode time.
+       */
+      function timedPicture(index: number, { keyframe = index % 25 === 0, late, offset, sound = false, step = STEP }: {
+        keyframe?: boolean
+        late?: number
+        offset?: number
+        sound?: boolean
+        step?: number
+      } = {}): Buffer {
+        const pictureTime = BigInt(index * step)
+        const picture = {
+          ...tierPicture({ keyframe }),
+          compositionOffset: offset,
+        }
+        const fragment = tierStreamFragment({
+          picture: [picture],
+          pictureTime,
+          sound: sound
+            ? [
+                soundSample(Buffer.alloc(40, 0x5A)),
+              ]
+            : [],
+          soundTime: pictureTime * BigInt(SOUND_RATE) / BigInt(PICTURE_RATE),
+        })
+
+        return (late === undefined)
+          ? fragment
+          : Buffer.concat([
+              prft({
+                mediaTime: pictureTime,
+                ntpTime: ntpTime(EPOCH + late) + ntpSpan(pictureTime, BigInt(PICTURE_RATE)),
+                trackId: TIER_STREAM_PICTURE,
+              }),
+              fragment,
+            ])
+      }
+
+      // The steady clock and the wall clock a row reads its dates at, which turns a moment of the steady clock into EPOCH that many milliseconds on.
+      function steadyClock(): void {
+        vi.spyOn(Date, 'now').mockReturnValue(EPOCH + 100000)
+        vi.spyOn(performance, 'now').mockReturnValue(100000)
+      }
+
+      /* The pictures a buffer tells a place of from here on, in the order told, whatever it keeps, and the dates of those at the indices given as the buffer
+       * reads them at the call, in milliseconds after EPOCH, an index of -1 the latest picture's.
+       */
+      function dating(buffer: TierBuffer): { readonly dates: (...indices: number[]) => number[], readonly pictures: readonly BufferedSample[] } {
+        const pictures: BufferedSample[] = []
+
+        buffer.takePlace({
+          displaced: () => undefined,
+          taken: (sample) => {
+            if (sample.track.medium === 'video') {
+              pictures.push(sample)
+            }
+          },
+        })
+
+        return {
+          dates: (...indices) => indices.map(index => buffer.takenAt(pictures.at(index)!) - EPOCH),
+          pictures,
+        }
+      }
+
+      it('dates a stream that states no wall clock on the earliest any picture arrived against its time, a stretch arriving late moving the clock later '
+        + 'by no more than 2 milliseconds for each second of video, and pictures arriving on time again moving it back at once', () => {
+        steadyClock()
+
+        const { buffer, write } = rig(30000)
+        const { dates } = dating(buffer)
+
+        for (let index = 0; index < 25; index++) {
+          write(timedPicture(index), index * 40)
+        }
+
+        // A second of video arrives 300 milliseconds late, and the clock moves later by 2 milliseconds over it.
+        for (let index = 25; index < 50; index++) {
+          write(timedPicture(index), index * 40 + 300)
+        }
+
+        const late = dates(0, 25, 49)
+
+        for (let index = 50; index < 75; index++) {
+          write(timedPicture(index), index * 40)
+        }
+
+        expect([
+          late,
+          dates(0, 25, 49, 74),
+        ]).toEqual([
+          [2, 1002, 1962],
+          [0, 1000, 1960, 2960],
+        ])
+      })
+
+      it('dates a stream that states no wall clock whose first second of video arrives at one moment from the earliest its pictures arrived against their '
+        + 'times, and on it once the stream arrives in real time', () => {
+        steadyClock()
+
+        const { buffer, write } = rig(30000)
+        const { dates } = dating(buffer)
+
+        for (let index = 0; index < 25; index++) {
+          write(timedPicture(index), 1000)
+        }
+
+        for (let index = 25; index < 50; index++) {
+          write(timedPicture(index), index * 40 + 40)
+        }
+
+        // The burst's last picture stood earliest against its time, 40 milliseconds ahead of its arrival at a second.
+        expect(dates(0, 24, 49)).toEqual([40, 1000, 2000])
+      })
+
+      it('dates a stream whose stated wall clock steps 500 milliseconds late for a second on its run\'s clock, moved later by no more than 2 milliseconds, '
+        + 'and on the stated wall clock again at once once it agrees', () => {
+        const { buffer, write } = rig(30000)
+        const { dates, pictures } = dating(buffer)
+
+        for (let index = 0; index < 25; index++) {
+          write(timedPicture(index, { late: 0 }), index * 40)
+        }
+
+        for (let index = 25; index < 50; index++) {
+          write(timedPicture(index, { late: 500 }), index * 40)
+        }
+
+        const late = dates(0, 25, 49)
+
+        for (let index = 50; index < 75; index++) {
+          write(timedPicture(index, { late: 0 }), index * 40)
+        }
+
+        expect([
+          [pictures[25].wallClock! - EPOCH, pictures[49].wallClock! - EPOCH],
+          late,
+          dates(0, 25, 49, 74),
+        ]).toEqual([
+          [1500, 2460],
+          [2, 1002, 1962],
+          [0, 1000, 1960, 2960],
+        ])
+      })
+
+      it('dates every picture and sound of a stream whose stated wall clock agrees with its own times exactly as stated, a picture presented 10 '
+        + 'milliseconds after its decode time among them, at 30 pictures a second whose times fall between whole milliseconds', () => {
+        const { buffer, write } = rig(30000)
+
+        for (let index = 0; index < 30; index++) {
+          write(timedPicture(index, {
+            late: 0,
+            offset: (index === 10)
+              ? 900
+              : undefined,
+            sound: true,
+            step: 3000,
+          }), index * 100 / 3)
+        }
+
+        const offset = buffer.samples.find(({ compositionOffset }) => compositionOffset === 900)!
+
+        expect(buffer.samples.map(({ wallClock }) => wallClock !== undefined)).not.toContain(false)
+        expect([
+          buffer.samples.length,
+          buffer.takenAt(offset) - EPOCH,
+          buffer.samples.map(sample => buffer.takenAt(sample)),
+        ]).toEqual([
+          60,
+          343,
+          buffer.samples.map(({ wallClock }) => wallClock),
+        ])
+      })
+
+      it('dates a run that states its wall clock from its first stated picture, every picture of the run before it among them, and a picture that states '
+        + 'none after it on that clock, its arrival read nowhere', () => {
+        steadyClock()
+
+        const { buffer, write } = rig(30000)
+        const { dates } = dating(buffer)
+
+        for (let index = 0; index < 5; index++) {
+          write(timedPicture(index), 5000 + index * 40)
+        }
+
+        const unstated = dates(0, 1, 2, 3, 4)
+
+        for (let index = 5; index < 10; index++) {
+          write(timedPicture(index, { late: 0 }), 5000 + index * 40)
+        }
+
+        // A picture that states none reads nothing in a run that states its wall clock, and its arrival dates nothing.
+        write(timedPicture(10), 5400)
+
+        for (let index = 11; index < 15; index++) {
+          write(timedPicture(index, { late: 0 }), 5000 + index * 40)
+        }
+
+        expect([
+          unstated,
+          dates(...Array.from({ length: 15 }, (_, index) => index)),
+        ]).toEqual([
+          [5000, 5040, 5080, 5120, 5160],
+          Array.from({ length: 15 }, (_, index) => index * 40),
+        ])
+      })
+
+      it('ends its clock with each run, at a new description, a marked restart, a leap and its demand\'s leave, each next run dated afresh, keeps it '
+        + 'through a ceiling\'s trim and a fragment\'s end, and dates a sample of the ending run on its clock for a place told of the end', () => {
+        steadyClock()
+
+        const { buffer, discontinuity, trims, write } = rig(0)
+        const { dates } = dating(buffer)
+        const ended: number[] = []
+
+        // A first second handed over at one moment, its clock 40 milliseconds behind that moment.
+        for (let index = 0; index < 25; index++) {
+          write(timedPicture(index, { keyframe: index === 0 }), 1000)
+        }
+
+        // A picture 10.96 seconds from the only keyframe passes the ceiling, which drops everything, and its fragment's end drops nothing more. The next
+        // keyframe arrives 460 milliseconds later against its time, which moves the clock that kept on by its allowance alone.
+        write(timedPicture(274), 11000)
+        write(timedPicture(275), 11500)
+
+        const kept = dates(0, -1)
+
+        buffer.takePlace({
+          displaced: () => undefined,
+          ending: () => {
+            ended.push(...dates(-1))
+          },
+          taken: () => undefined,
+        })
+
+        // Each end below starts the next run's clock afresh, at a keyframe whose reading the ended clock would not have moved to.
+        write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }), 20000)
+        write(timedPicture(0), 20000)
+
+        const described = dates(-1)
+
+        discontinuity()
+        write(timedPicture(0), 30000)
+
+        const restarted = dates(-1)
+
+        // The run then states its wall clock, and a picture that leaps four seconds ahead states none.
+        write(timedPicture(1, { late: 0 }), 30040)
+        write(timedPicture(100), 30080)
+
+        const leapt = dates(-1)
+
+        // The demand's leave ends the run where the stream goes on, its next picture passed over until a keyframe and read into the clock all the same.
+        buffer.empty()
+        write(timedPicture(101), 40000)
+
+        expect([
+          trims.length,
+          kept,
+          ended,
+          described,
+          restarted,
+          leapt,
+          dates(-1),
+        ]).toEqual([
+          1,
+          [40, 11040],
+          [11040, 20000, 40, 30080],
+          [20000],
+          [30000],
+          [30080],
+          [40000],
+        ])
+      })
+
+      it('reads no sound into its clock: a sound handed over a second ahead of its time leaves the clock where the pictures set it, and is dated on it', () => {
+        steadyClock()
+
+        const { buffer, write } = rig(30000)
+        const { dates } = dating(buffer)
+
+        for (let index = 0; index < 25; index++) {
+          write(timedPicture(index), index * 40)
+        }
+
+        write(tierStreamFragment({
+          sound: [
+            soundSample(Buffer.alloc(40, 0x5A)),
+          ],
+          soundTime: 2n * BigInt(SOUND_RATE),
+        }), 1000)
+
+        const sound = buffer.samples.find(({ track }) => track.medium === 'audio')!
+
+        expect([
+          dates(0, 24),
+          buffer.takenAt(sound) - EPOCH,
+        ]).toEqual([
+          [0, 960],
+          2000,
+        ])
+      })
+
+      it('reads a picture it passes over for want of a keyframe into its run\'s clock, dating the first keyframe of a run that states no wall clock and '
+        + 'opens between keyframes on the clock the pictures before it set, a date its own late arrival does not give', () => {
+        steadyClock()
+
+        const { buffer, write } = rig(30000)
+        const { dates } = dating(buffer)
+
+        // The run opens a picture past a keyframe, its pictures arriving on time up to the next keyframe, which arrives 300 milliseconds late.
+        for (let index = 1; index < 25; index++) {
+          write(timedPicture(index), index * 40)
+        }
+
+        write(timedPicture(25), 1300)
+
+        expect([
+          times(buffer, 'video'),
+          dates(-1),
+        ]).toEqual([
+          [1],
+          [1000],
+        ])
+      })
+
+      it('moves its clock later across a late stretch by the allowance for the presentation time its pictures rise by, and by none for a picture presented '
+        + 'before an earlier one, in a run whose pictures are presented out of their decode order', () => {
+        steadyClock()
+
+        const { buffer, write } = rig(30000)
+        const { dates } = dating(buffer)
+
+        // Every picture but one is presented a second after its decode time. A first second arrives on time and the rest 300 milliseconds late, the clock
+        // moving later by its allowance at each picture whose presentation time rises.
+        for (let index = 0; index < 25; index++) {
+          write(timedPicture(index, { offset: PICTURE_RATE }), index * 40)
+        }
+
+        const onTime = dates(0)
+
+        for (let index = 25; index < 37; index++) {
+          write(timedPicture(index, { offset: PICTURE_RATE }), index * 40 + 300)
+        }
+
+        const rising = dates(0)
+
+        // The picture at 1.48 seconds is presented at its decode time, 960 milliseconds before the picture decoded ahead of it, a step back long enough
+        // that an allowance read for it would move the dates read just after it by whole milliseconds.
+        write(timedPicture(37), 37 * 40 + 300)
+
+        const steppedBack = dates(0, 37)
+
+        for (let index = 38; index < 50; index++) {
+          write(timedPicture(index, { offset: PICTURE_RATE }), index * 40 + 300)
+        }
+
+        expect([
+          onTime,
+          rising,
+          steppedBack,
+          dates(0, 37),
+        ]).toEqual([
+          [0],
+          [1],
+          [1, 481],
+          [2, 482],
+        ])
+      })
+
+      it('starts the clock of a run that begins at a marked restart, and of one that begins at a leap, at that run\'s own first picture, which arrives '
+        + 'earlier against its time than the run\'s second and is dated by its own reading', () => {
+        steadyClock()
+
+        const { buffer, discontinuity, write } = rig(30000)
+        const { dates } = dating(buffer)
+
+        for (let index = 0; index < 25; index++) {
+          write(timedPicture(index), index * 40)
+        }
+
+        // Each new run's keyframe arrives 100 milliseconds earlier against its time than the picture after it.
+        discontinuity()
+        write(timedPicture(0), 5000)
+        write(timedPicture(1), 5140)
+
+        const restarted = dates(-2, -1)
+
+        // A keyframe timed at 4 seconds arrives 40 milliseconds after the picture before it, timed at 0.04 seconds, a leap ahead.
+        write(timedPicture(100), 5180)
+        write(timedPicture(101), 5320)
+
+        expect([
+          restarted,
+          dates(-2, -1),
+        ]).toEqual([
+          [5000, 5040],
+          [5180, 5220],
+        ])
+      })
     })
   })
 
