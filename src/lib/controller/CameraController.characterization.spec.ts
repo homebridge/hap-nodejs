@@ -22,6 +22,8 @@ import {
 import { settle } from '../../test-utils/settle.js'
 import { Accessory } from '../Accessory.js'
 import { decodeSetupEndpointsResponse, SetupEndpointsStatus } from '../camera/capabilities/setupEndpoints.js'
+import { GlobalOperatingMode } from '../camera/GlobalOperatingMode.js'
+import { CMAFRecordingManagement } from '../camera/recording/CMAFRecordingManagement.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HDSProtocolSpecificErrorReason, HDSStatus, Protocols, Topics } from '../datastream/index.js'
 import { HAPStatus } from '../HAPServer.js'
@@ -291,6 +293,37 @@ describe('camera controller characterization', () => {
       expect(saved).not.toHaveProperty('cameraEventRecordingManagement')
       expect(saved).not.toHaveProperty('cameraOperatingMode')
       expect(saved).not.toHaveProperty('dataStreamTransportManagement')
+    })
+
+    it('deletes every recording service of a camera with the block restored with recording false, those under the block\'s keys by the sweep, and '
+      + 'builds each again for a restore that records', () => {
+      const keys = [
+        'cameraEventRecordingManagement',
+        'cameraOperatingMode',
+        'dataStreamTransportManagement',
+        ...CMAFRecordingManagement.SERVICE_KEY_ORDER,
+      ]
+      const block = (recording?: false): CameraController => new CameraController(capabilitiesCameraOptions({
+        recording,
+        streaming: idleStreaming(),
+        videoSensors: [FIRST_VIDEO_SENSOR],
+      }))
+      const recorder = block()
+      const saved = savedMapOf(recorder)
+      const kept = Object.keys(saved).filter(key => !keys.includes(key))
+      const off = block(false)
+      const again = block()
+
+      expect(keys.filter(key => saved[key] !== undefined)).toEqual(keys)
+      expect(off.initWithServices(saved)).toBe(saved)
+      expect(Object.keys(saved).filter(key => keys.includes(key))).toEqual([])
+      expect(Object.keys(saved)).toEqual(kept)
+      expect(again.initWithServices(saved)).toBe(saved)
+      expect(keys.filter(key => saved[key] !== undefined)).toEqual(keys)
+
+      for (const camera of [recorder, off, again]) {
+        camera.handleControllerRemoved()
+      }
     })
 
     it('creates a boolean sensor the saved map lacks and inserts it under its key, which the restored accessory then holds', () => {
@@ -643,6 +676,55 @@ describe('camera controller characterization', () => {
         [HDSProtocolSpecificErrorReason.NOT_ALLOWED],
       ])
       expect(statusActive).toHaveBeenCalledTimes(2)
+    })
+
+    it('mirrors the camera state onto the sensors of a camera with the block that records nothing, at a change, a restore and a factory reset', () => {
+      const camera = new CameraController(capabilitiesCameraOptions({
+        recording: false,
+        streaming: idleStreaming(),
+        videoSensors: [FIRST_VIDEO_SENSOR],
+      }))
+      const global = camera.constructServices()[GlobalOperatingMode.SERVICE_KEY]!
+      const states = (): unknown[] => [camera.motionService, camera.occupancyService].map(sensor => sensor!.getCharacteristic(Characteristic.StatusActive).value)
+      const read: unknown[][] = []
+
+      camera.configureServices()
+
+      const stored = camera.serialize()!
+      const restore = (homeKitCameraActive: boolean): void => camera.deserialize({
+        ...stored,
+        operatingMode: { ...stored.operatingMode!, homeKitCameraActive },
+      })
+
+      global.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
+      read.push(states())
+      global.updateCharacteristic(Characteristic.HomeKitCameraActive, true)
+      read.push(states())
+
+      // A restore and a factory reset each write the state they leave, whether or not they move HomeKit Camera Active, which a sensor written out of step
+      // by hand shows.
+      camera.motionService!.updateCharacteristic(Characteristic.StatusActive, false)
+      restore(true)
+      read.push(states())
+      restore(false)
+      read.push(states())
+      camera.handleFactoryReset()
+      read.push(states())
+      camera.motionService!.updateCharacteristic(Characteristic.StatusActive, false)
+      camera.handleFactoryReset()
+      read.push(states())
+
+      expect(camera.recordingManagement).toBeUndefined()
+      expect(read).toEqual([
+        [false, false],
+        [true, true],
+        [true, true],
+        [false, false],
+        [true, true],
+        [true, true],
+      ])
+
+      camera.handleControllerRemoved()
     })
 
     it('reports a state change for each write of an operating-mode characteristic', () => {

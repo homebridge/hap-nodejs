@@ -58,7 +58,7 @@ const OPUS_RATE = OPUS_TICKS_PER_MILLISECOND * 1000
  * option gives, if any.
  * @throws TypeError for a shouldRecord that is not a function.
  */
-export function validateBufferRecordingOptions(options: CameraBufferRecordingOptions = {}, recorded: ValidatedVideoSensors['recorded']): BufferRecording {
+export function validateBufferRecordingOptions(options: CameraBufferRecordingOptions = {}, recorded: NonNullable<ValidatedVideoSensors['recorded']>): BufferRecording {
   const { shouldRecord } = options
 
   if ((shouldRecord !== undefined) && (typeof shouldRecord !== 'function')) {
