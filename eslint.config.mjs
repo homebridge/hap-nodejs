@@ -210,8 +210,9 @@ export default antfu(
     },
   })
   .append({
-    // A constant set and the type derived from it share one name in the capability codecs, which this rule reads as a redeclaration.
-    files: ['src/lib/camera/capabilities/**/*.ts'],
+    // A constant set and the type derived from it share one name, which this rule reads as a redeclaration. The rule is off only where the library declares
+    // such a set, and stays on for every other file.
+    files: ['src/lib/camera/capabilities/**/*.ts', 'src/lib/camera/recording/clipPackaging.ts'],
     rules: {
       'ts/no-redeclare': 'off',
     },

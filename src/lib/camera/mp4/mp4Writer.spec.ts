@@ -6,12 +6,13 @@ import { Buffer } from 'node:buffer'
 
 import { describe, expect, it } from 'vitest'
 
-import { box, hvcC, initializationSegment, opusSampleEntry, uint32, visualSampleEntry } from '../../../test-utils/mp4Fixtures.js'
+import { box, hvcC, initializationSegment, opusSampleEntry, streamTracksOf, uint32, visualSampleEntry } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
 import { RTP_VECTORS, tierFrameData } from '../../../test-utils/rtpVectors.js'
 import { ProducerReferenceTimeWriter } from '../recording/ProducerReferenceTimeWriter.js'
 import { ServedRecordings } from '../recording/ServedRecording.js'
 import {
+  readProducerReferenceTime,
   readSampleDefaults,
   readTrackBoxEntry,
   readTrackBoxEntryBytes,
@@ -23,7 +24,7 @@ import {
   walkBoxes,
 } from './mp4Boxes.js'
 import { Mp4StreamReader } from './Mp4StreamReader.js'
-import { writeInitializationSegment, writeKeyframeInitializationSegment, writeKeyframeMovie, writeSegment } from './mp4Writer.js'
+import { writeInitializationSegment, writeKeyframeInitializationSegment, writeKeyframeMovie, writeProducerReferenceTime, writeSegment } from './mp4Writer.js'
 
 // The boxes whose children the tree below descends into, and the full boxes whose version and flags it reads.
 const CONTAINERS = new Set([
@@ -96,24 +97,6 @@ function samplesOf(data: Buffer, trackId: number): (Omit<Mp4Sample, 'offset'> & 
   }))
 }
 
-// The tracks a stream reader reads from an initialization segment.
-function tracksOf(initialization: Buffer): Mp4StreamTracks {
-  let read: Mp4StreamTracks = {}
-
-  new Mp4StreamReader({
-    fail: (reason) => {
-      throw new Error(reason)
-    },
-    fragmentEnd: () => undefined,
-    sample: () => undefined,
-    tracks: (tracks) => {
-      read = tracks
-    },
-  }).write(initialization)
-
-  return read
-}
-
 // What a stream reader reads from a whole movie: its tracks and every sample, in order.
 function readMovie(movie: Buffer): { samples: Mp4StreamSample[], tracks: Mp4StreamTracks } {
   const samples: Mp4StreamSample[] = []
@@ -151,7 +134,7 @@ const STREAM_VIDEO_ENTRY = visualSampleEntry('hev1', 64, 36, hvcC(HEVC_SETS.map(
   units: [unit],
 }))), PASP)
 const OPUS_ENTRY = opusSampleEntry()
-const STREAM = tracksOf(initializationSegment(
+const STREAM = streamTracksOf(initializationSegment(
   {
     handler: 'vide',
     id: 3,
@@ -167,7 +150,7 @@ const STREAM = tracksOf(initializationSegment(
 ))
 
 // A stream whose picture's hvcC holds no parameter sets.
-const BARE = tracksOf(initializationSegment({
+const BARE = streamTracksOf(initializationSegment({
   handler: 'vide',
   id: 1,
   sampleEntry: visualSampleEntry('hvc1', 64, 36, hvcC([])),
@@ -290,7 +273,7 @@ describe('mp4Writer', () => {
       type: 'hvc1',
       width: 64,
     })
-    expect(readTrackBoxEntry(segment, audio)).toStrictEqual({ codec: 'Opus', type: 'Opus' })
+    expect(readTrackBoxEntry(segment, audio)).toStrictEqual({ channels: 1, codec: 'Opus', type: 'Opus' })
     expect(readTrackBoxEntryBytes(segment, audio)).toEqual(OPUS_ENTRY)
     // The written entry holds the stream's fields and boxes, its hvcC's parameter set arrays marked complete where the stream's are not, and every other
     // octet as the stream wrote it.
@@ -565,5 +548,22 @@ describe('mp4Writer', () => {
     expect(recording.length).toBe(1)
     expect(recording.fragment(0)?.timescaleDuration).toBe(9003n)
     recordings[Symbol.dispose]()
+  })
+
+  it('writes a producer reference time box of 32 octets, version 1 with flags 24, that reads back as its track, NTP time and media time, each 64-bit '
+    + 'value past 2^63 written modulo 2^64', () => {
+    const bytes = writeProducerReferenceTime(2, 2n ** 64n + 2n ** 63n + 5n, 2n ** 64n + 2n ** 63n + 960n)
+    const walk = walkBoxes(bytes)
+
+    expect(bytes).toHaveLength(32)
+    expect(walk).toMatchObject({ complete: true })
+    expect(walk.boxes.map(({ type }) => type)).toEqual(['prft'])
+    expect(bytes.readUInt32BE(8)).toBe(0x01000018)
+    expect(readProducerReferenceTime(bytes, walk.boxes[0])).toEqual({
+      mediaTime: 2n ** 63n + 960n,
+      ntpTime: 2n ** 63n + 5n,
+      trackId: 2,
+      version: 1,
+    })
   })
 })

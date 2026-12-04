@@ -155,6 +155,10 @@ export interface Mp4SampleEntry {
    * audio object type from its `esds` box, or an `Opus` entry's own type, which carries no parameters. Any other entry has none.
    */
   codec?: string
+  /**
+   * An `Opus` entry's output channel count, from its `dOps` box, absent for an entry holding none.
+   */
+  channels?: number
 }
 
 /**
@@ -335,6 +339,9 @@ const ES_DESCRIPTOR = 0x03
 const DECODER_CONFIG_DESCRIPTOR = 0x04
 const DECODER_SPECIFIC_INFO = 0x05
 const MPEG4_AUDIO = 0x40
+
+// The octets of a dOps box through its output channel count: its version, then the count.
+const OPUS_CHANNELS_FIELDS = 2
 
 /**
  * Walks the boxes laid end to end in a buffer, or in one stretch of it.
@@ -697,12 +704,12 @@ function hevcCodecOf(data: Buffer, hvcC: Mp4Box, type: string): string | undefin
 }
 
 /**
- * Reads one track's first sample entry from its own `trak` box's `mdia`/`minf`/`stbl`/`stsd`: its type, a video entry's size, and an `avc1`, `hvc1`,
- * `hev1`, `mp4a` or `Opus` entry's codec.
+ * Reads one track's first sample entry from its own `trak` box's `mdia`/`minf`/`stbl`/`stsd`: its type, a video entry's size, an `avc1`, `hvc1`, `hev1`,
+ * `mp4a` or `Opus` entry's codec, and an `Opus` entry's output channel count from its `dOps` box.
  * @param data - The buffer holding the box.
  * @param trackBox - The track and its `trak` box, as {@link readTrackBoxes} reads them.
  * @returns The entry, or `undefined` when the track holds no entry.
- * @throws RangeError for a malformed box, a box missing, a version past 1 or an entry too short for its fields.
+ * @throws RangeError for a malformed box, a box missing, a version past 1, or an entry or a box it holds too short for its fields.
  */
 export function readTrackBoxEntry(data: Buffer, trackBox: Mp4TrackBox): Mp4SampleEntry | undefined {
   const found = sampleEntryOf(data, trackBox)
@@ -728,6 +735,9 @@ export function readTrackBoxEntry(data: Buffer, trackBox: Mp4TrackBox): Mp4Sampl
     : undefined
   const esds = entry.type === 'mp4a'
     ? children.find(box => box.type === 'esds')
+    : undefined
+  const dOps = entry.type === 'Opus'
+    ? children.find(box => box.type === 'dOps')
     : undefined
 
   // An avcC's configuration version comes before its profile, compatibility and level.
@@ -758,6 +768,15 @@ export function readTrackBoxEntry(data: Buffer, trackBox: Mp4TrackBox): Mp4Sampl
   // An Opus entry's codec is its four-character type, the name the MP4 registration authority gives it and RFC 6381 reads case sensitively.
   if (entry.type === 'Opus') {
     sampleEntry.codec = entry.type
+  }
+
+  // A dOps box opens with its version and then the output channel count, one octet each, as the Opus encapsulation in ISO base media files lays it out.
+  if (dOps !== undefined) {
+    if (dOps.end - dOps.payload < OPUS_CHANNELS_FIELDS) {
+      throw new RangeError('An MP4 dOps box is too short for its fields.')
+    }
+
+    sampleEntry.channels = data.readUInt8(dOps.payload + 1)
   }
 
   return sampleEntry
@@ -1106,6 +1125,66 @@ export function readTrackFragments(data: Buffer, moof: Mp4Box, trackDefaults?: R
 
     return run
   })
+}
+
+/**
+ * Reads where a track's run of a `moof` box lies, from the run's `traf` box alone: its one `trun`'s data offset from the `moof` box's first octet, and the
+ * sum of its samples' sizes, each sample's own in the `trun` or else the default its `tfhd` names. It reads the layout the library's recorder writes, one
+ * `trun` in each `traf` stating its data offset from the `moof`, and refuses any other rather than walk it: each refusal is parser hygiene no recording
+ * the library writes can reach.
+ * @param data - The buffer holding the box.
+ * @param traf - The `traf` box.
+ * @returns The offset of the run's first octet from the `moof` box's first octet, and the run's octets.
+ * @throws RangeError for a malformed box, a `traf` without `tfhd`, with no `trun` or with more than one, a version past 1, a box too short for its
+ * fields, a `tfhd` naming a base data offset of its own or not counting its data from the `moof`, a `trun` with no data offset, or a sample with no size.
+ */
+export function readTrackRunData(data: Buffer, traf: Mp4Box): { length: number, offset: number } {
+  const children = childrenOf(data, traf)
+  const tfhd = childOf(data, traf, 'tfhd', children)
+  const truns = children.filter(box => box.type === 'trun')
+
+  fieldsOf(data, tfhd, [4, 4])
+
+  const flags = flagsOf(data, tfhd)
+
+  if ((flags & TFHD_BASE_DATA_OFFSET) !== 0) {
+    throw new RangeError(ABSOLUTE_DATA_OFFSET)
+  }
+
+  if ((flags & TFHD_DEFAULT_BASE_IS_MOOF) === 0) {
+    throw new RangeError('An MP4 traf box counts its data from somewhere other than its moof.')
+  }
+
+  if (truns.length !== 1) {
+    throw new RangeError(truns.length === 0
+      ? 'An MP4 traf box holds no trun box.'
+      : 'An MP4 traf box holds more than one trun box, where its data is read as one run.')
+  }
+
+  const run = trackRunOf(data, truns[0])
+
+  if (run.dataOffset === undefined) {
+    throw new RangeError('An MP4 trun box states no data offset.')
+  }
+
+  // A run whose samples carry no size of their own gives each the one size its tfhd names.
+  if (!run.fields.has(TRUN_SAMPLE_SIZE)) {
+    const size = runDefault(data, tfhd, TFHD_DEFAULT_SAMPLE_SIZE)
+
+    if ((size === undefined) && (run.count > 0)) {
+      throw new RangeError('An MP4 trun box holds a sample with no size.')
+    }
+
+    return { length: run.count * (size ?? 0), offset: run.dataOffset }
+  }
+
+  let length = 0
+
+  for (let sample = 0; sample < run.count; sample++) {
+    length += sampleField(data, run, sample, TRUN_SAMPLE_SIZE)!
+  }
+
+  return { length, offset: run.dataOffset }
 }
 
 /**

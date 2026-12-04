@@ -121,11 +121,47 @@ describe('servedRecording', () => {
           duration: D,
           index,
           place: P0 + BigInt(index) * D,
+          runs: [
+            { baseMediaDecodeTime: BigInt(index) * FRAGMENT_TICKS, duration: FRAGMENT_TICKS, trackId: 1 },
+          ],
           timescaleDuration: FRAGMENT_TICKS,
         })
       }
 
       expect(recording.run?.initialization).toEqual(packets[0].initialization?.bytes)
+    })
+
+    it('keeps each track\'s run of a fragment of picture and sound as the writer read it, its decode time and its duration, and places the fragment by its '
+      + 'video run alone', () => {
+      const writer = new ProducerReferenceTimeWriter()
+      const recording = recorded([
+        writer.writePacket(initializationSegment(VIDEO, { handler: 'soun', id: 2, timescale: 48000 }), WALL_CLOCK),
+        ...[0n, 1n].map(index => writer.writePacket(mediaFragment(
+          {
+            decodeTime: index * FRAGMENT_TICKS,
+            defaultDuration: SAMPLE_DURATION,
+            samples: SAMPLES,
+            trackId: 1,
+          },
+          {
+            decodeTime: 960n + index * 192960n,
+            defaultDuration: 960,
+            samples: 201,
+            trackId: 2,
+          },
+        ), WALL_CLOCK)),
+      ])
+
+      expect(recording.fragment(0)?.runs).toEqual([
+        { baseMediaDecodeTime: 0n, duration: FRAGMENT_TICKS, trackId: 1 },
+        { baseMediaDecodeTime: 960n, duration: 192960n, trackId: 2 },
+      ])
+      expect(recording.fragment(1)?.runs).toEqual([
+        { baseMediaDecodeTime: FRAGMENT_TICKS, duration: FRAGMENT_TICKS, trackId: 1 },
+        { baseMediaDecodeTime: 960n + 192960n, duration: 192960n, trackId: 2 },
+      ])
+      expect(recording.fragment(0)).toMatchObject({ duration: D, place: P0, timescaleDuration: FRAGMENT_TICKS })
+      expect(recording.fragment(1)?.place).toBe(P0 + D)
     })
 
     it('finds a fragment start within half a fragment of a place, inclusive, the earlier when two are, and none outside', () => {
@@ -203,6 +239,9 @@ describe('servedRecording', () => {
         duration: D,
         index: 0,
         place: P0,
+        runs: [
+          { baseMediaDecodeTime: 0n, duration: FRAGMENT_TICKS, trackId: 1 },
+        ],
         timescaleDuration: FRAGMENT_TICKS,
       })
     })

@@ -149,8 +149,17 @@ const TFDT = FULL_HEADER + 8
 const TRUN = FULL_HEADER + 8
 const TRUN_SAMPLE = 16
 
-// A box of a type holding the parts given in order.
-function box(type: string, ...parts: readonly Uint8Array[]): Buffer {
+// A producer reference time box: version 1 with flags 24, then the identifier of the track it times, the NTP time and the media time, 32 bytes in all.
+const PRFT_SIZE = 32
+const PRFT_VERSION_AND_FLAGS = 0x01000018
+
+/**
+ * Writes a box of a type holding the parts given in order.
+ * @param type - The box's four-character type.
+ * @param parts - The box's payload, in order.
+ * @returns The box's octets, its 32-bit size counting its header and its parts.
+ */
+export function box(type: string, ...parts: readonly Uint8Array[]): Buffer {
   const size = parts.reduce((total, part) => total + part.length, HEADER)
   const bytes = Buffer.alloc(size)
   let at = HEADER
@@ -578,4 +587,25 @@ export function writeSegment(options: SegmentOptions): Buffer {
   header('mdat', HEADER + media)
 
   return segment
+}
+
+/**
+ * Writes a producer reference time box, the one builder of the box: version 1 with flags 24, the track it times, and the NTP time that stands at a media
+ * time on that track's timeline. Each 64-bit word is written modulo 2^64, because the NTP time wraps with its era.
+ * @param trackId - The identifier of the track whose timescale the media time counts in.
+ * @param ntpTime - The NTP time, in 32.32 fixed point.
+ * @param mediaTime - The media time the NTP time stands at, in the track's timescale.
+ * @returns The box's octets.
+ */
+export function writeProducerReferenceTime(trackId: number, ntpTime: bigint, mediaTime: bigint): Buffer {
+  const bytes = Buffer.alloc(PRFT_SIZE)
+
+  bytes.writeUInt32BE(PRFT_SIZE, 0)
+  bytes.write('prft', 4, 'latin1')
+  bytes.writeUInt32BE(PRFT_VERSION_AND_FLAGS, 8)
+  bytes.writeUInt32BE(trackId, 12)
+  bytes.writeBigUInt64BE(BigInt.asUintN(64, ntpTime), 16)
+  bytes.writeBigUInt64BE(BigInt.asUintN(64, mediaTime), 24)
+
+  return bytes
 }

@@ -68,13 +68,14 @@ export function keyAttributes(contentKey: ContentKey): string {
 }
 
 /**
- * Seals one segment whole under a clip's content key, an initialization segment as a media segment is.
+ * Seals one segment whole under a clip's content key, an initialization segment as a media segment is. A segment may be handed in parts, which are read
+ * as they stand, in order, and never joined: the cipher reads each in turn, and the sealed buffer is the one copy of the segment's bytes.
  * @param contentKey - The clip's content key.
- * @param segment - The segment.
+ * @param parts - The segment, whole or in parts, in order.
  * @returns A fresh random 16-byte IV, the AES-256-GCM ciphertext of the segment with no additional data, and the 16-byte tag.
  */
-export function seal(contentKey: ContentKey, segment: Uint8Array): Buffer {
-  const { ciphertext, iv, tag } = sealed(contentKey, segment)
+export function seal(contentKey: ContentKey, ...parts: readonly Uint8Array[]): Buffer {
+  const { ciphertext, iv, tag } = sealed(contentKey, parts)
 
   return Buffer.concat([
     iv,
@@ -92,7 +93,9 @@ export function seal(contentKey: ContentKey, segment: Uint8Array): Buffer {
  * identifier as {@link keyAttributes} writes it in the key's address.
  */
 export function sealStart(contentKey: ContentKey, start: number): string {
-  const { ciphertext, iv, tag } = sealed(contentKey, Buffer.from(new Date(start).toISOString(), 'utf8'))
+  const { ciphertext, iv, tag } = sealed(contentKey, [
+    Buffer.from(new Date(start).toISOString(), 'utf8'),
+  ])
 
   // The members stand in the order the date line's format names them, which is why they are not sorted.
   return Buffer.from(JSON.stringify({
@@ -109,14 +112,15 @@ function identifierOf(contentKey: ContentKey): string {
   return contentKey.identifier.toString(16)
 }
 
-/* A plaintext sealed whole under a clip's content key: a fresh random 16-byte IV, the AES-256-GCM ciphertext with no additional data in the parts the
- * cipher gave it, and the 16-byte tag. The parts stay apart, which is why a sealed segment's bytes are copied once, into the buffer that holds them.
+/* A plaintext sealed whole under a clip's content key, read from its parts in order: a fresh random 16-byte IV, the AES-256-GCM ciphertext with no
+ * additional data in the parts the cipher gave it, and the 16-byte tag. The parts stay apart, which is why a sealed segment's bytes are copied once, into
+ * the buffer that holds them.
  */
-function sealed(contentKey: ContentKey, plaintext: Uint8Array): { ciphertext: readonly Buffer[], iv: Buffer, tag: Buffer } {
+function sealed(contentKey: ContentKey, plaintext: readonly Uint8Array[]): { ciphertext: readonly Buffer[], iv: Buffer, tag: Buffer } {
   const iv = randomBytes(IV_LENGTH)
   const cipher = createCipheriv('aes-256-gcm', contentKey.key, iv, { authTagLength: TAG_LENGTH })
   const ciphertext = [
-    cipher.update(plaintext),
+    ...plaintext.map(part => cipher.update(part)),
     cipher.final(),
   ]
 

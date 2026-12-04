@@ -1,7 +1,7 @@
 import type { Buffer } from 'node:buffer'
 
 import type { CameraReporter, DebugWriter } from '../diagnostics/CameraReporter.js'
-import type { Mp4SampleEntry, Mp4Track } from '../mp4/mp4Boxes.js'
+import type { Mp4SampleEntry, Mp4Track, Mp4TrackFragment } from '../mp4/mp4Boxes.js'
 import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
 
 import { distance, ntpSpan } from '../../util/ntp.js'
@@ -73,6 +73,10 @@ export interface ServedFragment {
    * The fragment's duration in its video track's timescale.
    */
   readonly timescaleDuration: bigint
+  /**
+   * Each track's run of the fragment as the writer's walk read it, which a clip reads each track's decode time and length from.
+   */
+  readonly runs: readonly Mp4TrackFragment[]
   /**
    * The fragment's bytes as the stream sent them, from its `prft` box to the end of its `mdat`, absent once they are released.
    */
@@ -301,6 +305,7 @@ export class ServedRecording {
         duration,
         index: this.fragments.length,
         place,
+        runs,
         timescaleDuration,
       })
       this.feed.tally(bytes.length)
