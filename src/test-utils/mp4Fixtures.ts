@@ -411,9 +411,13 @@ export const TIER_STREAM_PICTURE = 1
 export const TIER_STREAM_SOUND = 2
 
 /* A tier's stream's initialization segment: an hvc1 picture track whose hvcC holds the parameter sets given, each its NAL unit with its header, in an array
- * of its own type, beside an Opus sound track unless the stream has none.
+ * of its own type, on the timescale given, 90 kHz unless named, beside an Opus sound track unless the stream has none.
  */
-export function tierStreamInitialization({ parameterSets = [], sound = true }: { parameterSets?: readonly Buffer[], sound?: boolean } = {}): Buffer {
+export function tierStreamInitialization({ parameterSets = [], sound = true, timescale = 90000 }: {
+  parameterSets?: readonly Buffer[]
+  sound?: boolean
+  timescale?: number
+} = {}): Buffer {
   const tracks: TrackFixture[] = [
     {
       handler: 'vide',
@@ -422,7 +426,7 @@ export function tierStreamInitialization({ parameterSets = [], sound = true }: {
         type: (unit[0] >> 1) & 0x3F,
         units: [unit],
       })))),
-      timescale: 90000,
+      timescale,
     },
   ]
 

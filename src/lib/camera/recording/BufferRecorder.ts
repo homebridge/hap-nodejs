@@ -42,6 +42,10 @@ const SEGMENT_CAP = 10000000
 // sound has stopped leaves at the first fragment's end at or past this.
 const SOUND_WAIT = 1000000 / 2
 
+// How far a video level's run may stand apart from what the served tier has sent, in seconds of picture: a run whose reach stands further behind the
+// picture time sent through ends, and so does one that holds more than this behind the served run's first segment at a close its own stream brings.
+const LEVEL_LIMIT = 30
+
 // The codec box of each medium's sample entry, which a description is compared by.
 const CODEC_BOXES = { audio: 'dOps', video: 'hvcC' } as const
 
@@ -158,8 +162,8 @@ export interface BufferRecorderOptions {
 export type BufferRecording = Pick<BufferRecorderOptions, 'prebuffer' | 'prebuffers' | 'sensorUUID' | 'served' | 'shouldRecord' | 'tierIds'>
 
 /**
- * What a video level's packet carries beside its bytes: the level's tier, for a fragment the served fragment it hangs from, and how far the level's run is
- * settled.
+ * What a video level's packet carries beside its bytes: the level's tier, and on the packet that ends its run, carrying no bytes, where the run ends on the
+ * recording's picture timeline in the level's timescale.
  */
 export interface RecorderLevel {
   /**
@@ -167,15 +171,9 @@ export interface RecorderLevel {
    */
   readonly tierId: number
   /**
-   * For a fragment, the index on the recording of the served fragment it hangs from, the one its first picture falls in: the recorder's count of the
-   * served segments before it.
+   * Where the level's run ends on the recording's picture timeline, in the level's timescale, present only on the packet that ends the run.
    */
-  readonly fragment?: number
-  /**
-   * How far the level's run is settled: every served fragment whose index stands below it, each fragment of the run that hangs from one queued before
-   * this packet's turn, and every served fragment once the run has ended, the mark then `Infinity`.
-   */
-  readonly settled: number
+  readonly end?: bigint
 }
 
 /**
@@ -195,7 +193,7 @@ export interface RecorderPacket extends RecordingPacket {
 }
 
 /**
- * A video level's packet: its initialization segment, a fragment, or a settled mark that carries no bytes.
+ * A video level's packet: its initialization segment, a fragment, or the end of its run, which carries no bytes.
  */
 export type LevelPacket = RecorderPacket & { readonly level: RecorderLevel }
 
@@ -372,75 +370,205 @@ function isLevelPacket(packet: RecorderPacket): packet is LevelPacket {
   return packet.level !== undefined
 }
 
-// One segment the served writer sent, as the level writers read it: its index on the recording, the wall clocks of the keyframes it opens and closes at,
-// its close `Infinity` for a segment closed as it stands, and the picture time it opens at, in the served picture's timescale.
-interface ServedSegment {
-  readonly close: number
-  readonly index: number
-  readonly open: number
-  readonly pictureTime: bigint
+// Where a stretch from its opening keyframe closes by the one keyframe cut every writer reads: the index of its closing keyframe, and whether it reached the
+// cap.
+interface KeyframeCut {
+  readonly closing: number
+  readonly overCap: boolean
 }
 
-/* The served recording's timeline as its level writers read it: the served run in progress and each of its segments the served writer has sent. Each wall
- * clock is read once, at the keyframe that opens a run or closes a segment, and a segment opens where the one before it closed, which means a run's
- * segments lie end to end. A run is open from the served writer's opening keyframe to the run's end, and a level begins a run only while one is.
+/* The keyframe cut the served writer and each level writer read, over a stretch of pictures from its opening keyframe on: at the last keyframe once the
+ * stretch would reach the cap at the next; at the keyframe that closes a stretch between two keyframes that alone reaches it; at the first keyframe at or
+ * past the segment target from the opening one; and at the last keyframe once the stretch would reach the cap before its next keyframe arrives, or once the
+ * writer's reach presses it. The served writer's wait for the fragment holding a closing keyframe to end, which no level makes, stands at its place in that
+ * order: a keyframe it waits on ends the scan with no cut. Each writer sizes a stretch closed before a picture its own way, the served writer counting the
+ * sound it carries. The call keeps no state, which is why a writer reads it again at each step.
  */
-class ServedTimeline {
-  // The served picture's timescale, set as the recording opens.
-  timescale = 1
-  // The wall clock of the opening keyframe of the served run in progress, absent between runs.
-  openedAt?: number
-  // The index on the recording of the run's first segment, and the run's segments sent.
-  private first = 0
-  private readonly segments: ServedSegment[] = []
+function keyframeCut(pictures: readonly BufferedSample[], { octets, reached = false, waits }: {
+  readonly octets: (count: number) => number
+  readonly reached?: boolean
+  readonly waits?: (keyframe: BufferedSample) => boolean
+}): KeyframeCut | undefined {
+  const [open] = pictures
+  let last: number | undefined
 
-  // Opens a served run at a keyframe taken at the wall clock given, its first segment the index given.
-  open(index: number, wall: number): void {
-    this.first = index
-    this.openedAt = wall
-    this.segments.length = 0
-  }
+  for (let index = 1; index < pictures.length; index++) {
+    const keyframe = pictures[index]
 
-  sent(segment: ServedSegment): void {
-    this.segments.push(segment)
-  }
-
-  // Ends the served run in progress, whose segments stay readable until the next run opens.
-  end(): void {
-    this.openedAt = undefined
-  }
-
-  // The sent segment of the run a wall clock falls in, from its opening keyframe up to its closing one, absent where the clock falls in the segment in
-  // progress or outside the run.
-  segmentAt(wall: number): ServedSegment | undefined {
-    return this.segments.findLast(({ close, open }) => (open <= wall) && (wall < close))
-  }
-
-  // How far a level's run is settled whose latest fragment closed at the wall clock given, or which begins there: every served segment before the run in
-  // progress, and each of that run's sent segments that closes at or before it.
-  settledThrough(wall: number): number {
-    let settled = this.first
-
-    for (const { close } of this.segments) {
-      if (close > wall) {
-        break
-      }
-
-      settled++
+    if (!keyframe.sync) {
+      continue
     }
 
-    return settled
+    if ((last !== undefined) && (octets(index) >= SEGMENT_CAP)) {
+      return { closing: last, overCap: false }
+    }
+
+    if (waits?.(keyframe) === true) {
+      return undefined
+    }
+
+    if ((last === undefined) && (octets(index) >= SEGMENT_CAP)) {
+      return { closing: index, overCap: true }
+    }
+
+    if (keyframe.time - open.time >= SEGMENT_TARGET) {
+      return { closing: index, overCap: false }
+    }
+
+    last = index
+  }
+
+  return (last !== undefined) && (reached || (octets(pictures.length) >= SEGMENT_CAP))
+    ? { closing: last, overCap: false }
+    : undefined
+}
+
+// A keyframe of the served run as the level writers read it, and a level's own opening keyframe as its writer reads it: the numbers its buffer dates it by
+// and its decode time, never the sample, whose octets a mark must not hold.
+type KeyframeMark = Pick<BufferedSample, 'arrival' | 'decodeTime' | 'presentation' | 'wallClock'>
+
+function markOf({ arrival, decodeTime, presentation, wallClock }: BufferedSample): KeyframeMark {
+  return {
+    arrival,
+    decodeTime,
+    presentation,
+    wallClock,
+  }
+}
+
+/* The served recording's run as its level writers read it, open from the served writer's opening keyframe to the run's end, a level beginning a run only
+ * while one is: the mark of its opening keyframe and the picture time it opens at, the mark of each keyframe of the run from the opening on, those standing
+ * more than the level limit behind the picture time sent through dropped at each send, whether the run's first segment has gone, the picture time sent
+ * through and the served picture's timescale, which a recording keeps for its life. A served keyframe stands on the recording's picture timeline at the
+ * run's opening picture time plus its decode distance from the opening keyframe, since each segment the served writer cuts at a keyframe writes the
+ * decode distances between its pictures. A mark is dated on the served buffer's clock as it stands, through the buffer's own method, and the timeline holds
+ * marks only while its run is open, which the run's end closes inside the buffer's `ending`, before that clock ends.
+ *
+ * Every served position a level compares with its own is turned into the level's timescale by one division toward zero, and the two are compared in the
+ * level's ticks, which is why a level placed on a served keyframe reads at that keyframe's own converted position wherever the two meet.
+ */
+class ServedTimeline {
+  // The served picture's timescale, set as the recording opens, and the picture time the served writer has sent through.
+  timescale = 1
+  sentThrough = 0n
+  // Whether the open run's first segment has gone, which opens the gate a level's packets wait behind.
+  firstSent = false
+  private opening?: { readonly mark: KeyframeMark, readonly pictureTime: bigint }
+  private marks: KeyframeMark[] = []
+  private readonly buffer: TierBuffer
+
+  // Makes the timeline of the served tier's buffer given, which no run has opened yet.
+  constructor(buffer: TierBuffer) {
+    this.buffer = buffer
+  }
+
+  // Whether a served run is open.
+  get open(): boolean {
+    return this.opening !== undefined
+  }
+
+  // Opens a served run at its opening keyframe, the first of the keyframes given, which are those its buffer holds from it on, at the picture time given.
+  opened(keyframes: readonly BufferedSample[], pictureTime: bigint): void {
+    this.opening = {
+      mark: markOf(keyframes[0]),
+      pictureTime,
+    }
+    this.marks = keyframes.map(markOf)
+    this.firstSent = false
+    this.sentThrough = pictureTime
+  }
+
+  // Marks a keyframe the open run brings.
+  mark(keyframe: BufferedSample): void {
+    if (this.opening !== undefined) {
+      this.marks.push(markOf(keyframe))
+    }
+  }
+
+  // The served writer sent a segment of the open run through the picture time given, and the marks the limit leaves behind go.
+  sent(pictureTime: bigint): void {
+    const limit = BigInt(LEVEL_LIMIT * this.timescale)
+    const kept = this.marks.findIndex(mark => pictureTime - this.positionOf(mark) <= limit)
+
+    this.firstSent = true
+    this.sentThrough = pictureTime
+    this.marks = (kept === -1)
+      ? []
+      : this.marks.slice(kept)
+  }
+
+  // Ends the open run, and its marks go with it.
+  end(): void {
+    this.opening = undefined
+    this.marks = []
+    this.firstSent = false
+  }
+
+  // The picture time the open run opened at, in the timescale given.
+  openingAt(timescale: number): bigint {
+    return this.converted(this.opening!.pictureTime, timescale)
+  }
+
+  // The picture time sent through, in the timescale given.
+  sentAt(timescale: number): bigint {
+    return this.converted(this.sentThrough, timescale)
+  }
+
+  // Whether a keyframe of the length given in the timescale given, dated as given, stands at or after the open run's opening keyframe less half its own
+  // picture, compared exactly: twice the distance in milliseconds times the timescale against the length in ticks times a thousand.
+  admits(date: number, length: number, timescale: number): boolean {
+    return 2 * (date - this.dateOf(this.opening!.mark)) * timescale + length * 1000 >= 0
+  }
+
+  // Where a keyframe dated as given stands by the dates, in the timescale given: the open run's opening picture time plus the distance between its date
+  // and the opening keyframe's, in milliseconds times the timescale over a thousand, divided toward zero.
+  byDates(date: number, timescale: number): bigint {
+    return this.openingAt(timescale) + BigInt(date - this.dateOf(this.opening!.mark)) * BigInt(timescale) / 1000n
+  }
+
+  /* Where a level keyframe of the length given in the timescale given, dated as given, stands: exactly where the first mark of the open run stands whose date
+   * lies within half that keyframe's picture of its own, compared as `admits` compares, or else where the dates put it.
+   */
+  place(date: number, length: number, timescale: number): bigint {
+    const mark = this.marks.find(mark => 2 * Math.abs(date - this.dateOf(mark)) * timescale <= length * 1000)
+
+    return (mark === undefined)
+      ? this.byDates(date, timescale)
+      : this.converted(this.positionOf(mark), timescale)
+  }
+
+  // Whether a level's reach in the timescale given stands more than the level limit behind the picture time sent through.
+  behind(reach: bigint, timescale: number): boolean {
+    return this.sentAt(timescale) - reach > BigInt(LEVEL_LIMIT * timescale)
+  }
+
+  // A mark's date on the served buffer's clock as it stands.
+  private dateOf(mark: KeyframeMark): number {
+    return this.buffer.takenAt(mark)
+  }
+
+  // Where a mark of the open run stands on the recording's picture timeline, in the served picture's timescale.
+  private positionOf(mark: KeyframeMark): bigint {
+    const { mark: opening, pictureTime } = this.opening!
+
+    return pictureTime + mark.decodeTime - opening.decodeTime
+  }
+
+  // A served position turned into the timescale given, by the one division toward zero.
+  private converted(position: bigint, timescale: number): bigint {
+    return position * BigInt(timescale) / BigInt(this.timescale)
   }
 }
 
 // Why a level's run ended while its recording goes on, as its level-ended debug event names it.
-type LevelEnd = 'description' | 'displaced' | 'failed' | 'run-ended' | 'served-run-ended'
+type LevelEnd = 'description' | 'displaced' | 'failed' | 'limit' | 'run-ended' | 'served-run-ended'
 
 // The words each such end is told in.
 const LEVEL_ENDS: Record<LevelEnd, string> = {
   'description': 'a new description of its stream ended it',
   'displaced': 'its place in its camera buffer was taken off',
   'failed': 'its own reading failed',
+  'limit': `it stood more than ${LEVEL_LIMIT} seconds of picture apart from what the served tier has sent`,
   'run-ended': 'its stream\'s run ended',
   'served-run-ended': 'the served tier\'s run ended',
 }
@@ -460,56 +588,57 @@ interface LevelCarrier {
 }
 
 /* One run of a level as its writer writes it: the description it opened on, the longest a fragment closed as it stands spans, in the picture's ticks
- * rounded down, the decode time of its next picture once its first fragment is placed, the sequence number of its next fragment, the duration its last
- * fragment wrote for its newest picture, the wall clock it has passed, its first keyframe's until a fragment closes at a keyframe, and the settled mark
- * its latest packet carried.
+ * rounded down, the mark of the keyframe its place is read from until its first fragment is placed, the decode time of its next picture once it is, which
+ * is the end of its newest fragment on the recording's picture timeline, the sequence number of its next fragment, the duration its last fragment wrote for
+ * its newest picture, and the length its fragments held behind the gate write, in the picture's ticks.
  */
 interface LevelRun {
   readonly video: Mp4StreamVideoTrack
   readonly longest: bigint
+  opening: KeyframeMark
   next?: bigint
   sequenceNumber: number
   pictureDuration: number
-  passed: number
-  settled: number
+  held: bigint
 }
 
-// A level's fragment as its rules cut it: its pictures and the duration it writes for each, the keyframe the next fragment opens on and the wall clock it
-// was taken at, each absent for a fragment closed as it stands, and whether it reached the cap.
+// A level's fragment as its rules cut it: its pictures and the duration it writes for each, the keyframe the next fragment opens on, absent for a fragment
+// closed as it stands, and whether it reached the cap.
 interface LevelCut {
   readonly durations: readonly number[]
   readonly pictures: readonly BufferedSample[]
   readonly next?: BufferedSample
-  readonly closed?: number
   readonly overCap: boolean
 }
-
-// What a level writer holds back until the served segment a fragment hangs from has been sent, in order: an initialization segment, a fragment with the
-// wall clock it opened at and its run, and a run's end.
-type HeldLevelPacket = { readonly data: Buffer, readonly kind: 'initialization', readonly run: LevelRun }
-  | { readonly cut: LevelCut, readonly kind: 'fragment', readonly opened: number, readonly run: LevelRun }
-  | { readonly kind: 'end' }
 
 /* One video level of an open recording, each recorded tier but the served one: its writer and its place in its tier's buffer, held at the keyframe its
  * fragment in progress opens on. It makes no admission decision and ends no recording, since the served tier alone decides a recording.
  *
- * A level begins once the served recording has opened a run, at the first keyframe its buffer keeps taken at or after that run's opening keyframe on the
- * wall clock that a decoder can read, the keyframes before it passed over, and writes a video-only initialization segment from that keyframe. Each of its
- * fragments, video only, closes at its first keyframe taken at or after the close of the served segment its first picture falls in, read once the served
- * writer has sent that segment; earlier at its last keyframe once its newest picture stands within `SOUND_WAIT` of its reach, the camera buffer's longest
- * reach at its own tier's prebuffer, which its own buffer trims at, and which keeps its place out of that trim; and by the served cut's cap rule, at its
- * last keyframe once it would reach the cap, a stretch that alone reaches it closing at the
- * keyframe that ends it with one `segment-over-cap` problem. A closed fragment waits in the writer until the served segment its first picture falls in has
- * been sent, then goes into the recording's queue behind it, naming it. The run's first fragment takes that segment's picture time plus the wall clock from
- * the segment's opening keyframe as its decode time, in the level's timescale, and every later picture follows by the stream's own durations. Each packet
- * carries how far the run is settled, and a served segment's send that moves the mark with nothing waiting to carry it queues a mark of its own.
+ * A level begins while the served recording's run is open, at the first keyframe its buffer keeps that a decoder can read, whose date is at or after the
+ * served run's opening keyframe's less half its own picture and whose position by those dates stands inside the level limit, each date read on its own
+ * buffer's clock as it stands, the keyframes before it passed over, and writes a video-only initialization segment from that keyframe. Each of its
+ * fragments, video only, closes by the served writer's keyframe cut, sized without sound and with none of the served writer's waits: at its first keyframe
+ * at or past the segment target from the one it opened on, or by the cap's forms, a stretch that alone reaches the cap closing at the keyframe that ends it
+ * with one `segment-over-cap` problem, and earlier at its last keyframe once its newest picture stands within `SOUND_WAIT` of its reach, the camera
+ * buffer's longest reach at its own tier's prebuffer, which its own buffer trims at, and which keeps its place out of that trim. It reads the cut at each
+ * keyframe it takes, at each picture the reach presses and at each fragment's end, and waits on no send.
  *
- * A run ends at its own stream's run end, a new description's among them, its fragment in progress closed as it stands, and a later keyframe begins a new
- * run with a new initialization segment. At the served run's end and the recording's, its fragment in progress closes as it stands with the pictures taken
- * before the close of the served segment it hangs from, every picture where that segment closed as it stands, and goes with that segment where it was never
- * sent, as does each fragment still waiting on one. A displacement of its place, or a throw of its own reading outside its buffer's step, ends the level
- * for the rest of its recording, as the served recording's own place ends it. Every run's end queues a settled mark of `Infinity`, and one that ends while
- * the recording goes on is told on the `level-ended` debug event.
+ * A run is placed once, as its first fragment closes, each date on its own buffer's clock as it then stands: exactly where the first keyframe of the served
+ * run stands whose date lies within half the level keyframe's picture of the level's opening keyframe's, which places a level that shares the served
+ * tier's keyframes on them, or else at the served opening's picture time plus the two opening keyframes' dates' distance. A first fragment that reads as
+ * before the served opening is dropped, and the place is read again as the next one closes. Every later decode time follows by the durations written.
+ * Nothing of a run goes into the recording's queue before the served run's first segment is sent: until then its packets wait in the writer, in order,
+ * and after it each goes as it is written.
+ *
+ * A run ends at its own stream's run end, a new description's among them, its fragment in progress closed as it stands, and ends at its reach, the end of
+ * its newest fragment. At the served run's end and the recording's, its fragment in progress closes as it stands with the pictures placed before the
+ * picture time sent through, and the run ends at the served end. A run that stands more than the level limit apart from what the served tier has sent
+ * ends, and the level begins again: one that holds more than the limit behind a gate still shut drops what it held and begins again at its place, its
+ * fragment in progress the new run's first, and one whose reach stands more than the limit behind the picture time sent through ends at its reach, its
+ * fragment in progress going, and begins again at its next keyframe inside the limit. A displacement of its place, or a throw of its own reading outside
+ * its buffer's step, ends the level for the rest of its recording, its fragment in progress going, as the served recording's own place ends it. A run's
+ * end queues a packet naming where the run ends, which a gate that never opens drops with the rest of the run, and one that ends while the recording goes
+ * on is told on the `level-ended` debug event.
  */
 class LevelWriter implements BufferPlace {
   keyframe?: BufferedSample
@@ -519,9 +648,8 @@ class LevelWriter implements BufferPlace {
   private readonly routes: LevelRoutes
   // The run in progress, absent while the level waits for a keyframe to begin one.
   private run?: LevelRun
-  // The wall clock the fragment in progress opened at, read once at its opening keyframe.
-  private opened = 0
-  private readonly held: HeldLevelPacket[] = []
+  // The packets that wait behind the gate, in order, each with its run.
+  private held: { readonly packet: LevelPacket, readonly run: LevelRun }[] = []
   // Whether its stream's next run end follows a new description, and whether the level writes no more in its recording.
   private redescribed = false
   private done = false
@@ -549,37 +677,37 @@ class LevelWriter implements BufferPlace {
       return
     }
 
-    for (const sample of this.buffer.samples) {
-      if (this.begins(sample)) {
-        return
-      }
-    }
+    this.beginAt(this.buffer.samples)
   }
 
-  // The served writer sent a segment: the level queues what waited on it, closes its fragment in progress where that segment's close lets it, and
-  // queues a settled mark the send moved where nothing else carries it.
+  // The served writer sent a segment: the run's first opens the gate, which queues what the level holds, in order, and a run the send leaves more than the
+  // limit behind ends.
   servedSent(): void {
-    this.release()
-    this.cut()
-    this.mark()
+    for (const { packet } of this.held.splice(0)) {
+      this.carrier.push(packet)
+    }
+
+    this.limit()
   }
 
   /**
-   * Ends the level's run at the served run's end or the recording's: its fragment in progress closes as it stands up to the close of the served segment it
-   * hangs from, or goes with that segment where it was never sent, as does each fragment still waiting on one.
+   * Ends the level's run at the served run's end or the recording's: its fragment in progress closes as it stands with the pictures placed before the
+   * picture time sent through, and the run ends there. What waits behind a gate that never opened is dropped, and tells the served recording nothing.
    * @param cause - Why the run ended while the recording goes on, absent at the recording's end.
    */
   end(cause?: LevelEnd): void {
-    if (this.keyframe !== undefined) {
-      const segment = this.carrier.timeline.segmentAt(this.opened)
+    const { run } = this
 
-      if (segment !== undefined) {
-        this.closeAsItStands(segment.close)
-      }
+    if (run !== undefined) {
+      const served = this.carrier.timeline.sentAt(run.video.timescale)
+
+      this.closeAsItStands(served)
+      this.endRun(cause, served)
     }
 
-    this.release(true)
-    this.endRun(cause)
+    if (!this.carrier.timeline.firstSent) {
+      this.held = []
+    }
   }
 
   // Ends the level with its recording, giving its place up in the same turn as the served writer's. Safe to call more than once.
@@ -590,31 +718,23 @@ class LevelWriter implements BufferPlace {
   }
 
   /* Runs a step the served writer asks of the level, outside the level buffer's own step: a throw of the level's reading raises one library-failure
-   * naming its tier, takes its place off, ends its run with nothing it held, and the level writes no more in its recording. Nothing a level does ends the
-   * hub's recording.
+   * naming its tier, takes its place off, ends its run at its reach with nothing it held, and the level writes no more in its recording. Nothing a level
+   * does ends the hub's recording.
    */
   guard(step: () => void): void {
     try {
       step()
     } catch (error) {
-      const begun = this.run !== undefined
-
       this.routes.failed(error)
       this.done = true
-      this.keyframe = undefined
-      this.run = undefined
-      this.held.length = 0
       this.buffer.givePlaceUp(this)
-      this.carrier.push(this.endMark())
-
-      if (begun) {
-        this.routes.ended('failed')
-      }
+      this.endRun('failed')
+      this.held = []
     }
   }
 
-  /* A level that waits begins at a keyframe the served run lets it begin at, and one with a run in progress closes what it can at a picture its newest
-   * stands within `SOUND_WAIT` of the reach, with no wait for the fragment's end.
+  /* A level that waits begins at a keyframe the served run lets it begin at, and one with a run in progress reads its cut at each keyframe and at a
+   * picture its newest stands within `SOUND_WAIT` of the reach at, with no wait for the fragment's end.
    */
   taken(sample: BufferedSample): void {
     if (this.done || (sample.track.medium !== 'video')) {
@@ -627,7 +747,7 @@ class LevelWriter implements BufferPlace {
       return
     }
 
-    if (pressed(this.keyframe, sample, this.prebuffer)) {
+    if (sample.sync || pressed(this.keyframe, sample, this.prebuffer)) {
       this.cut()
     }
   }
@@ -641,7 +761,8 @@ class LevelWriter implements BufferPlace {
     this.redescribed = true
   }
 
-  // The end of its stream's run closes the fragment in progress as it stands and ends the run, and the level waits for a keyframe to begin another.
+  // The end of its stream's run closes the fragment in progress as it stands and ends the run at its reach, and the level waits for a keyframe to begin
+  // another.
   ending(): void {
     const cause = this.redescribed
       ? 'description'
@@ -649,11 +770,11 @@ class LevelWriter implements BufferPlace {
 
     this.redescribed = false
 
-    if (this.keyframe === undefined) {
+    if (this.run === undefined) {
       return
     }
 
-    this.closeAsItStands(Infinity)
+    this.closeAsItStands()
     this.endRun(cause)
   }
 
@@ -661,60 +782,64 @@ class LevelWriter implements BufferPlace {
   // the level writes no more in its recording.
   displaced(): void {
     this.done = true
-    this.keyframe = undefined
     this.endRun('displaced')
   }
 
-  // Begins a run at a keyframe a decoder can read, taken at or after the served run's opening keyframe, while a served run is open, and answers whether it did.
+  // Begins a run at the first keyframe among the samples given that the served run lets it begin at.
+  private beginAt(samples: readonly BufferedSample[]): void {
+    for (const sample of samples) {
+      if (this.begins(sample)) {
+        return
+      }
+    }
+  }
+
+  /* Begins a run, while a served run is open, at a keyframe a decoder can read whose date stands at or after the served opening keyframe's less half its
+   * own picture, and whose position by those dates stands inside the level limit, and answers whether it did. Its initialization segment waits behind the
+   * gate, and the fragments its buffer already holds whole close at once.
+   */
   private begins(sample: BufferedSample): boolean {
-    const openedAt = this.carrier.timeline.openedAt
+    const { timeline } = this.carrier
     const video = this.buffer.tracks?.video
 
-    if (!sample.sync || (sample.track.medium !== 'video') || (openedAt === undefined) || (video === undefined) || !decodable(sample.data, video.parameterSets)) {
+    if (!sample.sync || (sample.track.medium !== 'video') || !timeline.open || (video === undefined) || !decodable(sample.data, video.parameterSets)) {
       return false
     }
 
-    const wall = this.buffer.takenAt(sample)
+    const date = this.buffer.takenAt(sample)
+    const { timescale } = video
 
-    if (wall < openedAt) {
+    if (!timeline.admits(date, sample.duration ?? 0, timescale) || timeline.behind(timeline.byDates(date, timescale), timescale)) {
       return false
     }
 
     const run: LevelRun = {
-      longest: BigInt(longestReach(this.prebuffer)) * BigInt(video.timescale) / 1000n,
-      passed: wall,
+      held: 0n,
+      longest: BigInt(longestReach(this.prebuffer)) * BigInt(timescale) / 1000n,
+      opening: markOf(sample),
       pictureDuration: 0,
       sequenceNumber: 1,
-      settled: 0,
       video,
     }
 
     this.run = run
     this.keyframe = sample
-    this.opened = wall
-    this.held.push({
-      data: writeKeyframeInitializationSegment({ keyframe: sample.data, video }),
-      kind: 'initialization',
-      run,
-    })
-    this.release()
-    this.cut()
+    this.queue(this.packet(writeKeyframeInitializationSegment({ keyframe: sample.data, video })), run)
+    this.cut(true)
 
     return true
   }
 
-  // Closes each fragment the buffer holds whole from the place on.
-  private cut(): void {
+  // Closes each fragment the buffer holds whole from the place on, reading the limit at each, its gate's half aside where a begin makes the closes.
+  private cut(begun = false): void {
     for (let fragment = this.closing(); fragment !== undefined; fragment = this.closing()) {
       this.close(fragment)
+      this.limit(begun)
     }
   }
 
-  /* The fragment the place opens that can close now, if one can: at the last keyframe before the fragment would reach the cap, at the keyframe that ends a
-   * stretch that alone reaches it, at the first keyframe taken at or after the close of the served segment the fragment hangs from once that segment has
-   * been sent, or at the last keyframe once the fragment would reach the cap before its next keyframe arrives or its newest picture stands within
-   * `SOUND_WAIT` of the reach. The call keeps no state, reading the buffer's walk again each time.
-   */
+  // The fragment the place opens that can close now, if one can, by the keyframe cut every writer reads, sized without sound and pressed by the level's
+  // reach. The call keeps no state, reading the buffer's walk again each time.
   private closing(): LevelCut | undefined {
     const open = this.keyframe
 
@@ -723,164 +848,103 @@ class LevelWriter implements BufferPlace {
     }
 
     const { pictures } = this.buffer.walk(open)
-    const bound = this.carrier.timeline.segmentAt(this.opened)?.close
-    let last: number | undefined
+    const cut = keyframeCut(pictures, {
+      octets: count => segmentOctets(pictures, count),
+      reached: pressed(open, pictures.at(-1)!, this.prebuffer),
+    })
 
-    for (let index = 1; index < pictures.length; index++) {
-      const keyframe = pictures[index]
-
-      if (!keyframe.sync) {
-        continue
-      }
-
-      if ((last !== undefined) && (segmentOctets(pictures, index) >= SEGMENT_CAP)) {
-        return this.cutAt(pictures, last, false)
-      }
-
-      if ((last === undefined) && (segmentOctets(pictures, index) >= SEGMENT_CAP)) {
-        return this.cutAt(pictures, index, true)
-      }
-
-      if ((bound !== undefined) && (this.buffer.takenAt(keyframe) >= bound)) {
-        return this.cutAt(pictures, index, false)
-      }
-
-      last = index
+    if (cut === undefined) {
+      return undefined
     }
 
-    return (last !== undefined) && ((segmentOctets(pictures, pictures.length) >= SEGMENT_CAP) || pressed(open, pictures.at(-1)!, this.prebuffer))
-      ? this.cutAt(pictures, last, false)
-      : undefined
-  }
-
-  // The fragment of the pictures before a closing keyframe, each at the duration the buffer settled.
-  private cutAt(pictures: readonly BufferedSample[], close: number, overCap: boolean): LevelCut {
-    const next = pictures[close]
-    const cut = pictures.slice(0, close)
+    const closed = pictures.slice(0, cut.closing)
 
     return {
-      closed: this.buffer.takenAt(next),
-      durations: pictureDurations(cut, this.run!.pictureDuration),
-      next,
-      overCap,
-      pictures: cut,
+      durations: pictureDurations(closed, this.run!.pictureDuration),
+      next: pictures[cut.closing],
+      overCap: cut.overCap,
+      pictures: closed,
     }
   }
 
-  /* Closes the fragment in progress as it stands, from its keyframe to the newest picture taken before the bound, bounded at the longest reach as the served
-   * writer's own close as it stands is. A fragment whose pictures span no time is dropped.
+  // Closes a fragment at its keyframe, placing the run first where it is the run's first, and moves the place to the next fragment's keyframe. A first
+  // fragment the place reads as before the served opening is dropped, and the next fragment's keyframe is the one the place is read from.
+  private close(cut: LevelCut): void {
+    const run = this.run!
+    const decodeTime = run.next ?? this.placed(cut.pictures[0], run)
+
+    this.keyframe = cut.next
+    run.pictureDuration = cut.durations.at(-1)!
+
+    if (decodeTime === undefined) {
+      run.opening = markOf(cut.next!)
+
+      return
+    }
+
+    this.write(cut, decodeTime)
+  }
+
+  /* Closes the fragment in progress as it stands, from its keyframe to the newest picture the buffer took, or to the newest placed before the bound given,
+   * bounded at the longest reach as the served writer's own close as it stands is, the run placed first where it is the run's first. A fragment whose
+   * pictures span no time, or that reads as before the served opening, is dropped.
    */
-  private closeAsItStands(bound: number): void {
-    const { pictures: walked } = this.buffer.walk(this.keyframe!)
-    const after = (bound === Infinity)
-      ? -1
-      : walked.findIndex((picture, index) => (index > 0) && (this.buffer.takenAt(picture) >= bound))
-    const before = (after === -1)
-      ? walked
-      : walked.slice(0, after)
-    const { durations, pictures } = standing(before, this.run!.pictureDuration, this.run!.longest)
+  private closeAsItStands(bound?: bigint): void {
+    const run = this.run!
+    const open = this.keyframe!
+    const decodeTime = run.next ?? this.placed(open, run)
 
     this.keyframe = undefined
+
+    if (decodeTime === undefined) {
+      return
+    }
+
+    const { pictures: walked } = this.buffer.walk(open)
+    let before = walked.length
+
+    if (bound !== undefined) {
+      let position = decodeTime
+
+      for (const [index, duration] of pictureDurations(walked, run.pictureDuration).entries()) {
+        if (position >= bound) {
+          before = index
+          break
+        }
+
+        position += BigInt(duration)
+      }
+    }
+
+    const { durations, pictures } = standing(walked.slice(0, before), run.pictureDuration, run.longest)
 
     if (durations.reduce((total, duration) => total + duration, 0) === 0) {
       return
     }
 
-    this.close({ durations, overCap: segmentOctets(pictures, pictures.length) >= SEGMENT_CAP, pictures })
+    run.pictureDuration = durations.at(-1)!
+    this.write({ durations, overCap: segmentOctets(pictures, pictures.length) >= SEGMENT_CAP, pictures }, decodeTime)
   }
 
-  // Holds a closed fragment until the served segment it hangs from has been sent, and moves the place to the next fragment's keyframe.
-  private close(cut: LevelCut): void {
+  // Where a run's first fragment, whose opening keyframe is given, stands as it closes, as the served timeline places a keyframe dated on the level's own
+  // clock as it stands, and none for one that stands before the served opening.
+  private placed(open: BufferedSample, run: LevelRun): bigint | undefined {
+    const { timeline } = this.carrier
+    const { timescale } = run.video
+    const place = timeline.place(this.buffer.takenAt(open), open.duration ?? 0, timescale)
+
+    return (place < timeline.openingAt(timescale))
+      ? undefined
+      : place
+  }
+
+  // Writes a closed fragment at the decode time given, which the next follows by the durations written, and queues it, or holds it behind the gate.
+  private write({ durations, overCap, pictures }: Pick<LevelCut, 'durations' | 'overCap' | 'pictures'>, decodeTime: bigint): void {
     const run = this.run!
+    const length = BigInt(durations.reduce((total, duration) => total + duration, 0))
 
-    run.pictureDuration = cut.durations.at(-1)!
-    this.held.push({
-      cut,
-      kind: 'fragment',
-      opened: this.opened,
-      run,
-    })
-    this.keyframe = cut.next
-    this.opened = cut.closed ?? this.opened
-
-    if (cut.overCap) {
-      this.routes.capped()
-    }
-
-    this.release()
-  }
-
-  // Ends the run in progress, queuing its end behind what it holds, and tells of an end while the recording goes on.
-  private endRun(cause?: LevelEnd): void {
-    if (this.run === undefined) {
-      return
-    }
-
-    this.run = undefined
-    this.keyframe = undefined
-    this.held.push({ kind: 'end' })
-    this.release()
-
-    if (cause !== undefined) {
-      this.routes.ended(cause)
-    }
-  }
-
-  /* Queues what the level holds, in order, while each fragment's served segment has been sent. A final release, at the served run's end or the recording's,
-   * drops a fragment whose served segment never was, and queues what follows it.
-   */
-  private release(final = false): void {
-    const { push, timeline } = this.carrier
-
-    for (let held = this.held.at(0); held !== undefined; held = this.held.at(0)) {
-      if (held.kind !== 'fragment') {
-        this.held.shift()
-        push((held.kind === 'end')
-          ? this.endMark()
-          : this.packet(held.data, held.run))
-        continue
-      }
-
-      const segment = timeline.segmentAt(held.opened)
-
-      if ((segment === undefined) && !final) {
-        return
-      }
-
-      this.held.shift()
-
-      if (segment !== undefined) {
-        push(this.fragmentPacket(held, segment))
-      }
-    }
-  }
-
-  // Queues a settled mark of its own where a served segment's send moved the run's mark and nothing waits to carry it.
-  private mark(): void {
-    const { run } = this
-
-    if ((run === undefined) || (this.held.length > 0) || (this.carrier.timeline.settledThrough(run.passed) <= run.settled)) {
-      return
-    }
-
-    this.carrier.push(this.packet(Buffer.alloc(0), run))
-  }
-
-  /* Writes a held fragment behind the served segment it hangs from. The run's first fragment places the run on the served timeline at that segment's picture
-   * time plus the wall clock from the segment's opening keyframe to the fragment's, in the level's timescale, and every later one follows by the durations
-   * written before it.
-   */
-  private fragmentPacket({ cut: { closed, durations, pictures }, opened, run }: Extract<HeldLevelPacket, { kind: 'fragment' }>, segment: ServedSegment): LevelPacket {
-    const timescale = BigInt(run.video.timescale)
-
-    run.next ??= segment.pictureTime * timescale / BigInt(this.carrier.timeline.timescale) + BigInt(opened - segment.open) * timescale / 1000n
-
-    const decodeTime = run.next
-
-    run.next += BigInt(durations.reduce((total, duration) => total + duration, 0))
-    run.passed = closed ?? run.passed
-
-    return this.packet(writeSegment({
+    run.next = decodeTime + length
+    this.queue(this.packet(writeSegment({
       sequenceNumber: run.sequenceNumber++,
       video: {
         decodeTime,
@@ -891,28 +955,97 @@ class LevelWriter implements BufferPlace {
           sync,
         })),
       },
-    }), run, segment.index)
-  }
+    })), run, length)
 
-  // A packet of the level's run, carrying how far the run is settled, and for a fragment the served segment it hangs from.
-  private packet(data: Buffer, run: LevelRun, fragment?: number): LevelPacket {
-    run.settled = this.carrier.timeline.settledThrough(run.passed)
-
-    return {
-      data,
-      isLast: false,
-      level: (fragment === undefined)
-        ? { settled: run.settled, tierId: this.buffer.tierId }
-        : { fragment, settled: run.settled, tierId: this.buffer.tierId },
+    if (overCap) {
+      this.routes.capped()
     }
   }
 
-  // The settled mark of a run's end, which settles every served fragment.
-  private endMark(): LevelPacket {
+  /* Ends a run that stands more than the level limit apart from what the served tier has sent, and begins the level again at its next keyframe inside the
+   * limit. The gate's half, read at each close its own stream brings, at a picture it takes and at its fragment's end, and never at a begin's closes, which
+   * close only what its buffer already held, a stretch the buffer bounds, ends a run whose fragments held behind the gate write more than the limit with
+   * nothing queued, everything it held dropped, and begins again at its place. The reach's half, read at each served send and at each of the level's
+   * closes, ends a run whose reach stands more than the limit behind the picture time sent through at its reach, its fragment in progress going, and begins
+   * again past its place. Each end raises no problem.
+   */
+  private limit(begun = false): void {
+    const { run } = this
+    const from = this.keyframe
+
+    if ((run === undefined) || (from === undefined)) {
+      return
+    }
+
+    const { timeline } = this.carrier
+    const { timescale } = run.video
+
+    if (!begun && !timeline.firstSent && (run.held > BigInt(LEVEL_LIMIT * timescale))) {
+      this.held = this.held.filter(held => held.run !== run)
+      this.run = undefined
+      this.keyframe = undefined
+      this.routes.ended('limit')
+      this.beginAt(this.buffer.walk(from).pictures)
+
+      return
+    }
+
+    const reach = this.reach(run)
+
+    if (timeline.behind(reach, timescale)) {
+      this.endRun('limit', reach)
+      this.beginAt(this.buffer.walk(from).pictures.slice(1))
+    }
+  }
+
+  // How far a run reaches on the recording's picture timeline, in its own timescale: the end of its newest fragment, and until its first is placed, the
+  // position of the keyframe its place is read from by the dates as they stand.
+  private reach(run: LevelRun): bigint {
+    const { timescale } = run.video
+
+    return run.next ?? this.carrier.timeline.byDates(this.buffer.takenAt(run.opening), timescale)
+  }
+
+  // Ends the run in progress where the end given names, its reach unless named, queuing its end packet behind what it holds, and tells of an end while the
+  // recording goes on.
+  private endRun(cause?: LevelEnd, end?: bigint): void {
+    const { run } = this
+
+    if (run === undefined) {
+      return
+    }
+
+    const at = end ?? this.reach(run)
+
+    this.run = undefined
+    this.keyframe = undefined
+    this.queue(this.packet(Buffer.alloc(0), at), run)
+
+    if (cause !== undefined) {
+      this.routes.ended(cause)
+    }
+  }
+
+  // Queues a packet of a run once the served run's first segment has gone, and until then holds it behind the gate, counting the length a fragment writes.
+  private queue(packet: LevelPacket, run: LevelRun, length = 0n): void {
+    if (this.carrier.timeline.firstSent) {
+      this.carrier.push(packet)
+
+      return
+    }
+
+    this.held.push({ packet, run })
+    run.held += length
+  }
+
+  // A packet of the level, and for the end of its run, where the run ends.
+  private packet(data: Buffer, end?: bigint): LevelPacket {
     return {
-      data: Buffer.alloc(0),
+      data,
       isLast: false,
-      level: { settled: Infinity, tierId: this.buffer.tierId },
+      level: (end === undefined)
+        ? { tierId: this.buffer.tierId }
+        : { end, tierId: this.buffer.tierId },
     }
   }
 }
@@ -955,9 +1088,10 @@ class LevelWriter implements BufferPlace {
  * a close to the hub.
  *
  * Beside it the recording writes each recorded tier but the served one as a video level, telling each level of every run it opens, every segment it sends
- * and every end through the timeline the levels read, and each level's packets go into its one queue behind the segment they hang from. A level's throw
- * outside its own buffer's step is that level's alone. At the stream's close the recording ends every level and hands over each level packet its queue
- * still holds, which the stream's aborted loop leaves unread.
+ * and every end, and keeping the timeline the levels read: each run's opening keyframe and picture time, a mark of each of the run's keyframes, and how far
+ * it has sent. Each level's packets go into its one queue behind the run's first segment. A level's throw outside its own buffer's step is that level's
+ * alone. At the stream's close the recording ends every level and hands over each level packet its queue still holds, which the stream's aborted loop
+ * leaves unread.
  */
 class OpenRecording implements BufferPlace {
   keyframe?: BufferedSample
@@ -989,11 +1123,9 @@ class OpenRecording implements BufferPlace {
   private droppedSamples = 0
   // Whether the recording's stream has handed it a picture since it took its place at the hub's open, which a hub's TIMEOUT close reads.
   private pictured = false
-  // The video levels written beside the recording, the served timeline they read, and the wall clock the place's keyframe was taken at, read once as the
-  // place takes it.
+  // The video levels written beside the recording, and the served timeline they read.
   readonly levels: readonly LevelWriter[]
-  private readonly timeline = new ServedTimeline()
-  private keyframeWall = 0
+  private readonly timeline: ServedTimeline
 
   /* Makes a recording that waits until it opens, its place not yet taken, reaching by the served tier's prebuffer, with a level writer for each level's
    * buffer given, each waiting with it and reaching by its own tier's prebuffer: a level kept to the served tier's reach would be pressed past what its own
@@ -1006,6 +1138,8 @@ class OpenRecording implements BufferPlace {
     readonly sound: boolean
     readonly streamId: number
   }) {
+    this.timeline = new ServedTimeline(buffer)
+
     const carrier: LevelCarrier = {
       push: (packet) => {
         this.queue.push(packet)
@@ -1102,7 +1236,8 @@ class OpenRecording implements BufferPlace {
   /* A recording holding no keyframe takes its place at the first the buffer keeps: a waiting recording opens there where the buffer is ready, a keyframe
    * a decoder cannot read passed over, its lead-up's first where the stream brings one, and an opened one carries on there after a run's end, the
    * lead-up a restart brings included. A clip can therefore repeat video the restart hands over again, and it loses none: the repeat stands in the clip's
-   * time like any other video. Sound timed inside a segment already sent is counted as dropped.
+   * time like any other video. Each later keyframe of an open run is marked on the levels' timeline. Sound timed inside a segment already sent is counted
+   * as dropped.
    */
   taken(sample: BufferedSample): void {
     if (sample.track.medium === 'video') {
@@ -1117,6 +1252,8 @@ class OpenRecording implements BufferPlace {
         } else if (this.buffer.ready && (video !== undefined)) {
           this.open(sample, video)
         }
+      } else if (sample.sync) {
+        this.timeline.mark(sample)
       }
 
       // A place this picture brings within `SOUND_WAIT` of the reach sends what it can at this picture, with no wait for the fragment's end: the pictures
@@ -1235,8 +1372,9 @@ class OpenRecording implements BufferPlace {
   }
 
   /* Takes every video level packet still to go at the stream's close, which the stream's loop leaves unread once its abort has run: each level ends as
-   * the recording's end ends it, a fragment in progress whose served segment was sent closing as it stands at that segment's close, and every level packet
-   * the queue holds leaves it in order. A level's fragment whose served segment the loop never read is among them, and the served recording drops it.
+   * the recording's end ends it, its fragment in progress closing as it stands with the pictures placed before the picture time sent through, and every
+   * level packet the queue holds leaves it in order. A level's fragment that starts past the last served fragment the loop read is among them, which the
+   * served recording keeps waiting and drops at its own end.
    */
   closeLevels(): LevelPacket[] {
     for (const level of this.levels) {
@@ -1315,13 +1453,14 @@ class OpenRecording implements BufferPlace {
     }
   }
 
-  /* The segment the place opens that can leave now, if one can: closed at the first keyframe at or past the target, or at the last keyframe before the
-   * segment would reach the cap, or, for a stretch that alone reaches the cap, at the keyframe that closes it. A segment whose closing keyframe arrived in a
-   * fragment that has not ended waits for that fragment's end, and then for its sound: it leaves at the first fragment's end that finds every sound timed
-   * inside it arrived, or the newest picture standing `SOUND_WAIT` past its closing keyframe, which bounds the wait of a stream whose sound has stopped,
-   * or within `SOUND_WAIT` of the recording's longest reach, which `taken` reads at each picture too. The call keeps no state and arms no timer, reading
-   * the buffer's walk again each time, which is why a held segment whose late sound takes it to the cap is cut by the cap's own rule at the next call. An
-   * end that drops the segment in progress drops a held segment with it, and one that closes it as it stands closes a held segment with what follows it.
+  /* The segment the place opens that can leave now, if one can, by the keyframe cut every writer reads, sized with the sound timed before each keyframe:
+   * closed at the first keyframe at or past the target, or at the last keyframe before the segment would reach the cap, or, for a stretch that alone
+   * reaches the cap, at the keyframe that closes it. A segment whose closing keyframe arrived in a fragment that has not ended waits for that fragment's end,
+   * and then for its sound: it leaves at the first fragment's end that finds every sound timed inside it arrived, or the newest picture standing
+   * `SOUND_WAIT` past its closing keyframe, which bounds the wait of a stream whose sound has stopped, or within `SOUND_WAIT` of the recording's longest
+   * reach, which `taken` reads at each picture too. The call keeps no state and arms no timer, reading the buffer's walk again each time, which is why a
+   * held segment whose late sound takes it to the cap is cut by the cap's own rule at the next call. An end that drops the segment in progress drops a held
+   * segment with it, and one that closes it as it stands closes a held segment with what follows it.
    */
   private closing(): Segment | undefined {
     const open = this.keyframe
@@ -1332,43 +1471,26 @@ class OpenRecording implements BufferPlace {
 
     const { pictures, sounds } = this.stretch(open)
     const { fragments } = this.buffer
-    let last: number | undefined
     let sounded = 0
+    // The octets of the segment closed before a picture, its sound the sound timed before that picture, which the cut asks of each keyframe in order and
+    // then of the whole stretch.
+    const octets = (count: number): number => {
+      const before = pictures.at(count)?.time ?? Infinity
 
-    for (let index = 1; index < pictures.length; index++) {
-      const keyframe = pictures[index]
-
-      if (!keyframe.sync) {
-        continue
-      }
-
-      while ((sounded < sounds.length) && (sounds[sounded].time < keyframe.time)) {
+      while ((sounded < sounds.length) && (sounds[sounded].time < before)) {
         sounded++
       }
 
-      if ((last !== undefined) && (segmentOctets(pictures, index, sounds, sounded) >= SEGMENT_CAP)) {
-        return this.segment(pictures, sounds, last, false)
-      }
-
-      if (keyframe.fragment >= fragments) {
-        return undefined
-      }
-
-      if ((last === undefined) && (segmentOctets(pictures, index, sounds, sounded) >= SEGMENT_CAP)) {
-        return this.segment(pictures, sounds, index, true)
-      }
-
-      if (keyframe.time - open.time >= SEGMENT_TARGET) {
-        return this.segment(pictures, sounds, index, false)
-      }
-
-      last = index
+      return segmentOctets(pictures, count, sounds, sounded)
     }
+    const cut = keyframeCut(pictures, {
+      octets,
+      waits: ({ fragment }) => fragment >= fragments,
+    })
 
-    // A segment that would reach the cap before its next keyframe arrives closes at its last keyframe.
-    return (last !== undefined) && (segmentOctets(pictures, pictures.length, sounds, sounds.length) >= SEGMENT_CAP)
-      ? this.segment(pictures, sounds, last, false)
-      : undefined
+    return (cut === undefined)
+      ? undefined
+      : this.segment(pictures, sounds, cut.closing, cut.overCap)
   }
 
   // The buffer's walk from a keyframe on, which a view's opening reads too, its sound left out of a recording without sound.
@@ -1518,23 +1640,12 @@ class OpenRecording implements BufferPlace {
       isLast: false,
       wallClock: this.buffer.takenAt(open),
     })
-    // The segment is counted and its pictures' time taken together, once it is queued: the length the end reports is that of the segments it counts.
+    // The segment is counted and its pictures' time taken together, once it is queued: the length the end reports is that of the segments it counts. The
+    // levels read the picture time sent through, and the run's first segment opens the gate their packets wait behind.
     this.pictureTime = pictureTime + BigInt(durations.reduce((total, duration) => total + duration, 0))
-
-    // The levels learn the segment's close on the wall clock, which a segment closed as it stands reads as Infinity, and queue behind it what hangs from it.
-    const close = (next === undefined)
-      ? Infinity
-      : this.buffer.takenAt(next)
-
-    this.timeline.sent({
-      close,
-      index: this.segments,
-      open: this.keyframeWall,
-      pictureTime,
-    })
+    this.timeline.sent(this.pictureTime)
     this.segments++
     this.keyframe = next
-    this.keyframeWall = close
     this.sentUpTo = next?.time
 
     if (overCap) {
@@ -1548,10 +1659,10 @@ class OpenRecording implements BufferPlace {
     this.wake?.()
   }
 
-  // The place takes the keyframe a served run opens at, on the wall clock read once here, and each level waiting begins where that run lets it.
+  // The place takes the keyframe a served run opens at, the levels' timeline opens there with a mark of each keyframe the buffer holds from it on, and each
+  // level waiting begins where that run lets it.
   private opensRun(keyframe: BufferedSample): void {
-    this.keyframeWall = this.buffer.takenAt(keyframe)
-    this.timeline.open(this.segments, this.keyframeWall)
+    this.timeline.opened(this.buffer.walk(keyframe).pictures.filter(({ sync }) => sync), this.pictureTime)
 
     for (const level of this.levels) {
       level.guard(() => level.servedOpened())
@@ -1592,10 +1703,11 @@ class OpenRecording implements BufferPlace {
  * its stream does. A recording served from a buffered tier opens at once and never waits, which is why no failsafe is armed for it.
  *
  * An admitted recording writes each recorded tier but the served one beside it as a video level from that tier's own buffer, video only and never sent to
- * a hub, which the recording stream hands to the served recording: a level begins at its first keyframe at or after the recording's first picture on the
- * wall clock, reaches by its own tier's prebuffer, joins when it can where its buffer is empty, unready, failing or not yet started by a tier on demand,
- * makes no admission decision and ends no recording, and each run of it that ends while its recording goes on is told on one `level-ended` debug event
- * naming its tier and its cause.
+ * a hub, which the recording stream hands to the served recording: a level begins at its first keyframe dated at or after the served run's opening
+ * keyframe, less half its own picture, cuts its own segments by the served writer's keyframe rule, reaches by its own tier's prebuffer, is placed once on
+ * the served picture timeline and carried on by its own decode times, joins when it can where its buffer is empty, unready, failing or not yet started
+ * by a tier on demand, makes no admission decision and ends no recording, and each run of it that ends while its recording goes on is told on one
+ * `level-ended` debug event naming its tier and its cause.
  *
  * A recording ends once, after its last whole segment, its `recording-ended` emitted as the end is decided: at the hub's acknowledgement or close, a close
  * telling the reason the hub named and a close with the reason TIMEOUT raising one `recording-timed-out` problem, and at an end the recorder makes itself,

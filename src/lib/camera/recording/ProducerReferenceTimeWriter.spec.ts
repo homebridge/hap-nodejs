@@ -472,7 +472,7 @@ describe('producerReferenceTimeWriter', () => {
     })
 
     it('refuses a level\'s fragment before the stream\'s first stamped fragment and before the level\'s own initialization segment, and never a level\'s '
-      + 'initialization segment or a settled mark', () => {
+      + 'initialization segment or the end packet of its run', () => {
       const writer = initialized(VIDEO)
       const early = mediaFragment({ decodeTime: 0n, trackId: 1 })
 

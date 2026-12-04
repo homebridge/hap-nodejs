@@ -308,6 +308,22 @@ interface LevelSource {
   ended: boolean
 }
 
+// Why a clip ended a video level for the rest of the clip, as its clip-level-ended debug event names it.
+type ClipLevelEnd = 'later-recording' | 'past-bound'
+
+// The words each such end is told in.
+const CLIP_LEVEL_ENDS: Record<ClipLevelEnd, string> = {
+  'later-recording': 'the clip resumed on a later recording',
+  'past-bound': 'its next segment would end past five minutes',
+}
+
+// What the walk tells its clip of a level's video the clip leaves out: a level it ends for the rest of the clip, as it ends it, with why, and a fragment of
+// a level it passes over that reaches into the clip, as it passes it.
+interface LevelLeftOut {
+  readonly ended: (level: LevelSource, cause: ClipLevelEnd) => void
+  readonly passed: (level: LevelSource, fragment: ServedLevelFragment) => void
+}
+
 /* One track a clip sends and what the clip has sent of it: its name, its medium, where its objects come from, the sample entry the multivariant playlist
  * reads its codecs and its picture size from, the bit rates its stream line states, and its first initialization segment with the served run it begins,
  * absent for a level's; then each segment its closing playlist lists, in the order answered or listed, its gaps among them, its initialization segments'
@@ -437,14 +453,15 @@ type SentObject = Exclude<LaneObject, { kind: 'gap' }>
  * record still holds its bytes, never the bytes, because release takes it at every lane's turn: a served segment is cut when its own lane takes it. A lane
  * never walks while its object is in flight, which is why a segment in flight whose bytes the ceiling released reads as a gap only to another lane, which
  * lists nothing and holds the fragment until the segment's own lane has its answer. A level's segments are read from its run as it stands, which is why one
- * that has not arrived yet is not owed until it does: what holds the fragment until then is its settled mark, read by settledFor.
+ * that has not arrived yet is not owed until it does: what holds the fragment until then is its settled mark, read by settledFor. What of a level the
+ * walk leaves out, it tells its clip.
  */
-function owedOf(read: ReadFragment, tracks: readonly ClipTrackState[], pastBound: (end: bigint) => boolean): ClipObject | undefined {
+function owedOf(read: ReadFragment, tracks: readonly ClipTrackState[], pastBound: (end: bigint) => boolean, leftOut: LevelLeftOut): ClipObject | undefined {
   for (const track of tracks) {
     const { source } = track
 
     if (source.kind === 'level') {
-      const owed = levelOwed(read, track, source, pastBound)
+      const owed = levelOwed(read, track, source, pastBound, leftOut)
 
       if (owed !== undefined) {
         return owed
@@ -512,19 +529,22 @@ function servedSegment(read: ReadFragment, medium: SplitTrack['medium']): TrackS
  * timescale, or the gap in its place of those seconds where the served recordings let that segment go before it was sent, its record in the run holding
  * no bytes. The walk writes nothing for a gap: the level's own lane lists it, and every other lane reads it as owed, which holds the fragment, as owedOf
  * states of a segment of any track in flight. The fragments of the run that hang from a fragment before this one lie outside the clip, before its
- * first fragment or skipped between a pause and a resume, and are passed over, lost or not. The level ends in the clip, the segments it sent and the gaps
- * it listed in its closing playlist and no other track changed, where the clip reads a recording other than its run's, which a resume on a later
- * recording brings, and where its next segment would end past the clip's bound, lost or not, which leaves that segment in no clip.
+ * first fragment or skipped between a pause and a resume, and are passed over, lost or not, and one that ends past this fragment's start, reaching into
+ * the clip, is told as it is passed. The level ends in the clip, the segments it sent and the gaps it listed in its closing playlist and no other track
+ * changed, where the clip reads a recording other than its run's, which a resume on a later recording brings, and where its next segment would end past
+ * the clip's bound, lost or not, which leaves that segment in no clip, each end told as it is made. The walk reads an ended level first, from any lane's
+ * walk and from the release alike, which is why each end is told once.
  */
-function levelOwed(read: ReadFragment, track: ClipTrackState, level: LevelSource, pastBound: (end: bigint) => boolean): ClipObject | undefined {
+function levelOwed(read: ReadFragment, track: ClipTrackState, level: LevelSource, pastBound: (end: bigint) => boolean, leftOut: LevelLeftOut): ClipObject | undefined {
   if (level.ended) {
     return undefined
   }
 
-  const { index } = read.fragment
+  const { index, place } = read.fragment
 
   if (read.recording !== level.recording) {
     level.ended = true
+    leftOut.ended(level, 'later-recording')
 
     return undefined
   }
@@ -532,6 +552,12 @@ function levelOwed(read: ReadFragment, track: ClipTrackState, level: LevelSource
   const { fragments, video } = level.run
 
   while ((level.next < fragments.length) && (fragments[level.next].hangsFrom < index)) {
+    const passed = fragments[level.next]
+
+    if (distance(place, levelEnd(read, passed, video.timescale)) > 0n) {
+      leftOut.passed(level, passed)
+    }
+
     level.next++
   }
 
@@ -543,6 +569,7 @@ function levelOwed(read: ReadFragment, track: ClipTrackState, level: LevelSource
 
   if (pastBound(levelEnd(read, fragment, video.timescale))) {
     level.ended = true
+    leftOut.ended(level, 'past-bound')
 
     return undefined
   }
@@ -736,6 +763,31 @@ class ClipSession {
 
   // Each waiting lane's wait for a change, which a wake ends for every lane then waiting.
   private readonly waiters = new Set<() => void>()
+
+  // What the walk tells of a level's video the clip leaves out, on the clip's debug events, each naming the level's tier.
+  private readonly leftOut: LevelLeftOut = {
+    ended: ({ run: { tierId } }, cause) => {
+      this.context.debug('clip-level-ended', () => ({
+        cause,
+        clipID: String(this.clipID),
+        sentence: `Clip ${this.clipID} ends its video level of tier ${tierId} for the rest of the clip: ${CLIP_LEVEL_ENDS[cause]}.`,
+        tierId,
+      }))
+    },
+    passed: ({ run: { tierId, video } }, { timescaleDuration }) => {
+      this.context.debug('clip-level-fragment-passed', () => {
+        const seconds = Number(timescaleDuration) / video.timescale
+
+        return {
+          clipID: String(this.clipID),
+          seconds,
+          sentence: `Clip ${this.clipID} leaves out a segment of its video level of tier ${tierId}, ${seconds.toFixed(3)} seconds long, that began before `
+            + 'the clip\'s first fragment or the one it resumed at.',
+          tierId,
+        }
+      })
+    },
+  }
 
   constructor({ clipID, context, from, identity, recording }: {
     clipID: bigint
@@ -1164,7 +1216,7 @@ class ClipSession {
     this.release()
 
     for (const read of this.requested) {
-      const owed = owedOf(read, [track], end => this.endsPastBound(end))
+      const owed = owedOf(read, [track], end => this.endsPastBound(end), this.leftOut)
 
       if (owed?.kind === 'served') {
         return {
@@ -1198,7 +1250,7 @@ class ClipSession {
     const tracks = this.tracks!
 
     for (let [read] = this.requested; read !== undefined; [read] = this.requested) {
-      if (owedOf(read, tracks, end => this.endsPastBound(end)) !== undefined || !settledFor(read, tracks)) {
+      if (owedOf(read, tracks, end => this.endsPastBound(end), this.leftOut) !== undefined || !settledFor(read, tracks)) {
         return
       }
 

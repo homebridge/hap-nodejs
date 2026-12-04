@@ -1,5 +1,6 @@
 import type { TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 import type { CameraProblem } from '../diagnostics/problems.js'
+import type { Mp4TrackFragment } from '../mp4/mp4Boxes.js'
 import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
 import type { ServedFragment, ServedReader, ServedRecording } from './ServedRecording.js'
 
@@ -7,6 +8,7 @@ import { Buffer } from 'node:buffer'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { captureDebugEvents } from '../../../test-utils/engineDebug.js'
 import { initializationSegment, mediaFragment, skeletonPackets, STYP } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
 import { settle } from '../../../test-utils/settle.js'
@@ -103,12 +105,12 @@ function placeOf(fragment: ServedFragment | undefined): bigint | undefined {
   return fragment?.place
 }
 
-// A video level's fragment as its stamp wrote it on a stream the writer given has anchored, at the decode time given, its bytes the block given where one
-// is given.
-function levelFragment(writer: ProducerReferenceTimeWriter, decodeTime: bigint, bytes?: Buffer): WrittenPacket {
+// A video level's fragment as its stamp wrote it on a stream the writer given has anchored, at the decode time given and lasting the ticks given, a served
+// fragment's unless named, its bytes the block given where one is given.
+function levelFragment(writer: ProducerReferenceTimeWriter, decodeTime: bigint, bytes?: Buffer, ticks = FRAGMENT_TICKS): WrittenPacket {
   const written = writer.writeLevel(2, mediaFragment({
     decodeTime,
-    defaultDuration: SAMPLE_DURATION,
+    defaultDuration: Number(ticks) / SAMPLES,
     samples: SAMPLES,
     trackId: 1,
   }))
@@ -121,12 +123,13 @@ function levelFragment(writer: ProducerReferenceTimeWriter, decodeTime: bigint, 
       }
 }
 
-// Adds to a recording the initialization segment of tier 2's level and a fragment of it for each served fragment named, each settling the ones before it.
+// Adds to a recording the initialization segment of tier 2's level and a fragment of it at the decode time of each served fragment named, which the
+// recording hangs it from.
 function addLevel(recording: ServedRecording, writer: ProducerReferenceTimeWriter, hangs: number[], bytes?: Buffer): void {
-  recording.add(writer.writeLevel(2, initializationSegment(VIDEO)), { settled: 0, tierId: 2 })
+  recording.add(writer.writeLevel(2, initializationSegment(VIDEO)), { tierId: 2 })
 
   for (const index of hangs) {
-    recording.add(levelFragment(writer, BigInt(index) * FRAGMENT_TICKS, bytes), { fragment: index, settled: index, tierId: 2 })
+    recording.add(levelFragment(writer, BigInt(index) * FRAGMENT_TICKS, bytes), { tierId: 2 })
   }
 }
 
@@ -690,6 +693,48 @@ describe('servedRecording', () => {
     // One block every large level fragment's bytes view, an eighth of the store's ceiling.
     const EIGHTH = QUARTER.subarray(0, SERVED_RECORDINGS_CEILING / 8)
 
+    // Each fragment of tier 2's latest level run the recording placed: the served fragment it hangs from and its decode time.
+    function placedOf(recording: ServedRecording): [number, bigint][] {
+      return (recording.levels.get(2)?.at(-1)?.fragments ?? []).map(({ decodeTime, hangsFrom }) => [hangsFrom, decodeTime])
+    }
+
+    // The settled mark of tier 2's latest level run.
+    function settledOf(recording: ServedRecording): number | undefined {
+      return recording.levels.get(2)?.at(-1)?.settled
+    }
+
+    // Adds the initialization segment of tier 2's level, on the track given, the served video's unless named.
+    function openLevel(recording: ServedRecording, writer: ProducerReferenceTimeWriter, track: TrackFixture = VIDEO): void {
+      recording.add(writer.writeLevel(2, initializationSegment(track)), { tierId: 2 })
+    }
+
+    // Ends tier 2's level run at the end given, with the packet that carries no bytes.
+    function endLevel(recording: ServedRecording, writer: ProducerReferenceTimeWriter, end: bigint): void {
+      recording.add(writer.writeLevel(2, Buffer.alloc(0)), { end, tierId: 2 })
+    }
+
+    // A recording on the feed given of one served fragment beside a level whose one fragment waits past it, and the writer of its stream.
+    function waitingOn(feed: ServedRecordings): { recording: ServedRecording, writer: ProducerReferenceTimeWriter } {
+      const writer = new ProducerReferenceTimeWriter()
+      const recording = recorded(stream(1, { writer }), feed)
+
+      openLevel(recording, writer)
+      recording.add(levelFragment(writer, FRAGMENT_TICKS), { tierId: 2 })
+
+      return { recording, writer }
+    }
+
+    // Each level-fragment-dropped debug event a row heard, as its cause, its tier and its length in seconds, or none where it names no length.
+    function droppedOf(events: readonly Partial<Record<string, unknown>>[]): unknown[][] {
+      return events.filter(({ kind }) => kind === 'level-fragment-dropped').map(event => [
+        event.cause,
+        event.tierId,
+        Object.hasOwn(event, 'seconds')
+          ? event.seconds
+          : 'none',
+      ])
+    }
+
     it('keeps each level\'s fragment on the served fragment it hangs from, its bytes tallied, and releases them with that fragment by the release rule', () => {
       const feed = Object.assign(quietFeed(), { holding: true })
       const writer = new ProducerReferenceTimeWriter()
@@ -738,7 +783,7 @@ describe('servedRecording', () => {
         [],
       ])
 
-      recording.add(levelFragment(writer, 2n * FRAGMENT_TICKS, EIGHTH), { fragment: 2, settled: 2, tierId: 2 })
+      recording.add(levelFragment(writer, 2n * FRAGMENT_TICKS, EIGHTH), { tierId: 2 })
 
       expect([
         held(recording),
@@ -764,12 +809,8 @@ describe('servedRecording', () => {
 
       // The ceiling released the first fragment with its level's, which the reader still needs: a reading that releases nothing leaves the episode open,
       // the store three quarters and the owed bytes three eighths.
-      recording.add({
-        bytes: Buffer.alloc(0),
-        fragments: [],
-      }, { settled: 3, tierId: 2 })
       recording.add(packets[4])
-      recording.add(levelFragment(writer, 3n * FRAGMENT_TICKS, EIGHTH), { fragment: 3, settled: 3, tierId: 2 })
+      recording.add(levelFragment(writer, 3n * FRAGMENT_TICKS, EIGHTH), { tierId: 2 })
 
       expect([
         held(recording),
@@ -800,8 +841,8 @@ describe('servedRecording', () => {
       ])
     })
 
-    it('keeps with no bytes and counting nowhere a level\'s fragment whose served fragment the ceiling released while a reader needs it, and drops one '
-      + 'whose served fragment the release rule released or the recording never placed', () => {
+    it('keeps with no bytes and counting nowhere a level\'s fragment whose served fragment the ceiling released while a reader needs it, keeps waiting one '
+      + 'that starts past the served fragments placed, its bytes counted, and drops one whose served fragment the release rule released', () => {
       const feed = Object.assign(quietFeed(), { holding: true })
       const writer = new ProducerReferenceTimeWriter()
       const recording = recorded(stream(2, { writer }), feed)
@@ -813,8 +854,11 @@ describe('servedRecording', () => {
       const octets = octetsOf(feed)
 
       addLevel(recording, writer, [0])
-      // A level fragment hanging from a served fragment the recording never placed, as a close's drain can hand one.
-      recording.add(levelFragment(writer, 2n * FRAGMENT_TICKS), { fragment: 2, settled: 3, tierId: 2 })
+
+      // A level fragment of a served fragment the recording has not placed, as a close's drain can hand one, which waits for it.
+      const waiting = levelFragment(writer, 2n * FRAGMENT_TICKS)
+
+      recording.add(waiting, { tierId: 2 })
 
       // A recording whose feed does not hold and which no reader reads releases each served fragment by the rule as it arrives.
       const ruleWriter = new ProducerReferenceTimeWriter()
@@ -838,7 +882,7 @@ describe('servedRecording', () => {
         [
           [0, 0n, FRAGMENT_TICKS, undefined],
         ],
-        0,
+        waiting.fragments[0].bytes.length,
         [false],
         [],
       ])
@@ -874,70 +918,546 @@ describe('servedRecording', () => {
       ])
     })
 
-    it('takes a settled mark that carries no bytes, moving it forward only, settles a run at its end mark, and settles every run at the recording\'s end and '
-      + 'drop, dropping a level packet before its run\'s initialization segment', () => {
+    it('hangs a level\'s fragment from the served fragment whose video span holds its first decode time, each span turned into the level\'s timescale by '
+      + 'one division toward zero, and one that starts at a span\'s end from the next', () => {
       const writer = new ProducerReferenceTimeWriter()
-      const recording = recorded(stream(3, { writer }))
-      const mark = (settled: number, tierId = 2): void => recording.add({
-        bytes: Buffer.alloc(0),
-        fragments: [],
-      }, { settled, tierId })
-      const settled = (): number[] => [
-        ...recording.levels.values(),
-      ].flatMap(runs => runs.map(run => run.settled))
+      // Served fragments from 1000 ticks at 90 kHz, whose spans on a level's 12800 ticks start at 142, 51342 and 102542, the division dropping a part.
+      const recording = recorded(stream(3, { decodeStart: 1000n, writer }))
 
-      addLevel(recording, writer, [])
-      recording.add(levelFragment(writer, 0n), { fragment: 0, settled: 1, tierId: 3 })
-      mark(2, 3)
-      mark(2)
-      mark(1)
+      openLevel(recording, writer, { handler: 'vide', id: 1, timescale: 12800 })
+
+      for (const decodeTime of [142n, 51341n, 51342n, 102542n]) {
+        recording.add(writer.writeLevel(2, mediaFragment({
+          decodeTime,
+          defaultDuration: 100,
+          samples: 4,
+          trackId: 1,
+        })), { tierId: 2 })
+      }
+
+      expect(placedOf(recording)).toEqual([
+        [0, 142n],
+        [0, 51341n],
+        [1, 51342n],
+        [2, 102542n],
+      ])
+    })
+
+    it('keeps waiting, its bytes counted, a level\'s fragment that starts at the newest served fragment\'s end and a later one behind it, and places each '
+      + 'in order as the served fragment that holds it is added, before the add wakes a reader\'s wait', () => {
+      const feed = Object.assign(quietFeed(), { holding: true })
+      const writer = new ProducerReferenceTimeWriter()
+      const packets = stream(3, { writer })
+      const recording = recorded(packets.slice(0, 2), feed)
+      const reconcile = recording.reconcile.bind(recording)
+      // What the recording had placed each time it woke its waiters.
+      const woken: [number, bigint][][] = []
+
+      vi.spyOn(recording, 'reconcile').mockImplementation(() => {
+        woken.push(placedOf(recording))
+        reconcile()
+      })
+      openLevel(recording, writer)
+
+      const served = octetsOf(feed)
+      const levels = [1n, 2n].map(index => levelFragment(writer, index * FRAGMENT_TICKS))
+      const octets = levels.reduce((total, { fragments }) => total + fragments[0].bytes.length, 0)
+
+      for (const level of levels) {
+        recording.add(level, { tierId: 2 })
+      }
+
+      const waiting = [
+        placedOf(recording),
+        octetsOf(feed) - served,
+      ]
+
+      woken.length = 0
+      recording.add(packets[2])
+      recording.add(packets[3])
 
       expect([
+        waiting,
+        woken,
+        octetsOf(feed) - served - packets[2].fragments[0].bytes.length - packets[3].fragments[0].bytes.length,
+      ]).toEqual([
+        [[], octets],
+        [
+          [
+            [1, FRAGMENT_TICKS],
+          ],
+          [
+            [1, FRAGMENT_TICKS],
+            [2, 2n * FRAGMENT_TICKS],
+          ],
+        ],
+        octets,
+      ])
+    })
+
+    it('releases past the ceiling the first waiting level fragment to arrive that holds bytes where no served fragment holds any, which waits on with '
+      + 'none, its octets owed at the index the recording places next and then under the index it hangs from, and is placed as a record with no bytes, '
+      + 'the record a clip lists as a gap', () => {
+      const feed = Object.assign(quietFeed(), { holding: true })
+      const writer = new ProducerReferenceTimeWriter()
+      const packets = stream(2, { writer })
+      const recording = recorded(packets.slice(0, 2), feed)
+      // The octets the ceiling released that the recording owes, by the index it owes them at.
+      // @ts-expect-error: private access
+      const cut = (): [number, number][] => [...(recording.cut as Map<number, number>)]
+      const served = packets[1].fragments[0].bytes.length
+
+      openLevel(recording, writer)
+
+      const levels = [1n, 2n].map(index => levelFragment(writer, index * FRAGMENT_TICKS))
+      const [first, second] = levels.map(({ fragments }) => fragments[0].bytes.length)
+
+      for (const level of levels) {
+        recording.add(level, { tierId: 2 })
+      }
+
+      // The ceiling takes the served fragment first, then the first waiting level fragment, the second keeping its bytes.
+      recording.releaseOldest()
+      recording.releaseOldest()
+
+      const waiting = [
+        cut(),
+        recording.owed(),
+        octetsOf(feed),
+      ]
+
+      recording.add(packets[2])
+
+      expect([
+        waiting,
+        cut(),
+        recording.owed(),
+        recording.levels.get(2)![0].fragments.map(({ bytes, hangsFrom }) => [hangsFrom, bytes]),
+      ]).toEqual([
+        [
+          [
+            [0, served],
+          ],
+          served + first,
+          second,
+        ],
+        [
+          [0, served],
+          [1, first],
+        ],
+        served + first,
+        [
+          [1, undefined],
+        ],
+      ])
+    })
+
+    it('works out a level run\'s settled mark from how far it reaches: none before its first fragment, the leading served fragments whose spans end at '
+      + 'or before its reach, moved at a served add, and Infinity at its end packet once none of its fragments waits', () => {
+      const writer = new ProducerReferenceTimeWriter()
+      const packets = stream(3, { writer })
+      const recording = recorded(packets.slice(0, 3))
+      const marks: (number | undefined)[] = []
+
+      openLevel(recording, writer)
+      marks.push(settledOf(recording))
+
+      // Fragments reaching half a served fragment in, one and a half, then three: the last waits on no served fragment, since it starts inside the second.
+      for (const [start, ticks] of [
+        [0n, FRAGMENT_TICKS / 2n],
+        [FRAGMENT_TICKS / 2n, FRAGMENT_TICKS],
+        [3n * FRAGMENT_TICKS / 2n, 3n * FRAGMENT_TICKS / 2n],
+      ]) {
+        recording.add(levelFragment(writer, start, undefined, ticks), { tierId: 2 })
+        marks.push(settledOf(recording))
+      }
+
+      recording.add(packets[3])
+      marks.push(settledOf(recording))
+      endLevel(recording, writer, 3n * FRAGMENT_TICKS)
+      marks.push(settledOf(recording))
+
+      expect(marks).toEqual([0, 0, 1, 2, 3, Infinity])
+    })
+
+    it('drops at a level run\'s end packet its waiting fragments that start at or after the end it names, no longer counted, keeps those before it waiting '
+      + 'until they are placed, and drops a level packet with no run to reach', () => {
+      const feed = Object.assign(quietFeed(), { holding: true })
+      const writer = new ProducerReferenceTimeWriter()
+      const packets = stream(2, { writer })
+      const recording = recorded(packets.slice(0, 2), feed)
+
+      openLevel(recording, writer)
+
+      const levels = [1n, 2n].map(index => levelFragment(writer, index * FRAGMENT_TICKS))
+
+      for (const level of levels) {
+        recording.add(level, { tierId: 2 })
+      }
+
+      const before = octetsOf(feed)
+
+      endLevel(recording, writer, 2n * FRAGMENT_TICKS)
+
+      const ended = [
+        octetsOf(feed) - before,
+        settledOf(recording),
+      ]
+      const after = octetsOf(feed)
+
+      // A fragment of the run its end packet ended, and one of a tier whose run never began, have no run to reach.
+      recording.add(levelFragment(writer, 3n * FRAGMENT_TICKS), { tierId: 2 })
+      recording.add(levelFragment(writer, 0n), { tierId: 3 })
+
+      const unreached = octetsOf(feed) - after
+
+      recording.add(packets[2])
+
+      expect([
+        ended,
+        unreached,
         [
           ...recording.levels.keys(),
         ],
-        settled(),
+        placedOf(recording),
+        settledOf(recording),
       ]).toEqual([
+        [-levels[1].fragments[0].bytes.length, 1],
+        0,
         [2],
-        [2],
+        [
+          [1, FRAGMENT_TICKS],
+        ],
+        Infinity,
       ])
+    })
 
-      mark(Infinity)
+    it('drops every waiting level fragment, no longer counted, and settles every run at the recording\'s end, its unusability and its drop', () => {
+      const feed = Object.assign(quietFeed(), { holding: true })
+      const ended = waitingOn(feed)
+      const unusable = waitingOn(feed)
+      const dropped = waitingOn(feed)
+      const runs = dropped.recording.levels.get(2)!
+
+      ended.recording.end()
+      unusable.recording.add(unusable.writer.writePacket(mediaFragment({ decodeTime: FRAGMENT_TICKS, trackId: 1 }), WALL_CLOCK))
+      dropped.recording.drop()
+
+      expect([
+        octetsOf(feed),
+        [ended, unusable].map(({ recording }) => [
+          recording.closed,
+          settledOf(recording),
+          placedOf(recording),
+        ]),
+        [
+          runs.map(({ settled }) => settled),
+          dropped.recording.levels.size,
+        ],
+      ]).toEqual([
+        [ended, unusable].reduce((total, { recording }) => total + recording.fragment(0)!.bytes!.length, 0),
+        [
+          [true, Infinity, []],
+          [true, Infinity, []],
+        ],
+        [
+          [Infinity],
+          0,
+        ],
+      ])
+    })
+
+    it('keeps one episode open while the release rule keeps the octets the ceiling released of a waiting level fragment, alerting once, and ends it once '
+      + 'the rule keeps them no longer, the next store past the ceiling raising its own problem', () => {
+      const { alerts, feed } = alertingFeed()
+      const writer = new ProducerReferenceTimeWriter()
+      const recording = recorded(largeStream(1, { writer }), feed)
+      const reader = recording.read(0)
+
+      openLevel(recording, writer)
+
+      // Five waiting quarters beside the served one pass the ceiling twice: the served fragment goes first, then the first waiting level fragment.
+      for (const index of [1n, 2n, 3n, 4n, 5n]) {
+        recording.add(levelFragment(writer, index * FRAGMENT_TICKS, QUARTER), { tierId: 2 })
+      }
+
+      const kept = [
+        alerts.length,
+        recording.owed(),
+      ]
+
+      // With the reader gone and the feed no longer holding, the rule keeps none of what the ceiling released, which ends the episode.
+      reader.end()
+      feed.holding = false
+      recording.add(levelFragment(writer, 6n * FRAGMENT_TICKS, QUARTER), { tierId: 2 })
+
+      expect([
+        kept,
+        alerts.map(({ kind }) => kind),
+      ]).toEqual([
+        [1, SERVED_RECORDINGS_CEILING / 2],
+        ['store-full', 'store-full'],
+      ])
+    })
+
+    it('releases a waiting level fragment\'s bytes with the served fragment it is placed on, by the release rule', () => {
+      const feed = Object.assign(quietFeed(), { holding: true })
+      const writer = new ProducerReferenceTimeWriter()
+      const packets = stream(4, { writer })
+      const recording = recorded(packets.slice(0, 2), feed)
+
+      openLevel(recording, writer)
+      recording.add(levelFragment(writer, FRAGMENT_TICKS), { tierId: 2 })
+
+      for (const packet of packets.slice(2)) {
+        recording.add(packet)
+      }
+
+      const placed = [
+        placedOf(recording),
+        levelHeld(recording),
+      ]
+
+      // A verdict on the fourth fragment keeps the one before it on, and the second goes with the level's fragment placed on it.
+      expect(recording.judged(P0 + 3n * D, true)).toBe(true)
+      expect([
+        placed,
+        held(recording),
+        levelHeld(recording),
+        octetsOf(feed),
+      ]).toEqual([
+        [
+          [
+            [1, FRAGMENT_TICKS],
+          ],
+          [true],
+        ],
+        [false, false, true, true],
+        [false],
+        packets[3].fragments[0].bytes.length + packets[4].fragments[0].bytes.length,
+      ])
+    })
+
+    it('drops, counting it nowhere, a level\'s fragment that falls in no served span and starts before the newest one\'s end', () => {
+      const feed = Object.assign(quietFeed(), { holding: true })
+      const writer = new ProducerReferenceTimeWriter()
+      // Served fragments from 4 seconds on, which leave a level's fragment at 0 before every span.
+      const recording = recorded(stream(2, { decodeStart: FRAGMENT_TICKS, writer }), feed)
+      const octets = octetsOf(feed)
+
       addLevel(recording, writer, [0])
 
-      expect(settled()).toEqual([Infinity, 0])
+      expect([
+        placedOf(recording),
+        octetsOf(feed) - octets,
+        settledOf(recording),
+      ]).toEqual([
+        [],
+        0,
+        0,
+      ])
+    })
+
+    it('keeps a level run whose end packet arrives while its fragments wait its tier\'s open run, its mark below Infinity, until they are placed, which '
+      + 'is how a clip\'s track list made in between reads it', () => {
+      const writer = new ProducerReferenceTimeWriter()
+      const packets = stream(2, { writer })
+      const recording = recorded(packets.slice(0, 2))
+      // The tiers a clip's track list takes: each whose latest run's mark is not Infinity.
+      const open = (): number[] => [
+        ...recording.levels.values(),
+      ].map(runs => runs.at(-1)!).filter(({ settled }) => settled !== Infinity).map(({ tierId }) => tierId)
+
+      openLevel(recording, writer)
+      recording.add(levelFragment(writer, FRAGMENT_TICKS), { tierId: 2 })
+      endLevel(recording, writer, 2n * FRAGMENT_TICKS)
+
+      const ended = [
+        open(),
+        settledOf(recording),
+      ]
+
+      recording.add(packets[2])
+
+      expect([
+        ended,
+        open(),
+        placedOf(recording),
+        settledOf(recording),
+      ]).toEqual([
+        [
+          [2],
+          1,
+        ],
+        [],
+        [
+          [1, FRAGMENT_TICKS],
+        ],
+        Infinity,
+      ])
+    })
+
+    it('tells level-fragment-dropped of cause released, naming its tier and its seconds, for each level fragment whose served fragment the release rule '
+      + 'released', () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording')
+      const writer = new ProducerReferenceTimeWriter()
+      // A recording whose feed does not hold and which no reader reads releases each served fragment by the rule as it arrives.
+      const recording = recorded(stream(2, { writer }), quietFeed())
+
+      addLevel(recording, writer, [0, 1])
+
+      expect([
+        droppedOf(events),
+        events.at(-1)?.sentence,
+      ]).toEqual([
+        [
+          ['released', 2, 4],
+          ['released', 2, 4],
+        ],
+        'A served recording dropped a fragment of the video level of tier 2, 4.000 seconds long: its served fragment\'s video was released.',
+      ])
+    })
+
+    it('tells level-fragment-dropped of cause past-run-end for each waiting level fragment its run\'s end packet drops, and nothing of the one it placed', () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording')
+      const writer = new ProducerReferenceTimeWriter()
+      const recording = recorded(stream(2, { writer }))
+
+      // The first fragment hangs from the second served fragment, and the second waits past it, at the end the end packet names.
+      openLevel(recording, writer)
+
+      for (const index of [1n, 2n]) {
+        recording.add(levelFragment(writer, index * FRAGMENT_TICKS), { tierId: 2 })
+      }
+
+      endLevel(recording, writer, 2n * FRAGMENT_TICKS)
+
+      expect(droppedOf(events)).toEqual([
+        ['past-run-end', 2, 4],
+      ])
+    })
+
+    it('tells level-fragment-dropped of cause recording-ended for each level fragment still waiting as the recording ends', () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording')
+      const { recording } = waitingOn(Object.assign(quietFeed(), { holding: true }))
 
       recording.end()
+      recording.end()
 
-      expect(settled()).toEqual([Infinity, Infinity])
+      expect(droppedOf(events)).toEqual([
+        ['recording-ended', 2, 4],
+      ])
+    })
 
-      const runs = recording.levels.get(2)!
+    it('tells level-fragment-dropped of cause recording-unusable for each level fragment still waiting as the recording turns unusable', () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording')
+      const { recording, writer } = waitingOn(Object.assign(quietFeed(), { holding: true }))
+
+      recording.add(writer.writePacket(mediaFragment({ decodeTime: FRAGMENT_TICKS, trackId: 1 }), WALL_CLOCK))
+
+      expect(droppedOf(events)).toEqual([
+        ['recording-unusable', 2, 4],
+      ])
+    })
+
+    it('tells level-fragment-dropped of cause recording-dropped for each level fragment still waiting as the recording is dropped, and nothing more at '
+      + 'its end after', () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording')
+      const { recording } = waitingOn(Object.assign(quietFeed(), { holding: true }))
 
       recording.drop()
+      recording.end()
 
-      expect([
-        runs.map(run => run.settled),
-        recording.levels.size,
-        levelHeld(recording),
-      ]).toEqual([
-        [Infinity, Infinity],
-        0,
-        [],
+      expect(droppedOf(events)).toEqual([
+        ['recording-dropped', 2, 4],
       ])
+    })
 
-      // A fragment a recording cannot place turns it unusable, which settles every run as its end does.
-      const unusableWriter = new ProducerReferenceTimeWriter()
-      const unusable = recorded(stream(1, { writer: unusableWriter }))
+    it('tells level-fragment-dropped of cause no-run, naming no length, for each level fragment with no run to reach, of a tier whose run never began '
+      + 'and after its run\'s end packet', () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording')
+      const writer = new ProducerReferenceTimeWriter()
+      const recording = recorded(stream(2, { writer }))
 
-      addLevel(unusable, unusableWriter, [0])
-      unusable.add(unusableWriter.writePacket(mediaFragment({ decodeTime: FRAGMENT_TICKS, trackId: 1 }), WALL_CLOCK))
+      openLevel(recording, writer)
+      recording.add(levelFragment(writer, 0n), { tierId: 3 })
+      endLevel(recording, writer, 0n)
+      recording.add(levelFragment(writer, 0n), { tierId: 2 })
 
       expect([
-        unusable.closed,
-        unusable.levels.get(2)!.map(run => run.settled),
+        droppedOf(events),
+        events[0]?.sentence,
       ]).toEqual([
-        true,
-        [Infinity],
+        [
+          ['no-run', 3, 'none'],
+          ['no-run', 2, 'none'],
+        ],
+        'A served recording dropped a fragment of the video level of tier 3: it reached no run of its level.',
+      ])
+    })
+
+    it('tells level-fragment-dropped of cause untimed for a level fragment whose video run states no decode time, naming its seconds, and one that '
+      + 'states no length either, naming none', () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording')
+      const writer = new ProducerReferenceTimeWriter()
+      const recording = recorded(stream(2, { writer }))
+
+      openLevel(recording, writer)
+
+      const written = levelFragment(writer, 0n)
+      // The level's fragment as no stamp writes it, its video run's fields given left out, which a direct add alone can hand the recording.
+      const untimed = (fields: Partial<Mp4TrackFragment>): WrittenPacket => ({
+        ...written,
+        fragments: written.fragments.map(fragment => ({
+          ...fragment,
+          runs: fragment.runs.map(run => ({
+            ...run,
+            ...fields,
+          })),
+        })),
+      })
+
+      recording.add(untimed({ baseMediaDecodeTime: undefined }), { tierId: 2 })
+      recording.add(untimed({ baseMediaDecodeTime: undefined, duration: undefined }), { tierId: 2 })
+
+      expect(droppedOf(events)).toEqual([
+        ['untimed', 2, 4],
+        ['untimed', 2, 'none'],
+      ])
+    })
+
+    it('tells level-fragment-dropped of cause outside for a level fragment that falls in no served span before the newest one\'s end, as it arrives and '
+      + 'as a waiting one falls before the span of the served fragment added after it', () => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording')
+      const writer = new ProducerReferenceTimeWriter()
+      // One served fragment from 4 seconds to 8, which leaves a level's fragment at 0 before every span, and a level's fragment at 8 waiting until the
+      // next served fragment arrives from 12 seconds.
+      const recording = recorded(stream(1, { decodeStart: FRAGMENT_TICKS, writer }))
+
+      openLevel(recording, writer)
+      recording.add(levelFragment(writer, 0n), { tierId: 2 })
+      recording.add(levelFragment(writer, 2n * FRAGMENT_TICKS), { tierId: 2 })
+
+      const waiting = droppedOf(events)
+
+      recording.add(writer.writePacket(mediaFragment({
+        decodeTime: 3n * FRAGMENT_TICKS,
+        defaultDuration: SAMPLE_DURATION,
+        samples: SAMPLES,
+        trackId: 1,
+      }), WALL_CLOCK))
+
+      expect([
+        waiting,
+        droppedOf(events),
+      ]).toEqual([
+        [
+          ['outside', 2, 4],
+        ],
+        [
+          ['outside', 2, 4],
+          ['outside', 2, 4],
+        ],
       ])
     })
   })

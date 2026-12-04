@@ -3,7 +3,7 @@ import type { MockInstance } from 'vitest'
 import type { MockIngestAnswer, MockIngestRequest, MockIngestServerOptions } from '../../../test-utils/MockIngestServer.js'
 import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 import type { Characteristic as CharacteristicType } from '../../Characteristic.js'
-import type { CameraBufferRecordingOptions, ControllerAccessoryContext } from '../../controller/index.js'
+import type { CameraBufferRecordingOptions, CameraRecordingTierIds, ControllerAccessoryContext } from '../../controller/index.js'
 import type { AccessoryInformation, CameraOperatingMode, CameraRecordingManagement } from '../../definitions/index.js'
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { BufferUploadCommandRequest, CameraBufferEvent, CameraRecordingPublishingPointPayload } from '../capabilities/cameraBuffer.js'
@@ -37,6 +37,7 @@ import {
   motionZonesFunction,
   savedMapOf,
   streamsOf,
+  tiersOf,
   twoSensorCameraOptions,
 } from '../../../test-utils/cameraFixtures.js'
 import { CertificateAuthority, signingRequestKey } from '../../../test-utils/certificateAuthority.js'
@@ -501,9 +502,9 @@ function levelTrack(width: number, height: number, level = 93): TrackFixture {
 }
 
 // Opens a video level's run on the camera's recording through the served recording's own level path, as the recorder's packets reach it: its
-// initialization segment stamped by the camera's writer, settling the served fragments below the mark given, none unless named.
-function openLevel(camera: ClipCamera, tierId: number, track: TrackFixture, settled = 0): void {
-  camera.recording.add(camera.writer.writeLevel(tierId, initializationSegment(track)), { settled, tierId })
+// initialization segment stamped by the camera's writer.
+function openLevel(camera: ClipCamera, tierId: number, track: TrackFixture): void {
+  camera.recording.add(camera.writer.writeLevel(tierId, initializationSegment(track)), { tierId })
 }
 
 // A level fragment's pictures, each lasting the seconds given on the level's timescale and of synthetic octets of its own, longer than any served
@@ -515,30 +516,40 @@ function levelPicturesOf(tierId: number, hangsFrom: number, seconds: readonly nu
   }))
 }
 
-// Adds a fragment of a level's run hanging from the served fragment given, its first picture at the decode time given on the served timeline and its
-// pictures lasting the seconds given, four of a second each unless named, its packet settling the served fragments below the mark given, those through the
-// one it hangs from unless named. Answers the fragment's bytes as its stamp wrote them, which a release takes from the recording, and its pictures.
+// Adds a fragment of a level's run, its first picture at the decode time given on the served timeline, which the recording hangs it by, and its pictures
+// lasting the seconds given, four of a second each unless named, their synthetic octets those of the served fragment its row names it for. Answers the
+// fragment's bytes as its stamp wrote them, which a release takes from the recording, and its pictures.
 function serveLevel(
   camera: ClipCamera,
   tierId: number,
-  { decodeTime, hangsFrom, seconds = [1, 1, 1, 1], settled = hangsFrom + 1 }: { decodeTime: bigint, hangsFrom: number, seconds?: readonly number[], settled?: number },
+  { decodeTime, hangsFrom, seconds = [1, 1, 1, 1] }: { decodeTime: bigint, hangsFrom: number, seconds?: readonly number[] },
 ): { bytes: Buffer, pictures: SampleFixture[] } {
   const pictures = levelPicturesOf(tierId, hangsFrom, seconds)
   const written = camera.writer.writeLevel(tierId, sampleFragment({ decodeTime, samples: pictures, trackId: 1 }))
 
-  camera.recording.add(written, { fragment: hangsFrom, settled, tierId })
+  camera.recording.add(written, { tierId })
 
   return { bytes: written.fragments[0].bytes, pictures }
 }
 
-// Moves a level's settled mark with a packet that carries no bytes, as the recorder queues one, Infinity at its run's end.
-function settleLevel(camera: ClipCamera, tierId: number, settled: number): void {
-  camera.recording.add(camera.writer.writeLevel(tierId, Buffer.alloc(0)), { settled, tierId })
+// Ends a level's latest run with a packet that carries no bytes, as the recorder queues one, naming the end of the newest fragment the recording placed in it.
+function endLevel(camera: ClipCamera, tierId: number): void {
+  const newest = camera.recording.levels.get(tierId)!.at(-1)!.fragments.at(-1)
+  const end = (newest === undefined)
+    ? 0n
+    : newest.decodeTime + newest.timescaleDuration
+
+  camera.recording.add(camera.writer.writeLevel(tierId, Buffer.alloc(0)), { end, tierId })
 }
 
 // The bytes of each fragment of a level's latest run on the camera's recording, as its stamp wrote them.
 function levelBytesOf(camera: ClipCamera, tierId: number): (Buffer | undefined)[] {
   return camera.recording.levels.get(tierId)!.at(-1)!.fragments.map(({ bytes }) => bytes)
+}
+
+// The debug events of the kind given a row heard of a level's video a clip leaves out, each as its clip, its level's tier, and its cause or its seconds.
+function leftOutOf(events: readonly Partial<Record<string, unknown>>[], kind: 'clip-level-ended' | 'clip-level-fragment-passed'): unknown[][] {
+  return events.filter(event => event.kind === kind).map(({ cause, clipID, seconds, tierId }) => [clipID, tierId, cause ?? seconds])
 }
 
 // Waits for the answer to the last object the camera's clips put and for the turn that takes it, after which a clip that drained to a Pause has paused:
@@ -4713,10 +4724,10 @@ describe('cMAFRecordingManagement', () => {
         + 'keyframes fall apart from the served tier\'s', async () => {
         await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
 
-        // The level's run opens settled through the first served fragment, none of its pictures in it, and its fragments of 3, 3 and 2.5 seconds begin at
-        // 4.7 seconds, two of them hanging from the second served fragment and one from the third.
+        // The level's run opens after the first served fragment, none of its pictures in it, and its fragments of 3, 3 and 2.5 seconds begin at 4.7 seconds,
+        // two of them hanging from the second served fragment and one from the third.
         serve(camera)
-        openLevel(camera, 2, MEDIUM_TRACK, 1)
+        openLevel(camera, 2, MEDIUM_TRACK)
         serve(camera, 2)
 
         const levels = [
@@ -4724,19 +4735,16 @@ describe('cMAFRecordingManagement', () => {
             decodeTime: 423000n,
             hangsFrom: 1,
             seconds: [1, 1, 1],
-            settled: 1,
           }),
           serveLevel(camera, 2, {
             decodeTime: 693000n,
             hangsFrom: 1,
             seconds: [1, 1, 1],
-            settled: 2,
           }),
           serveLevel(camera, 2, {
             decodeTime: 963000n,
             hangsFrom: 2,
             seconds: [1, 1, 0.5],
-            settled: 3,
           }),
         ]
         const clipID = await clipThrough(camera, 2)
@@ -4767,7 +4775,7 @@ describe('cMAFRecordingManagement', () => {
         await eventually(() => expect(paths(camera)).toContain('session_1/mid/mid.init'))
         serve(camera)
         serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
-        settleLevel(camera, 2, Infinity)
+        endLevel(camera, 2)
         serve(camera, 2)
 
         for (const index of [1, 2, 3]) {
@@ -4808,8 +4816,13 @@ describe('cMAFRecordingManagement', () => {
         expect(held(camera.recording)).toEqual([true, true, true, true])
         expect(paths(camera)).not.toContain('session_1/mid/segment_1001.m4s')
 
-        // The level's fragment of the first served fragment settles the second too, which holds no level fragment.
-        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0, settled: 2 })
+        // The level's fragment of the first served fragment lasts eight seconds, which reaches through the second and settles it too, though no level
+        // fragment hangs from it.
+        serveLevel(camera, 2, {
+          decodeTime: 0n,
+          hangsFrom: 0,
+          seconds: [1, 1, 1, 1, 1, 1, 1, 1],
+        })
         await eventually(() => expect(held(camera.recording).slice(0, 2)).toEqual([false, false]))
 
         expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
@@ -4817,7 +4830,7 @@ describe('cMAFRecordingManagement', () => {
           'session_1/mid': ['session_1/mid/segment_1001.m4s'],
         })
 
-        settleLevel(camera, 2, Infinity)
+        endLevel(camera, 2)
         await stopAt(camera, endOf(camera, 3))
 
         expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
@@ -4838,12 +4851,12 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(camera, placeOf(camera, 0))
 
-        // The level's run is open as the clip's tracks are made, and ends with its fragment of the second served fragment owed and that fragment not yet
-        // settled by any mark of its own.
+        // The level's run is open as the clip's tracks are made, and ends with its fragment of the second served fragment owed, its end settling every
+        // fragment after it.
         await eventually(() => expect(paths(camera)).toContain('session_1/mid/mid.init'))
         serve(camera)
-        levels.push(serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1, settled: 1 }))
-        settleLevel(camera, 2, Infinity)
+        levels.push(serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 }))
+        endLevel(camera, 2)
         serve(camera)
         await judge(camera, 1)
         await judge(camera, 2)
@@ -5040,14 +5053,12 @@ describe('cMAFRecordingManagement', () => {
           decodeTime: FRAGMENT_TICKS,
           hangsFrom: 1,
           seconds: [1, 1],
-          settled: 1,
         })
 
         serveLevel(camera, 2, {
           decodeTime: FRAGMENT_TICKS + 180000n,
           hangsFrom: 1,
           seconds: [1],
-          settled: 2,
         })
         serve(camera)
 
@@ -5233,13 +5244,11 @@ describe('cMAFRecordingManagement', () => {
           decodeTime: FRAGMENT_TICKS,
           hangsFrom: 1,
           seconds: [1, 1, 1],
-          settled: 1,
         })
         serveLevel(camera, 2, {
           decodeTime: FRAGMENT_TICKS + 270000n,
           hangsFrom: 1,
           seconds: [1],
-          settled: 2,
         })
         camera.recording.releaseOldest()
 
@@ -5276,7 +5285,8 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(camera, placeOf(camera, 0))
 
-        // Each served fragment goes out and the ceiling takes it before the level's fragments of it arrive, the second arrival the level's last of the clip.
+        // Each served fragment goes out and the ceiling takes it before the level's fragments of it arrive, the second arrival the level's last of the clip,
+        // after which its run ends.
         await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
         camera.recording.releaseOldest()
         serveLevel(camera, 2, {
@@ -5293,6 +5303,7 @@ describe('cMAFRecordingManagement', () => {
           hangsFrom: 1,
           seconds: [1, 1],
         })
+        endLevel(camera, 2)
 
         expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false])
 
@@ -5338,7 +5349,7 @@ describe('cMAFRecordingManagement', () => {
           trackId: 1,
         }))
 
-        camera.recording.add(large, { fragment: 0, settled: 1, tierId: 2 })
+        camera.recording.add(large, { tierId: 2 })
 
         const clipID = await clipThrough(camera, 0)
 
@@ -5367,7 +5378,8 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await clipThrough(camera, 0)
 
-        settleLevel(camera, 2, 1)
+        // The level's one fragment starts at the end of the clip's one fragment and waits there, its reach settling that fragment.
+        serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
 
         expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
         expect(foldersOf(paths(camera))).toEqual(foldersOf([
@@ -5430,6 +5442,227 @@ describe('cMAFRecordingManagement', () => {
         ]))
         expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 }))))
         expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
+      })
+
+      it('tells clip-level-ended once, of cause later-recording, naming the clip and the level\'s tier, as a paused clip resumed on a later recording ends '
+        + 'its level, though every later walk of the clip reads the level', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera, 2)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
+        await judge(camera, 0)
+        await judge(camera, 1)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)
+        await answeredAt(put, 'session_1/high/segment_1002.m4s')
+        await answeredAt(put, 'session_1/mid/segment_1002.m4s')
+        camera.recording.end()
+        begin(camera, WALL_CLOCK + 60 * 1000)
+        serve(camera, 2)
+        await judge(camera, 0)
+        await judge(camera, 1)
+        await startAt(camera, placeOf(camera, 0))
+        await stopAt(camera, endOf(camera, 1))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(leftOutOf(events, 'clip-level-ended')).toEqual([
+          [
+            String(clipID),
+            2,
+            'later-recording',
+          ],
+        ])
+      })
+
+      it('tells clip-level-absent once for each recorded tier but the served one whose level\'s run is not open when the clip\'s tracks are made, a level '
+        + 'not begun and one begun and ended alike, naming the clip and that tier, and none for a tier the clip lists', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
+
+        await using camera = await clipCamera({
+          recorded: recordedOf([
+            [1, CameraVideoQuality.HIGH],
+            [2, CameraVideoQuality.MEDIUM],
+            [3, CameraVideoQuality.LOW],
+            [4, CameraVideoQuality.HIGHEST],
+          ]),
+        })
+
+        // Tier 2's level runs as the clip's tracks are made, tier 3's has not begun, and tier 4's began and ended before them.
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        openLevel(camera, 4, levelTrack(3840, 2160, 153))
+        serveLevel(camera, 4, { decodeTime: 0n, hangsFrom: 0 })
+        endLevel(camera, 4)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await stopAt(camera, endOf(camera, 0))
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(events.filter(({ kind }) => kind === 'clip-level-absent')).toEqual([
+          {
+            clipID: String(clipID),
+            kind: 'clip-level-absent',
+            sentence: `Clip ${clipID} carries no video level of tier 3: the level's run was not open when the clip's tracks were made.`,
+            tierId: 3,
+          },
+          {
+            clipID: String(clipID),
+            kind: 'clip-level-absent',
+            sentence: `Clip ${clipID} carries no video level of tier 4: the level's run was not open when the clip's tracks were made.`,
+            tierId: 4,
+          },
+        ])
+      })
+
+      it('tells clip-level-fragment-passed once, naming the clip, the level\'s tier and its seconds, for each level fragment its walk passes over that '
+        + 'reaches into the clip, at its first fragment and at a resume on the same recording, and none for one that ends before the fragment it reads', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        // A level whose fragments run on from 0 for 2 seconds and then 4 each: the first ends inside the first served fragment it hangs from, the second
+        // hangs from it too and reaches into the second, and the fourth hangs from the third and reaches into the fourth.
+        serve(camera, 4)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, {
+          decodeTime: 0n,
+          hangsFrom: 0,
+          seconds: [1, 1],
+        })
+
+        for (const hangsFrom of [0, 1, 2, 3]) {
+          serveLevel(camera, 2, { decodeTime: BigInt(2 + 4 * hangsFrom) * 90000n, hangsFrom })
+        }
+
+        await judge(camera, 0)
+        await judge(camera, 1)
+
+        // The clip opens at the second fragment and pauses after it, and resumes at the fourth.
+        const clipID = await startAt(camera, placeOf(camera, 1))
+
+        await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)
+        await answeredAt(put, 'session_1/high/segment_1001.m4s')
+        await answeredAt(put, 'session_1/mid/segment_1001.m4s')
+
+        await judge(camera, 2)
+        await judge(camera, 3)
+
+        expect(await startAt(camera, placeOf(camera, 3))).toBe(clipID)
+
+        await stopAt(camera, endOf(camera, 3))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
+          leftOutOf(events, 'clip-level-fragment-passed'),
+        ]).toEqual([
+          ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'],
+          Array.from({ length: 2 }, () => [
+            String(clipID),
+            2,
+            4,
+          ]),
+        ])
+      })
+
+      it('tells no clip-level-fragment-passed of a level fragment its walk passes over that ends exactly where the fragment it reads starts, on a level '
+        + 'whose fragments share the served fragments\' bounds, at the clip\'s first fragment and at a resume on the same recording', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        // Each level fragment starts and ends with the served fragment it hangs from: the first ends where the clip opens, at the second fragment, and the
+        // third where it resumes, at the fourth.
+        serve(camera, 4)
+        openLevel(camera, 2, MEDIUM_TRACK)
+
+        for (const hangsFrom of [0, 1, 2, 3]) {
+          serveLevel(camera, 2, { decodeTime: BigInt(hangsFrom) * FRAGMENT_TICKS, hangsFrom })
+        }
+
+        await judge(camera, 0)
+        await judge(camera, 1)
+
+        const clipID = await startAt(camera, placeOf(camera, 1))
+
+        await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)
+        await answeredAt(put, 'session_1/high/segment_1001.m4s')
+        await answeredAt(put, 'session_1/mid/segment_1001.m4s')
+
+        await judge(camera, 2)
+        await judge(camera, 3)
+
+        expect(await startAt(camera, placeOf(camera, 3))).toBe(clipID)
+
+        await stopAt(camera, endOf(camera, 3))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
+          leftOutOf(events, 'clip-level-fragment-passed'),
+        ]).toEqual([
+          ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'],
+          [],
+        ])
+      })
+
+      it('tells no level event of a level fragment placed, one that waits and is placed as its served fragment arrives, one kept with no bytes and listed '
+        + 'as a gap, or one sent', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:ServedRecording', 'HAP-NodeJS:Camera:CMAFRecording')
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1002.m4s': [
+              { delay: 1000, status: 201 },
+            ],
+          }),
+          recorded: HIGH_AND_MEDIUM,
+        })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (const index of [1, 2]) {
+          serve(camera)
+          await judge(camera, index)
+        }
+
+        // The ceiling takes the second fragment while its served segment is in flight, before the level's fragment of it arrives, which the served recording
+        // keeps as a record with no bytes; the level's fourth fragment arrives before its served fragment and waits for it.
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        camera.recording.releaseOldest()
+
+        for (const index of [1, 2, 3]) {
+          serveLevel(camera, 2, { decodeTime: BigInt(index) * FRAGMENT_TICKS, hangsFrom: index })
+        }
+
+        serve(camera)
+        await judge(camera, 3)
+        await stopAt(camera, endOf(camera, 3))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
+          events.filter(({ kind }) => ['clip-level-ended', 'clip-level-fragment-passed', 'level-fragment-dropped'].includes(kind)),
+        ]).toEqual([
+          ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1003.m4s', 'session_1/mid/segment_1004.m4s'],
+          [],
+        ])
       })
     })
 
@@ -6379,10 +6612,11 @@ describe('cMAFRecordingManagement', () => {
           recorded: HIGH_MEDIUM_AND_LOW,
         })
 
-        // The mid level's run is open and settled past the clip's one fragment, none of its fragments hanging from it: the level owes the clip its opening
-        // playlist and its initialization segment alone, which leaves the closing rule the one thing that holds the closings.
+        // The mid level's run is open and settled past the clip's one fragment, its one fragment starting at that fragment's end and waiting there: the level
+        // owes the clip its opening playlist and its initialization segment alone, which leaves the closing rule the one thing that holds the closings.
         serve(camera)
-        openLevel(camera, 2, levelTrack(1280, 720), 1)
+        openLevel(camera, 2, levelTrack(1280, 720))
+        serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
 
         const clipID = await startThrough(camera, 0)
 
@@ -6914,6 +7148,12 @@ describe('cMAFRecordingManagement', () => {
       // Each event a management queued, read through a spy on its private enqueue, which sees an event a boundary that drops the queue leaves unread.
       function eventsOf(enqueue: MockInstance): unknown[] {
         return enqueue.mock.calls.map(([event]) => event)
+      }
+
+      // Adds a fragment of tier 2's level that begins half a second into the served fragment of the index given, which it hangs from, and answers its bytes:
+      // the one hanging from a cut clip's last fragment ends at 300.5 seconds.
+      function levelHalfIn(camera: ClipCamera, index: number): Buffer {
+        return serveLevel(camera, 2, { decodeTime: (BigInt(index) * FRAGMENT_TICKS) + 45000n, hangsFrom: index }).bytes
       }
 
       it('ends a clip before the fragment that would end past its five minutes and carries the recording on in the next clip there, under the next '
@@ -7855,8 +8095,8 @@ describe('cMAFRecordingManagement', () => {
         expect(await liveClip(camera, 73)).toBe(1n)
         await eventually(() => expect(paths(camera)).toContain('session_1/index.m3u8'))
 
-        // The level's run opens settled through the fragments served, and its one fragment hangs from the cut clip's last.
-        openLevel(camera, 2, levelTrack(1280, 720), 74)
+        // The level's run opens after the fragments served, and its one fragment, which settles them, hangs from the cut clip's last.
+        openLevel(camera, 2, levelTrack(1280, 720))
         serve(camera)
         serveLevel(camera, 2, { decodeTime: 74n * FRAGMENT_TICKS, hangsFrom: 74 })
         await judge(camera, 74)
@@ -7884,23 +8124,18 @@ describe('cMAFRecordingManagement', () => {
             [2, CameraVideoQuality.MEDIUM],
           ]),
         })
-        // Each level fragment begins half a second into the served fragment it hangs from: the one hanging from the cut clip's last fragment ends at 300.5
-        // seconds.
         const levels: Buffer[] = []
-        const levelFragment = (index: number): void => {
-          levels.push(serveLevel(camera, 2, { decodeTime: (BigInt(index) * FRAGMENT_TICKS) + 45000n, hangsFrom: index }).bytes)
-        }
 
         serve(camera)
         openLevel(camera, 2, levelTrack(1280, 720))
-        levelFragment(0)
+        levels.push(levelHalfIn(camera, 0))
         await judge(camera, 0)
 
         expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
 
         for (let index = 1; index <= 75; index++) {
           serve(camera)
-          levelFragment(index)
+          levels.push(levelHalfIn(camera, index))
           await judge(camera, index)
         }
 
@@ -7925,15 +8160,9 @@ describe('cMAFRecordingManagement', () => {
             [2, CameraVideoQuality.MEDIUM],
           ]),
         })
-        // Each level fragment begins half a second into the served fragment it hangs from: the one hanging from the cut clip's last fragment ends at 300.5
-        // seconds.
-        const levelFragment = (index: number): void => {
-          serveLevel(camera, 2, { decodeTime: (BigInt(index) * FRAGMENT_TICKS) + 45000n, hangsFrom: index })
-        }
-
         serve(camera)
         openLevel(camera, 2, levelTrack(1280, 720))
-        levelFragment(0)
+        levelHalfIn(camera, 0)
         await judge(camera, 0)
 
         expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
@@ -7942,7 +8171,7 @@ describe('cMAFRecordingManagement', () => {
           serve(camera)
 
           if (index < 74) {
-            levelFragment(index)
+            levelHalfIn(camera, index)
           }
 
           await judge(camera, index)
@@ -7956,7 +8185,7 @@ describe('cMAFRecordingManagement', () => {
           camera.recording.releaseOldest()
         }
 
-        levelFragment(74)
+        levelHalfIn(camera, 74)
         serve(camera)
         await judge(camera, 75)
 
@@ -7969,6 +8198,46 @@ describe('cMAFRecordingManagement', () => {
           [false],
           74,
           closingOf(ClipTrack.mid, Array.from({ length: 74 }, () => ({ initialization: 1, seconds: 4 }))),
+        ])
+      })
+
+      it('tells clip-level-ended once, of cause past-bound, as a cut clip ends its level at the segment that would end past five minutes, and the next '
+        + 'clip clip-level-fragment-passed once for that segment, which reaches into its first fragment, and for no segment that ends before it', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
+
+        await using camera = await clipCamera({
+          recorded: recordedOf([
+            [1, CameraVideoQuality.HIGH],
+            [2, CameraVideoQuality.MEDIUM],
+          ]),
+        })
+        // The level's fragment that hangs from the cut clip's last fragment ends half a second into the next clip's first.
+        serve(camera)
+        openLevel(camera, 2, levelTrack(1280, 720))
+        levelHalfIn(camera, 0)
+        await judge(camera, 0)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+
+        for (let index = 1; index <= 75; index++) {
+          serve(camera)
+          levelHalfIn(camera, index)
+          await judge(camera, index)
+        }
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => expect(paths(camera)).toContain('session_2/mid/segment_1001.m4s'))
+
+        expect([
+          leftOutOf(events, 'clip-level-ended'),
+          leftOutOf(events, 'clip-level-fragment-passed'),
+        ]).toEqual([
+          [
+            ['1', 2, 'past-bound'],
+          ],
+          [
+            ['2', 2, 4],
+          ],
         ])
       })
     })
@@ -8841,6 +9110,168 @@ describe('cMAFRecordingManagement', () => {
             [0, 1],
           ],
         ],
+      ])
+    })
+
+    /* A published camera that records the tiers given from its camera buffer on demand, its first tier the served one and marked keepRunning, provisioned
+     * against a mock publishing point, with its recording open over a data stream connection, the recording its stream serves, and each tier's stream,
+     * its initialization segment written.
+     */
+    async function wiredTiers(tierIds: CameraRecordingTierIds): Promise<Pick<ClipCamera, 'connection' | 'management' | 'mock' | 'recording'> & AsyncDisposable & {
+      readonly tier: (tierId: number) => TierStream
+    }> {
+      const { delegate, options } = bufferCamera({
+        prebuffer: false,
+        tiers: tiersOf(tierIds),
+      })
+      const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+      recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === tierIds[0] }))
+
+      const camera = new CameraController(options)
+
+      cameras.push(camera)
+      await publishedWith(camera)
+
+      const management = managementOf(camera)
+      const connection = buildEmitterConnection()
+      const mock = await MockIngestServer.start({ clientCAs: authority.pem })
+
+      await writeCertificate(management, await certify(management, connection), connection)
+      await writeKey(management, CAMERA_KEY, connection)
+      await writePoint(management, {
+        serverCACertificates: [
+          {
+            certificate: new X509Certificate(INGEST_CERTIFICATES.serverCA).raw,
+          },
+        ],
+        url: mock.url,
+      }, connection)
+
+      const begin = vi.spyOn(feedOf(camera), 'begin')
+
+      await pull(camera)
+
+      const tier = (tierId: number): TierStream => streamsOf(delegate, tierId)[0]
+
+      for (const tierId of tierIds) {
+        tier(tierId).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: false }))
+      }
+
+      return {
+        async [Symbol.asyncDispose]() {
+          await mock[Symbol.asyncDispose]()
+        },
+        connection,
+        management,
+        mock,
+        recording: begin.mock.results[0].value as ServedRecording,
+        tier,
+      }
+    }
+
+    it('lists a level in a clip whose multivariant playlist goes out after the served run\'s first segment and before the level\'s first fragment closes, '
+      + 'its initialization segment gone at its begin', async () => {
+      await using clip = await wiredTiers([1, 2])
+
+      const { tier } = clip
+
+      // Each tier's stream states its picture's decode time zero at one synthetic wall clock. The served tier's first segment goes before the level begins,
+      // and the level's first fragment has not closed as the clip opens.
+      const clock = ntpTime(Date.parse('2026-12-01T00:00:00.000Z'))
+
+      frames(tier(1), 0, SEGMENT_FRAMES + 1, { clock, sound: false })
+      frames(tier(2), 0, SEGMENT_FRAMES / 2, { clock, sound: false })
+      await eventually(() => expect(clip.recording.levels.get(2)?.at(-1)?.settled).toBe(0))
+      await judge(clip, 0)
+
+      const clipID = await startAt(clip, placeOf(clip, 0))
+
+      await eventually(() => expect(paths(clip)).toContain('session_1/index.m3u8'))
+
+      const listed = clip.recording.levels.get(2)!.at(-1)!.fragments.length
+
+      frames(tier(2), SEGMENT_FRAMES / 2, 2 * SEGMENT_FRAMES + 1, { clock, sound: false })
+      frames(tier(1), SEGMENT_FRAMES + 1, 2 * SEGMENT_FRAMES + 1, { clock, sound: false })
+      await eventually(() => expect(clip.recording.length).toBe(2))
+      await judge(clip, 1)
+      await stopAt(clip, endOf(clip, 1))
+
+      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      expect([
+        listed,
+        body(clip, 'session_1/index.m3u8').toString().split('\n').filter(line => line.endsWith('/index.m3u8')),
+        paths(clip).filter(path => path.startsWith('session_1/mid/segment_')),
+      ]).toEqual([
+        0,
+        ['high/index.m3u8', 'mid/index.m3u8'],
+        ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'],
+      ])
+    })
+
+    it('ends a level that shares the served tier\'s keyframes from a later keyframe a served segment opens on with the served tier in a clip the camera cuts '
+      + 'at five minutes, its keyframes standing off whole milliseconds, and a level whose keyframes the served tier does not share a segment early, as the '
+      + 'five-minute rule stands', async () => {
+      await using clip = await wiredTiers([1, 2, 3])
+
+      const { recording, tier } = clip
+      // Every tier's stream states its picture's decode time zero at one synthetic wall clock, a keyframe every 35 pictures but the unshared level's, one
+      // every 36. Each served segment runs 140 pictures, and the served tier's first run, ended after 40, places the next run's segments to end at 300
+      // seconds on the recording, from the first's opening: the clip cut there carries the shared level's segment that ends there too.
+      const clock = ntpTime(Date.parse('2026-12-01T00:00:00.000Z'))
+      const write = (tierId: number, from: number, to: number): void => {
+        frames(tier(tierId), from, to, {
+          clock,
+          gop: (tierId === 3)
+            ? 36
+            : 35,
+          sound: false,
+        })
+      }
+      // The picture each served fragment from the second on closes at, on the served tier's stream.
+      const closing = (index: number): number => 70 + (140 * index)
+
+      write(1, 0, 40)
+      write(3, 0, 40)
+      tier(1).discontinuity()
+      write(1, 40, closing(1) + 1)
+      write(3, 40, closing(1) + 1)
+
+      // The shared level's stream begins at 7 seconds, the keyframe that opens the second run's second segment.
+      write(2, closing(1), closing(1) + 1)
+      await eventually(() => expect(recording.length).toBe(2))
+
+      for (const index of [0, 1]) {
+        await judge(clip, index)
+      }
+
+      const clipID = await startAt(clip, placeOf(clip, 0))
+
+      for (let index = 2; index <= 65; index++) {
+        for (const tierId of [1, 2, 3]) {
+          write(tierId, closing(index - 1) + 1, closing(index) + 1)
+        }
+
+        await eventually(() => expect(recording.length).toBe(index + 1))
+        await judge(clip, index)
+      }
+
+      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+
+      // The level fragments of each level's run that hang from a fragment of the cut clip, its last the 65th.
+      const within = (tierId: number): number => recording.levels.get(tierId)!.at(-1)!.fragments.filter(({ hangsFrom }) => hangsFrom <= 64).length
+      const sent = (track: string): number => paths(clip).filter(path => path.startsWith(`session_1/${track}/segment_`)).length
+
+      expect([
+        sent('high'),
+        sent('mid'),
+        within(2),
+        sent('low'),
+      ]).toEqual([
+        65,
+        63,
+        63,
+        within(3) - 1,
       ])
     })
 

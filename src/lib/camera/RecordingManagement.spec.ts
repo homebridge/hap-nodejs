@@ -714,12 +714,12 @@ describe('RecordingManagement', () => {
         yield {
           data: initializationSegment(video),
           isLast: false,
-          level: { settled: 0, tierId: 2 },
+          level: { tierId: 2 },
         }
         yield {
           data: mediaFragment({ decodeTime: 0n, trackId: 1 }),
           isLast: false,
-          level: { fragment: 0, settled: 0, tierId: 2 },
+          level: { tierId: 2 },
         }
         yield {
           data: initializationSegment(video),
@@ -738,7 +738,7 @@ describe('RecordingManagement', () => {
         yield {
           data: Buffer.alloc(0),
           isLast: false,
-          level: { settled: 1, tierId: 2 },
+          level: { end: 0n, tierId: 2 },
         }
         await aborted(signal!)
       })
@@ -751,7 +751,7 @@ describe('RecordingManagement', () => {
         {
           data: initializationSegment(video),
           isLast: false,
-          level: { settled: 0, tierId: 3 },
+          level: { tierId: 3 },
         },
       ]
       const management = new RecordingManagement(undefined, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, {
@@ -790,7 +790,7 @@ describe('RecordingManagement', () => {
         ],
         [],
         [
-          [0, 1],
+          [0, Infinity],
         ],
       ])
 
