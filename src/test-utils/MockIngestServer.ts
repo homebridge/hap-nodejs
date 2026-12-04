@@ -54,11 +54,11 @@ export interface MockIngestRequest {
 }
 
 /**
- * How the mock answers a request: a status with an optional body, `location` and delay, a reset of the stream with an HTTP/2 error code, or no answer
- * at all, the stream held open.
+ * How the mock answers a request: a status with an optional body, `location` and delay, answered once a promise it is given settles where it is given one,
+ * a reset of the stream with an HTTP/2 error code, or no answer at all, the stream held open.
  */
 export type MockIngestAnswer
-  = | { body?: string, delay?: number, location?: string, status: number }
+  = | { body?: string, delay?: number, location?: string, status: number, until?: Promise<unknown> }
     | { reset: number }
     | { hold: true }
 
@@ -218,6 +218,8 @@ export class MockIngestServer implements AsyncDisposable {
 
       return
     }
+
+    await answer.until?.catch(() => undefined)
 
     if (answer.delay !== undefined) {
       await sleep(answer.delay)

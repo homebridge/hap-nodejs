@@ -1,3 +1,5 @@
+import type { CameraRecordingTierIds } from '../../controller/CameraController.js'
+
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 
 import { callDelegate } from '../../util/promise-utils.js'
@@ -39,7 +41,7 @@ export type CameraProblem = {
    */
   readonly sensorUUID: string
   /**
-   * The video tier the problem concerns.
+   * The video tier the problem concerns: for `segment-over-cap`, the tier whose segment reached the cap.
    */
   readonly tierId: number
 } | {
@@ -67,7 +69,7 @@ export type CameraProblem = {
   readonly tierId: number
 } | {
   /**
-   * A hub's recording declined by a camera that records with a prebuffer, its camera buffer not being ready to serve it.
+   * A hub's recording declined by a camera whose served tier is buffered, its camera buffer not being ready to serve it.
    */
   readonly kind: 'recording-declined'
   /**
@@ -82,7 +84,7 @@ export type CameraProblem = {
    */
   readonly sensorUUID: string
   /**
-   * The video tier the problem concerns.
+   * The served tier, the best buffered recorded tier, whose buffer alone decides a recording.
    */
   readonly tierId: number
 } | {
@@ -103,7 +105,7 @@ export type CameraProblem = {
    */
   readonly sensorUUID: string
   /**
-   * The video tier the problem concerns.
+   * The served tier, the best buffered recorded tier, or the best recorded tier where none is buffered, whose stream the hub pulls.
    */
   readonly tierId: number
 } | {
@@ -133,9 +135,13 @@ export type CameraProblem = {
    */
   readonly sessionIdentifier?: string
   /**
-   * The video tier the failure concerns, where it concerns one.
+   * The video tier the failure concerns, where it concerns one: for a segment's close that failed, the tier whose segment it is.
    */
   readonly tierId?: number
+  /**
+   * The video tiers a recording records, for a failure of the plugin's shouldRecord, which is asked of the recording as a whole and names no one tier.
+   */
+  readonly tierIds?: CameraRecordingTierIds
 } | {
   /**
    * A view that ended on a failure or never started.
@@ -188,17 +194,19 @@ export type CameraProblem = {
  *   of that tier's camera buffer threw, and the library asks for it again.
  * - `buffer-trimmed`: the camera buffer of that tier passed a ceiling and dropped its oldest samples, holding less than its prebuffer where the tier has
  *   one.
- * - `segment-over-cap`: the stretch from one keyframe to the next alone reached the cap on an uploaded segment, and the segment left as it stood.
+ * - `segment-over-cap`: the stretch from one keyframe to the next alone reached the cap on an uploaded segment, and the segment left as it stood, naming
+ *   the tier whose segment it is.
  * - `store-full`: the camera's served recordings passed their ceiling of 100 MB and released their oldest bytes, whoever needed them, naming the recorded
  *   sensor.
- * - `recording-declined`: a hub's recording was declined by a camera that records with a prebuffer, the camera buffer not being ready to serve it, its
- *   `cause` naming why: `buffer-filling` while the buffer does not yet hold the prebuffer, or `undecodable-keyframe` for a stream that carries a keyframe
- *   without its parameter sets.
- * - `recording-timed-out`: a hub closed a recording with the reason TIMEOUT, which a hub gives when no segment of the recording reached it in time, its
- *   `cause` naming what the recording had not sent: `no-picture` for one still waiting whose stream handed over no picture, `no-keyframe` for one still
- *   waiting whose stream handed over no keyframe a decoder can read, or `no-segment` for one that opened and sent no media segment, and absent once a
- *   media segment had left.
- * - `plugin-failure`: a function of the plugin's threw, rejected, did not settle within its bound, or answered a value the library cannot use.
+ * - `recording-declined`: a hub's recording was declined by a camera whose served tier is buffered, that tier's camera buffer not being ready to
+ *   serve it, naming that tier, its `cause` naming why: `buffer-filling` while the buffer does not yet hold the prebuffer, or `undecodable-keyframe` for a
+ *   stream that carries a keyframe without its parameter sets.
+ * - `recording-timed-out`: a hub closed a recording with the reason TIMEOUT, which a hub gives when no segment of the recording reached it in time,
+ *   naming the served tier, whose stream the hub pulls, its `cause` naming what the recording had not sent: `no-picture` for one still waiting whose
+ *   stream handed over no picture, `no-keyframe` for one still waiting whose stream handed over no keyframe a decoder can read, or `no-segment` for one
+ *   that opened and sent no media segment, and absent once a media segment had left.
+ * - `plugin-failure`: a function of the plugin's threw, rejected, did not settle within its bound, or answered a value the library cannot use, a failure
+ *   of its shouldRecord naming the recording's `tierIds`.
  * - `stream-failed`: a tier's stream failed, by the plugin's own `fail`, by the library refusing its bytes or by a silence, whoever holds the tier, and
  *   every session on the tier ends. A silence is a stream that hands over no first picture within 30 seconds of its start's settling, or no picture for 10 seconds
  *   after one or for 30 seconds from its source being stated reconnecting, sound counting for nothing, and it is told once until the tier hands over a

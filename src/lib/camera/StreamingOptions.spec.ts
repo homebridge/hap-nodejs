@@ -51,6 +51,14 @@ function sourced(sensor: CameraVideoSensor, source: CameraVideoSensor['audio']['
   }
 }
 
+// The supply a row expects the boundary to settle: the camera's prebuffer, and each recorded tier by its id with its own, in the order given.
+function supplied(prebuffer: number, prebuffers: readonly (readonly [number, number])[]): { prebuffer: number, prebuffers: Map<number, number> } {
+  return {
+    prebuffer,
+    prebuffers: new Map(prebuffers),
+  }
+}
+
 // The second sensor advertising its tiers smallest first, its identifiers reversed: its best tier is its last, tier 3.
 const SMALLEST_FIRST: CameraVideoSensor = {
   ...SENSOR_B,
@@ -58,10 +66,10 @@ const SMALLEST_FIRST: CameraVideoSensor = {
 }
 
 /* The cases of a sensor's sound, each named short enough to print whole in a title: the sensors a camera states, the recording option naming its recorded
- * tier, if any, the one whose tier set a row reads, by its index, the source and the sound tier the options boundary settles on that set, and the tiers
+ * tiers, if any, the one whose tier set a row reads, by its index, the source and the sound tier the options boundary settles on that set, and the tiers
  * whose settled entry reads that their stream must carry the sensor's sound. A lesser tier is one that is not its sensor's best. The case of a sensor that
  * is not the recorded sensor records the first sensor's tier 2, which means the second sensor's best tier is neither its first nor the one whose
- * identifier the recorded tier carries.
+ * identifier the served tier carries.
  */
 const SOUND_CASES: {
   readonly name: string
@@ -104,7 +112,11 @@ const SOUND_CASES: {
     audioSource: 'shared',
     name: 'is shared and recorded on a lesser tier',
     read: 0,
-    recording: { tierId: 2 },
+    recording: {
+      tiers: [
+        { id: 2 },
+      ],
+    },
     sensors: [
       sourced(SENSOR_A, 'shared'),
     ],
@@ -115,7 +127,12 @@ const SOUND_CASES: {
     audioSource: 'shared',
     name: 'is shared and not the recorded sensor',
     read: 1,
-    recording: { sensorUUID: SENSOR_A.uuid, tierId: 2 },
+    recording: {
+      sensorUUID: SENSOR_A.uuid,
+      tiers: [
+        { id: 2 },
+      ],
+    },
     sensors: [
       SENSOR_A,
       sourced(SMALLEST_FIRST, 'shared'),
@@ -124,10 +141,30 @@ const SOUND_CASES: {
     sounding: [3],
   },
   {
+    audioSource: 'shared',
+    name: 'is shared and recorded on two lesser tiers',
+    read: 0,
+    recording: {
+      tiers: [
+        { id: 3 },
+        { id: 2 },
+      ],
+    },
+    sensors: [
+      sourced(SENSOR_A, 'shared'),
+    ],
+    soundTierId: 2,
+    sounding: [2],
+  },
+  {
     audioSource: 'tier',
     name: 'states \'tier\', recorded on a lesser tier',
     read: 0,
-    recording: { tierId: 2 },
+    recording: {
+      tiers: [
+        { id: 2 },
+      ],
+    },
     sensors: [
       sourced(SENSOR_A, 'tier'),
     ],
@@ -532,7 +569,8 @@ describe('multi-tier streaming options', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
-  it('reads nothing of a recorded member a JavaScript plugin gives its tiers, two marked true and one marked 1, and records the default tier', () => {
+  it('reads nothing of a recorded member a JavaScript plugin gives its tiers, two marked true and one marked 1, and records every tier of the first sensor '
+    + 'by default', () => {
     // An untyped caller can still write the member on its tiers, none of them the first sensor's best.
     const marked = (sensor: CameraVideoSensor, marks: Record<number, unknown>): CameraVideoSensor => ({
       ...sensor,
@@ -545,8 +583,172 @@ describe('multi-tier streaming options', () => {
       marked(SENSOR_B, { 1: 1 }),
     ]
 
+    const { recorded, tierSets } = validateVideoSensors(sensors, idleStreaming(), false)
+
     expect(() => new CameraController(withCapabilities(sensors))).not.toThrow()
-    expect(validateVideoSensors(sensors, idleStreaming(), false).recorded).toEqual({ sensorUUID: SENSOR_A.uuid, tierId: 1 })
+    expect(recorded).toEqual({
+      ...supplied(0, [
+        [1, 0],
+        [2, 0],
+        [3, 0],
+      ]),
+      sensorUUID: SENSOR_A.uuid,
+      served: 1,
+      tierIds: [1, 2, 3],
+    })
+    expect(tierSets.map(({ tiers }) => Array.from(tiers.values(), entry => entry.recorded))).toEqual([
+      [true, true, true],
+      [false, false, false],
+    ])
+  })
+
+  it('settles every tier of the recorded sensor in the sensor\'s order where the option names none, and the tiers it names in the plugin\'s order, the '
+    + 'served tier the best of them and never the first named', () => {
+    // The second sensor advertises its tiers smallest first, which means its best tier, tier 3, is the last in its order.
+    const sensors = [SENSOR_A, SMALLEST_FIRST]
+    const settled = (recording?: CameraBufferRecordingOptions): unknown => validateVideoSensors(sensors, idleStreaming(), false, recording).recorded
+
+    expect([
+      settled(),
+      settled({
+        tiers: [
+          { id: 3 },
+          { id: 1 },
+        ],
+      }),
+      settled({ sensorUUID: SMALLEST_FIRST.uuid }),
+      settled({
+        sensorUUID: SMALLEST_FIRST.uuid,
+        tiers: [
+          { id: 1 },
+          { id: 2 },
+        ],
+      }),
+    ]).toEqual([
+      {
+        ...supplied(0, [
+          [1, 0],
+          [2, 0],
+          [3, 0],
+        ]),
+        sensorUUID: SENSOR_A.uuid,
+        served: 1,
+        tierIds: [1, 2, 3],
+      },
+      {
+        ...supplied(0, [
+          [3, 0],
+          [1, 0],
+        ]),
+        sensorUUID: SENSOR_A.uuid,
+        served: 1,
+        tierIds: [3, 1],
+      },
+      {
+        ...supplied(0, [
+          [1, 0],
+          [2, 0],
+          [3, 0],
+        ]),
+        sensorUUID: SMALLEST_FIRST.uuid,
+        served: 3,
+        tierIds: [1, 2, 3],
+      },
+      {
+        ...supplied(0, [
+          [1, 0],
+          [2, 0],
+        ]),
+        sensorUUID: SMALLEST_FIRST.uuid,
+        served: 2,
+        tierIds: [1, 2],
+      },
+    ])
+  })
+
+  it('settles the served tier the best buffered tier the camera records, a better tier it records on demand passed over, and the best tier it records '
+    + 'where every one is on demand, a shared sound following the served tier', () => {
+    // The served tier and the sound tier the boundary settles for a camera of the first sensor, its sound shared, recording as given.
+    const servedOf = (recording: CameraBufferRecordingOptions): [number, number] => {
+      const { recorded, tierSets } = validateVideoSensors([
+        sourced(SENSOR_A, 'shared'),
+      ], idleStreaming(), false, recording)
+
+      return [recorded.served, tierSets[0].soundTierId]
+    }
+
+    expect([
+      servedOf({
+        prebuffer: true,
+        tiers: [
+          { id: 1, onDemand: true },
+          { id: 2 },
+          { id: 3 },
+        ],
+      }),
+      servedOf({
+        prebuffer: 2000,
+        tiers: [
+          { id: 3 },
+          { id: 1, onDemand: true },
+        ],
+      }),
+      servedOf({
+        prebuffer: true,
+        tiers: [
+          { id: 1, onDemand: true },
+          { id: 2, onDemand: true },
+          { id: 3, onDemand: true },
+        ],
+      }),
+      servedOf({
+        tiers: [
+          { id: 3 },
+          { id: 2 },
+        ],
+      }),
+    ]).toEqual([
+      [2, 2],
+      [3, 3],
+      [1, 1],
+      [2, 2],
+    ])
+  })
+
+  it('marks recorded true on the settled entry of every tier the camera records and false on every other, every tier of the first sensor by default and '
+    + 'the tier its option names alone', () => {
+    const marks = (recording?: CameraBufferRecordingOptions): boolean[][] => validateVideoSensors([SENSOR_A, SENSOR_B], idleStreaming(), false, recording)
+      .tierSets
+      .map(({ tiers }) => Array.from(tiers.values(), ({ recorded }) => recorded))
+
+    expect([
+      marks(),
+      marks({
+        tiers: [
+          { id: 2 },
+        ],
+      }),
+      marks({
+        sensorUUID: SENSOR_B.uuid,
+        tiers: [
+          { id: 3 },
+          { id: 1 },
+        ],
+      }),
+    ]).toEqual([
+      [
+        [true, true, true],
+        [false, false, false],
+      ],
+      [
+        [false, true, false],
+        [false, false, false],
+      ],
+      [
+        [false, false, false],
+        [true, false, true],
+      ],
+    ])
   })
 
   it.each(SOUND_CASES)('settles on its tier set the source and the sound tier of a sensor that $name', ({ audioSource, read, recording, sensors, soundTierId }) => {
@@ -688,10 +890,10 @@ describe('multi-tier streaming options', () => {
         tiersWith(tiers => tiers.slice(0, 2)),
       ],
     }))
-    const refusal = new TypeError('The prebuffer of the camera capabilities block\'s recording option, -1, is not a whole number of milliseconds from 1 to '
-      + '30000.')
-    const nullRefusal = new TypeError('The prebuffer of the camera capabilities block\'s recording option, null, is not a whole number of milliseconds from 1 '
-      + 'to 30000.')
+    const refusal = new TypeError('The prebuffer of the camera capabilities block\'s recording option, -1, is neither a boolean nor a whole number of '
+      + 'milliseconds from 0 to 30000.')
+    const nullRefusal = new TypeError('The prebuffer of the camera capabilities block\'s recording option, null, is neither a boolean nor a whole number of '
+      + 'milliseconds from 0 to 30000.')
 
     expect(construct(false)).toThrow(refusal)
     expect(construct(true)).toThrow(refusal)

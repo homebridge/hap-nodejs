@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
 import { hvc1SampleEntry, initializationSegment, mp4aSampleEntry } from '../../../test-utils/mp4Fixtures.js'
+import { CameraVideoQuality } from '../capabilities/streamTiers.js'
 import {
-  bandwidthsOf,
   ClipTrack,
   closingMediaPlaylist,
   codecsOf,
@@ -15,6 +15,7 @@ import {
   openingMediaPlaylist,
   segmentPath,
   sessionFolder,
+  VIDEO_TRACK_OF_QUALITY,
 } from './clipPackaging.js'
 import { ProducerReferenceTimeWriter } from './ProducerReferenceTimeWriter.js'
 
@@ -62,8 +63,21 @@ function sound(channels?: number): { average: number, channels?: number, codecs:
 }
 
 describe('clipPackaging', () => {
-  it('names the tracks a clip sends: its video track high and its audio track audio1', () => {
-    expect(ClipTrack).toEqual({ audio: 'audio1', video: 'high' })
+  it('names the tracks a clip sends: each video track by its tier\'s quality, highest, high, mid and low, and its audio track audio1', () => {
+    expect(ClipTrack).toEqual({
+      audio: 'audio1',
+      high: 'high',
+      highest: 'highest',
+      low: 'low',
+      mid: 'mid',
+    })
+    expect(VIDEO_TRACK_OF_QUALITY).toEqual({
+      [CameraVideoQuality.HIGHEST]: 'highest',
+      [CameraVideoQuality.HIGH]: 'high',
+      [CameraVideoQuality.MEDIUM]: 'mid',
+      [CameraVideoQuality.LOW]: 'low',
+    })
+    expect(Object.isFrozen(VIDEO_TRACK_OF_QUALITY)).toBe(true)
   })
 
   it('writes the multivariant playlist of a clip with sound: the media line of its audio track in the audio group without the attribute Apple\'s line '
@@ -75,7 +89,7 @@ describe('clipPackaging', () => {
         codecs: 'hvc1.1.6.L120.90',
         peak: 400000,
         resolution: { height: 1080, width: 1920 },
-        track: ClipTrack.video,
+        track: ClipTrack.high,
       },
     ]
     const stream = [
@@ -126,7 +140,7 @@ describe('clipPackaging', () => {
             codecs: 'avc1.4d0028,mp4a.40.2',
             peak: 450000,
             resolution: { height: 1080, width: 1920 },
-            track: ClipTrack.video,
+            track: ClipTrack.high,
           },
         ],
       }),
@@ -137,7 +151,7 @@ describe('clipPackaging', () => {
           {
             average: 1,
             peak: 2,
-            track: ClipTrack.video,
+            track: ClipTrack.high,
           },
         ],
       }),
@@ -174,14 +188,14 @@ describe('clipPackaging', () => {
           codecs: 'hvc1.1.6.L120.90',
           peak: 1750000,
           resolution: { height: 1080, width: 1920 },
-          track: ClipTrack.video,
+          track: ClipTrack.high,
         },
         {
           average: 700000,
           codecs: 'hvc1.1.6.L93.90',
           peak: 780000,
           resolution: { height: 720, width: 1280 },
-          track: ClipTrack.video,
+          track: ClipTrack.mid,
         },
       ],
     })
@@ -190,14 +204,14 @@ describe('clipPackaging', () => {
       '#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1640000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.90,Opus",AUDIO="aud"',
       'high/index.m3u8',
       '#EXT-X-STREAM-INF:BANDWIDTH=830000,AVERAGE-BANDWIDTH=740000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L93.90",AUDIO="aud"',
-      'high/index.m3u8',
+      'mid/index.m3u8',
       '',
     ])
   })
 
   it('writes each track\'s opening media playlist as an event from segment 1001 at version 11 with its key line, and its first map, the track\'s own, '
     + 'after the key line', () => {
-    for (const track of [ClipTrack.video, ClipTrack.audio]) {
+    for (const track of Object.values(ClipTrack)) {
       expect(openingMediaPlaylist({ keyAttributes: KEY, targetDuration: TARGET_DURATION, track })).toBe([
         ...mediaHeader(track),
         '',
@@ -207,7 +221,7 @@ describe('clipPackaging', () => {
 
   it('writes each track\'s closing media playlist listing every segment at six decimals, stating the target it is given whatever its segments last, and '
     + 'its end', () => {
-    for (const track of [ClipTrack.video, ClipTrack.audio]) {
+    for (const track of Object.values(ClipTrack)) {
       expect(closingMediaPlaylist({
         keyAttributes: KEY,
         segments: [
@@ -232,7 +246,7 @@ describe('clipPackaging', () => {
   })
 
   it('opens a discontinuity in a track\'s playlist with the key line, and after it the track\'s later initialization segment\'s map named by its order', () => {
-    for (const track of [ClipTrack.video, ClipTrack.audio]) {
+    for (const track of Object.values(ClipTrack)) {
       expect(closingMediaPlaylist({
         keyAttributes: KEY,
         segments: [
@@ -259,15 +273,59 @@ describe('clipPackaging', () => {
     }
   })
 
-  it('names every path under its track\'s folder and every type, a segment\'s duration header at five decimals, and the codecs and bit rates read from the '
-    + 'media', () => {
+  it('lists a gap in a track\'s closing playlist as its EXTINF line, EXT-X-GAP and its name, under its own number in place, first, between two segments '
+    + 'and after a segment of the track\'s later initialization segment, opening no discontinuity of its own', () => {
+    expect(closingMediaPlaylist({
+      keyAttributes: KEY,
+      segments: [
+        { gap: true, initialization: 1, seconds: 3 },
+        { initialization: 1, seconds: 4 },
+        { gap: true, initialization: 1, seconds: 2.5 },
+        { initialization: 1, seconds: 4 },
+        { initialization: 2, seconds: 4 },
+        { gap: true, initialization: 2, seconds: 1 },
+        { initialization: 2, seconds: 4 },
+      ],
+      targetDuration: TARGET_DURATION,
+      track: ClipTrack.mid,
+    })).toBe([
+      ...mediaHeader(ClipTrack.mid),
+      '#EXTINF:3.000000,',
+      '#EXT-X-GAP',
+      'segment_1001.m4s',
+      '#EXTINF:4.000000,',
+      'segment_1002.m4s',
+      '#EXTINF:2.500000,',
+      '#EXT-X-GAP',
+      'segment_1003.m4s',
+      '#EXTINF:4.000000,',
+      'segment_1004.m4s',
+      '#EXT-X-DISCONTINUITY',
+      `#EXT-X-KEY:${KEY}`,
+      '#EXT-X-MAP:URI="mid_2.init"',
+      '#EXTINF:4.000000,',
+      'segment_1005.m4s',
+      '#EXTINF:1.000000,',
+      '#EXT-X-GAP',
+      'segment_1006.m4s',
+      '#EXTINF:4.000000,',
+      'segment_1007.m4s',
+      '#EXT-X-ENDLIST',
+      '',
+    ].join('\n'))
+  })
+
+  it('names every path under its track\'s folder and every type, a segment\'s duration header at five decimals, and the codecs read from the media', () => {
     expect(sessionFolder(17n)).toBe('session_17/')
     expect([
       MULTIVARIANT_PLAYLIST,
-      mediaPlaylistPath(ClipTrack.video),
-      initializationPath(ClipTrack.video, 1),
-      initializationPath(ClipTrack.video, 2),
-      segmentPath(ClipTrack.video, 1001),
+      mediaPlaylistPath(ClipTrack.high),
+      initializationPath(ClipTrack.high, 1),
+      initializationPath(ClipTrack.high, 2),
+      segmentPath(ClipTrack.high, 1001),
+      mediaPlaylistPath(ClipTrack.mid),
+      initializationPath(ClipTrack.mid, 1),
+      segmentPath(ClipTrack.mid, 1001),
       mediaPlaylistPath(ClipTrack.audio),
       initializationPath(ClipTrack.audio, 1),
       initializationPath(ClipTrack.audio, 2),
@@ -278,6 +336,9 @@ describe('clipPackaging', () => {
       'high/high.init',
       'high/high_2.init',
       'high/segment_1001.m4s',
+      'mid/index.m3u8',
+      'mid/mid.init',
+      'mid/segment_1001.m4s',
       'audio1/index.m3u8',
       'audio1/audio1.init',
       'audio1/audio1_2.init',
@@ -296,10 +357,6 @@ describe('clipPackaging', () => {
       { codec: 'avc1.4d0028', type: 'avc1' },
       { type: 'opus' },
     ])).toBeUndefined()
-    expect(bandwidthsOf([
-      { bytes: 200000, seconds: 4 },
-      { bytes: 100000, seconds: 3 },
-    ])).toEqual({ average: 342858, peak: 400000 })
   })
 
   it('names an HEVC track\'s codecs in the multivariant playlist as its initialization segment\'s sample entries read', () => {
@@ -326,7 +383,7 @@ describe('clipPackaging', () => {
           average: 400000,
           codecs: codecsOf(initialization!.sampleEntries.values()),
           peak: 450000,
-          track: ClipTrack.video,
+          track: ClipTrack.high,
         },
       ],
     })).toContain('#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=400000,CODECS="hvc1.1.6.L120.90,mp4a.40.2"\n')

@@ -430,4 +430,63 @@ describe('producerReferenceTimeWriter', () => {
       }
     })
   })
+
+  describe('video levels', () => {
+    // A level's tracks as a level writer writes them: its picture track 1, as every writer names it, on a timescale and a default duration of its own.
+    const LEVEL: TrackFixture = {
+      defaultDuration: 1500,
+      handler: 'vide',
+      id: 1,
+      timescale: 45000,
+    }
+    const ANCHOR = 0xEE9F800000000000n
+
+    it('stamps a level\'s fragment on the stream\'s one anchor by the level\'s own track, its box naming track 1 at the anchor plus its own decode time, and '
+      + 'reads its runs with its own track defaults, the stream timed by its own tracks still', () => {
+      const writer = initialized({ ...VIDEO, defaultDuration: 3000 })
+
+      writer.write(mediaFragment({ decodeTime: 0n, trackId: 1 }), WALL_CLOCK)
+      writer.writeLevel(2, initializationSegment(LEVEL))
+
+      // Two and a half seconds at 45 kHz, and four samples of the level's default duration.
+      const level = writer.writeLevel(2, mediaFragment({ decodeTime: 112500n, samples: 4, trackId: 1 }))
+      const served = writer.writePacket(mediaFragment({ decodeTime: 90000n, samples: 4, trackId: 1 }), WALL_CLOCK + 7000)
+
+      expect([
+        written(level.bytes),
+        level.fragments[0].runs[0].duration,
+        written(served.bytes).ntp,
+        served.fragments[0].runs[0].duration,
+      ]).toEqual([
+        {
+          media: 112500n,
+          ntp: ANCHOR + (5n << 31n),
+          track: 1,
+          type: 'prft',
+          versionAndFlags: 0x01000018,
+        },
+        6000n,
+        ANCHOR + (1n << 32n),
+        12000n,
+      ])
+    })
+
+    it('refuses a level\'s fragment before the stream\'s first stamped fragment and before the level\'s own initialization segment, and never a level\'s '
+      + 'initialization segment or a settled mark', () => {
+      const writer = initialized(VIDEO)
+      const early = mediaFragment({ decodeTime: 0n, trackId: 1 })
+
+      expect(writer.writeLevel(2, initializationSegment(LEVEL)).initialization?.video.timescale).toBe(45000)
+      expect(writer.writeLevel(2, Buffer.alloc(0))).toEqual({
+        bytes: Buffer.alloc(0),
+        fragments: [],
+      })
+      expect(() => writer.writeLevel(2, early)).toThrow('The recording yielded a media fragment of a video level before the stream\'s first stamped fragment.')
+
+      writer.write(mediaFragment({ decodeTime: 0n, trackId: 1 }), WALL_CLOCK)
+
+      expect(written(writer.writeLevel(2, early).bytes).ntp).toBe(ANCHOR)
+      expect(() => writer.writeLevel(3, early)).toThrow(BEFORE_INITIALIZATION)
+    })
+  })
 })

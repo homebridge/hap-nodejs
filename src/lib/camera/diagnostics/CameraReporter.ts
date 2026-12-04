@@ -1,5 +1,6 @@
 import type { Channel } from 'node:diagnostics_channel'
 
+import type { CameraRecordingTierIds } from '../../controller/CameraController.js'
 import type { ControllerAccessoryContext } from '../../controller/Controller.js'
 import type { DelegateFailureReport } from '../../util/promise-utils.js'
 import type { CameraProblem } from './problems.js'
@@ -19,12 +20,13 @@ type WithoutUUID<Problem> = Problem extends unknown ? Omit<Problem, 'accessoryUU
 export type CameraProblemReport = WithoutUUID<CameraProblem>
 
 /**
- * What a failure concerns, where it concerns a video sensor, a session or a video tier.
+ * What a failure concerns, where it concerns a video sensor, a session, a video tier or a recording's video tiers.
  */
 export interface FailureFields {
   readonly sensorUUID?: string
   readonly sessionIdentifier?: string
   readonly tierId?: number
+  readonly tierIds?: CameraRecordingTierIds
 }
 
 /**

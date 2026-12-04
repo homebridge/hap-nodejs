@@ -3,7 +3,7 @@ import type { MockInstance } from 'vitest'
 import type { MockIngestAnswer, MockIngestRequest, MockIngestServerOptions } from '../../../test-utils/MockIngestServer.js'
 import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 import type { Characteristic as CharacteristicType } from '../../Characteristic.js'
-import type { ControllerAccessoryContext } from '../../controller/index.js'
+import type { CameraBufferRecordingOptions, ControllerAccessoryContext } from '../../controller/index.js'
 import type { AccessoryInformation, CameraOperatingMode, CameraRecordingManagement } from '../../definitions/index.js'
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { BufferUploadCommandRequest, CameraBufferEvent, CameraRecordingPublishingPointPayload } from '../capabilities/cameraBuffer.js'
@@ -11,7 +11,9 @@ import type { CameraClientCertificateRequest, CameraClientCSRResponse, CameraKey
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
 import type { RecordingPacket } from '../RecordingManagement.js'
 import type { TierStream } from '../StreamingOptions.js'
+import type { PlaylistSegment } from './clipPackaging.js'
 import type { CMAFRecordingManagementOptions } from './CMAFRecordingManagement.js'
+import type { IngestObject } from './IngestSession.js'
 import type { ServedRecording, ServedRecordingsOptions } from './ServedRecording.js'
 
 import { Buffer } from 'node:buffer'
@@ -32,6 +34,7 @@ import {
   mockStreamingOptions,
   motionZonesFunction,
   savedMapOf,
+  streamsOf,
   twoSensorCameraOptions,
 } from '../../../test-utils/cameraFixtures.js'
 import { CertificateAuthority, signingRequestKey } from '../../../test-utils/certificateAuthority.js'
@@ -41,6 +44,7 @@ import { captureDebug, captureDebugEvents } from '../../../test-utils/engineDebu
 import { INGEST_CERTIFICATES, MockIngestServer } from '../../../test-utils/MockIngestServer.js'
 import {
   avc1SampleEntry,
+  hvc1SampleEntry,
   initializationSegment,
   mediaFragment,
   opusSampleEntry,
@@ -64,6 +68,7 @@ import { RecordingProvisioning } from '../../model/RecordingProvisioning.js'
 import { Service } from '../../Service.js'
 import { EventedHTTPServer } from '../../util/eventedhttp.js'
 import { libraryVersion } from '../../util/libraryVersion.js'
+import { ntpTime } from '../../util/ntp.js'
 import * as uuid from '../../util/uuid.js'
 import {
   BufferActivity,
@@ -89,6 +94,7 @@ import {
   encodeCameraKey,
   encodeCameraKeyID,
 } from '../capabilities/provisioning.js'
+import { CameraVideoQuality } from '../capabilities/streamTiers.js'
 import { MotionAttribution } from '../MotionAttribution.js'
 import { readProducerReferenceTime, readTrackSamples, walkBoxes } from '../mp4/mp4Boxes.js'
 import { splitInitialization } from '../mp4/mp4TrackSplit.js'
@@ -99,9 +105,9 @@ import { SKIP_AHEAD } from './CameraEventQueue.js'
 import { ClipTrack, closingMediaPlaylist } from './clipPackaging.js'
 import { contentKeyOf, keyAttributes } from './clipSealing.js'
 import { CMAFRecordingManagement } from './CMAFRecordingManagement.js'
-import { IngestSession } from './IngestSession.js'
+import { IngestError, IngestSession } from './IngestSession.js'
 import { ProducerReferenceTimeWriter } from './ProducerReferenceTimeWriter.js'
-import { SERVED_RECORDING_GRACE, ServedRecordings } from './ServedRecording.js'
+import { SERVED_RECORDING_GRACE, ServedReader, ServedRecordings } from './ServedRecording.js'
 
 const USERNAME = '0E:AE:FC:45:7B:93'
 const OTHER_USERNAME = '0E:AE:FC:45:7B:94'
@@ -151,12 +157,43 @@ function context(username?: string, accessoryUUID = CAMERA): ControllerAccessory
   }
 }
 
-// The served recordings, the policy, the reporter and the target duration a management takes, the policy bound to no service and allowing no recording,
-// and the reporter one of no camera, which means each problem prints its bare sentence.
+// The bit rates a recorded tier of each quality states in these rows, in bits per second as a clip states them: the fixture sensor's High, Medium and Low
+// tiers' kbps times 1000, each tier's peak its resolution class's maximum, and a Highest tier at the 4K class's maximum.
+const STATED: Readonly<Record<CameraVideoQuality, { readonly average: number, readonly peak: number }>> = {
+  [CameraVideoQuality.HIGHEST]: { average: 4500000, peak: 5000000 },
+  [CameraVideoQuality.HIGH]: { average: 1700000, peak: 1800000 },
+  [CameraVideoQuality.MEDIUM]: { average: 768000, peak: 800000 },
+  [CameraVideoQuality.LOW]: { average: 180000, peak: 190000 },
+}
+
+// The fixture sensor's stated sound, 24 kbps, in bits per second.
+const STATED_SOUND = 24000
+
+// The recorded tiers a management takes: each tier given by its identifier and quality with the bit rates its quality states, the first given served
+// unless another is named, and the fixture sensor's sound.
+function recordedOf(tiers: readonly (readonly [number, CameraVideoQuality])[], served = tiers[0][0]): CMAFRecordingManagementOptions['recorded'] {
+  return {
+    served,
+    sound: STATED_SOUND,
+    tiers: new Map(tiers.map(([tierId, quality]) => [
+      tierId,
+      { ...STATED[quality], quality },
+    ])),
+  }
+}
+
+// The recorded tiers of a camera that records one High tier, the clip rows' served tier.
+const RECORDED_HIGH = recordedOf([
+  [1, CameraVideoQuality.HIGH],
+])
+
+// The served recordings, the policy, the tiers recorded, the reporter and the target duration a management takes, the policy bound to no service and
+// allowing no recording, one High tier recorded, and the reporter one of no camera, which means each problem prints its bare sentence.
 function options(): CMAFRecordingManagementOptions {
   return {
     feed: new ServedRecordings(QUIET_FEED),
     policy: new OperatingModePolicy(),
+    recorded: RECORDED_HIGH,
     reporter: detachedReporter(),
     targetDuration: TARGET_DURATION,
   }
@@ -284,25 +321,27 @@ interface ClipCamera extends AsyncDisposable {
   writer: ProducerReferenceTimeWriter
 }
 
-// What a clip camera is made with beside its mock's options: whether it holds a Camera Key, the reporter its management reports through, and whether its
-// recording carries sound.
+// What a clip camera is made with beside its mock's options: whether it holds a Camera Key, the tiers it records, the reporter its management reports
+// through, and whether its recording carries sound.
 interface ClipCameraOptions {
   key?: boolean
+  recorded?: CMAFRecordingManagementOptions['recorded']
   reporter?: CameraReporter
   sound?: boolean
 }
 
-// The tracks a clip camera's recording states: the video, and the sound beside it for a recording with sound.
-function tracksOf(sound: boolean): TrackFixture[] {
+// The tracks a clip camera's recording states: the video given, the clip rows' H.264 track unless named, and the sound beside it for a recording with
+// sound.
+function tracksOf(sound: boolean, video = VIDEO): TrackFixture[] {
   return sound
-    ? [VIDEO, SOUND]
-    : [VIDEO]
+    ? [video, SOUND]
+    : [video]
 }
 
-// A clip camera, its management reporting through the reporter given, by default one of no camera, which means each problem prints its bare sentence, and
-// its recording stating the video alone unless it has sound.
+// A clip camera, recording one High tier unless it is given its tiers, its management reporting through the reporter given, by default one of no camera,
+// which means each problem prints its bare sentence, and its recording stating the video alone unless it has sound.
 async function clipCamera(
-  { key = true, reporter = detachedReporter(), sound = false, ...mockOptions }: MockIngestServerOptions & ClipCameraOptions = {},
+  { key = true, recorded = RECORDED_HIGH, reporter = detachedReporter(), sound = false, ...mockOptions }: MockIngestServerOptions & ClipCameraOptions = {},
 ): Promise<ClipCamera> {
   const connection = buildEmitterConnection()
   const feed = new ServedRecordings(QUIET_FEED)
@@ -323,6 +362,7 @@ async function clipCamera(
   const management = new CMAFRecordingManagement({
     feed,
     policy,
+    recorded,
     reporter,
     targetDuration: TARGET_DURATION,
   })
@@ -374,13 +414,14 @@ async function clipCamera(
   return camera
 }
 
-// Begins the camera's next recording, a stream whose first fragment the wall clock given places, stating the video alone unless it has sound.
-function begin(camera: ClipCamera, wallClock: number, sound = false): void {
+// Begins the camera's next recording, a stream whose first fragment the wall clock given places, stating the video given, the clip rows' H.264 track
+// unless named, alone unless it has sound.
+function begin(camera: ClipCamera, wallClock: number, sound = false, video = VIDEO): void {
   camera.recording = camera.feed.begin()
   camera.served = []
   camera.wallClock = wallClock
   camera.writer = new ProducerReferenceTimeWriter()
-  camera.recording.add(camera.writer.writePacket(initializationSegment(...tracksOf(sound)), wallClock))
+  camera.recording.add(camera.writer.writePacket(initializationSegment(...tracksOf(sound, video)), wallClock))
 }
 
 // Serves fragments live on the camera's recording, each lasting the ticks given on the video's timescale, four seconds unless named, and each decode
@@ -442,10 +483,72 @@ function serveWithSound(camera: ClipCamera, count = 1, { sound = true }: { sound
   }
 }
 
+// A video level's picture track as every writer names its picture, track 1 at 90 kHz: HEVC at the size given, its hvcC head naming the HEVC level given,
+// 3.1 unless named, which its codec string then names.
+function levelTrack(width: number, height: number, level = 93): TrackFixture {
+  return {
+    handler: 'vide',
+    id: 1,
+    sampleEntry: hvc1SampleEntry(width, height, Buffer.concat([
+      Buffer.from('010160000000900000000000', 'hex'),
+      Buffer.from([level]),
+    ])),
+    timescale: 90000,
+  }
+}
+
+// Opens a video level's run on the camera's recording through the served recording's own level path, as the recorder's packets reach it: its
+// initialization segment stamped by the camera's writer, settling the served fragments below the mark given, none unless named.
+function openLevel(camera: ClipCamera, tierId: number, track: TrackFixture, settled = 0): void {
+  camera.recording.add(camera.writer.writeLevel(tierId, initializationSegment(track)), { settled, tierId })
+}
+
+// A level fragment's pictures, each lasting the seconds given on the level's timescale and of synthetic octets of its own, longer than any served
+// picture's.
+function levelPicturesOf(tierId: number, hangsFrom: number, seconds: readonly number[]): SampleFixture[] {
+  return seconds.map((length, sample) => ({
+    data: Buffer.alloc(24, (tierId * 37) + (hangsFrom * 3) + sample),
+    duration: length * 90000,
+  }))
+}
+
+// Adds a fragment of a level's run hanging from the served fragment given, its first picture at the decode time given on the served timeline and its
+// pictures lasting the seconds given, four of a second each unless named, its packet settling the served fragments below the mark given, those through the
+// one it hangs from unless named. Answers the fragment's bytes as its stamp wrote them, which a release takes from the recording, and its pictures.
+function serveLevel(
+  camera: ClipCamera,
+  tierId: number,
+  { decodeTime, hangsFrom, seconds = [1, 1, 1, 1], settled = hangsFrom + 1 }: { decodeTime: bigint, hangsFrom: number, seconds?: readonly number[], settled?: number },
+): { bytes: Buffer, pictures: SampleFixture[] } {
+  const pictures = levelPicturesOf(tierId, hangsFrom, seconds)
+  const written = camera.writer.writeLevel(tierId, sampleFragment({ decodeTime, samples: pictures, trackId: 1 }))
+
+  camera.recording.add(written, { fragment: hangsFrom, settled, tierId })
+
+  return { bytes: written.fragments[0].bytes, pictures }
+}
+
+// Moves a level's settled mark with a packet that carries no bytes, as the recorder queues one, Infinity at its run's end.
+function settleLevel(camera: ClipCamera, tierId: number, settled: number): void {
+  camera.recording.add(camera.writer.writeLevel(tierId, Buffer.alloc(0)), { settled, tierId })
+}
+
+// The bytes of each fragment of a level's latest run on the camera's recording, as its stamp wrote them.
+function levelBytesOf(camera: ClipCamera, tierId: number): (Buffer | undefined)[] {
+  return camera.recording.levels.get(tierId)!.at(-1)!.fragments.map(({ bytes }) => bytes)
+}
+
 // Waits for the answer to the last object the camera's clips put and for the turn that takes it, after which a clip that drained to a Pause has paused:
 // the mock lists a request as it reads it, before its answer.
 async function lastAnswered(put: MockInstance<IngestSession['put']>): Promise<void> {
   await (await put.mock.results.at(-1)!.value).answer
+  await settle()
+}
+
+// Waits for the camera's clips to put an object at a path, then for the answer to the last such put and for the turn that takes it.
+async function answeredAt(put: MockInstance<IngestSession['put']>, path: string): Promise<void> {
+  await eventually(() => expect(put.mock.calls.some(([sent]) => sent === path)).toBe(true))
+  await (await put.mock.results[put.mock.calls.findLastIndex(([sent]) => sent === path)].value).answer
   await settle()
 }
 
@@ -533,6 +636,18 @@ function paths(camera: Pick<ClipCamera, 'mock'>): string[] {
   return camera.mock.requests.map(({ path }) => path.slice(POINT_PATH.length))
 }
 
+// Each value given, each path unless named, grouped by the folder of the path at its place, the clip's own folder or a track's, each group in the order
+// given: a clip's tracks go in parallel, each in its own order and in none across tracks, which is why a row reads a clip's objects by folder.
+function foldersOf<T = string>(list: readonly string[], values: readonly T[] = list as readonly T[]): Record<string, T[]> {
+  const folders: Record<string, T[]> = {}
+
+  for (const [index, path] of list.entries()) {
+    (folders[path.slice(0, path.lastIndexOf('/'))] ??= []).push(values[index])
+  }
+
+  return folders
+}
+
 // The bytes of the last request the mock read at a path, as the camera sent them.
 function sent(camera: Pick<ClipCamera, 'mock'>, path: string): Buffer {
   return camera.mock.requests.findLast(request => request.path === `${POINT_PATH}${path}`)!.body
@@ -599,8 +714,8 @@ function trackSegmentsOf(clip: bigint, count: number): string[] {
   ]).flat()
 }
 
-// A track's closing playlist of a clip camera, its segments' durations and the order of the initialization segment each follows given.
-function closingOf(track: ClipTrack, segments: readonly { initialization: number, seconds: number }[]): string {
+// A track's closing playlist of a clip camera, its segments' durations, the order of the initialization segment each follows and each gap given.
+function closingOf(track: ClipTrack, segments: readonly PlaylistSegment[]): string {
   return closingMediaPlaylist({
     keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
     segments,
@@ -616,7 +731,7 @@ function closing(count: number): string {
     keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
     segments: Array.from({ length: count }, () => ({ initialization: 1, seconds: 4 })),
     targetDuration: TARGET_DURATION,
-    track: ClipTrack.video,
+    track: ClipTrack.high,
   })
 }
 
@@ -1780,11 +1895,10 @@ describe('cMAFRecordingManagement', () => {
       expect(body(camera, 'session_1/high/high.init')).toEqual(camera.recording.run?.initialization)
       expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
 
-      // The multivariant playlist went out while the Start's fragment was the only one read, which is why its bandwidths are that fragment's as its segment was sent.
+      // The stream line states the bit rates the served High tier states, its peak and its average, whatever the fragments read held.
       const multivariant = body(camera, 'session_1/index.m3u8').toString()
-      const bandwidth = Math.ceil((sent(camera, 'session_1/high/segment_1001.m4s').length * 8) / 4)
 
-      expect(multivariant).toContain(`#EXT-X-STREAM-INF:BANDWIDTH=${bandwidth},AVERAGE-BANDWIDTH=${bandwidth},RESOLUTION=1920x1080,CODECS="avc1.4d0028"\n`)
+      expect(multivariant).toContain('#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,RESOLUTION=1920x1080,CODECS="avc1.4d0028"\n')
       expect(await clipEvents(camera, clipID)).toEqual([
         { cmafSessionID: 1n, sequenceNumber: 1n, type: CameraBufferEventType.CMAF_SESSION_START },
         { cmafSessionID: 1n, sequenceNumber: 2n, type: CameraBufferEventType.CMAF_SESSION_STOP },
@@ -1833,7 +1947,7 @@ describe('cMAFRecordingManagement', () => {
           { initialization: 1, seconds: 16 },
         ],
         targetDuration: TARGET_DURATION,
-        track: ClipTrack.video,
+        track: ClipTrack.high,
       }))
     })
 
@@ -1857,6 +1971,7 @@ describe('cMAFRecordingManagement', () => {
       const restarted = new CMAFRecordingManagement({
         feed: camera.feed,
         policy: camera.policy,
+        recorded: RECORDED_HIGH,
         reporter: detachedReporter(),
         targetDuration: TARGET_DURATION,
       })
@@ -3474,6 +3589,7 @@ describe('cMAFRecordingManagement', () => {
       const management = new CMAFRecordingManagement({
         feed,
         policy: new OperatingModePolicy(),
+        recorded: RECORDED_HIGH,
         reporter: detachedReporter(),
         targetDuration: TARGET_DURATION,
       })
@@ -4002,9 +4118,9 @@ describe('cMAFRecordingManagement', () => {
       ])
     })
 
-    it('uploads a clip with sound as its video track high and its audio track audio1: each track\'s opening playlist and initialization segment in turn, '
-      + 'each fragment\'s video segment before its sound\'s, each track\'s closing playlist, and the multivariant playlist naming the sound in its audio '
-      + 'group with both tracks\' bit rates summed, every track moving with the folder at a 208', async () => {
+    it('uploads a clip with sound as its video track high and its audio track audio1: the multivariant playlist first, each track\'s opening playlist, '
+      + 'initialization segment, segments and closing playlist in its own order, the closing playlists last, and the multivariant playlist naming the '
+      + 'sound in its audio group with both tracks\' bit rates summed, every track moving with the folder at a 208', async () => {
       await using camera = await clipCamera({ sound: true })
 
       serveWithSound(camera)
@@ -4019,7 +4135,7 @@ describe('cMAFRecordingManagement', () => {
       await stopAt(camera, endOf(camera, 2) - A_FEW_MILLISECONDS)
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera)).toEqual([
+      expect(foldersOf(paths(camera))).toEqual(foldersOf([
         'session_1/index.m3u8',
         'session_1/high/index.m3u8',
         'session_1/high/high.init',
@@ -4028,23 +4144,38 @@ describe('cMAFRecordingManagement', () => {
         ...trackSegmentsOf(1n, 3),
         'session_1/high/index.m3u8',
         'session_1/audio1/index.m3u8',
-      ])
-      expect(camera.mock.requests.map(({ headers }) => headers['content-type'])).toEqual([
-        'application/vnd.apple.mpegurl',
+      ]))
+      expect(paths(camera)[0]).toBe('session_1/index.m3u8')
+      expect(paths(camera).slice(-2).toSorted()).toEqual(['session_1/audio1/index.m3u8', 'session_1/high/index.m3u8'])
+
+      // Each track's objects carry their own content types and durations, in the track's own order.
+      const types = [
         'application/vnd.apple.mpegurl',
         'video/mp4',
+        ...Array.from({ length: 3 }).fill('video/iso.segment'),
         'application/vnd.apple.mpegurl',
-        'video/mp4',
-        ...Array.from({ length: 6 }).fill('video/iso.segment'),
-        'application/vnd.apple.mpegurl',
-        'application/vnd.apple.mpegurl',
-      ])
-      expect(camera.mock.requests.map(({ headers }) => headers['x-extinf-duration'])).toEqual([
-        ...Array.from({ length: 5 }).fill(undefined),
-        ...Array.from({ length: 3 }, () => ['4.00000', '4.02000']).flat(),
-        undefined,
-        undefined,
-      ])
+      ]
+
+      expect(foldersOf(paths(camera), camera.mock.requests.map(({ headers }) => headers['content-type']))).toEqual({
+        'session_1': ['application/vnd.apple.mpegurl'],
+        'session_1/audio1': types,
+        'session_1/high': types,
+      })
+      expect(foldersOf(paths(camera), camera.mock.requests.map(({ headers }) => headers['x-extinf-duration']))).toEqual({
+        'session_1': [undefined],
+        'session_1/audio1': [
+          undefined,
+          undefined,
+          ...Array.from({ length: 3 }).fill('4.02000'),
+          undefined,
+        ],
+        'session_1/high': [
+          undefined,
+          undefined,
+          ...Array.from({ length: 3 }).fill('4.00000'),
+          undefined,
+        ],
+      })
 
       // Each segment opens to its own track's samples of its fragment, and each initialization segment to the split of the recording's.
       const [video, audio] = splitInitialization(camera.recording.run!.initialization)
@@ -4056,22 +4187,19 @@ describe('cMAFRecordingManagement', () => {
 
       expect(body(camera, 'session_1/high/high.init')).toEqual(video.initialization)
       expect(body(camera, 'session_1/audio1/audio1.init')).toEqual(audio.initialization)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.video, [1, 1, 1].map(initialization => ({ initialization, seconds: 4 }))))
+      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 1].map(initialization => ({ initialization, seconds: 4 }))))
       expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, [1, 1, 1].map(initialization => ({
         initialization,
         seconds: SOUND_SECONDS,
       }))))
       expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toContain('#EXTINF:4.020000,\nsegment_1001.m4s\n')
 
-      // The multivariant playlist went out while the Start's fragment was the only one read, which is why each track's bit rates are its one segment's as
-      // sent, and the stream line's are their sum.
+      // The stream line states the bit rates the served High tier states with the sensor's stated sound of 24 kbps added to its peak and its average alike.
       const multivariant = body(camera, 'session_1/index.m3u8').toString()
-      const rate = Math.ceil((sent(camera, 'session_1/high/segment_1001.m4s').length * 8) / 4)
-        + Math.ceil((sent(camera, 'session_1/audio1/segment_1001.m4s').length * 8) / SOUND_SECONDS)
 
       expect(multivariant).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",URI="audio1/index.m3u8"\n')
-      expect(multivariant).toContain(`\n#EXT-X-STREAM-INF:BANDWIDTH=${rate},AVERAGE-BANDWIDTH=${rate},RESOLUTION=1920x1080,CODECS="avc1.4d0028,Opus",AUDIO="aud"\n`
-        + 'high/index.m3u8\n')
+      expect(multivariant).toContain('\n#EXT-X-STREAM-INF:BANDWIDTH=1824000,AVERAGE-BANDWIDTH=1724000,RESOLUTION=1920x1080,CODECS="avc1.4d0028,Opus",'
+        + 'AUDIO="aud"\nhigh/index.m3u8\n')
       expect(await clipEvents(camera, clipID)).toEqual([
         { cmafSessionID: 1n, sequenceNumber: 1n, type: CameraBufferEventType.CMAF_SESSION_START },
         { cmafSessionID: 1n, sequenceNumber: 2n, type: CameraBufferEventType.CMAF_SESSION_STOP },
@@ -4098,7 +4226,8 @@ describe('cMAFRecordingManagement', () => {
 
       expect(movedID).toBe(1n)
       expect((await ended(moved, movedID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(moved)).toEqual([
+      expect(paths(moved).slice(0, 2)).toEqual(['session_1/index.m3u8', 'session_2/index.m3u8'])
+      expect(foldersOf(paths(moved))).toEqual(foldersOf([
         'session_1/index.m3u8',
         'session_2/index.m3u8',
         'session_2/high/index.m3u8',
@@ -4108,7 +4237,7 @@ describe('cMAFRecordingManagement', () => {
         ...trackSegmentsOf(2n, 1),
         'session_2/high/index.m3u8',
         'session_2/audio1/index.m3u8',
-      ])
+      ]))
     })
 
     it('names no audio group in the multivariant playlist of a clip without sound, at version 11 with every path under its video track\'s folder', async () => {
@@ -4147,16 +4276,13 @@ describe('cMAFRecordingManagement', () => {
       await stopAt(camera, endOf(camera, 2))
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual([
-        'session_1/high/segment_1001.m4s',
-        'session_1/audio1/segment_1001.m4s',
-        'session_1/high/segment_1002.m4s',
-        'session_1/high/segment_1003.m4s',
-        'session_1/audio1/segment_1002.m4s',
-      ])
+      expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
+        'session_1/audio1': ['session_1/audio1/segment_1001.m4s', 'session_1/audio1/segment_1002.m4s'],
+        'session_1/high': segmentsOf(1n, 3),
+      })
       expect(samplesIn(body(camera, 'session_1/audio1/segment_1001.m4s'), SOUND.id)).toEqual(soundsOf(0).map(({ data }) => data))
       expect(samplesIn(body(camera, 'session_1/audio1/segment_1002.m4s'), SOUND.id)).toEqual(soundsOf(2).map(({ data }) => data))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.video, [1, 1, 1].map(initialization => ({ initialization, seconds: 4 }))))
+      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 1].map(initialization => ({ initialization, seconds: 4 }))))
       expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, [1, 1].map(initialization => ({
         initialization,
         seconds: SOUND_SECONDS,
@@ -4176,8 +4302,8 @@ describe('cMAFRecordingManagement', () => {
       const clipID = await startAt(camera, placeOf(camera, 0))
 
       expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
-      await eventually(() => expect(paths(camera)).toContain('session_1/audio1/segment_1002.m4s'))
-      await lastAnswered(put)
+      await answeredAt(put, 'session_1/high/segment_1002.m4s')
+      await answeredAt(put, 'session_1/audio1/segment_1002.m4s')
       camera.recording.end()
       begin(camera, WALL_CLOCK + 60 * 1000, true)
       serveWithSound(camera, 2)
@@ -4189,7 +4315,7 @@ describe('cMAFRecordingManagement', () => {
       await stopAt(camera, endOf(camera, 1))
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => !path.endsWith('.m3u8'))).toEqual([
+      expect(foldersOf(paths(camera).filter(path => !path.endsWith('.m3u8')))).toEqual(foldersOf([
         'session_1/high/high.init',
         'session_1/audio1/audio1.init',
         ...trackSegmentsOf(1n, 2),
@@ -4198,13 +4324,13 @@ describe('cMAFRecordingManagement', () => {
         'session_1/audio1/audio1_2.init',
         'session_1/audio1/segment_1003.m4s',
         ...trackSegmentsOf(1n, 4).slice(6),
-      ])
+      ]))
 
       const [video, audio] = splitInitialization(camera.recording.run!.initialization)
 
       expect(body(camera, 'session_1/high/high_2.init')).toEqual(video.initialization)
       expect(body(camera, 'session_1/audio1/audio1_2.init')).toEqual(audio.initialization)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.video, [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 }))))
+      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 }))))
       expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, [1, 1, 2, 2].map(initialization => ({
         initialization,
         seconds: SOUND_SECONDS,
@@ -4214,10 +4340,13 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('keeps a fragment held, and unreported to its reader, until every track\'s segment of it is answered, a repeat of its sound\'s among them', async () => {
+      const put = vi.spyOn(IngestSession.prototype, 'put')
+      const refusal = deferred()
+
       await using camera = await clipCamera({
         answer: answers({
           'session_1/audio1/segment_1001.m4s': [
-            { status: 503 },
+            { status: 503, until: refusal.promise },
           ],
         }),
         sound: true,
@@ -4231,24 +4360,27 @@ describe('cMAFRecordingManagement', () => {
       await eventually(() => expect(paths(camera)).toContain('session_1/audio1/segment_1001.m4s'))
 
       // Verdicts through the fourth fragment pass the first, which the release rule's floor then leaves to its reader alone, while its sound's segment
-      // waits on its repeat a second on.
+      // waits on its answer, a refusal that comes once the video track has sent its own and then on its repeat a second on.
       for (const index of [1, 2, 3]) {
         serveWithSound(camera)
         await judge(camera, index)
       }
 
+      await answeredAt(put, 'session_1/high/segment_1004.m4s')
+
       expect(paths(camera).filter(path => path === 'session_1/audio1/segment_1001.m4s')).toHaveLength(1)
       expect(held(camera.recording)).toEqual([true, true, true, true])
+      refusal.resolve()
       await eventually(() => expect(paths(camera).filter(path => path === 'session_1/audio1/segment_1001.m4s')).toHaveLength(2))
       await eventually(() => expect(held(camera.recording)[0]).toBe(false))
       await stopAt(camera, endOf(camera, 3))
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual([
+      expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual(foldersOf([
         'session_1/high/segment_1001.m4s',
         'session_1/audio1/segment_1001.m4s',
         ...trackSegmentsOf(1n, 4).slice(1),
-      ])
+      ]))
     })
 
     it('seals every initialization segment and media segment of each track under the content key, none reading as its plaintext', async () => {
@@ -4266,11 +4398,11 @@ describe('cMAFRecordingManagement', () => {
 
       const sealed = paths(camera).filter(path => !path.endsWith('.m3u8'))
 
-      expect(sealed).toEqual([
+      expect(foldersOf(sealed)).toEqual(foldersOf([
         'session_1/high/high.init',
         'session_1/audio1/audio1.init',
         ...trackSegmentsOf(1n, 2),
-      ])
+      ]))
 
       for (const path of sealed) {
         const plaintext = body(camera, path)
@@ -4319,14 +4451,18 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('spends each track\'s repeats from a budget of its own, the multivariant playlist\'s from the video track\'s', async () => {
+      const put = vi.spyOn(IngestSession.prototype, 'put')
+      const videoRefused = deferred()
+      const soundRefused = deferred()
+
       await using within = await clipCamera({
         answer: answers({
-          'session_1/audio1/segment_1001.m4s': [
-            { status: 503 },
+          'session_1/audio1/segment_1002.m4s': [
+            { status: 503, until: soundRefused.promise },
             { status: 503 },
           ],
           'session_1/high/segment_1001.m4s': [
-            { status: 503 },
+            { status: 503, until: videoRefused.promise },
             { status: 503 },
           ],
         }),
@@ -4338,15 +4474,24 @@ describe('cMAFRecordingManagement', () => {
 
       const first = await startAt(within, placeOf(within, 0))
 
-      await stopAt(within, endOf(within, 0))
+      // Each track's refusals come while the other track has nothing in flight, which spends that track's repeats alone: the video track's at the first
+      // fragment once the sound has sent its segment of it, and the sound's at the second once the video has sent its segment of it.
+      await answeredAt(put, 'session_1/audio1/segment_1001.m4s')
+      videoRefused.resolve()
+      await eventually(() => expect(paths(within).filter(path => path === 'session_1/high/segment_1001.m4s')).toHaveLength(3))
+      serveWithSound(within)
+      await judge(within, 1)
+      await answeredAt(put, 'session_1/high/segment_1002.m4s')
+      soundRefused.resolve()
+      await stopAt(within, endOf(within, 1))
 
       expect(await ended(within, first)).toMatchObject({ type: CameraBufferEventType.CMAF_SESSION_STOP })
 
-      for (const path of ['session_1/high/segment_1001.m4s', 'session_1/audio1/segment_1001.m4s']) {
+      for (const path of ['session_1/high/segment_1001.m4s', 'session_1/audio1/segment_1002.m4s']) {
         expect(paths(within).filter(sentPath => sentPath === path)).toHaveLength(3)
       }
 
-      expect(paths(within).slice(-2)).toEqual(['session_1/high/index.m3u8', 'session_1/audio1/index.m3u8'])
+      expect(paths(within).slice(-2).toSorted()).toEqual(['session_1/audio1/index.m3u8', 'session_1/high/index.m3u8'])
 
       await within[Symbol.asyncDispose]()
       RecordingProvisioning.remove(USERNAME)
@@ -4371,7 +4516,6 @@ describe('cMAFRecordingManagement', () => {
 
       expect(await ended(spent, second)).toMatchObject({ cmafError: CMAFError.HTTP_SERVICE_UNAVAILABLE, type: CameraBufferEventType.CMAF_ERROR })
       expect(paths(spent).filter(path => path === 'session_1/high/segment_1001.m4s')).toHaveLength(2)
-      expect(paths(spent)).not.toContain('session_1/audio1/segment_1001.m4s')
     })
 
     it('sends a clip with sound whose every fragment is served with no sound run its audio track\'s opening playlist and initialization segment, no audio '
@@ -4387,7 +4531,7 @@ describe('cMAFRecordingManagement', () => {
       await stopAt(camera, endOf(camera, 1))
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera)).toEqual([
+      expect(foldersOf(paths(camera))).toEqual(foldersOf([
         'session_1/index.m3u8',
         'session_1/high/index.m3u8',
         'session_1/high/high.init',
@@ -4396,10 +4540,1503 @@ describe('cMAFRecordingManagement', () => {
         ...segmentsOf(1n, 2),
         'session_1/high/index.m3u8',
         'session_1/audio1/index.m3u8',
-      ])
+      ]))
       expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, []))
       expect(body(camera, 'session_1/index.m3u8').toString()).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",'
         + 'URI="audio1/index.m3u8"\n')
+    })
+
+    describe('a clip\'s video levels', () => {
+      // A camera that records its High tier, served, and its Medium tier as a level.
+      const HIGH_AND_MEDIUM = recordedOf([
+        [1, CameraVideoQuality.HIGH],
+        [2, CameraVideoQuality.MEDIUM],
+      ])
+
+      // A Medium level's track, 1280x720 at HEVC level 3.1.
+      const MEDIUM_TRACK = levelTrack(1280, 720)
+
+      // A clip a hub's Start opens at the camera's first fragment, judged first, and its Stop finalizes at the end of the fragment given, each fragment
+      // through it judged after the Start.
+      async function clipThrough(camera: ClipCamera, last: number): Promise<bigint> {
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (let index = 1; index <= last; index++) {
+          await judge(camera, index)
+        }
+
+        await stopAt(camera, endOf(camera, last))
+
+        return clipID
+      }
+
+      it('lists the served tier\'s track first and each level after it from Highest to Low whatever the tiers\' identifiers, then the audio track, each '
+        + 'stream line in that order and each track sending its own objects in order', async () => {
+        await using camera = await clipCamera({
+          recorded: recordedOf([
+            [1, CameraVideoQuality.LOW],
+            [2, CameraVideoQuality.MEDIUM],
+            [3, CameraVideoQuality.HIGH],
+          ], 3),
+          sound: true,
+        })
+
+        serveWithSound(camera)
+        openLevel(camera, 1, levelTrack(640, 360, 63))
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 1, { decodeTime: 0n, hangsFrom: 0 })
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+
+        const clipID = await clipThrough(camera, 0)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(foldersOf(paths(camera))).toEqual(foldersOf([
+          'session_1/index.m3u8',
+          ...['high', 'mid', 'low', 'audio1'].flatMap(track => [`session_1/${track}/index.m3u8`, `session_1/${track}/${track}.init`]),
+          ...['high', 'mid', 'low', 'audio1'].map(track => `session_1/${track}/segment_1001.m4s`),
+          ...['high', 'mid', 'low', 'audio1'].map(track => `session_1/${track}/index.m3u8`),
+        ]))
+        expect(body(camera, 'session_1/index.m3u8').toString().split('\n').filter(line => line.endsWith('/index.m3u8'))).toEqual([
+          'high/index.m3u8',
+          'mid/index.m3u8',
+          'low/index.m3u8',
+        ])
+      })
+
+      it('sends a level\'s own segments and initialization segment under its own track, its pictures and the served tier\'s both on track 1', async () => {
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera, 2)
+        openLevel(camera, 2, MEDIUM_TRACK)
+
+        const levels = [0, 1].map(index => serveLevel(camera, 2, { decodeTime: BigInt(index) * FRAGMENT_TICKS, hangsFrom: index }))
+        const clipID = await clipThrough(camera, 1)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(1n, 2).map(path => body(camera, path))).toEqual(camera.served)
+
+        for (const [index, { bytes, pictures }] of levels.entries()) {
+          const segment = body(camera, `session_1/mid/segment_${1001 + index}.m4s`)
+
+          expect(segment).toEqual(bytes)
+          expect(samplesIn(segment, 1)).toEqual(pictures.map(({ data }) => data))
+          expect(segment).not.toEqual(camera.served[index])
+        }
+
+        expect(body(camera, 'session_1/mid/mid.init')).toEqual(camera.recording.levels.get(2)![0].initialization)
+        expect(body(camera, 'session_1/high/high.init')).toEqual(camera.recording.run!.initialization)
+      })
+
+      it('states each video track\'s own picture size and codecs on its stream line, the sound\'s codec on the first alone, and the bit rates its tier '
+        + 'states with the sound\'s added', async () => {
+        await using camera = await clipCamera({
+          recorded: recordedOf([
+            [1, CameraVideoQuality.HIGH],
+            [2, CameraVideoQuality.MEDIUM],
+            [3, CameraVideoQuality.LOW],
+          ]),
+          sound: true,
+        })
+
+        begin(camera, WALL_CLOCK, true, levelTrack(1920, 1080, 120))
+        serveWithSound(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        openLevel(camera, 3, levelTrack(640, 360, 63))
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        serveLevel(camera, 3, { decodeTime: 0n, hangsFrom: 0 })
+
+        const clipID = await clipThrough(camera, 0)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(body(camera, 'session_1/index.m3u8').toString().split('\n').slice(6)).toEqual([
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",URI="audio1/index.m3u8"',
+          '#EXT-X-STREAM-INF:BANDWIDTH=1824000,AVERAGE-BANDWIDTH=1724000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.90,Opus",AUDIO="aud"',
+          'high/index.m3u8',
+          '#EXT-X-STREAM-INF:BANDWIDTH=824000,AVERAGE-BANDWIDTH=792000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L93.90",AUDIO="aud"',
+          'mid/index.m3u8',
+          '#EXT-X-STREAM-INF:BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000,RESOLUTION=640x360,CODECS="hvc1.1.6.L63.90",AUDIO="aud"',
+          'low/index.m3u8',
+          '',
+        ])
+      })
+
+      it('names the served track by its tier\'s quality, mid for a camera that records its Medium and Low tiers, and lists it first', async () => {
+        await using camera = await clipCamera({
+          recorded: recordedOf([
+            [2, CameraVideoQuality.MEDIUM],
+            [3, CameraVideoQuality.LOW],
+          ]),
+        })
+
+        serve(camera)
+        openLevel(camera, 3, levelTrack(640, 360, 63))
+        serveLevel(camera, 3, { decodeTime: 0n, hangsFrom: 0 })
+
+        const clipID = await clipThrough(camera, 0)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(foldersOf(paths(camera))).toEqual(foldersOf([
+          'session_1/index.m3u8',
+          'session_1/mid/index.m3u8',
+          'session_1/mid/mid.init',
+          'session_1/low/index.m3u8',
+          'session_1/low/low.init',
+          'session_1/mid/segment_1001.m4s',
+          'session_1/low/segment_1001.m4s',
+          'session_1/mid/index.m3u8',
+          'session_1/low/index.m3u8',
+        ]))
+        expect(body(camera, 'session_1/index.m3u8').toString().split('\n').filter(line => line.endsWith('/index.m3u8'))).toEqual([
+          'mid/index.m3u8',
+          'low/index.m3u8',
+        ])
+        expect(body(camera, 'session_1/mid/segment_1001.m4s')).toEqual(camera.served[0])
+        expect(body(camera, 'session_1/mid/mid.init')).toEqual(camera.recording.run!.initialization)
+        expect(body(camera, 'session_1/index.m3u8').toString()).toContain('\n#EXT-X-STREAM-INF:BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000,RESOLUTION=1920x1080,'
+          + 'CODECS="avc1.4d0028"\nmid/index.m3u8\n')
+      })
+
+      it('numbers a level\'s segments on its own count from 1001 and lists each with its own length, for a level that begins a fragment late and whose '
+        + 'keyframes fall apart from the served tier\'s', async () => {
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        // The level's run opens settled through the first served fragment, none of its pictures in it, and its fragments of 3, 3 and 2.5 seconds begin at
+        // 4.7 seconds, two of them hanging from the second served fragment and one from the third.
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK, 1)
+        serve(camera, 2)
+
+        const levels = [
+          serveLevel(camera, 2, {
+            decodeTime: 423000n,
+            hangsFrom: 1,
+            seconds: [1, 1, 1],
+            settled: 1,
+          }),
+          serveLevel(camera, 2, {
+            decodeTime: 693000n,
+            hangsFrom: 1,
+            seconds: [1, 1, 1],
+            settled: 2,
+          }),
+          serveLevel(camera, 2, {
+            decodeTime: 963000n,
+            hangsFrom: 2,
+            seconds: [1, 1, 0.5],
+            settled: 3,
+          }),
+        ]
+        const clipID = await clipThrough(camera, 2)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
+          'session_1/high': segmentsOf(1n, 3),
+          'session_1/mid': ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s', 'session_1/mid/segment_1003.m4s'],
+        })
+        expect([1001, 1002, 1003].map(number => body(camera, `session_1/mid/segment_${number}.m4s`))).toEqual(levels.map(({ bytes }) => bytes))
+        expect(camera.mock.requests.filter(({ path }) => path.includes('/mid/segment_')).map(({ headers }) => headers['x-extinf-duration']))
+          .toEqual(['3.00000', '3.00000', '2.50000'])
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [3, 3, 2.5].map(seconds => ({ initialization: 1, seconds }))))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+      })
+
+      it('lists in a level\'s closing playlist the segments it sent before its run ended, the other tracks running on and finalizing', async () => {
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        // The level's run is open as the clip's tracks are made, and ends after its fragment of the second served fragment.
+        await eventually(() => expect(paths(camera)).toContain('session_1/mid/mid.init'))
+        serve(camera)
+        serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
+        settleLevel(camera, 2, Infinity)
+        serve(camera, 2)
+
+        for (const index of [1, 2, 3]) {
+          await judge(camera, index)
+        }
+
+        await stopAt(camera, endOf(camera, 3))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(segmentsOf(1n, 4).map(path => body(camera, path))).toEqual(camera.served)
+        expect(paths(camera).filter(path => path.startsWith('session_1/mid/segment_'))).toEqual(['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'])
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(4))
+      })
+
+      it('holds a fragment, unreported to its reader, until its level\'s segment arrives late and is answered, and reports one settled for the level '
+        + 'with no segment of it once its served segment is answered', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+
+        // Verdicts through the fourth fragment pass the first, which the release rule's floor then leaves to its reader alone.
+        for (const index of [1, 2, 3]) {
+          serve(camera)
+          await judge(camera, index)
+        }
+
+        await lastAnswered(put)
+
+        expect(held(camera.recording)).toEqual([true, true, true, true])
+        expect(paths(camera)).not.toContain('session_1/mid/segment_1001.m4s')
+
+        // The level's fragment of the first served fragment settles the second too, which holds no level fragment.
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0, settled: 2 })
+        await eventually(() => expect(held(camera.recording).slice(0, 2)).toEqual([false, false]))
+
+        expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
+          'session_1/high': segmentsOf(1n, 4),
+          'session_1/mid': ['session_1/mid/segment_1001.m4s'],
+        })
+
+        settleLevel(camera, 2, Infinity)
+        await stopAt(camera, endOf(camera, 3))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/mid/segment_'))).toEqual(['session_1/mid/segment_1001.m4s'])
+      })
+
+      it('sends the segments a level owes when its run ends and finalizes, its end settling every fragment after them', async () => {
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+
+        const levels = [
+          serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 }),
+        ]
+
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        // The level's run is open as the clip's tracks are made, and ends with its fragment of the second served fragment owed and that fragment not yet
+        // settled by any mark of its own.
+        await eventually(() => expect(paths(camera)).toContain('session_1/mid/mid.init'))
+        serve(camera)
+        levels.push(serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1, settled: 1 }))
+        settleLevel(camera, 2, Infinity)
+        serve(camera)
+        await judge(camera, 1)
+        await judge(camera, 2)
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([1001, 1002].map(number => body(camera, `session_1/mid/segment_${number}.m4s`))).toEqual(levels.map(({ bytes }) => bytes))
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+      })
+
+      it('lists as a gap of its own seconds a level\'s segment of a fragment the ceiling releases before that segment goes, the level going on and the clip '
+        + 'finalizing', async () => {
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (const index of [1, 2]) {
+          serve(camera)
+          await judge(camera, index)
+        }
+
+        // The level's lane waits at the second fragment, its level fragment not yet arrived, while the first leaves the clip. That fragment, its pictures
+        // three seconds long against the served fragment's four, then arrives and the ceiling takes the lowest fragment held, the second, in the same turn,
+        // before the level's segment of it goes.
+        await eventually(() => expect(held(camera.recording)[0]).toBe(false))
+        serveLevel(camera, 2, {
+          decodeTime: FRAGMENT_TICKS,
+          hangsFrom: 1,
+          seconds: [1, 1, 1],
+        })
+        camera.recording.releaseOldest()
+
+        const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
+
+        expect(held(camera.recording)).toEqual([false, false, true])
+        expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false, true])
+
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
+          'session_1/high': segmentsOf(1n, 3),
+          'session_1/mid': ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1003.m4s'],
+        })
+        expect(body(camera, 'session_1/mid/segment_1003.m4s')).toEqual(third.bytes)
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [
+          { initialization: 1, seconds: 4 },
+          { gap: true, initialization: 1, seconds: 3 },
+          { initialization: 1, seconds: 4 },
+        ]))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+      })
+
+      it('keeps with no bytes a level\'s fragment that arrives after the ceiling released its served fragment, lists it as a gap and sends the level\'s later '
+        + 'segment', async () => {
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1002.m4s': [
+              { delay: 1000, status: 201 },
+            ],
+          }),
+          recorded: HIGH_AND_MEDIUM,
+        })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (const index of [1, 2]) {
+          serve(camera)
+          await judge(camera, index)
+        }
+
+        // The ceiling takes the second fragment while its served segment is in flight, before the level's fragment of it arrives, which the served recording
+        // then keeps as a record with no bytes.
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        camera.recording.releaseOldest()
+        serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
+
+        const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
+
+        expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false, true])
+
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/mid/segment_'))).toEqual(['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1003.m4s'])
+        expect(body(camera, 'session_1/mid/segment_1003.m4s')).toEqual(third.bytes)
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [
+          { initialization: 1, seconds: 4 },
+          { gap: true, initialization: 1, seconds: 4 },
+          { initialization: 1, seconds: 4 },
+        ]))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+      })
+
+      it('sends once and lists once a level\'s segment in flight when the ceiling releases its fragment and a Stop lands, no closing playlist going before '
+        + 'its answer, and sends the level\'s segment of the next fragment after it', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const midHeld = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/mid/segment_1002.m4s': [
+              { status: 201, until: midHeld.promise },
+            ],
+          }),
+          recorded: HIGH_AND_MEDIUM,
+        })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        serve(camera)
+
+        const second = serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
+
+        serve(camera)
+
+        const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
+
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await judge(camera, 1)
+        await judge(camera, 2)
+
+        // The level's segment of the second fragment waits on its answer while the ceiling releases through that fragment and a Stop lands at the third's
+        // end.
+        await eventually(() => expect(paths(camera)).toContain('session_1/mid/segment_1002.m4s'))
+        await answeredAt(put, 'session_1/high/segment_1003.m4s')
+
+        while (held(camera.recording)[1]) {
+          camera.recording.releaseOldest()
+        }
+
+        camera.recording.reconcile()
+        await stopAt(camera, endOf(camera, 2))
+        await settle()
+
+        const before = put.mock.calls.map(([path]) => path)
+
+        midHeld.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          before.filter(path => path.endsWith('index.m3u8')).toSorted(),
+          paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
+          body(camera, 'session_1/mid/segment_1002.m4s').equals(second.bytes),
+          body(camera, 'session_1/mid/segment_1003.m4s').equals(third.bytes),
+          body(camera, 'session_1/mid/index.m3u8').toString(),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          ['session_1/high/index.m3u8', 'session_1/index.m3u8', 'session_1/mid/index.m3u8'],
+          ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s', 'session_1/mid/segment_1003.m4s'],
+          true,
+          true,
+          closingOf(ClipTrack.mid, [4, 4, 4].map(seconds => ({ initialization: 1, seconds }))),
+          closing(3),
+        ])
+      })
+
+      it('sends once the first of two level fragments of one served fragment in flight when the ceiling releases that fragment, lists the second as a gap '
+        + 'of its own seconds, and sends the next fragment\'s segment under the number after', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const midHeld = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/mid/segment_1002.m4s': [
+              { status: 201, until: midHeld.promise },
+            ],
+          }),
+          recorded: HIGH_AND_MEDIUM,
+        })
+
+        // The level's fragments of the second served fragment last two seconds and one.
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        serve(camera)
+
+        const first = serveLevel(camera, 2, {
+          decodeTime: FRAGMENT_TICKS,
+          hangsFrom: 1,
+          seconds: [1, 1],
+          settled: 1,
+        })
+
+        serveLevel(camera, 2, {
+          decodeTime: FRAGMENT_TICKS + 180000n,
+          hangsFrom: 1,
+          seconds: [1],
+          settled: 2,
+        })
+        serve(camera)
+
+        const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
+
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await judge(camera, 1)
+        await judge(camera, 2)
+        await eventually(() => expect(paths(camera)).toContain('session_1/mid/segment_1002.m4s'))
+        await answeredAt(put, 'session_1/high/segment_1003.m4s')
+
+        while (held(camera.recording)[1]) {
+          camera.recording.releaseOldest()
+        }
+
+        camera.recording.reconcile()
+        await stopAt(camera, endOf(camera, 2))
+        await settle()
+        midHeld.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
+          body(camera, 'session_1/mid/segment_1002.m4s').equals(first.bytes),
+          body(camera, 'session_1/mid/segment_1004.m4s').equals(third.bytes),
+          body(camera, 'session_1/mid/index.m3u8').toString(),
+        ]).toEqual([
+          ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s', 'session_1/mid/segment_1004.m4s'],
+          true,
+          true,
+          closingOf(ClipTrack.mid, [
+            { initialization: 1, seconds: 4 },
+            { initialization: 1, seconds: 2 },
+            { gap: true, initialization: 1, seconds: 1 },
+            { initialization: 1, seconds: 4 },
+          ]),
+        ])
+      })
+
+      it('repeats under its own number and lists once, with no gap, a level\'s segment whose fragment the ceiling releases during its repeat delay after a 503',
+        async () => {
+          const put = vi.spyOn(IngestSession.prototype, 'put')
+          const highDone = deferred()
+
+          await using camera = await clipCamera({
+            answer: answers({
+              'session_1/mid/segment_1002.m4s': [
+                { status: 503, until: highDone.promise },
+                { status: 201 },
+              ],
+            }),
+            recorded: HIGH_AND_MEDIUM,
+          })
+
+          serve(camera)
+          openLevel(camera, 2, MEDIUM_TRACK)
+          serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+          serve(camera)
+
+          const second = serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
+
+          serve(camera)
+
+          const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
+
+          await judge(camera, 0)
+
+          const clipID = await startAt(camera, placeOf(camera, 0))
+
+          await judge(camera, 1)
+          await judge(camera, 2)
+
+          // The level's segment of the second fragment is answered 503 once the served track has sent every segment, and the ceiling releases its fragment
+          // during the repeat delay that follows.
+          await answeredAt(put, 'session_1/high/segment_1003.m4s')
+          highDone.resolve()
+          await answeredAt(put, 'session_1/mid/segment_1002.m4s')
+
+          while (held(camera.recording)[1]) {
+            camera.recording.releaseOldest()
+          }
+
+          camera.recording.reconcile()
+          await settle()
+          await stopAt(camera, endOf(camera, 2))
+
+          expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+          expect([
+            paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
+            body(camera, 'session_1/mid/segment_1002.m4s').equals(second.bytes),
+            body(camera, 'session_1/mid/segment_1003.m4s').equals(third.bytes),
+            body(camera, 'session_1/mid/index.m3u8').toString(),
+          ]).toEqual([
+            [
+              'session_1/mid/segment_1001.m4s',
+              'session_1/mid/segment_1002.m4s',
+              'session_1/mid/segment_1002.m4s',
+              'session_1/mid/segment_1003.m4s',
+            ],
+            true,
+            true,
+            closingOf(ClipTrack.mid, [4, 4, 4].map(seconds => ({ initialization: 1, seconds }))),
+          ])
+        })
+
+      it('sends a level\'s later segments after the ceiling releases a fragment the level already sent its segment of, listing no gap', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const highHeld = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/high/segment_1001.m4s': [
+              { status: 201, until: highHeld.promise },
+            ],
+          }),
+          recorded: HIGH_AND_MEDIUM,
+        })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        serve(camera)
+        serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
+        serve(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        await judge(camera, 1)
+        await judge(camera, 2)
+
+        // The level sends its segments of the first two fragments while the served track's first waits, and the ceiling then takes the first fragment,
+        // which the clip still holds.
+        await answeredAt(put, 'session_1/mid/segment_1002.m4s')
+
+        expect(held(camera.recording)[0]).toBe(true)
+        camera.recording.releaseOldest()
+        expect(held(camera.recording)).toEqual([false, true, true])
+
+        const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
+
+        highHeld.resolve()
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
+          body(camera, 'session_1/mid/segment_1003.m4s').equals(third.bytes),
+          levelBytesOf(camera, 2).map(bytes => bytes !== undefined),
+          body(camera, 'session_1/mid/index.m3u8').toString(),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s', 'session_1/mid/segment_1003.m4s'],
+          true,
+          [false, true, true],
+          closingOf(ClipTrack.mid, [4, 4, 4].map(seconds => ({ initialization: 1, seconds }))),
+          closing(3),
+        ])
+      })
+
+      it('lists two gaps, each of its own seconds, for two lost level fragments of one served fragment, and sends the level\'s segment of the next fragment '
+        + 'under the number after them', async () => {
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (const index of [1, 2]) {
+          serve(camera)
+          await judge(camera, index)
+        }
+
+        // The level's fragments of the second served fragment, three seconds and one, arrive and the ceiling takes that fragment in the same turn.
+        await eventually(() => expect(held(camera.recording)[0]).toBe(false))
+        serveLevel(camera, 2, {
+          decodeTime: FRAGMENT_TICKS,
+          hangsFrom: 1,
+          seconds: [1, 1, 1],
+          settled: 1,
+        })
+        serveLevel(camera, 2, {
+          decodeTime: FRAGMENT_TICKS + 270000n,
+          hangsFrom: 1,
+          seconds: [1],
+          settled: 2,
+        })
+        camera.recording.releaseOldest()
+
+        const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
+
+        expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false, false, true])
+
+        await stopAt(camera, endOf(camera, 2))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
+          body(camera, 'session_1/mid/segment_1004.m4s').equals(third.bytes),
+          body(camera, 'session_1/mid/index.m3u8').toString(),
+        ]).toEqual([
+          ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1004.m4s'],
+          true,
+          closingOf(ClipTrack.mid, [
+            { initialization: 1, seconds: 4 },
+            { gap: true, initialization: 1, seconds: 3 },
+            { gap: true, initialization: 1, seconds: 1 },
+            { initialization: 1, seconds: 4 },
+          ]),
+        ])
+      })
+
+      it('lists only gaps for a level whose every fragment of the clip arrived after the ceiling took its served fragment, its closing playlist ending on a '
+        + 'gap, and finalizes the clip', async () => {
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        // Each served fragment goes out and the ceiling takes it before the level's fragments of it arrive, the second arrival the level's last of the clip.
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+        camera.recording.releaseOldest()
+        serveLevel(camera, 2, {
+          decodeTime: 0n,
+          hangsFrom: 0,
+          seconds: [1, 1, 1],
+        })
+        serve(camera)
+        await judge(camera, 1)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        camera.recording.releaseOldest()
+        serveLevel(camera, 2, {
+          decodeTime: FRAGMENT_TICKS,
+          hangsFrom: 1,
+          seconds: [1, 1],
+        })
+
+        expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false])
+
+        await stopAt(camera, endOf(camera, 1))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          paths(camera).filter(path => path.startsWith('session_1/mid/')),
+          body(camera, 'session_1/mid/index.m3u8').toString(),
+          body(camera, 'session_1/high/index.m3u8').toString(),
+        ]).toEqual([
+          ['session_1/mid/index.m3u8', 'session_1/mid/mid.init', 'session_1/mid/index.m3u8'],
+          closingOf(ClipTrack.mid, [
+            { gap: true, initialization: 1, seconds: 3 },
+            { gap: true, initialization: 1, seconds: 2 },
+          ]),
+          closing(2),
+        ])
+      })
+
+      it('seals a level\'s initialization segment and its segments, repeats a 503 on a level\'s segment within its own budget, and sends a level\'s segment '
+        + 'past 10 MB whole', async () => {
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/mid/segment_1001.m4s': [
+              { status: 503 },
+            ],
+          }),
+          recorded: HIGH_AND_MEDIUM,
+        })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+
+        const large = camera.writer.writeLevel(2, sampleFragment({
+          decodeTime: 0n,
+          samples: [
+            {
+              data: Buffer.alloc((10 * 1000 * 1000) + 1, 0x6D),
+              duration: 360000,
+            },
+          ],
+          trackId: 1,
+        }))
+
+        camera.recording.add(large, { fragment: 0, settled: 1, tierId: 2 })
+
+        const clipID = await clipThrough(camera, 0)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path === 'session_1/mid/segment_1001.m4s')).toHaveLength(2)
+
+        const [run] = camera.recording.levels.get(2)!
+        const segment = body(camera, 'session_1/mid/segment_1001.m4s')
+
+        expect(segment.length).toBeGreaterThan(10 * 1000 * 1000)
+        expect(segment).toEqual(large.fragments[0].bytes)
+        expect(sent(camera, 'session_1/mid/segment_1001.m4s')).toHaveLength(segment.length + 32)
+        expect(body(camera, 'session_1/mid/mid.init')).toEqual(run.initialization)
+        expect(sent(camera, 'session_1/mid/mid.init').includes(run.initialization)).toBe(false)
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [
+          { initialization: 1, seconds: 4 },
+        ]))
+      })
+
+      it('sends a level that holds no segment of a short clip its opening playlist, its sealed initialization segment and a closing playlist listing '
+        + 'none', async () => {
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera)
+        openLevel(camera, 2, MEDIUM_TRACK)
+
+        const clipID = await clipThrough(camera, 0)
+
+        settleLevel(camera, 2, 1)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(foldersOf(paths(camera))).toEqual(foldersOf([
+          'session_1/index.m3u8',
+          'session_1/high/index.m3u8',
+          'session_1/high/high.init',
+          'session_1/mid/index.m3u8',
+          'session_1/mid/mid.init',
+          'session_1/high/segment_1001.m4s',
+          'session_1/high/index.m3u8',
+          'session_1/mid/index.m3u8',
+        ]))
+        expect(body(camera, 'session_1/mid/mid.init')).toEqual(camera.recording.levels.get(2)![0].initialization)
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, []))
+      })
+
+      it('ends every level for the rest of a paused clip resumed on a later recording, the served track carrying on after a discontinuity', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
+
+        serve(camera, 2)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
+        await judge(camera, 0)
+        await judge(camera, 1)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
+        await answeredAt(put, 'session_1/high/segment_1002.m4s')
+        await answeredAt(put, 'session_1/mid/segment_1002.m4s')
+        camera.recording.end()
+
+        // The later recording opens a level run of its own, which the paused clip's list, made at its first recording, does not carry.
+        begin(camera, WALL_CLOCK + 60 * 1000)
+        serve(camera, 2)
+        openLevel(camera, 2, MEDIUM_TRACK)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
+        await judge(camera, 0)
+        await judge(camera, 1)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+        await stopAt(camera, endOf(camera, 1))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(foldersOf(paths(camera).filter(path => !path.endsWith('.m3u8')))).toEqual(foldersOf([
+          'session_1/high/high.init',
+          'session_1/mid/mid.init',
+          'session_1/high/segment_1001.m4s',
+          'session_1/mid/segment_1001.m4s',
+          'session_1/high/segment_1002.m4s',
+          'session_1/mid/segment_1002.m4s',
+          'session_1/high/high_2.init',
+          'session_1/high/segment_1003.m4s',
+          'session_1/high/segment_1004.m4s',
+        ]))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 }))))
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
+      })
+    })
+
+    describe('a clip\'s tracks in parallel', () => {
+      // A camera that records its High tier, served, and its Medium and Low tiers as levels, with sound, and the tracks of its clips, each recorded tier's
+      // video track and the audio track.
+      const HIGH_MEDIUM_AND_LOW = recordedOf([
+        [1, CameraVideoQuality.HIGH],
+        [2, CameraVideoQuality.MEDIUM],
+        [3, CameraVideoQuality.LOW],
+      ])
+
+      const TRACKS = ['high', 'mid', 'low', 'audio1']
+
+      // A refusal of a connection, which a repeat cures.
+      const REFUSED_CONNECTION = new IngestError('The publishing point refused the connection.', { cmafError: CMAFError.CONNECTION_FAILED })
+
+      // A clip camera recording those tiers with sound, its mock's options given and each level's run open.
+      async function levelCamera(mockOptions: MockIngestServerOptions = {}): Promise<ClipCamera> {
+        const camera = await clipCamera({ ...mockOptions, recorded: HIGH_MEDIUM_AND_LOW, sound: true })
+
+        openLevel(camera, 2, levelTrack(1280, 720))
+        openLevel(camera, 3, levelTrack(640, 360, 63))
+
+        return camera
+      }
+
+      // Serves fragments of picture and sound, each with a fragment of each level hanging from it and settling it.
+      function serveTracks(camera: ClipCamera, count = 1): void {
+        for (let fragment = 0; fragment < count; fragment++) {
+          const index = camera.served.length
+
+          serveWithSound(camera)
+
+          for (const tierId of [2, 3]) {
+            serveLevel(camera, tierId, { decodeTime: BigInt(index) * FRAGMENT_TICKS, hangsFrom: index })
+          }
+        }
+      }
+
+      // A clip a hub's Start opens at the camera's first fragment and its Stop finalizes at the end of the fragment given, each fragment judged first.
+      async function startThrough(camera: ClipCamera, last: number): Promise<bigint> {
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (let index = 1; index <= last; index++) {
+          await judge(camera, index)
+        }
+
+        await stopAt(camera, endOf(camera, last))
+
+        return clipID
+      }
+
+      // Every object of such a camera's clip in the first folder, by folder, each track's in its own order: its opening playlist, its initialization
+      // segment, its segments from the first and its closing playlist.
+      function clipObjects(segments: number): Record<string, string[]> {
+        return {
+          session_1: ['session_1/index.m3u8'],
+          ...Object.fromEntries(TRACKS.map(track => [
+            `session_1/${track}`,
+            [
+              `session_1/${track}/index.m3u8`,
+              `session_1/${track}/${track}.init`,
+              ...Array.from({ length: segments }, (_, index) => `session_1/${track}/segment_${1001 + index}.m4s`),
+              `session_1/${track}/index.m3u8`,
+            ],
+          ])),
+        }
+      }
+
+      // Each track's repeats of a clip, by the track's name, as the clip holds them.
+      function repeatsOf(clip: unknown): Record<string, number> {
+        const { tracks } = clip as { tracks: readonly { name: string, repeats: number }[] }
+
+        return Object.fromEntries(tracks.map(({ name, repeats }) => [name, repeats]))
+      }
+
+      it('sends each track\'s objects in its own order beside the other tracks\', the other tracks\' segments going while the mid track\'s first '
+        + 'segment is held, and the closing playlists once every track\'s last segment is answered', async () => {
+        const held = deferred()
+
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/mid/segment_1001.m4s': [
+              { status: 201, until: held.promise },
+            ],
+          }),
+        })
+
+        serveTracks(camera, 2)
+
+        const clipID = await startThrough(camera, 1)
+
+        // While the mid track's first segment waits on its answer, every other track sends each of its segments and no closing playlist goes.
+        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['high', 'low', 'audio1'].map(track => `session_1/${track}/segment_1002.m4s`))))
+
+        expect(foldersOf(paths(camera))['session_1/mid']).toEqual(['session_1/mid/index.m3u8', 'session_1/mid/mid.init', 'session_1/mid/segment_1001.m4s'])
+        expect(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/index.m3u8`))).toEqual(TRACKS.map(track => [
+          `session_1/${track}/index.m3u8`,
+        ]))
+        held.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(foldersOf(paths(camera))).toEqual(clipObjects(2))
+        expect(paths(camera)[0]).toBe('session_1/index.m3u8')
+        expect(paths(camera).slice(-4).toSorted()).toEqual(TRACKS.map(track => `session_1/${track}/index.m3u8`).toSorted())
+      })
+
+      it('sends no closing playlist while a level\'s opening playlist waits on its answer and the served track has drained to a Finalize, then that '
+        + 'level\'s initialization segment and the closings', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const opening = deferred()
+
+        await using camera = await clipCamera({
+          answer: answers({
+            'session_1/mid/index.m3u8': [
+              { status: 201, until: opening.promise },
+            ],
+          }),
+          recorded: HIGH_MEDIUM_AND_LOW,
+        })
+
+        // The mid level's run is open and settled past the clip's one fragment, none of its fragments hanging from it: the level owes the clip its opening
+        // playlist and its initialization segment alone, which leaves the closing rule the one thing that holds the closings.
+        serve(camera)
+        openLevel(camera, 2, levelTrack(1280, 720), 1)
+
+        const clipID = await startThrough(camera, 0)
+
+        await answeredAt(put, 'session_1/high/segment_1001.m4s')
+        await settle()
+
+        const before = put.mock.calls.map(([path]) => path)
+
+        opening.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          before.filter(path => path.endsWith('/index.m3u8')).toSorted(),
+          foldersOf(paths(camera)),
+          paths(camera).at(-3),
+          paths(camera).slice(-2).toSorted(),
+        ]).toEqual([
+          ['session_1/high/index.m3u8', 'session_1/index.m3u8', 'session_1/mid/index.m3u8'],
+          foldersOf([
+            'session_1/index.m3u8',
+            'session_1/high/index.m3u8',
+            'session_1/high/high.init',
+            'session_1/high/segment_1001.m4s',
+            'session_1/high/index.m3u8',
+            'session_1/mid/index.m3u8',
+            'session_1/mid/mid.init',
+            'session_1/mid/index.m3u8',
+          ]),
+          'session_1/mid/mid.init',
+          ['session_1/high/index.m3u8', 'session_1/mid/index.m3u8'],
+        ])
+      })
+
+      it('meets one lane\'s reset with the other lanes\' requests held as each lane\'s own failure, discarding that session once and opening one '
+        + 'session for every lane, each track spending one repeat and the clip finalizing', async () => {
+        const open = vi.spyOn(IngestSession, 'open')
+        const dispose = vi.spyOn(IngestSession.prototype, Symbol.asyncDispose)
+        const othersSent = deferred()
+
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/audio1/segment_1001.m4s': [
+              { hold: true },
+            ],
+            'session_1/high/segment_1001.m4s': [
+              { hold: true },
+            ],
+            'session_1/low/segment_1001.m4s': [
+              { hold: true },
+            ],
+            'session_1/mid/segment_1001.m4s': [
+              { status: 201, until: othersSent.promise },
+            ],
+            'session_1/mid/segment_1002.m4s': [
+              { reset: http2.constants.NGHTTP2_INTERNAL_ERROR },
+            ],
+          }),
+        })
+
+        serveTracks(camera, 2)
+
+        const clipID = await startThrough(camera, 1)
+        // @ts-expect-error: private access
+        const [clip] = camera.management.clips.keys()
+
+        // The mid track's second segment goes, and its stream is reset, once every other track's first segment is in flight.
+        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
+        othersSent.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(repeatsOf(clip)).toEqual({ audio1: 1, high: 1, low: 1, mid: 1 })
+        expect(open).toHaveBeenCalledTimes(2)
+
+        const first = await open.mock.results[0].value
+
+        expect(dispose.mock.contexts.filter(session => session === first)).toHaveLength(1)
+        expect(['high', 'low', 'audio1'].map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1001.m4s`).length)).toEqual([2, 2, 2])
+        expect(paths(camera).filter(path => path === 'session_1/mid/segment_1002.m4s')).toHaveLength(2)
+      })
+
+      it('ends a clip with the CMAF error of a 400 on one track\'s segment, every other lane\'s request in flight canceled and sent again by none, its '
+        + 'one CMAF error queued', async () => {
+        const refused = deferred()
+
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/audio1/segment_1002.m4s': [
+              { hold: true },
+            ],
+            'session_1/high/segment_1002.m4s': [
+              { hold: true },
+            ],
+            'session_1/low/segment_1002.m4s': [
+              { status: 400, until: refused.promise },
+            ],
+            'session_1/mid/segment_1002.m4s': [
+              { hold: true },
+            ],
+          }),
+        })
+
+        serveTracks(camera, 2)
+
+        const clipID = await startThrough(camera, 1)
+        // @ts-expect-error: private access
+        const [clip] = camera.management.clips.keys()
+
+        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1002.m4s'))).toHaveLength(4))
+        refused.resolve()
+
+        expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
+        await clip.settled()
+        await eventually(() => expect(camera.mock.openSessions).toBe(0))
+
+        expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START, CameraBufferEventType.CMAF_ERROR])
+        expect(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1002.m4s`).length)).toEqual([1, 1, 1, 1])
+        expect(paths(camera).filter(path => path.endsWith('/index.m3u8'))).toHaveLength(1 + TRACKS.length)
+      })
+
+      it.each([
+        {
+          close: async (_camera: ClipCamera, clip: { end: (cmafError?: CMAFError) => void }) => clip.end(CMAFError.CANCELED),
+          how: 'its own end',
+        },
+        {
+          close: async (camera: ClipCamera) => {
+            camera.recordingService.updateCharacteristic(Characteristic.Active, false)
+          },
+          how: 'recording switched off',
+        },
+        {
+          close: async (camera: ClipCamera) => await camera.management.destroy(),
+          how: 'a destroy',
+        },
+      ])('ends a clip by $how with three lanes\' requests in flight, every lane ending, each late answer changing nothing and nothing rejecting', async ({
+        close,
+      }) => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const late = deferred()
+
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/audio1/segment_1001.m4s': [
+              { status: 201, until: late.promise },
+            ],
+            'session_1/low/segment_1001.m4s': [
+              { status: 201, until: late.promise },
+            ],
+            'session_1/mid/segment_1001.m4s': [
+              { status: 201, until: late.promise },
+            ],
+          }),
+        })
+
+        serveTracks(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+        // @ts-expect-error: private access
+        const [clip] = camera.management.clips.keys()
+        const enqueue = vi.spyOn(camera.management, 'enqueue')
+
+        // The high track's lane waits once its segment is answered, while each other lane's segment waits on its answer.
+        await answeredAt(put, 'session_1/high/segment_1001.m4s')
+        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
+
+        const rejections = await unhandledRejections(async () => {
+          const closing = close(camera, clip)
+
+          expect(await Promise.race([
+            clip.settled().then(() => 'settled'),
+            sleep(2000).then(() => 'waiting'),
+          ])).toBe('settled')
+          await closing
+
+          // @ts-expect-error: private access
+          const answered = clip.tracks.map(({ segments }) => segments.length)
+
+          late.resolve()
+          await sleep(100)
+
+          // @ts-expect-error: private access
+          expect(clip.tracks.map(({ segments }) => segments.length)).toEqual(answered)
+        })
+
+        expect(rejections).toEqual([])
+        expect(clip.state).toBe('ended')
+        expect(enqueue.mock.calls.filter(([event]) => 'cmafSessionID' in event && event.cmafSessionID === clipID)).toHaveLength(1)
+      })
+
+      it('moves the folder at a 208 on the multivariant playlist before any track\'s object goes', async () => {
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/index.m3u8': [
+              { status: 208 },
+            ],
+          }),
+        })
+
+        serveTracks(camera)
+
+        const clipID = await startThrough(camera, 0)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).slice(0, 2)).toEqual(['session_1/index.m3u8', 'session_2/index.m3u8'])
+        expect(paths(camera).slice(2).filter(path => !path.startsWith('session_2/'))).toEqual([])
+        expect(paths(camera)).toHaveLength(2 + (4 * TRACKS.length))
+      })
+
+      it('finishes the session once every lane\'s closing playlist is answered, the last answered a track\'s before the last listed', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const finish = IngestSession.prototype.finish
+        const closed = deferred()
+        const finishes: boolean[] = []
+        let answered = false
+
+        // Each finish is read with whether the high track's closing playlist had its answer when it began.
+        vi.spyOn(IngestSession.prototype, 'finish').mockImplementation(async function (this: IngestSession): Promise<void> {
+          finishes.push(answered)
+          await finish.call(this)
+        })
+
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/high/index.m3u8': [
+              { status: 201 },
+              { status: 201, until: closed.promise },
+            ],
+          }),
+        })
+
+        serveTracks(camera)
+
+        const clipID = await startThrough(camera, 0)
+
+        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/index.m3u8'))).toHaveLength(1 + (2 * TRACKS.length)))
+
+        for (const track of ['mid', 'low', 'audio1']) {
+          await answeredAt(put, `session_1/${track}/index.m3u8`)
+        }
+
+        expect(finishes).toEqual([])
+        answered = true
+        closed.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(finishes).toEqual([true])
+      })
+
+      it('wakes every waiting lane at a change, each sending its closing playlist at a Stop that comes once every segment is answered', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await levelCamera()
+
+        serveTracks(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (const track of TRACKS) {
+          await answeredAt(put, `session_1/${track}/segment_1001.m4s`)
+        }
+
+        await stopAt(camera, endOf(camera, 0))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(foldersOf(paths(camera))).toEqual(clipObjects(1))
+      })
+
+      it('reports a fragment sent once every lane has answered its segments of it and every level is settled for it', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const sent = vi.spyOn(ServedReader.prototype, 'sent')
+        const held = deferred()
+
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/mid/segment_1001.m4s': [
+              { status: 201, until: held.promise },
+            ],
+          }),
+        })
+
+        // The low level's fragment of the first served fragment arrives late, its run not yet settled for that fragment.
+        serveWithSound(camera)
+        serveLevel(camera, 2, { decodeTime: 0n, hangsFrom: 0 })
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        for (const track of ['high', 'audio1']) {
+          await answeredAt(put, `session_1/${track}/segment_1001.m4s`)
+        }
+
+        await eventually(() => expect(paths(camera)).toContain('session_1/mid/segment_1001.m4s'))
+
+        expect(sent).not.toHaveBeenCalled()
+        held.resolve()
+        await answeredAt(put, 'session_1/mid/segment_1001.m4s')
+
+        expect(sent).not.toHaveBeenCalled()
+        serveLevel(camera, 3, { decodeTime: 0n, hangsFrom: 0 })
+        await answeredAt(put, 'session_1/low/segment_1001.m4s')
+        await eventually(() => expect(sent.mock.calls.map(([index]) => index)).toEqual([0]))
+        await stopAt(camera, endOf(camera, 0))
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      })
+
+      it('spends the multivariant playlist\'s repeats from the served track\'s budget alone', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const refused = deferred()
+
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/high/segment_1001.m4s': [
+              { status: 503, until: refused.promise },
+              { status: 503 },
+            ],
+            'session_1/index.m3u8': [
+              { status: 503 },
+            ],
+          }),
+        })
+
+        serveTracks(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+        // @ts-expect-error: private access
+        const [clip] = camera.management.clips.keys()
+
+        // The served track's refusals come once every other track has sent its segment, which leaves each refusal that track's alone.
+        for (const track of ['mid', 'low', 'audio1']) {
+          await answeredAt(put, `session_1/${track}/segment_1001.m4s`)
+        }
+
+        refused.resolve()
+
+        expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.HTTP_SERVICE_UNAVAILABLE, type: CameraBufferEventType.CMAF_ERROR })
+        expect(paths(camera).filter(path => path === 'session_1/index.m3u8')).toHaveLength(2)
+        expect(paths(camera).filter(path => path === 'session_1/high/segment_1001.m4s')).toHaveLength(2)
+        expect(repeatsOf(clip)).toEqual({ audio1: 0, high: 2, low: 0, mid: 0 })
+      })
+
+      it('leaves the session another lane opened alone when a lane reads the failure of the session before it late, the clip finalizing on it', async () => {
+        const open = vi.spyOn(IngestSession, 'open')
+        const finish = IngestSession.prototype.finish
+        const othersSent = deferred()
+        const late = deferred()
+        const resent = deferred()
+        let reads = 0
+
+        // The second lane to read the first session's failure reads it only once every other lane has sent again on the new session.
+        vi.spyOn(IngestSession.prototype, 'finish').mockImplementation(async function (this: IngestSession): Promise<void> {
+          reads++
+
+          if (reads === 2) {
+            await late.promise
+          }
+
+          await finish.call(this)
+        })
+
+        await using camera = await levelCamera({
+          answer: answers({
+            'session_1/audio1/segment_1001.m4s': [
+              { hold: true },
+              { status: 201, until: resent.promise },
+            ],
+            'session_1/high/segment_1001.m4s': [
+              { hold: true },
+              { status: 201, until: resent.promise },
+            ],
+            'session_1/low/segment_1001.m4s': [
+              { hold: true },
+              { status: 201, until: resent.promise },
+            ],
+            'session_1/mid/segment_1001.m4s': [
+              { status: 201, until: othersSent.promise },
+            ],
+            'session_1/mid/segment_1002.m4s': [
+              { reset: http2.constants.NGHTTP2_INTERNAL_ERROR },
+              { status: 201, until: resent.promise },
+            ],
+          }),
+        })
+
+        serveTracks(camera, 2)
+
+        const clipID = await startThrough(camera, 1)
+
+        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
+        othersSent.resolve()
+
+        // Every other lane sends again on the new session, its object in flight, before the late lane reads the first session's failure.
+        await eventually(() => expect(paths(camera).filter(path => path.includes('/segment_'))).toHaveLength(8))
+        late.resolve()
+        await settle()
+        await settle()
+        resent.resolve()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(open).toHaveBeenCalledTimes(2)
+        expect(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/index.m3u8`).length)).toEqual([2, 2, 2, 2])
+      })
+
+      it('meets a GOAWAY with every lane\'s request in flight as each lane\'s failure, each track spending one repeat on one new session', async () => {
+        const open = vi.spyOn(IngestSession, 'open')
+
+        await using camera = await levelCamera({
+          answer: answers(Object.fromEntries(TRACKS.map(track => [
+            `session_1/${track}/segment_1001.m4s`,
+            [
+              { hold: true } as const,
+            ],
+          ]))),
+        })
+
+        serveTracks(camera)
+
+        const clipID = await startThrough(camera, 0)
+        // @ts-expect-error: private access
+        const [clip] = camera.management.clips.keys()
+
+        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
+        camera.mock.goaway()
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(repeatsOf(clip)).toEqual({ audio1: 1, high: 1, low: 1, mid: 1 })
+        expect(open).toHaveBeenCalledTimes(2)
+        expect(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1001.m4s`).length)).toEqual([2, 2, 2, 2])
+      })
+
+      it('reads an open every waiting lane shares that fails as each of those lanes\' own failure, each spending one repeat before one further open',
+        async () => {
+          const open = IngestSession.open.bind(IngestSession)
+          const put = IngestSession.prototype.put
+          const parked = deferred()
+          const joined = deferred()
+          let opened = 0
+
+          // The first session carries the multivariant playlist alone: each lane's first object waits until that session has ended idle. The second
+          // open waits until every lane has joined it, then fails.
+          const opens = vi.spyOn(IngestSession, 'open').mockImplementation(async (sessionOptions) => {
+            opened++
+
+            if (opened === 2) {
+              await joined.promise
+
+              throw REFUSED_CONNECTION
+            }
+
+            return await open(sessionOptions)
+          })
+          const puts = vi.spyOn(IngestSession.prototype, 'put').mockImplementation(async function (this: IngestSession, ...object): Promise<IngestObject> {
+            if (object[0] !== 'session_1/index.m3u8') {
+              await parked.promise
+            }
+
+            return await put.apply(this, object)
+          })
+
+          await using camera = await levelCamera()
+
+          serveTracks(camera)
+
+          const clipID = await startThrough(camera, 0)
+          // @ts-expect-error: private access
+          const [clip] = camera.management.clips.keys()
+
+          await answeredAt(puts, 'session_1/index.m3u8')
+
+          const first: IngestSession = await opens.mock.results[0].value
+
+          camera.mock.goaway()
+          // @ts-expect-error: private access
+          await eventually(() => expect(first.failure).toBeDefined())
+
+          // Every lane reads the first session's idle end and needs a session, the second open, which fails once each lane waits on it.
+          const lanesOpen = vi.spyOn(clip as unknown as { open: () => Promise<IngestSession> }, 'open')
+
+          parked.resolve()
+          await eventually(() => expect(lanesOpen).toHaveBeenCalledTimes(TRACKS.length))
+          joined.resolve()
+
+          expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+          expect(repeatsOf(clip)).toEqual({ audio1: 1, high: 1, low: 1, mid: 1 })
+          expect(opens).toHaveBeenCalledTimes(3)
+          expect(foldersOf(paths(camera))).toEqual(clipObjects(1))
+        })
     })
 
     describe('a clip\'s five minutes', () => {
@@ -4497,6 +6134,7 @@ describe('cMAFRecordingManagement', () => {
 
         expect(await stopAt(camera, endOf(camera, 77), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
         expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
         expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
         expect(segmentsOf(2n, 3).map(path => body(camera, path))).toEqual(camera.served.slice(75))
         expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
@@ -4516,6 +6154,7 @@ describe('cMAFRecordingManagement', () => {
 
         expect(await stopAt(camera, after(camera, 308), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
         expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
         expect(segmentsOf(1n, 42).map(path => body(camera, path))).toEqual(camera.served.slice(0, 42))
         expect(segmentsOf(2n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(42))
         expect(paths(camera).filter(path => path.startsWith('session_2/high/segment_'))).toEqual(segmentsOf(2n, 2))
@@ -5319,6 +6958,135 @@ describe('cMAFRecordingManagement', () => {
         expect(segmentsOf(3n, 5).map(path => body(camera, path))).toEqual(camera.served.slice(75, 80))
         expect(body(camera, 'session_3/high/index.m3u8').toString()).toBe(closing(5))
       })
+
+      it('carries a level whose run opens after a clip\'s multivariant playlist in the next clip alone, which lists it at the cut though no segment of its '
+        + 'first fragment has closed', async () => {
+        await using camera = await clipCamera({
+          recorded: recordedOf([
+            [1, CameraVideoQuality.HIGH],
+            [2, CameraVideoQuality.MEDIUM],
+          ]),
+        })
+
+        expect(await liveClip(camera, 73)).toBe(1n)
+        await eventually(() => expect(paths(camera)).toContain('session_1/index.m3u8'))
+
+        // The level's run opens settled through the fragments served, and its one fragment hangs from the cut clip's last.
+        openLevel(camera, 2, levelTrack(1280, 720), 74)
+        serve(camera)
+        serveLevel(camera, 2, { decodeTime: 74n * FRAGMENT_TICKS, hangsFrom: 74 })
+        await judge(camera, 74)
+        await serveLive(camera, 1)
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => expect(foldersOf(paths(camera).filter(path => path.startsWith('session_2/')))).toEqual(foldersOf([
+          'session_2/index.m3u8',
+          'session_2/high/index.m3u8',
+          'session_2/high/high.init',
+          'session_2/mid/index.m3u8',
+          'session_2/mid/mid.init',
+          'session_2/high/segment_1001.m4s',
+        ])))
+
+        expect(paths(camera).filter(path => path.startsWith('session_1/mid/'))).toEqual([])
+        expect(body(camera, 'session_2/index.m3u8').toString()).toContain('\nmid/index.m3u8\n')
+      })
+
+      it('sends each level fragment in the clip of the served fragment it hangs from, the cut clip leaving out a level segment that would end past five '
+        + 'minutes and the next clip\'s level beginning at its next fragment', async () => {
+        await using camera = await clipCamera({
+          recorded: recordedOf([
+            [1, CameraVideoQuality.HIGH],
+            [2, CameraVideoQuality.MEDIUM],
+          ]),
+        })
+        // Each level fragment begins half a second into the served fragment it hangs from: the one hanging from the cut clip's last fragment ends at 300.5
+        // seconds.
+        const levels: Buffer[] = []
+        const levelFragment = (index: number): void => {
+          levels.push(serveLevel(camera, 2, { decodeTime: (BigInt(index) * FRAGMENT_TICKS) + 45000n, hangsFrom: index }).bytes)
+        }
+
+        serve(camera)
+        openLevel(camera, 2, levelTrack(1280, 720))
+        levelFragment(0)
+        await judge(camera, 0)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+
+        for (let index = 1; index <= 75; index++) {
+          serve(camera)
+          levelFragment(index)
+          await judge(camera, index)
+        }
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => expect(paths(camera)).toContain('session_2/mid/segment_1001.m4s'))
+
+        const sentLevel = paths(camera).filter(path => path.startsWith('session_1/mid/segment_'))
+
+        expect(segmentsOf(1n, 75).map(path => body(camera, path))).toEqual(camera.served.slice(0, 75))
+        expect(sentLevel.map(path => body(camera, path))).toEqual(levels.slice(0, 74))
+        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, Array.from({ length: 74 }, () => ({ initialization: 1, seconds: 4 }))))
+        expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
+        expect(body(camera, 'session_2/mid/segment_1001.m4s')).toEqual(levels[75])
+      })
+
+      it('lists nowhere a level\'s lost segment that would end past five minutes, the cut clip\'s level ending at the segment before', async () => {
+        const put = vi.spyOn(IngestSession.prototype, 'put')
+
+        await using camera = await clipCamera({
+          recorded: recordedOf([
+            [1, CameraVideoQuality.HIGH],
+            [2, CameraVideoQuality.MEDIUM],
+          ]),
+        })
+        // Each level fragment begins half a second into the served fragment it hangs from: the one hanging from the cut clip's last fragment ends at 300.5
+        // seconds.
+        const levelFragment = (index: number): void => {
+          serveLevel(camera, 2, { decodeTime: (BigInt(index) * FRAGMENT_TICKS) + 45000n, hangsFrom: index })
+        }
+
+        serve(camera)
+        openLevel(camera, 2, levelTrack(1280, 720))
+        levelFragment(0)
+        await judge(camera, 0)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+
+        for (let index = 1; index <= 74; index++) {
+          serve(camera)
+
+          if (index < 74) {
+            levelFragment(index)
+          }
+
+          await judge(camera, index)
+        }
+
+        // Once the level has sent its segment of the fragment before the cut clip's last, the ceiling takes every fragment through that last one, and the
+        // level's fragment of it arrives after the release with no bytes.
+        await answeredAt(put, 'session_1/mid/segment_1074.m4s')
+
+        while (held(camera.recording)[74]) {
+          camera.recording.releaseOldest()
+        }
+
+        levelFragment(74)
+        serve(camera)
+        await judge(camera, 75)
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect([
+          levelBytesOf(camera, 2).slice(-1).map(bytes => bytes !== undefined),
+          paths(camera).filter(path => path.startsWith('session_1/mid/segment_')).length,
+          body(camera, 'session_1/mid/index.m3u8').toString(),
+        ]).toEqual([
+          [false],
+          74,
+          closingOf(ClipTrack.mid, Array.from({ length: 74 }, () => ({ initialization: 1, seconds: 4 }))),
+        ])
+      })
     })
   })
 
@@ -5382,14 +7150,24 @@ describe('cMAFRecordingManagement', () => {
       }
     }
 
-    /* A camera with the capabilities block over the fixtures' video sensors that records from its camera buffer, in the prebuffered mode at the prebuffer
-     * given, and with none given in the on-demand mode, its recorded tier marked keepRunning: a running tier whose buffer spans nothing. Beside it, the
-     * stream its recorded tier's demand handed out, which a row writes as fragmented MP4.
+    /* A camera with the capabilities block over the fixtures' video sensors that records its first sensor's best tier alone from its camera buffer,
+     * buffered at the prebuffer given, and with none given on demand, its recorded tier marked keepRunning: a running tier whose buffer spans nothing.
+     * Beside it, the stream its recorded tier's demand handed out, which a row writes as fragmented MP4.
      */
     function wiredCamera(prebuffer?: number): { camera: CameraController, tier: () => TierStream } {
       const { options, stream } = bufferCamera((prebuffer === undefined)
-        ? { mode: 'onDemand' }
-        : { prebuffer })
+        ? {
+            prebuffer: false,
+            tiers: [
+              { id: 1 },
+            ],
+          }
+        : {
+            prebuffer,
+            tiers: [
+              { id: 1 },
+            ],
+          })
       const [recordedSensor] = options.cameraCapabilities.videoSensors
 
       if (prebuffer === undefined) {
@@ -5574,7 +7352,7 @@ describe('cMAFRecordingManagement', () => {
 
     it('makes its management with the longest segment the camera\'s recording can cut as each clip\'s target duration, the camera buffer\'s longest reach '
       + 'at its prebuffer in whole seconds rounded up', () => {
-      // The on-demand mode's settled prebuffer of 0 first.
+      // A camera on demand, its settled prebuffer 0, first.
       expect([undefined, 2400, 5000, 30000].map((prebuffer) => {
         const { camera } = wiredCamera(prebuffer)
 
@@ -5583,6 +7361,43 @@ describe('cMAFRecordingManagement', () => {
         // @ts-expect-error: private access
         return managementOf(camera).clipContext.targetDuration as number
       })).toEqual([10, 13, 15, 40])
+    })
+
+    it('makes its management\'s target duration from the camera\'s prebuffer where it records a tier on demand beside a buffered one, and 10 seconds '
+      + 'where every tier it records is on demand whatever prebuffer it states', () => {
+      const targetOf = (recording: CameraBufferRecordingOptions): number => {
+        const camera = new CameraController(bufferCamera(recording).options)
+
+        cameras.push(camera)
+        camera.constructServices()
+
+        // @ts-expect-error: private access
+        return managementOf(camera).clipContext.targetDuration as number
+      }
+
+      expect([
+        targetOf({
+          prebuffer: 5000,
+          tiers: [
+            { id: 1 },
+            { id: 2, onDemand: true },
+          ],
+        }),
+        targetOf({
+          prebuffer: 5000,
+          tiers: [
+            { id: 1, onDemand: true },
+            { id: 2 },
+          ],
+        }),
+        targetOf({
+          prebuffer: 5000,
+          tiers: [
+            { id: 1, onDemand: true },
+            { id: 2, onDemand: true },
+          ],
+        }),
+      ]).toEqual([15, 15, 10])
     })
 
     it('writes the producer reference time box into a capability camera\'s recording and serves it to the feed, and a legacy camera\'s goes out as yielded', async () => {
@@ -5819,7 +7634,7 @@ describe('cMAFRecordingManagement', () => {
           keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
           segments: Array.from({ length: SERVED }, () => ({ initialization: 1, seconds: 4 })),
           targetDuration: WIRED_TARGET_DURATION,
-          track: ClipTrack.video,
+          track: ClipTrack.high,
         }))
       })
 
@@ -6066,6 +7881,169 @@ describe('cMAFRecordingManagement', () => {
       }
     })
 
+    it('sends the hub the served fragments alone from a camera recording three tiers with sound, each one prft, one moof of both tracks\' runs and one '
+      + 'mdat, and keeps each level\'s runs on the served recording', async () => {
+      const { delegate, options } = bufferCamera({
+        prebuffer: false,
+        tiers: [
+          { id: 1 },
+          { id: 2 },
+          { id: 3 },
+        ],
+      })
+      const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+      recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))
+
+      const camera = new CameraController(options)
+
+      cameras.push(camera)
+      await publishedWith(camera)
+      feedOf(camera).holding = true
+
+      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const tier = (tierId: number): TierStream => streamsOf(delegate, tierId)[0]
+      // Every tier's stream states its picture's decode time zero at one synthetic wall clock, which lines its keyframes up with the served tier's.
+      const clock = ntpTime(Date.parse('2026-12-01T00:00:00.000Z'))
+      const client = await pull(camera, undefined, true)
+      const recording = begin.mock.results[0].value as ServedRecording
+
+      for (const tierId of [1, 2, 3]) {
+        tier(tierId).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: true }))
+        frames(tier(tierId), 0, 2 * SEGMENT_FRAMES + 1, { clock, sound: true })
+      }
+
+      await eventually(() => expect(recording.length).toBe(2))
+      await settle()
+
+      const packets = new Map<number, Buffer[]>()
+
+      for (const { data, metadata } of client.events(Protocols.DATA_SEND, Topics.DATA).flatMap(({ packets: sent }) => sent)) {
+        if (metadata.dataType === PacketDataType.MEDIA_FRAGMENT) {
+          packets.set(metadata.dataSequenceNumber, [
+            ...packets.get(metadata.dataSequenceNumber) ?? [],
+            data,
+          ])
+        }
+      }
+
+      const served = [0, 1].map(index => recording.fragment(index)!.bytes!)
+
+      expect([
+        ...packets.values(),
+      ].map(chunks => Buffer.concat(chunks))).toEqual(served)
+
+      for (const packet of served) {
+        const boxes = walkBoxes(packet).boxes
+        const moof = boxes[1]
+
+        expect(boxes.map(({ type }) => type)).toEqual(['prft', 'moof', 'mdat'])
+        expect(walkBoxes(packet, moof.payload, moof.end).boxes.map(({ type }) => type)).toEqual(['mfhd', 'traf', 'traf'])
+      }
+
+      expect([...recording.levels].map(([tierId, runs]) => [
+        tierId,
+        runs.map(({ fragments }) => fragments.map(({ hangsFrom }) => hangsFrom)),
+      ])).toEqual([
+        [
+          2,
+          [
+            [0, 1],
+          ],
+        ],
+        [
+          3,
+          [
+            [0, 1],
+          ],
+        ],
+      ])
+    })
+
+    it('uploads a camera\'s recorded tiers end to end with sound, its served Medium tier as mid and its Low tier as low, each stream line stating the bit '
+      + 'rates its tier states with its sound\'s added', async () => {
+      const { delegate, options } = bufferCamera({
+        prebuffer: false,
+        tiers: [
+          { id: 2 },
+          { id: 3 },
+        ],
+      })
+      const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+      recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 2 }))
+
+      const camera = new CameraController(options)
+
+      cameras.push(camera)
+      await publishedWith(camera)
+
+      const management = managementOf(camera)
+      const connection = buildEmitterConnection()
+
+      await using mock = await MockIngestServer.start({ clientCAs: authority.pem })
+
+      await writeCertificate(management, await certify(management, connection), connection)
+      await writeKey(management, CAMERA_KEY, connection)
+      await writePoint(management, {
+        serverCACertificates: [
+          {
+            certificate: new X509Certificate(INGEST_CERTIFICATES.serverCA).raw,
+          },
+        ],
+        url: mock.url,
+      }, connection)
+
+      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const tier = (tierId: number): TierStream => streamsOf(delegate, tierId)[0]
+      // Each recorded tier's stream states its picture's decode time zero at one synthetic wall clock, which lines the level's keyframes up with the served
+      // tier's.
+      const clock = ntpTime(Date.parse('2026-12-01T00:00:00.000Z'))
+
+      await pull(camera, undefined, true)
+
+      const recording = begin.mock.results[0].value as ServedRecording
+      const clip = {
+        connection,
+        management,
+        mock,
+        recording,
+      }
+
+      for (const tierId of [2, 3]) {
+        tier(tierId).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: true }))
+        frames(tier(tierId), 0, 2 * SEGMENT_FRAMES + 1, { clock, sound: true })
+      }
+
+      await eventually(() => expect(recording.levels.get(3)?.at(-1)?.fragments).toHaveLength(2))
+      await judge(clip, 0)
+
+      const clipID = await startAt(clip, placeOf(clip, 0))
+
+      await judge(clip, 1)
+      await stopAt(clip, endOf(clip, 1))
+
+      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      expect(foldersOf(paths(clip).filter(path => !path.endsWith('.m3u8')))).toEqual(foldersOf([
+        'session_1/mid/mid.init',
+        'session_1/low/low.init',
+        'session_1/audio1/audio1.init',
+        'session_1/mid/segment_1001.m4s',
+        'session_1/low/segment_1001.m4s',
+        'session_1/audio1/segment_1001.m4s',
+        'session_1/mid/segment_1002.m4s',
+        'session_1/low/segment_1002.m4s',
+        'session_1/audio1/segment_1002.m4s',
+      ]))
+
+      // Each video line states its tier's bit rates with the fixture's stated sound of 24 kbps added.
+      const lines = body(clip, 'session_1/index.m3u8').toString().split('\n')
+
+      expect(lines.filter(line => line.startsWith('#EXT-X-STREAM-INF:')).map(line => /^#EXT-X-STREAM-INF:(BANDWIDTH=\d+,AVERAGE-BANDWIDTH=\d+),/.exec(line)![1]))
+        .toEqual(['BANDWIDTH=824000,AVERAGE-BANDWIDTH=792000', 'BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000'])
+      expect(lines.filter(line => line.endsWith('/index.m3u8'))).toEqual(['mid/index.m3u8', 'low/index.m3u8'])
+    })
+
     it('resumes a paused clip on a later recording its recorder serves, sending that recording\'s initialization segment after a discontinuity', async () => {
       const realNow = Date.now
 
@@ -6122,7 +8100,7 @@ describe('cMAFRecordingManagement', () => {
         keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
         segments: [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 })),
         targetDuration: WIRED_TARGET_DURATION,
-        track: ClipTrack.video,
+        track: ClipTrack.high,
       }))
     })
 

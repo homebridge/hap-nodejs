@@ -429,7 +429,11 @@ function sharedTiers(recordedTierId: number): SensorStreamTiers {
     },
   }
 
-  return validateVideoSensors([sensor], streaming, false, { tierId: recordedTierId }).tierSets[0]
+  return validateVideoSensors([sensor], streaming, false, {
+    tiers: [
+      { id: recordedTierId },
+    ],
+  }).tierSets[0]
 }
 
 // Each frame the picture stream of a video tier was handed, in the order handed: its time in milliseconds and the timestamp it was handed at, whole, read

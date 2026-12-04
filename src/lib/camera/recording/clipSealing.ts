@@ -17,11 +17,6 @@ const CONTENT_KEY_TAG = 0x4000n
 const METHOD = 'AES-256-GCM'
 
 /**
- * The bytes sealing adds to a segment: its IV before the ciphertext and its tag after.
- */
-export const SEALING_OVERHEAD = IV_LENGTH + TAG_LENGTH
-
-/**
  * The key a clip's segments, initialization and media alike, and its stated start are sealed under, and the identifier its playlists name it by.
  */
 export interface ContentKey {

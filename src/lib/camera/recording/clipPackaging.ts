@@ -1,22 +1,42 @@
 /* A clip's packaging as an HLS session folder over CMAF: its paths beneath the publishing point, the content type of each object, and the text of its
  * playlists. Every function is pure. The forms are those of a clip the service accepts and plays back: HLS version 11, a multivariant playlist naming
- * each of the clip's video tracks on a stream line of its own and, for a clip with sound, its audio track in the audio group every stream line names. Each
- * track has its own folder, media playlist and initialization segments, its segments numbered from 1001 on its own count, `#EXT-X-PLAYLIST-TYPE:EVENT` in
- * its media playlist and each segment's duration in an `x-extinf-duration` header. A track's later initialization segment, after a discontinuity, is
- * named by its order in that track.
+ * each of the clip's video tracks on a stream line of its own, the served tier's first, each video track named by its tier's quality, and for a clip
+ * with sound its audio track in the audio group every stream line names. Each track has its own folder, media playlist and initialization segments, its
+ * segments numbered from 1001 on its own count, `#EXT-X-PLAYLIST-TYPE:EVENT` in its media playlist and each segment's duration in an `x-extinf-duration`
+ * header. A track's later initialization segment, after a discontinuity, is named by its order in that track, and a segment the track lost before it was
+ * sent is listed in its closing playlist as a gap under `#EXT-X-GAP`, in its place and under its own number.
  */
 import type { Mp4SampleEntry } from '../mp4/mp4Boxes.js'
 
+import { CameraVideoQuality } from '../capabilities/streamTiers.js'
+
 /**
- * The name of each track a clip sends, which names the track's folder, its media playlist's path and its initialization segments: the video track, and
- * the audio track of a clip with sound.
+ * The name of each track a clip sends, which names the track's folder, its media playlist's path and its initialization segments: each video track by its
+ * tier's quality, as {@link VIDEO_TRACK_OF_QUALITY} maps it, and the audio track of a clip with sound.
  */
-export const ClipTrack = { audio: 'audio1', video: 'high' } as const
+export const ClipTrack = {
+  audio: 'audio1',
+  high: 'high',
+  highest: 'highest',
+  low: 'low',
+  mid: 'mid',
+} as const
 
 /**
  * A track a clip sends, by its name.
  */
 export type ClipTrack = (typeof ClipTrack)[keyof typeof ClipTrack]
+
+/**
+ * The name of the video track of a tier of each quality: Highest names `highest`, High `high`, Medium `mid` and Low `low`. A camera records no two tiers
+ * of one quality, which is why no two video tracks of a clip share a name, and no quality names the audio track.
+ */
+export const VIDEO_TRACK_OF_QUALITY: Readonly<Record<CameraVideoQuality, Exclude<ClipTrack, typeof ClipTrack.audio>>> = Object.freeze({
+  [CameraVideoQuality.HIGHEST]: ClipTrack.highest,
+  [CameraVideoQuality.HIGH]: ClipTrack.high,
+  [CameraVideoQuality.MEDIUM]: ClipTrack.mid,
+  [CameraVideoQuality.LOW]: ClipTrack.low,
+})
 
 /**
  * The number of a track's first segment.
@@ -50,7 +70,7 @@ const AUDIO_GROUP = 'aud'
 const AUDIO_NAME = 'Camera Audio'
 
 /**
- * One segment as a track's closing media playlist lists it.
+ * One segment as a track's closing media playlist lists it, one the clip sent or a gap where the track lost one.
  */
 export interface PlaylistSegment {
   /**
@@ -61,6 +81,10 @@ export interface PlaylistSegment {
    * The order in its track of the initialization segment the segment follows, from 1.
    */
   initialization: number
+  /**
+   * Marks a gap: a segment of the track let go before it was sent, listed in its place under `#EXT-X-GAP` with nothing sent for it.
+   */
+  gap?: true
 }
 
 /**
@@ -68,7 +92,7 @@ export interface PlaylistSegment {
  */
 export interface PlaylistVideoTrack {
   /**
-   * The track's average bit rate.
+   * The track's average bit rate in bits per second, its tier's as the camera states it.
    */
   readonly average: number
   /**
@@ -76,7 +100,7 @@ export interface PlaylistVideoTrack {
    */
   readonly codecs?: string
   /**
-   * The track's peak bit rate.
+   * The track's peak bit rate in bits per second, its tier's as the camera states it.
    */
   readonly peak: number
   /**
@@ -94,7 +118,7 @@ export interface PlaylistVideoTrack {
  */
 export interface PlaylistAudioTrack {
   /**
-   * The track's average bit rate.
+   * The track's average bit rate in bits per second, its sound's as the camera states it.
    */
   readonly average: number
   /**
@@ -106,7 +130,7 @@ export interface PlaylistAudioTrack {
    */
   readonly codecs?: string
   /**
-   * The track's peak bit rate.
+   * The track's peak bit rate in bits per second, its sound's as the camera states it.
    */
   readonly peak: number
   /**
@@ -206,36 +230,11 @@ export function codecsOf(entries: Iterable<Mp4SampleEntry | undefined>): string 
 }
 
 /**
- * A track's peak and average bit rates over its segments, the figures a stream line's `BANDWIDTH` and `AVERAGE-BANDWIDTH` sum.
- * @param segments - Each segment's size in bytes and duration in seconds.
- * @returns The peak, the largest of each segment's size over its duration, and the average, the total size over the total duration, each in bits per
- * second rounded up.
- */
-export function bandwidthsOf(segments: Iterable<{ bytes: number, seconds: number }>): { average: number, peak: number } {
-  let peak = 0
-  let bytes = 0
-  let seconds = 0
-
-  for (const segment of segments) {
-    peak = Math.max(peak, (segment.bytes * 8) / segment.seconds)
-    bytes += segment.bytes
-    seconds += segment.seconds
-  }
-
-  return {
-    average: seconds === 0
-      ? 0
-      : Math.ceil((bytes * 8) / seconds),
-    peak: Math.ceil(peak),
-  }
-}
-
-/**
  * The multivariant playlist, stating the clip's start, sealed, in its date line. Each video track is named on a stream line of its own in the order
  * handed, its media playlist's path after it, and a clip with sound names its audio track on a media line before them, in the audio group every stream
- * line names. A stream line's bit rates are its video track's with the sound's added, as RFC 8216 defines them for a variant that names an audio group,
- * the largest sum of segment bit rates any playable combination of its renditions gives. Its codecs are its video track's, the first line naming the
- * sound's after them. An attribute whose value is absent is left out, and `CODECS` wherever a codec it would name is absent.
+ * line names. A stream line's bit rates are its video track's with the sound's added, as RFC 8216 sums them for a variant that names an audio group, each
+ * track's figures the ones its tier or its sound states, known before any byte is sent. Its codecs are its video track's, the first line naming the sound's
+ * after them. An attribute whose value is absent is left out, and `CODECS` wherever a codec it would name is absent.
  * @param options - The clip's tracks, its key and its start.
  * @param options.audio - The clip's audio track, absent for a clip without sound.
  * @param options.keyAttributes - The key's attributes, which the session key line after `#EXT-X-INDEPENDENT-SEGMENTS` carries.
@@ -280,11 +279,13 @@ export function openingMediaPlaylist({ keyAttributes, targetDuration, track }: {
 }
 
 /**
- * A track's media playlist in its closing form, listing every segment of the track the clip sent and ending the playlist. A segment that follows a later
- * initialization segment of its track opens a discontinuity with the key line and that segment's map.
+ * A track's media playlist in its closing form, listing every segment of the track in its place and ending the playlist: each the clip sent, and each it
+ * lost as a gap, its `#EXTINF` line, then `#EXT-X-GAP`, then the name its segment would have gone under, which keeps every later segment's number. A
+ * segment that follows a later initialization segment of its track opens a discontinuity with the key line and that segment's map, and a gap, which
+ * carries its track's order as a segment does, opens none of its own.
  * @param options - The playlist's attributes.
  * @param options.keyAttributes - The key's attributes, which the key line before each map carries.
- * @param options.segments - Each segment of the track the clip sent, in order.
+ * @param options.segments - Each segment of the track in order, the clip's gaps among them.
  * @param options.targetDuration - The longest segment the camera's recording can cut, in whole seconds, which every media playlist of the clip states in
  * each form.
  * @param options.track - The track.
@@ -305,7 +306,13 @@ export function closingMediaPlaylist({ keyAttributes, segments, targetDuration, 
       body.push('#EXT-X-DISCONTINUITY', ...mapLines(track, initialization, keyAttributes))
     }
 
-    body.push(`#EXTINF:${segment.seconds.toFixed(6)},`, segmentName(FIRST_SEGMENT + index))
+    body.push(`#EXTINF:${segment.seconds.toFixed(6)},`)
+
+    if (segment.gap === true) {
+      body.push('#EXT-X-GAP')
+    }
+
+    body.push(segmentName(FIRST_SEGMENT + index))
   }
 
   return lines([
