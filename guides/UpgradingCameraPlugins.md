@@ -20,7 +20,7 @@ Moving a camera to the modern form means writing less code, not more. The librar
 
 - **Stream negotiation.** No `prepareStream`, no ports, no SRTP keys, no session for each viewer. The library runs every session, at home and from away.
 - **A process for each viewer.** Each of the camera's streams runs once, however many people are watching it.
-- **Recording.** No recording delegate, no prebuffer of your own, no fragments to cut. The library keeps the recent video, or for a camera that can't keep its stream open starts the stream when a hub asks, hands a hub what it asks for, and encrypts and uploads each clip.
+- **Recording.** No recording delegate, no prebuffer of your own, no fragments to cut. The library keeps the recent video, or for a tier that can't keep its stream open starts the stream when a hub asks, hands a hub what it asks for, and encrypts and uploads each clip.
 - **Mute, session limits and requests for a fresh picture.** The library handles each.
 - **Shutdown code.** You register what you start, and the library releases it when it's no longer needed.
 
@@ -85,16 +85,16 @@ Two things decide whether a camera can take the modern form:
 
 ### What Replaces What
 
-| In the legacy form                                                          | In the modern form                                                                                                                                                                          |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `delegate.prepareStream` and `handleStreamRequest`                          | `cameraCapabilities.streaming.delegate.tierDemandStarted`. The library owns the sessions, ports, keys and SRTP.                                                                             |
-| `delegate.handleSnapshotRequest(request, callback)`                         | `cameraCapabilities.snapshot(request, signal)`, which answers a promise.                                                                                                                    |
-| `streamingOptions`, with its resolutions, codecs and crypto suites          | `cameraCapabilities.videoSensors`, each with its `tiers` and `audio`.                                                                                                                       |
-| `cameraStreamCount`                                                         | `streaming.maxSessions`, 5 by default, and `webrtc.maxSessions`, 6 by default.                                                                                                              |
-| `recording.options` and `recording.delegate`                                | `cameraCapabilities.recording`, with `sensorUUID` and `tierId` naming the tier recorded, `mode`, `prebuffer` and `shouldRecord`. The library builds every recording and uploads every clip. |
-| `sensors.motion`, optional                                                  | `sensors.motion`, required unless the camera is a doorbell, since a hub starts a recording at motion.                                                                                       |
-| Muting your own streams on `microphone-change` and `speaker-change`         | Nothing. The library applies mute itself.                                                                                                                                                   |
-| `controller.streamManagements` and `controller.recordingManagement.options` | Empty and `undefined`. A modern camera has no legacy stream or recording options to read.                                                                                                   |
+| In the legacy form                                                          | In the modern form                                                                                                                                                                                                                                                                            |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `delegate.prepareStream` and `handleStreamRequest`                          | `cameraCapabilities.streaming.delegate.tierDemandStarted`. The library owns the sessions, ports, keys and SRTP.                                                                                                                                                                               |
+| `delegate.handleSnapshotRequest(request, callback)`                         | `cameraCapabilities.snapshot(request, signal)`, which answers a promise.                                                                                                                                                                                                                      |
+| `streamingOptions`, with its resolutions, codecs and crypto suites          | `cameraCapabilities.videoSensors`, each with its `tiers` and `audio`.                                                                                                                                                                                                                         |
+| `cameraStreamCount`                                                         | `streaming.maxSessions`, 5 by default, and `webrtc.maxSessions`, 6 by default.                                                                                                                                                                                                                |
+| `recording.options` and `recording.delegate`                                | `cameraCapabilities.recording`, with `sensorUUID` and `tiers` naming the tiers recorded, every tier of the first sensor by default, `prebuffer` saying whether they're buffered, and `shouldRecord`, or `false` to record nothing. The library builds every recording and uploads every clip. |
+| `sensors.motion`, optional                                                  | `sensors.motion`, required of a camera that records unless it's a doorbell, since a hub starts a recording at motion.                                                                                                                                                                         |
+| Muting your own streams on `microphone-change` and `speaker-change`         | Nothing. The library applies mute itself.                                                                                                                                                                                                                                                     |
+| `controller.streamManagements` and `controller.recordingManagement.options` | Empty and `undefined`. A modern camera has no legacy stream or recording options to read.                                                                                                                                                                                                     |
 
 ### State The Camera
 
@@ -125,9 +125,14 @@ const camera = new hap.CameraController({
 
 - **A sensor's `uuid`** must be a UUID and must stay the same across restarts. Derive it from something that identifies the device.
 - **A tier** is one encoding of the sensor's picture: `id`, `width`, `height`, `frameRate`, `bitrate` in kbps and `quality`. Apple's guide asks for three, and its highest bitrates are 5000 kbps for 4K, 3000 for 2K, 1800 for 1080p, 800 for 720p and 190 for 360p and 240p. `peakBitrate` defaults to that maximum, or to the tier's `bitrate` when the tier is above it or its size isn't listed.
-- **The recorded tier** is the one `recording` names by its `sensorUUID` and `tierId`. Leave them out and it's the first sensor's best tier.
-- **A tier runs on demand or all the time, and the choice is yours.** By default the library asks for a tier's stream when its first viewer arrives and ends it when the last one leaves, and the stream runs only while someone is watching. Mark a tier `keepRunning: true` and the library keeps it running whenever streaming is allowed. A view of it then opens at once, from pictures the library already holds, at the cost of a stream that never stops. A camera that records with a prebuffer keeps its recorded tier running whenever recording is allowed, marked or not, and a camera that records on demand runs it from a hub's open.
-- **Start with tiers on demand.** Leave `keepRunning` off at first. See how quickly views open at home and from away, and only then decide whether any tier is worth keeping on all the time. A tier that never stops puts load on the camera or its controller and on the network around the clock, and on your processor too if you encode it yourself. Most cameras don't need that for every tier.
+- **The recorded tiers** are the ones `recording` names by its `sensorUUID` and `tiers`. Leave `sensorUUID` out and it's the first sensor. Leave `tiers` out
+  and it's every tier of that sensor. A hub's recording is pulled from one of them alone, the **served tier**: the best tier the camera buffers, or the best
+  tier it records where it buffers none, the best being the one with the most pixels and, between two of one size, the higher bitrate. Nothing another
+  recorded tier does declines, delays or ends a recording.
+- **A camera records no two tiers of one quality.** The constructor refuses a camera that would, whether it names the tiers or records every tier by default. For
+  a sensor with two tiers of one quality, name the tiers to record, one of each quality.
+- **A tier runs on demand or all the time, and the choice is yours.** By default the library asks for a tier's stream when its first viewer arrives and ends it when the last one leaves, and the stream runs only while someone is watching. Mark a tier `keepRunning: true` and the library keeps it running whenever streaming is allowed. A view of it then opens at once, from pictures the library already holds, at the cost of a stream that never stops. A tier a camera records buffered runs whenever recording is allowed, marked or not, and a tier it records on demand runs from a hub's open.
+- **Start with tiers on demand.** Leave `keepRunning` off at first. See how quickly views open at home and from away, and only then decide whether any tier is worth keeping on all the time. A tier that never stops puts load on the camera or its controller and on the network around the clock, and on your processor too if you encode it yourself. Most cameras don't need that for every tier. Recording is the other thing that keeps a tier running: a camera that states a `prebuffer` keeps each tier it buffers running, as [Recording](#recording) explains.
 - **The order of `videoSensors` matters.** The first is the one a controller shows and the one snapshots are asked for.
 - **The library copies your sensors and tiers.** Changing them afterwards changes nothing. Your delegate and your functions are kept as they are.
 
@@ -148,7 +153,7 @@ This is the form every set of named constants takes from 2.4 on. A constant obje
 
 ### Feed Each Tier
 
-`tierDemandStarted` is called when a tier gains its first consumer, and the stream's `reason` says who asked: `'view'` when a viewer did, `'recording'` when a hub's recording did on a camera that records on demand, and `'keepRunning'` when nobody did and the library keeps the stream running. You start the tier's video, from an encoder or straight from the camera, and write its bytes to the stream you're handed.
+`tierDemandStarted` is called when a tier gains its first consumer, and the stream's `reason` says who asked: `'view'` when a viewer did, `'recording'` when a hub's recording did for a tier the camera records on demand, and `'keepRunning'` when nobody did and the library keeps the stream running. You start the tier's video, from an encoder or straight from the camera, and write its bytes to the stream you're handed.
 
 ```ts
 const delegate: MultiTierStreamingDelegate = {
@@ -163,7 +168,7 @@ const delegate: MultiTierStreamingDelegate = {
 ```
 
 - **The stream is fragmented MP4**: an initialization segment, then fragments in the `default_base_moof` layout. The picture is the first video track, HEVC under `hvc1` or `hev1`. The sound is the first Opus track. From ffmpeg that's `-movflags empty_moov+default_base_moof` with `-frag_duration`. Fragments without `default_base_moof` fail the tier.
-- **State when your pictures were taken, if your source knows.** A `prft` box in front of a fragment states the wall clock of that fragment, and a recording is stamped from it. A stream that states its times carries one in front of every fragment. Without them the library stamps each picture with the moment it arrived, which is right for a live source. From ffmpeg that's `-write_prft wallclock`. Don't use `-write_prft pts`: it states the stream's own times as a date in 1970, and every recording is dated there. The library dates a recording by a stated time as it stands. Keeping that clock true is yours. The library reads a stated time against its own clock for one thing only: to tell an on-demand recording's lead-up from live video, as [Recording](#recording) explains. A stream stated behind the computer's clock holds its live video back from the viewers of an on-demand recording's start for up to 10 seconds, and then until its next keyframe.
+- **State when your pictures were taken, if your source knows.** A `prft` box in front of a fragment states when its first picture was taken, and a stream that states its times carries one in front of every fragment. From ffmpeg that's `-write_prft wallclock`. Don't use `-write_prft pts`: it states the stream's own times as a date in 1970, and every recording is dated there. State your times on every recorded tier or on none. The library keeps one clock for each run of your stream and dates every picture and sound on it. The first time your stream states sets the clock and the stream's own times carry it on. A later stated time that reads earlier corrects it at once, and one that reads later moves it by no more than 2 milliseconds for each second of video. A stream whose stated times agree with its own times is dated exactly as stated, and a fragment that states no time in a stream that has stated one is dated on that clock. A stream that carries no box keeps its clock the same way, by when each picture arrives, which is right for a live source. Keeping your stated times true is yours. The library reads a stated time against the computer's clock for one thing only: to tell an on-demand recording's lead-up from live video, as [Recording](#recording) explains. A stream stated behind the computer's clock holds its live video back from the viewers of an on-demand recording's start for up to 10 seconds, and then until its next keyframe.
 - **Short fragments mean a short delay.** The library sends a fragment once its last byte arrives, which makes the fragment's length the delay a viewer sees. One frame per fragment is the shortest.
 - **Register what you start.** `stream.use(value)` takes anything with `[Symbol.dispose]` or `[Symbol.asyncDispose]`, a child process among them, and `stream.defer(fn)` takes a function. The library releases every registration once, when the tier loses its last consumer, and whenever the camera goes out of service. You write no shutdown code.
 - **A start may be asynchronous.** It's handed an abort `signal` as its second argument. Return a promise and hand that signal to what you await. A start that hasn't settled in 30 seconds is withdrawn. A rejection refuses the demand.
@@ -179,10 +184,11 @@ If ffmpeg produces a tier's stream, its arguments are three parts put together: 
 **The output part** is the same for every tier:
 
 ```sh
--f mp4 -movflags empty_moov+default_base_moof -frag_duration 33333 pipe:1
+-f mp4 -movflags empty_moov+default_base_moof -frag_duration 33333 -write_prft wallclock pipe:1
 ```
 
 - **`-frag_duration` is the length of one frame in microseconds**: 33333 at 30 frames per second, 66666 at 15.
+- **`-write_prft wallclock` states when each fragment is written**, which for a live camera is when its pictures were taken. Recordings are dated from it, as [Feed Each Tier](#feed-each-tier) explains. For older video a camera hands over as lead-up it's the wrong time: [Recording](#recording) says what to state instead.
 - **Don't use `frag_every_frame` on a tier that carries sound.** ffmpeg then writes pairs of sound samples at one time, the first with no length, and the library fails the tier. `-frag_duration` gives the same one-frame delay without that.
 
 **The video part** is one of two:
@@ -211,7 +217,7 @@ A camera that gives HEVC and Opus, both copied:
 ffmpeg <your input> \
   -map 0:v:0 -c:v copy \
   -map 0:a:0 -c:a copy \
-  -f mp4 -movflags empty_moov+default_base_moof -frag_duration 33333 pipe:1
+  -f mp4 -movflags empty_moov+default_base_moof -frag_duration 33333 -write_prft wallclock pipe:1
 ```
 
 A camera that gives H.264 and AAC, encoded for a 1280 by 720 tier at 30 frames per second:
@@ -221,7 +227,7 @@ ffmpeg <your input> \
   -map 0:v:0 -c:v libx265 -preset ultrafast -tune zerolatency -forced-idr 1 \
   -x265-params keyint=30:min-keyint=30:scenecut=0:log-level=error -b:v 768k -maxrate 800k -bufsize 800k \
   -map 0:a:0 -c:a libopus -application lowdelay -frame_duration 20 -ar 48000 -ac 1 -b:a 24000 \
-  -f mp4 -movflags empty_moov+default_base_moof -frag_duration 33333 pipe:1
+  -f mp4 -movflags empty_moov+default_base_moof -frag_duration 33333 -write_prft wallclock pipe:1
 ```
 
 The same camera's 640 by 360 tier at 15 frames per second:
@@ -231,7 +237,7 @@ ffmpeg <your input> \
   -map 0:v:0 -vf fps=15,scale=640:360 -c:v libx265 -preset ultrafast -tune zerolatency -forced-idr 1 \
   -x265-params keyint=15:min-keyint=15:scenecut=0:log-level=error -b:v 180k -maxrate 190k -bufsize 190k \
   -map 0:a:0 -c:a libopus -application lowdelay -frame_duration 20 -ar 48000 -ac 1 -b:a 24000 \
-  -f mp4 -movflags empty_moov+default_base_moof -frag_duration 66666 pipe:1
+  -f mp4 -movflags empty_moov+default_base_moof -frag_duration 66666 -write_prft wallclock pipe:1
 ```
 
 - **Keyframes come from the encoder, or from the camera.** The encoded recipes ask for one every second. With copied video, set the interval on the camera itself.
@@ -259,11 +265,38 @@ The request carries `keyframe` when a running tier has one that isn't a recordin
 
 ### Recording
 
-In the modern form you build no recording and no clip. The library holds the recorded tier, hands a hub what it asks for, and uploads the clip when the hub says to keep it. `mode` says how the recorded tier's stream is supplied.
+In the modern form you build no recording and no clip. The library holds each tier the camera records, hands a hub what it asks for from the served tier, and uploads the clip when the hub says to keep it, with every recorded tier in it. `tiers` says which tiers are recorded, and `prebuffer` with each tier's `onDemand` says only how their streams are supplied.
 
-- **`mode: 'prebuffered'`**, the default, keeps the recorded tier running while the user allows recording and holds its recent video, and each recording reaches back before the event.
-- **`prebuffer`** is how far back each prebuffered recording reaches, in milliseconds: 5000 by default, from 1 to 30000.
-- **`mode: 'onDemand'`** is for a camera that can't keep its stream open, such as a battery or a cloud camera. The library asks for the recorded tier's stream when a hub opens a recording, and keeps it while a recording is open or motion is detected. Each recording opens at the stream's first decodable keyframe and carries the lead-up your stream brings, if it brings any. A tier that's already running, for a viewer or under `keepRunning`, serves the recording at once. This mode takes no `prebuffer`.
+- **`prebuffer`** says whether the camera buffers the tiers it records. `true` buffers them at 5000 milliseconds, and a whole number from 1 to 30000 buffers
+  them at that many. Left out, `false` or 0, the camera records every tier on demand. A `recording` left out, or given as `{}`, records every tier on demand.
+- **`tiers`** lists the tiers a camera records, from one to four, in any order, each as `{ id }` or `{ id, onDemand }`. Leave it out and the camera records
+  every tier of its sensor.
+- **A tier marked `onDemand: true` is recorded on demand** whatever the `prebuffer`. `onDemand: false`, or leaving it out, has the tier follow the camera. A
+  recorded tier is buffered where the camera states a prebuffer and the tier isn't marked on demand, and is on demand otherwise. A camera that states a
+  prebuffer and marks every tier on demand records on demand.
+- **The default costs a stream for every tier.** A buffered tier's stream runs while the user allows recording. A tier on demand has its stream started at
+  each recording, and where the served tier is on demand that start falls inside the time a hub waits for the recording's first picture. To record less,
+  name fewer tiers.
+- **`recording: false`** records nothing. The camera publishes none of the recording services, Camera Recording Management, Camera Operating Mode, Data Stream
+  Transport Management, Camera Buffer Management, Camera Key Management and Camera Client Certificate Management, and everything else as a camera that records
+  does: Camera Capabilities, Camera Global Operating Mode, each sensor's stream services and its motion zones where you give them, the sensors, the Microphone
+  and, where your delegate takes talkback, the Speaker. It holds only the tiers marked `keepRunning`, marks no tier `recorded` and needs no motion sensor. At
+  its start it clears the upload credentials a hub gave it, as a camera in the legacy form does. In testing, a camera without the recording services paired, its
+  views at home played, and the Home app showed it with no recording settings. A view from away did not open: no home hub asked the camera for one, and the
+  Home app showed No Response.
+- **Changing `recording` between `false` and recording takes effect at the camera's next start.** The library removes or adds the recording services and
+  tells HomeKit the configuration changed. A camera that records again starts with recording off until a hub turns it on. In testing, the hubs took up
+  recording services added to a paired camera, but the Home app may not show its recording options until the camera is removed and added again.
+- **A buffered tier** is kept running while the user allows recording and holds its recent video, and each recording reaches back the prebuffer before the event.
+- **A tier on demand** is for a camera that can't keep a stream open, such as a battery or a cloud camera. The library asks for its stream when a hub opens a
+  recording, the served tier's first where it's one of them and then the others in the order you named them or the sensor lists them, and keeps each while a
+  recording is open or motion is detected. A tier that's already running, for a viewer or under `keepRunning`, needs no start: where it's the served tier the
+  recording opens on it at once, and otherwise it joins from a keyframe it holds or its next one.
+- **The served tier is the one a recording is pulled from**: the best tier the camera buffers, or the best tier where every tier it records is on demand. A camera
+  that buffers a tier always serves from one, and each of its recordings opens at once on the buffered video. Where every tier is on demand, each recording opens at
+  the served tier's first decodable keyframe and carries the lead-up your stream brings, if it brings any.
+- **The buffered tier decides what a hub sees.** A hub analyzes the tier it pulls, and the clip's sound comes from that tier's stream. Buffer the tier you want for
+  both. A hub's motion analysis of a low-quality tier hasn't been tested.
 - **A camera that keeps its own recent video can hand it over as lead-up.** Write lead-up only when `stream.reason` reads `'recording'`. State when each
   fragment's pictures were taken in its `prft` box, which ffmpeg's `-write_prft wallclock` doesn't do for older video, because it states the moment each
   fragment is written. Every fragment of the lead-up states its time, and a sound in a fragment that states no time is kept from viewers until the first
@@ -271,12 +304,48 @@ In the modern form you build no recording and no clip. The library holds the rec
   the stream's first keyframe, nor any sound timed before that keyframe. Write the lead-up and the live video as one stream whose decode
   times rise from one into the other with no step past a second. Hand the whole lead-up over within 10 seconds of the stream's first bytes. A recording
   that opens on a tier that's already running takes no lead-up. Lead-up written at any other start is shown to that start's viewers.
-- **A camera that records on demand has about 11 seconds from a hub's open to its first picture**, as [HomeKit Cameras in iOS 27](HKSV3Protocol.md) explains. A start that can't bring its first picture in that time should fail rather than stay pending, because the library asks for the stream again a second after a failed start, and holds a start that hasn't settled for 30 seconds without asking for anything new. The library gives up a recording still waiting for its first keyframe 30 seconds after the hub's request, and a hub gives up sooner.
-- **Each recording is dated by when its video was taken**: the time your stream states, or each picture's arrival. Its clip stands there in the Home app's timeline with its lead-up, a prebuffered camera's prebuffer or the lead-up an on-demand stream brings, however long the upload takes.
-- **`shouldRecord(start)`** lets you decline a recording. It's asked once, and must answer `true` or `false` on the spot. On demand it's asked before the stream starts, and a declined recording wakes no camera.
-- **The recorded tier's stream is what gets uploaded.** It has to be what Apple's guide accepts: HEVC at up to 3840 by 2160 and 24 or 30 frames per second, with Opus audio. The guide asks for recorded sound captured at 16 or 24 kHz. Opus counts time at 48 kHz whatever rate the sound was captured at, and that's what the library advertises. Keep the stream within the guide's bitrates. Apple's service refuses a segment that's too large, and in testing the cap was 10 MB. The library cuts segments at keyframes to stay under that, and can only do it if the stream has keyframes often enough.
-- **`recording-started` and `recording-ended`** tell you of each recording. `recording-ended` carries how it ended and, where a hub closed it, the hub's reason.
-- **A hub's close with the reason TIMEOUT** also raises a `recording-timed-out` problem of its own.
+- **A camera whose served tier is on demand has about 11 seconds from a hub's open to that tier's first picture**, as [HomeKit Cameras in iOS 27](HKSV3Protocol.md)
+  explains. A start that can't bring its first picture in that time should fail rather than stay pending, because the library asks for the stream again a second after
+  a failed start, and holds a start that hasn't settled for 30 seconds without asking for anything new. The library gives up a recording still waiting for its first
+  keyframe 30 seconds after the hub's request, and a hub gives up sooner.
+- **Each recording is dated by when its video was taken**, on its stream's clock: the times your stream states, or without them the earliest its pictures arrived against their place in the stream. Its clip stands there in the Home app's timeline with its lead-up, a buffered served tier's prebuffer or the lead-up a stream on demand brings, however long the upload takes.
+- **`shouldRecord(start)`** lets you decline a recording. It's asked once, and must answer `true` or `false` on the spot. It's asked before any tier on demand has its stream started, and a declined recording wakes none of them.
+- **Every recorded tier's stream is uploaded.** Each has to be what Apple's guide accepts: HEVC at up to 3840 by 2160 and 24 or 30 frames per second, with Opus
+  audio. The guide asks for recorded sound captured at 16 or 24 kHz. Opus counts time at 48 kHz whatever rate the sound was captured at, and that's what the
+  library advertises. Keep each stream within the guide's bitrates. Apple's service refuses a segment that's too large, and in testing the cap was 10 MB. The
+  library cuts segments at keyframes to stay under that, and can only do it if the stream has keyframes often enough.
+- **Each recorded tier is a video track of the clip**, named by its tier's quality: Highest, High, Medium and Low become `highest`, `high`, `mid` and `low`. The
+  served tier's track is listed first, then each other recorded tier's, a **level**, from Highest to Low, then the sound, which comes from the served tier's
+  stream. A camera that records its Medium tier alone uploads `mid` alone. The tracks upload side by side, each sending its own objects in order. The clip's
+  playlist states each video track's size and codec, and its average and peak bitrates as the tier states them, with the sound's bitrate added where the clip
+  has sound.
+- **A level begins at its first keyframe taken at or after the served tier's first picture**, by the time each was taken. Its keyframes don't need to line up
+  with the served tier's: a level cuts its own segments as the served tier cuts its own, each ending at its first keyframe 4 seconds or more after the one
+  it opened on, or sooner where it would grow too long or too large. A level's track holds its picture alone.
+- **A clip carries each level that's running when its upload starts.** A level that hasn't begun by then joins a later clip, and a recording never waits for a
+  level. A tier on demand, started at a hub's open, is in that recording's first clip where its stream brings a keyframe before the hub asks for the clip,
+  which in testing a hub did 3.2 and 4.1 seconds after its open. A clip whose best track begins after a lower one plays, though the move up to the best
+  track isn't always smooth.
+- **A level can end early.** Its stream failing or restarting, a new description of its stream, a restart of the served tier's stream, the level falling more
+  than 30 seconds of video behind the served tier, or the library losing its place in that tier's buffer each end the level for the rest of that clip: its
+  playlist lists what it sent, and any gap, and the other tracks go on. A level that a failure, a restart, a new description or falling behind ended begins
+  again at its stream's next keyframe, for one that fell behind its next within 30 seconds of the served tier, and a clip that starts after that carries it.
+  One whose place in its buffer was lost, or whose own reading failed, stays ended for the rest of the recording.
+- **A clip can lose a segment and go on.** The library keeps a camera's recorded video for its clips up to a ceiling of 100 MB, and past it lets the oldest
+  go and raises `store-full`. A segment it let go before it was sent, the served tier's, a level's or the sound's, is listed in its track's playlist as a gap,
+  and the clip goes on. A segment already on its way when the video is let go is sent whole.
+- **Nothing a level does declines, delays or ends a recording.** A level's trouble is told by the problem its cause raises, naming its tier: `tier-failed`,
+  `tier-stalled` or `stream-failed` for its stream, `buffer-trimmed` for its buffer, and `library-failure` for a fault of the library's own reading. Each level
+  that ends while its recording goes on also writes a `level-ended` debug event under `HAP-NodeJS:Camera:BufferRecorder`, naming its tier and its cause. A
+  level's segment the library lets go before any clip can carry it writes `level-fragment-dropped` under `HAP-NodeJS:Camera:ServedRecording`. A level a clip
+  ends before its run's last segment writes `clip-level-ended` under `HAP-NodeJS:Camera:CMAFRecording`, a level's segment a clip leaves out where it
+  starts or resumes writes `clip-level-fragment-passed` there, and a recorded tier whose level wasn't running when a clip's tracks were made writes
+  `clip-level-absent` there, each naming its tier.
+- **`stream.tier.recorded`** is true on every tier the camera records, and false on every other.
+- **`recording-started` and `recording-ended`** tell you of each recording, each carrying the recording's `sensorUUID` and `tierIds`, the ids of the tiers it
+  records in the order you named them in `tiers` or the sensor lists them. `shouldRecord` is handed the same start. `recording-ended` carries how it ended
+  and, where a hub closed it, the hub's reason.
+- **A hub's close with the reason TIMEOUT** also raises a `recording-timed-out` problem of its own, naming the served tier.
 
 ### Motion
 
@@ -289,7 +358,7 @@ In the modern form you build no recording and no clip. The library holds the rec
 `camera.updateSourceState(state)` tells the library what your source is doing.
 
 - **`'away'`**: the camera is unreachable. Every view and recording ends, and requests are refused without calling you.
-- **`'recovering'`**: you're reconnecting. Every running tier is held for up to 30 seconds from your call, whoever is on it, and the tiers the library holds, the recorded tier while it's held and each `keepRunning` tier, report no stall meanwhile. The tier's next picture ends the wait, and a tier that hands over none by then fails.
+- **`'recovering'`**: you're reconnecting. Every running tier is held for up to 30 seconds from your call, whoever is on it, and the tiers the library holds, the recorded tiers while they're held and each `keepRunning` tier, report no stall meanwhile. The tier's next picture ends the wait, and a tier that hands over none by then fails.
 - **`'available'`**: the camera is back.
 
 ### Hear From The Library
@@ -325,5 +394,5 @@ const controller = wantsModernForm(device)
 
 - Node.js is 22.20 or a later 22, or 24, or 26.
 - Your plugin compiles against 2.4.
-- For each camera you move: it produces HEVC and Opus, it states its sensors and tiers, its delegate feeds fragmented MP4, it has a motion sensor unless it's a doorbell, and it answers snapshots through the new function.
+- For each camera you move: it produces HEVC and Opus, it states its sensors and tiers, its delegate feeds fragmented MP4, it has a motion sensor if it records, unless it's a doorbell, and it answers snapshots through the new function.
 - Your plugin checks the library's version, falls back to the legacy form on a throw, and logs when the modern form is in use.
