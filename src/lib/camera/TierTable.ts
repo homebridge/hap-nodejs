@@ -19,7 +19,7 @@ import type {
 import { Buffer } from 'node:buffer'
 
 import { debugChannel } from './diagnostics/debugChannels.js'
-import { frameOf, Mp4StreamReader, timeOf } from './mp4/Mp4StreamReader.js'
+import { frameOf, Mp4StreamReader } from './mp4/Mp4StreamReader.js'
 import { writeKeyframeMovie } from './mp4/mp4Writer.js'
 import { decodable, FrameCutter, wellFormedFrame } from './rtp/FrameCutter.js'
 import { RTP_HEADER_LENGTH } from './rtp/packetRules.js'
@@ -346,14 +346,13 @@ export class DemandHalf {
    * a sample it holds back.
    */
   release(sample: BufferedSample, now: number): void {
-    const { data, track } = sample
-    const time = timeOf(sample)
+    const { data, presentation, track } = sample
 
     if (!this.run.open) {
       this.run.openAt(sample.time, now)
     }
 
-    const timestamp = this.place(time)
+    const timestamp = this.place(presentation)
 
     if (timestamp === undefined) {
       return
@@ -368,7 +367,7 @@ export class DemandHalf {
         ? this.stillWaiting(sample.sync)
         : undefined
 
-      this.send(frameOf(sample, time), timestamp, this.run.opened, now, waiting)
+      this.send(frameOf(sample, presentation), timestamp, this.run.opened, now, waiting)
     }
   }
 
@@ -704,7 +703,7 @@ export class DemandHalf {
 
     const { start } = opening
     const speed = opening.speed!
-    const keyframeTime = timeOf(opening.keyframe)
+    const keyframeTime = opening.keyframe.presentation
 
     for (const sample of buffer.walk(opening.keyframe).pictures) {
       if (sample.order <= opening.handed) {
@@ -715,14 +714,14 @@ export class DemandHalf {
         return true
       }
 
-      const time = timeOf(sample)
-      const timestamp = run.openingTimestamp(start, time - keyframeTime, speed)
+      const { presentation } = sample
+      const timestamp = run.openingTimestamp(start, presentation - keyframeTime, speed)
 
       if (!run.reached(timestamp)) {
         return false
       }
 
-      if (!this.hand(opening.join, frameOf(sample, time), timestamp, now)) {
+      if (!this.hand(opening.join, frameOf(sample, presentation), timestamp, now)) {
         opening.roomHeld = true
 
         return false

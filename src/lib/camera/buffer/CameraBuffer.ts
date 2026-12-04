@@ -4,12 +4,13 @@ import type { CameraReporter, FailureFields } from '../diagnostics/CameraReporte
 import type { Mp4StreamSample, Mp4StreamTrack, Mp4StreamTracks } from '../mp4/Mp4StreamReader.js'
 import type { StreamTierMedium } from '../StreamingOptions.js'
 
+import { timeOf } from '../mp4/Mp4StreamReader.js'
 import { decodable } from '../rtp/FrameCutter.js'
 
 /* The camera buffer: the recent samples of each running tier, kept as the stream reader hands them over and never copied, since a chunk a plugin writes
  * belongs to the library. Every comparison of times is made on the stream's own times, each track's decode times converted from its timescale to
- * microseconds: picture and sound are compared on one scale and the arrival of a sample decides nothing but a jump. A sample's arrival also gives the
- * wall clock a recording is stamped with, where the stream states none for it.
+ * microseconds: picture and sound are compared on one scale and the arrival of a sample decides nothing but a jump. The wall clock a recording is stamped
+ * with is read on the clock each run of a tier's buffer keeps, from the wall clock its stream states or, where it states none, its pictures' arrivals.
  */
 
 // The keyframe allowance, which a buffer may reach back beyond its span for one late keyframe, and the rate a buffer's octets are bounded at over its
@@ -20,6 +21,10 @@ const OCTETS_PER_MILLISECOND = 2500
 // A sample timed more than a second ahead of where the sample before it and the time since that sample arrived put it marks a restart its source did not
 // mark, as the live path's run reads one. One timed at or before the sample before it never arrives, the stream reader refusing its stream.
 const JUMP_LIMIT = 1000000
+
+// The most a run's clock moves later for each second of presentation time the run's pictures pass, in milliseconds: a reading later than the clock moves it
+// that slowly, which keeps one late fragment from moving the dates of the run by more than that.
+const CLOCK_ALLOWANCE = 2
 
 const MICROSECONDS = 1000000n
 
@@ -79,6 +84,11 @@ export interface BufferedSample {
    */
   readonly time: number
   /**
+   * The sample's presentation time in whole microseconds, its decode time plus its composition offset, which the live path places it by and its run's
+   * clock dates it by.
+   */
+  readonly presentation: number
+  /**
    * The fragment the sample arrived in, counted by the buffer's fragment ends. The sample's fragment has ended once the buffer's count passes it.
    */
   readonly fragment: number
@@ -88,6 +98,11 @@ export interface BufferedSample {
    */
   readonly order: number
 }
+
+/**
+ * What a tier's buffer dates a sample by: the moment it arrived, its presentation time, and the wall clock its stream states for it, where it states one.
+ */
+export type DatedSample = Pick<BufferedSample, 'arrival' | 'presentation' | 'wallClock'>
 
 /**
  * The samples a walk of a tier's buffer from a keyframe on reads: the pictures from the keyframe on in the order the stream delivered them, and every sound
@@ -163,6 +178,14 @@ interface TrackRun {
   newest: KeptSample
 }
 
+// A run's clock: the earliest any picture of the run has stood against its presentation time as the clock's rule reads it, in whole microseconds of the
+// wall clock in a run that states its wall clock and of the steady clock in one that states none, and the highest presentation time it has read.
+interface RunClock {
+  origin: number
+  highest: number
+  readonly stated: boolean
+}
+
 /**
  * One tier's buffer: its samples in delivery order, picture and sound, beside the tier's latest track descriptions.
  *
@@ -180,6 +203,12 @@ interface TrackRun {
  * track it holds a run of, the two read together on the runs as they stood before that sample, which is why one restart ends the run once. A run is held from a
  * track's first sample until the run ends, whatever a fragment's end or a ceiling drops. It is ready while it holds its span, a keyframe at or before its
  * newest picture's time less its span, and each of HEVC's video, sequence and picture parameter sets in the picture's description or in that keyframe.
+ *
+ * Each run keeps one clock, which dates its samples: the earliest any picture of the run has stood against its presentation time, by the wall clock its
+ * stream states where it states one and by its arrival on the steady clock in a run that states none. A picture read earlier than the clock moves it there
+ * at once, and one read later moves it later by no more than 2 milliseconds for each second of presentation time since the clock last read a picture,
+ * never past that reading. The run's first picture that states a wall clock starts the clock again from its own reading, and after it a picture that
+ * states none reads nothing. Sound reads nothing and is dated on the clock. The clock ends with the run, once each place has heard of the end.
  *
  * Each reader of its steps keeps a place in it, given up by the reader alone. An open recording's stands at its segment in progress: the span rule
  * moves the head no further than the earliest keyframe a place stands at and the buffer reaches back past its span while the segment grows, and a place
@@ -219,6 +248,8 @@ export class TierBuffer {
   private octetCount = 0
   private described?: Mp4StreamTracks
   private runs: Partial<Record<StreamTierMedium, TrackRun>> = {}
+  // The run's clock, absent until the run's first picture and once the run ends.
+  private clock?: RunClock
   // Whether the demand marked a restart the buffer has not yet read, which the next sample it takes reads.
   private marked = false
   // Whether a ceiling has dropped samples since the buffer last held its span inside its ceilings or emptied as its tier's demand left.
@@ -314,7 +345,8 @@ export class TierBuffer {
   /**
    * Takes one sample of the picture or the sound, in the stream's order, and tells each place of it. The sample first reads the runs as they stand: a
    * restart marked since the buffer took its last sample ends the run while the buffer holds a run of some track, and a leap ahead in the sample's times
-   * ends it on a track it holds a run of, a sample that brings a mark and a leap ending it once. The mark is spent at this sample whatever it ends.
+   * ends it on a track it holds a run of, a sample that brings a mark and a leap ending it once. The mark is spent at this sample whatever it ends. A
+   * picture then reads into its run's clock, whether the buffer keeps it or passes it over, before any place is told of it.
    * @param sample - The sample, whose octets the buffer keeps as they are.
    * @param moment - The moment the sample arrived, in milliseconds of the steady clock.
    * @param leadUp - Whether the sample is a recording's lead-up, as the tier's demand reads it, which the kept sample is marked with.
@@ -334,6 +366,7 @@ export class TierBuffer {
     this.follow(medium, kept)
 
     if (medium === 'video') {
+      this.readClock(kept)
       this.keepPicture(kept)
     } else {
       this.keepSound(kept)
@@ -444,6 +477,35 @@ export class TierBuffer {
     return (head !== undefined) && (head.order <= keyframe.order)
   }
 
+  /**
+   * The wall clock a sample, or a keyframe's mark, was taken at, in whole milliseconds since the Unix epoch, read on the run's clock as it stands at the
+   * call: in a run that states its wall clock, the clock plus the sample's presentation time, rounded to a whole millisecond, or the sample's own stated
+   * wall clock where it stands within a millisecond of that; in a run that states none, the same sum on the steady clock, turned into a wall clock at the
+   * call, which keeps the answer true across a step of the wall clock; and while the buffer's run has read no picture, the sample's stated wall clock, or
+   * its arrival turned into a wall clock at the call.
+   * @param sample - The sample.
+   * @returns The wall clock.
+   */
+  takenAt(sample: DatedSample): number {
+    const { clock } = this
+
+    if (clock === undefined) {
+      return sample.wallClock ?? wallClockAt(sample.arrival)
+    }
+
+    const moment = clock.origin + sample.presentation
+
+    if (!clock.stated) {
+      return wallClockAt(moment / 1000)
+    }
+
+    const date = Math.round(moment / 1000)
+
+    return (sample.wallClock !== undefined) && (Math.abs(sample.wallClock - date) <= 1)
+      ? sample.wallClock
+      : date
+  }
+
   // The buffer's tier as its sentences name it.
   private get tierName(): string {
     return `the video tier ${this.tierId} of the video sensor "${this.sensorUUID}"`
@@ -494,6 +556,36 @@ export class TierBuffer {
     }
 
     run.newest = kept
+  }
+
+  /* Reads a picture into its run's clock. Its reading is its moment less its presentation time, in whole microseconds: its stated wall clock where it
+   * carries one, and its arrival on the steady clock, rounded to a whole microsecond, while its run states none. The run's first picture sets the clock,
+   * and its first that states a wall clock starts it again from its own reading, after which a picture that states none reads nothing. A reading earlier
+   * than the clock moves it there at once, and a later one moves it later by the allowance for the presentation time the run's highest has risen by since
+   * the clock last read a picture, rounded down, never past the reading, which means a picture presented before an earlier one passes none.
+   */
+  private readClock({ arrival, presentation, wallClock }: KeptSample): void {
+    const { clock } = this
+    const stated = wallClock !== undefined
+
+    if (!stated && (clock?.stated === true)) {
+      return
+    }
+
+    const reading = stated
+      ? wallClock * 1000 - presentation
+      : Math.round(arrival * 1000) - presentation
+
+    if ((clock === undefined) || (stated && !clock.stated)) {
+      this.clock = { highest: presentation, origin: reading, stated }
+
+      return
+    }
+
+    const passed = Math.max(presentation - clock.highest, 0)
+
+    clock.highest += passed
+    clock.origin = Math.min(reading, clock.origin + Math.floor(passed * CLOCK_ALLOWANCE / 1000))
   }
 
   /* Keeps a picture: one that arrives while the buffer holds no keyframe is passed over unless it is one, which opens the buffer and drops the sound kept
@@ -701,10 +793,12 @@ export class TierBuffer {
     this.octetCount = octets
   }
 
-  // Ends the run and drops every sample, each place told of the end while the buffer still holds the run.
+  // Ends the run and drops every sample, each place told of the end while the buffer still holds the run. The run's clock ends once each place has heard
+  // of the end, since a place dates the run's samples inside that call.
   private endRun(): void {
     this.runs = {}
     this.tell(place => place.ending?.())
+    this.clock = undefined
     this.clear()
   }
 
@@ -727,24 +821,25 @@ export function longestReach(span: number): number {
   return span + KEYFRAME_ALLOWANCE
 }
 
-/**
- * The wall clock a kept sample was taken at, in whole milliseconds since the Unix epoch: the one its stream states, or the wall clock less the steady
- * clock's time since the sample arrived, each clock read at the call, which keeps the answer true across a step of the wall clock since the arrival.
- * @param sample - The sample.
- * @returns The wall clock.
- */
-export function takenAt(sample: BufferedSample): number {
-  return sample.wallClock ?? (Date.now() - Math.round(performance.now() - sample.arrival))
+// The wall clock at a moment of the steady clock, in whole milliseconds since the Unix epoch: the wall clock less the steady clock's time since that moment,
+// each clock read at the call, which keeps the answer true across a step of the wall clock since the moment.
+function wallClockAt(moment: number): number {
+  return Date.now() - Math.round(performance.now() - moment)
 }
 
-// A sample as the buffer keeps it: its own octets and times, with its decode time in microseconds, the moment it arrived, the fragment it arrived in, its
-// place in the delivery order, the wall clock its stream states for it, where it states one, and the mark of a recording's lead-up, where its demand marks
-// it. Each shape is a literal of its own, which builds a kept sample once and leaves out a wall clock its stream does not state and a mark the sample does
-// not carry rather than holding them undefined. A marked sample with no wall clock is a sound that states no time, which a recording's demand marks inside
-// its lead-up window up to its first video that is no lead-up, whether or not lead-up video came before it.
+// A sample as the buffer keeps it: its own octets and times, with its decode time in microseconds and its `presentation`, its presentation time in
+// microseconds read once here as the stream reader reads it for the live path, the moment it arrived, the fragment it arrived in, its place in the delivery
+// order, the wall clock its stream states for it, where it states one, and the mark of a recording's lead-up, where its demand marks it. Each shape is a
+// literal of its own, which builds a kept sample once and leaves out a wall clock its stream does not state and a mark the sample does not carry rather
+// than holding them undefined. A marked sample with no wall clock is a sound that states no time, which a recording's demand marks inside its lead-up
+// window up to its first video that is no lead-up, whether or not lead-up video came before it.
 function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order: number, leadUp: boolean): KeptSample {
   const { compositionOffset, data, decodeTime, duration, sync, track, wallClock } = sample
   const time = Number(decodeTime * MICROSECONDS / BigInt(track.timescale))
+  // A sample with no composition offset is presented at its decode time, which spares it a second division on the path every sample takes.
+  const presentation = (compositionOffset === 0)
+    ? time
+    : timeOf(sample)
 
   if (leadUp) {
     return wallClock === undefined
@@ -757,6 +852,7 @@ function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order
           fragment,
           leadUp,
           order,
+          presentation,
           settled: false,
           sync,
           time,
@@ -771,6 +867,7 @@ function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order
           fragment,
           leadUp,
           order,
+          presentation,
           settled: false,
           sync,
           time,
@@ -788,6 +885,7 @@ function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order
         duration,
         fragment,
         order,
+        presentation,
         settled: false,
         sync,
         time,
@@ -801,6 +899,7 @@ function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order
         duration,
         fragment,
         order,
+        presentation,
         settled: false,
         sync,
         time,

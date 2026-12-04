@@ -144,11 +144,14 @@ export type TierDemandReason = 'keepRunning' | 'recording' | 'view'
  * `default_base_moof` place their data by an absolute file offset, which a stream cannot follow, and fail the tier.
  *
  * A stream states when its pictures were taken with a `prft` box in front of a `moof`: the box's NTP time stands at its media time, a presentation time
- * on the track it names, and states the wall clock of that fragment's pictures and sound, which a recording of the tier is stamped from. A box states
- * the clock of the fragment it stands in front of and of no other: a stream that states its times carries one in front of every fragment, and a
- * fragment with none in front of it, as every fragment of a stream that carries none, is stamped from the moment each picture arrived. The library dates
- * a recording by a stated time as it stands, and keeping the stream's clock true is the plugin's. It reads a stated time against its own clock for one
- * purpose alone, to tell an on-demand recording's lead-up from live video: on a stream whose {@link TierStream.reason} reads `'recording'`, video and
+ * on the track it names, and states the wall clock of that fragment's pictures and sound, which a recording of the tier is dated from. A box states
+ * the clock of the fragment it stands in front of and of no other, and a stream that states its times carries one in front of every fragment. The
+ * library keeps one clock for each run of the stream and dates every picture and sound on it: the first time the stream states sets it and the stream's
+ * own times carry it on, a later stated time that reads earlier corrects it at once, and one that reads later moves it by no more than 2 milliseconds
+ * for each second of video. A stream whose stated times agree with its own times is dated exactly as stated, a fragment with no box in a stream that
+ * has stated a time is dated on that clock, and a stream that carries no box keeps its clock the same way, by when each picture arrives. Keeping the
+ * stream's stated times true is the plugin's. The library reads a stated time against the computer's clock for one purpose alone, to tell an
+ * on-demand recording's lead-up from live video: on a stream whose {@link TierStream.reason} reads `'recording'`, video and
  * sound stated before the start and handed over within 10 seconds of the stream's first sample are lead-up, and so is every sound in a fragment that
  * states no time handed over within those 10 seconds, until the stream's first video that is no lead-up, which means a stream's sound that states no
  * time, written ahead of its first picture, is kept from the viewers of an on-demand recording's start. A stream stated behind the computer's clock
