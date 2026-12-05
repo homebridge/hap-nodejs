@@ -1,7 +1,7 @@
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { DebugWriter } from '../diagnostics/CameraReporter.js'
 import type { CameraDebugEvent } from '../diagnostics/debugChannels.js'
-import type { TableSession } from './ConnectionSessions.js'
+import type { SessionBinding, TableSession } from './ConnectionSessions.js'
 
 import { describe, expect, it, vi } from 'vitest'
 
@@ -56,15 +56,17 @@ function exitEvent(sessionIdentifier: string, remoteAddress: string, reason: str
   }
 }
 
-// A session on a connection whose disposal hands the row's callback its identifier and the session.
+// A session on a connection, bound to it unless a row binds it to its identifier, whose disposal hands the row's callback its identifier and the session.
 function session(
   sessionIdentifier: string,
   connection: HAPConnection,
   disposed: (sessionIdentifier: string, session: TableSession) => unknown = () => undefined,
+  binding: SessionBinding = 'connection',
 ): TableSession {
   const fixture: TableSession = {
     sessionIdentifier,
     connection,
+    binding,
     [Symbol.asyncDispose]: async () => {
       await disposed(sessionIdentifier, fixture)
     },
@@ -395,5 +397,139 @@ describe('connectionSessions', () => {
       exitEvent('b', second.remoteAddress, 'its owner ended it'),
     ])
     expect(sessions.size).toBe(0)
+  })
+
+  it('gives its opener no listener and no slot for a session bound to its identifier, and exits at that opener\'s close the session bound to it alone',
+    () => {
+      const closed = vi.fn<(sessionIdentifier: string, session: TableSession) => void>()
+      const { sessions } = table()
+      const opener = buildEmitterConnection('IPv6', { paired: false })
+      const other = buildEmitterConnection('IPv6', { paired: false })
+      const limit = opener.getMaxListeners()
+      const viewed = session('a', opener, closed, 'identifier')
+      const bound = session('b', opener, closed)
+      // A connection's close listeners and its slots past the limit every fixture connection starts with.
+      const hold = (connection: HAPConnection): number[] => [
+        connection.listenerCount('closed'),
+        connection.getMaxListeners() - limit,
+      ]
+
+      closed.mockImplementation((sessionIdentifier) => {
+        sessions.remove(sessionIdentifier)
+      })
+      sessions.add(viewed)
+
+      expect(hold(opener)).toEqual([0, 0])
+
+      sessions.add(bound)
+
+      expect(hold(opener)).toEqual([1, 1])
+
+      opener.emit('closed')
+
+      expect(closed.mock.calls).toEqual([
+        ['b', bound],
+      ])
+      expect(sessions.holds(viewed)).toBe(true)
+      expect(hold(opener)).toEqual([0, 0])
+      expect(sessions.remove('a')).toBe(viewed)
+      expect(hold(opener)).toEqual([0, 0])
+
+      // Another opener's session bound to it stands while one bound to its identifier comes and goes, its listener and slot untouched.
+      sessions.add(session('c', other))
+      sessions.add(session('d', other, closed, 'identifier'))
+      sessions.remove('d')
+
+      expect(hold(other)).toEqual([1, 1])
+    })
+
+  it('answers a session bound to its identifier to every connection the table serves, its opener before and after it completes Pair Verify and another, '
+    + 'paired or not, and a session bound to its connection to that connection alone', () => {
+    const { sessions } = table()
+    const opener = buildEmitterConnection('IPv6', { paired: false })
+    const unpaired = buildEmitterConnection('IPv6', { paired: false })
+    const paired = buildEmitterConnection()
+    const boundOpener = buildEmitterConnection('IPv6', { paired: false })
+    const viewed = session('a', opener, undefined, 'identifier')
+    const bound = session('b', boundOpener)
+    const answers = (sessionIdentifier: string, connections: readonly HAPConnection[]): (TableSession | undefined)[] => connections.map(connection =>
+      sessions.liveSession(sessionIdentifier, connection))
+
+    sessions.add(viewed)
+    sessions.add(bound)
+
+    expect(answers('a', [opener, unpaired, paired])).toEqual([viewed, viewed, viewed])
+    expect(answers('b', [boundOpener, unpaired, paired, opener])).toEqual([bound, undefined, undefined, undefined])
+
+    vi.spyOn(opener, 'isAuthenticated').mockReturnValue(true)
+
+    expect(answers('a', [opener, unpaired, paired])).toEqual([viewed, viewed, viewed])
+
+    opener.emit('closed')
+
+    expect(answers('a', [opener, unpaired, paired])).toEqual([undefined, viewed, viewed])
+
+    vi.spyOn(unpaired, 'isAlive').mockReturnValue(false)
+
+    expect(answers('a', [unpaired, paired])).toEqual([undefined, viewed])
+
+    sessions.markDestroyed()
+
+    expect(answers('a', [paired])).toEqual([undefined])
+    expect(answers('b', [boundOpener])).toEqual([undefined])
+  })
+
+  it('releases no answer at the disposal of a session bound to its identifier, its opener\'s and another connection\'s each held until that connection '
+    + 'closes, and every answer as every session ends', async () => {
+    const { controlPoint, sessions } = table()
+    const opener = buildEmitterConnection('IPv6', { paired: false })
+    const other = buildEmitterConnection('IPv6', { paired: false })
+    const last = buildEmitterConnection('IPv6', { paired: false })
+    const disposed = vi.fn<(sessionIdentifier: string) => void>()
+    const viewed = session('a', opener, undefined, 'identifier')
+    const ended = session('b', last, sessionIdentifier => disposed(sessionIdentifier), 'identifier')
+
+    sessions.add(viewed)
+    await controlPoint.handleSetRequest(ANSWER, opener)
+    await controlPoint.handleSetRequest(OTHER_ANSWER, other)
+
+    expect(sessions.beginDisposal(viewed)).toBe(true)
+    expect(sessions.beginDisposal(viewed)).toBe(false)
+    await expect(controlPoint.handleGetRequest(opener)).resolves.toBe(ANSWER)
+    await expect(controlPoint.handleGetRequest(other)).resolves.toBe(OTHER_ANSWER)
+
+    other.emit('closed')
+
+    await expect(controlPoint.handleGetRequest(other)).resolves.toBe('')
+    await expect(controlPoint.handleGetRequest(opener)).resolves.toBe(ANSWER)
+
+    opener.emit('closed')
+
+    await expect(controlPoint.handleGetRequest(opener)).resolves.toBe('')
+
+    sessions.add(ended)
+    await controlPoint.handleSetRequest(ANSWER, last)
+
+    const ending = sessions.endAll('its owner ended it')
+
+    await expect(controlPoint.handleGetRequest(last)).resolves.toBe('')
+    expect(disposed).toHaveBeenCalledExactlyOnceWith('b')
+
+    await ending
+  })
+
+  it('names its closed opener\'s own remote address in the exit\'s line of a session bound to its identifier', async () => {
+    const { exits, sessions } = table()
+    const opener = buildEmitterConnection('IPv6', { paired: false })
+    const a = session('a', opener, (_sessionIdentifier, fixture) => sessions.beginDisposal(fixture), 'identifier')
+
+    Object.defineProperty(opener, 'remoteAddress', { value: '192.0.2.41' })
+    sessions.add(a)
+    opener.emit('closed')
+    await sessions.exit(a, 'its controller ended it')
+
+    expect(exits).toEqual([
+      exitEvent('a', '192.0.2.41', 'its controller ended it'),
+    ])
   })
 })

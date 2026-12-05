@@ -16,6 +16,7 @@ import type {
 } from './capabilities/webrtc.js'
 import type { CameraReporter, DebugWriter, FailureFields } from './diagnostics/CameraReporter.js'
 import type { StreamGate, StreamingEnabledChange } from './OperatingModePolicy.js'
+import type { SessionBinding } from './session/ConnectionSessions.js'
 
 import crypto from 'node:crypto'
 
@@ -128,8 +129,9 @@ export type WebRTCReceiveKeysUpdate = Omit<WebRTCUpdateSessionRequest, 'sessionI
  * rejection answers the controller with an error status.
  *
  * A session is registered before {@link createOffer} is called, which means an exit can reach the engine while its offer is still pending. Every session ends
- * exactly once, whatever ends it: the controller's End, its connection closing, Streaming Enabled turning off, the offer expiring unanswered, a call cut at
- * its bound, a failed {@link createOffer} or {@link acceptAnswer}, an offer the Solicit Offer response cannot carry, the engine's own
+ * exactly once, whatever ends it: the controller's End, the close of the connection a session bound to it opened, the close of the connection that asked
+ * for a session before its offer settled, Streaming Enabled turning off, the offer expiring unanswered, a call cut at its bound, a failed
+ * {@link createOffer} or {@link acceptAnswer}, an offer the Solicit Offer response cannot carry, the engine's own
  * {@link WebRTCStreamManagement.endSession}, or the owner's {@link WebRTCStreamManagement.handleFactoryReset}, {@link WebRTCStreamManagement.endAllSessions}
  * or {@link WebRTCStreamManagement.destroy}. At that exit the offer request's signal aborts first, cancelling any call still in flight, and
  * {@link endSession} follows as the session's teardown.
@@ -262,12 +264,15 @@ interface WebRTCSessionContext {
   readonly disconnected: (sessionIdentifier: string) => void
 }
 
-/* A registered session: its identifier, the connection that opened it, its state, and the abort controller whose signal its engine calls carry. Its
- * disposal is the one exit routine every path that ends a session runs, through the session table's exit.
+/* A registered session: its identifier, the connection that opened it, its binding, its state, and the abort controller whose signal its engine calls
+ * carry. A session asked for on a connection that has completed Pair Verify is bound to that connection, and one asked for on a connection that has not,
+ * which a browser's client recycles, is bound to its identifier. Its disposal is the one exit routine every path that ends a session runs, through the
+ * session table's exit.
  */
 class WebRTCSession implements AsyncDisposable {
   readonly sessionIdentifier: string
   readonly connection: HAPConnection
+  readonly binding: SessionBinding
   state: WebRTCSessionState = 'offered'
   readonly controller = new AbortController()
   // What a failed engine call on the session concerns: its sensor and the session.
@@ -278,9 +283,16 @@ class WebRTCSession implements AsyncDisposable {
   private readonly sessions: ConnectionSessions<WebRTCSession>
   readonly context: WebRTCSessionContext
 
-  constructor(sessionIdentifier: string, connection: HAPConnection, sessions: ConnectionSessions<WebRTCSession>, context: WebRTCSessionContext) {
+  constructor(
+    sessionIdentifier: string,
+    connection: HAPConnection,
+    binding: SessionBinding,
+    sessions: ConnectionSessions<WebRTCSession>,
+    context: WebRTCSessionContext,
+  ) {
     this.sessionIdentifier = sessionIdentifier
     this.connection = connection
+    this.binding = binding
     this.sessions = sessions
     this.context = context
     this.fields = { sensorUUID: context.sensorUUID, sessionIdentifier }
@@ -301,11 +313,12 @@ class WebRTCSession implements AsyncDisposable {
     await this.sessions.exit(this, reason)
   }
 
-  /* The exit's disposal. Its opening in the session table removes the session and releases its connection's held answers, and guards the rest: a close,
-   * an End or the engine's endSession arriving while the exit runs finds the session gone, and a disposal that finds nothing to remove has run already.
-   * The answers go before the engine's endSession: a read during that bounded wait answers the empty value. A connected session leaves Number of Active
-   * Sessions and its view ends in the same turn, ahead of every await. The end of a removal reaches the camera's listeners before the controller drops
-   * them.
+  /* The exit's disposal. Its opening in the session table removes the session, and for a session bound to its connection releases that connection's held
+   * answers, and guards the rest: a close, an End or the engine's endSession arriving while the exit runs finds the session gone, and a disposal that finds
+   * nothing to remove has run already. Those answers go before the engine's endSession: a read during that bounded wait answers the empty value. A session
+   * bound to its identifier releases no answer, each staying with the connection that wrote it until that connection closes or writes its control point
+   * again, or every session ends. A connected session leaves Number of Active Sessions and its view ends in the same turn, ahead of every await. The end
+   * of a removal reaches the camera's listeners before the controller drops them.
    */
   async [Symbol.asyncDispose](): Promise<void> {
     if (!this.sessions.beginDisposal(this)) {
@@ -414,17 +427,23 @@ export function webRTCMaxSessions(maxSessions = WEBRTC_MINIMUM_SESSIONS): number
 }
 
 /**
- * Serves one Camera WebRTC Stream Management service: it runs the WebRTC call sequence against a {@link WebRTCStreamEngine}, keys each session by the
- * connection that opened it and ends it when that connection closes, answers a command naming the session from any other connection with Unknown Session
- * Identifier, answers every protocol outcome in the write response's status but one, a Solicit Offer while the camera is out of service, which fails the
- * write with the communication failure, and persists its Streaming Enabled.
+ * Serves one Camera WebRTC Stream Management service: it runs the WebRTC call sequence against a {@link WebRTCStreamEngine}, binds each session as the
+ * connection that asks for it reads as the session is made, answers every protocol outcome in the write response's status but one, a Solicit Offer while
+ * the camera is out of service, which fails the write with the communication failure, and persists its Streaming Enabled.
+ *
+ * A session asked for on a connection that has completed Pair Verify is bound to that connection: a command naming it from any other connection is
+ * answered Unknown Session Identifier, and that connection's close ends it. A session asked for on a connection that has not, which only an accessory
+ * published in insecure mode lets through, is bound to its identifier: a command naming it is taken on any alive connection, paired or not, the HAP
+ * server's own gate having authorized the write, and no connection's close ends it once its Solicit Offer response has gone out. The response is the one
+ * carrier of a session's identifier, which is why a session whose asker is not alive as its offer settles ends there, whichever its binding.
  *
  * Every control point is transient by its definition: its write response and a plain read on the writer's connection carry that writer's last answer
- * alone, until its session ends, the service is destroyed or reset, Streaming Enabled turns off or the owner ends every session, and every other plain read
- * answers an empty TLV. The service runs its writes one at a time. A capacity check, the change to the session table and the response are atomic across
- * the engine's awaits. A response the codec cannot carry for a value the engine returned takes the answer of a failed engine call: Solicit Offer ends the
- * session and answers Error, and Reoffer answers Error and keeps the session. A malformed write, or one a plugin makes without a connection, fails with
- * {@link HAPStatus.INVALID_VALUE_IN_REQUEST}, and a Solicit Offer while the camera is out of service with {@link HAPStatus.SERVICE_COMMUNICATION_FAILURE}.
+ * alone, until that connection closes, a session bound to it ends, the service is destroyed or reset, Streaming Enabled turns off or the owner ends every
+ * session, and every other plain read answers an empty TLV. The service runs its writes one at a time. A capacity check, the change to the session table
+ * and the response are atomic across the engine's awaits. A response the codec cannot carry for a value the engine returned takes the answer of a failed
+ * engine call: Solicit Offer ends the session and answers Error, and Reoffer answers Error and keeps the session. A malformed write, or one a plugin makes
+ * without a connection, fails with {@link HAPStatus.INVALID_VALUE_IN_REQUEST}, and a Solicit Offer while the camera is out of service with
+ * {@link HAPStatus.SERVICE_COMMUNICATION_FAILURE}.
  */
 export class WebRTCStreamManagement {
   /**
@@ -701,9 +720,15 @@ export class WebRTCStreamManagement {
       return { status: WebRTCSolicitOfferStatus.ERROR }
     }
 
-    // The session registers before the engine is asked for its offer, and a teardown during that wait reaches the engine through the session's exit.
+    /* The session registers before the engine is asked for its offer, and a teardown during that wait reaches the engine through the session's exit. Its
+     * binding is read from the writer's connection once, in the turn the engine's session reads its form from that same state: a session asked for on a
+     * connection that has completed Pair Verify is bound to it, and one asked for on a connection that has not is bound to its identifier.
+     */
     const sessionIdentifier = crypto.randomUUID()
-    const session = new WebRTCSession(sessionIdentifier, connection, this.sessions, this.context)
+    const binding: SessionBinding = connection.isAuthenticated()
+      ? 'connection'
+      : 'identifier'
+    const session = new WebRTCSession(sessionIdentifier, connection, binding, this.sessions, this.context)
     this.sessions.add(session)
 
     const pending = (async () => this.engine.createOffer({
@@ -718,6 +743,16 @@ export class WebRTCStreamManagement {
     const offer = await awaitEngine(session, 'createOffer', pending)
 
     if (!this.sessions.holds(session)) {
+      return { status: WebRTCSolicitOfferStatus.ERROR }
+    }
+
+    /* The response is the one carrier of the session's identifier, which means a session whose writer is not alive as its offer settles is one no client
+     * can command. It ends here, whichever its binding, rather than hold a slot, a peer connection and its sockets until its offer expires. A session bound
+     * to its connection meets this only while the library is closing that connection itself, its close not yet emitted, and ends here rather than at that
+     * close.
+     */
+    if (!this.sessions.serves(connection)) {
+      await this.sessions.exit(session, 'its connection closed during its offer')
       return { status: WebRTCSolicitOfferStatus.ERROR }
     }
 

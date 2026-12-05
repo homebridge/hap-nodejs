@@ -2,7 +2,7 @@ import type { Mock } from 'vitest'
 
 import type { WithUUID } from '../../types.js'
 import type { CameraControllerOptions, CameraControllerServiceMap, CameraLiveView } from '../controller/index.js'
-import type { CameraWebRTCStreamManagement } from '../definitions/index.js'
+import type { AccessoryInformation, CameraWebRTCStreamManagement } from '../definitions/index.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { SupportedAudioStreamTiersPayload, SupportedVideoStreamTiersPayload } from './capabilities/streamTiers.js'
 import type {
@@ -54,6 +54,7 @@ import { CameraController, CameraControllerEvents, DoorbellController } from '..
 import { HAPStatus } from '../HAPServer.js'
 import { IdentifierCache } from '../model/IdentifierCache.js'
 import { Service } from '../Service.js'
+import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
 import { CameraSensorIntent } from './capabilities/cameraSensors.js'
@@ -93,6 +94,9 @@ const SENSOR_UUID = '7D3E0F9A-1B2C-4D5E-8F60-718293A4B5C6'
 const UNKNOWN_SESSION = 'e7f1c3a2-5b4d-4e6f-9a8b-0c1d2e3f4a5b'
 const SDP_ANSWER = 'v=0 answer'
 const SDP_REOFFER = 'v=0 reoffer'
+
+// The username a controller's connection names as it completes Pair Verify, made up.
+const CONTROLLER_USERNAME = '5e1f2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b'
 
 // The reporter of no camera a harness's management reports through and hands the engine, unless a row hands its own.
 const REPORTER = detachedReporter()
@@ -1015,6 +1019,155 @@ describe('webRTCStreamManagement', () => {
       expect(await end(service, opener, sessionIdentifier)).toEqual({ sessionIdentifier, status: WebRTCStreamingStatus.SUCCESS })
       expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, REPORTER)
     })
+
+    // A plain view is one solicited on an unpaired connection, which a server in insecure mode lets through: alive, and never authenticated.
+    it('takes a plain view\'s Provide Answer, Reoffer, Update Session and End on unpaired connections other than its opener, and ends it at no '
+      + 'connection\'s close', async () => {
+      const { engine, service } = harness()
+      const opener = buildEmitterConnection('IPv6', { paired: false })
+      const second = buildEmitterConnection('IPv6', { paired: false })
+      const third = buildEmitterConnection('IPv6', { paired: false })
+      const sessionIdentifier = sessionOf(await solicit(service, opener))
+      const success = { sessionIdentifier, status: WebRTCStreamingStatus.SUCCESS }
+
+      // The opener's one listener, its solicit answer's.
+      expect(opener.listenerCount('closed')).toBe(1)
+      expect(await answer(service, second, sessionIdentifier)).toEqual(success)
+      expect(engine.acceptAnswer).toHaveBeenCalledOnce()
+      expect(activeSessions(service)).toBe(1)
+      expect(await reoffer(service, third, sessionIdentifier)).toEqual({ ...success, sdpAnswer: SDP_ANSWER })
+      expect(await updateSession(service, third, sessionIdentifier)).toEqual(success)
+      expect(engine.reoffer).toHaveBeenCalledOnce()
+      expect(engine.updateReceiveKeys).toHaveBeenCalledOnce()
+
+      opener.emit('closed')
+      second.emit('closed')
+      await settle()
+
+      expect(engine.endSession).not.toHaveBeenCalled()
+      expect(activeSessions(service)).toBe(1)
+      expect(await end(service, third, sessionIdentifier)).toEqual(success)
+      expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, REPORTER)
+      expect(activeSessions(service)).toBe(0)
+    })
+
+    it('takes a plain view\'s every command on a paired connection, and answers a paired view\'s from an unpaired connection with unknown session '
+      + 'identifier, reaching no engine method', async () => {
+      // The decoder is spied before the harness, because the class takes it when it wires its control points. The row reads the keys it decoded.
+      const decode = vi.spyOn(webrtc, 'decodeWebRTCUpdateSessionRequest')
+      const { engine, service } = harness()
+      const unpaired = buildEmitterConnection('IPv6', { paired: false })
+      const paired = buildEmitterConnection()
+      const plain = sessionOf(await solicit(service, unpaired))
+      const success = { sessionIdentifier: plain, status: WebRTCStreamingStatus.SUCCESS }
+      // How many times the engine was asked to accept an answer, answer a Reoffer, update the receive keys and end a session.
+      const calls = (): number[] => [
+        engine.acceptAnswer,
+        engine.reoffer,
+        engine.updateReceiveKeys,
+        engine.endSession,
+      ].map(call => call.mock.calls.length)
+
+      expect(await answer(service, paired, plain)).toEqual(success)
+      expect(activeSessions(service)).toBe(1)
+      expect(await reoffer(service, paired, plain)).toEqual({ ...success, sdpAnswer: SDP_ANSWER })
+      expect(await updateSession(service, paired, plain)).toEqual(success)
+      expect(await end(service, paired, plain)).toEqual(success)
+      expect(calls()).toEqual([1, 1, 1, 1])
+      expect(activeSessions(service)).toBe(0)
+
+      const opener = buildEmitterConnection()
+      const sealed = await connect(service, opener)
+      const unknown = { sessionIdentifier: sealed, status: WebRTCStreamingStatus.UNKNOWN_SESSION_IDENTIFIER }
+
+      decode.mockClear()
+
+      expect(await answer(service, unpaired, sealed)).toEqual(unknown)
+      expect(await reoffer(service, unpaired, sealed)).toEqual(unknown)
+      expect(await updateSession(service, unpaired, sealed)).toEqual(unknown)
+      expect(await end(service, unpaired, sealed)).toEqual(unknown)
+      expect(calls()).toEqual([2, 1, 1, 1])
+      expect(decode.mock.results.filter(result => result.type === 'return').flatMap(({ value }) => value.receiveKeysToAdd.map(({ key }) => key))).toEqual([
+        Buffer.alloc(16),
+      ])
+
+      opener.emit('closed')
+      await settle()
+
+      expect(engine.endSession).toHaveBeenLastCalledWith(sealed, REPORTER)
+      expect(calls()).toEqual([2, 1, 1, 2])
+    })
+
+    it('keeps each answer a plain view\'s commands leave with the connection that wrote it at that view\'s end, until that connection closes or every '
+      + 'session ends, and ends a plain view whose opener closed at the destroy', async () => {
+      const { engine, management, service } = harness()
+      const opener = buildEmitterConnection('IPv6', { paired: false })
+      const second = buildEmitterConnection('IPv6', { paired: false })
+      const read = async (type: WithUUID<{ new (): Characteristic }>, connection: HAPConnection): Promise<unknown> => {
+        return service.getCharacteristic(type).handleGetRequest(connection)
+      }
+      const first = sessionOf(await solicit(service, opener))
+      const other = sessionOf(await solicit(service, second))
+
+      expect(await answer(service, opener, other)).toEqual({ sessionIdentifier: other, status: WebRTCStreamingStatus.SUCCESS })
+      expect(await end(service, second, first)).toEqual({ sessionIdentifier: first, status: WebRTCStreamingStatus.SUCCESS })
+      expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(first, REPORTER)
+      expect(sessionOf(decodeWebRTCSolicitOfferResponse(await read(Characteristic.WebRTCSolicitOffer, opener) as string))).toBe(first)
+      expect(decodeWebRTCSessionStatusResponse(await read(Characteristic.WebRTCProvideAnswer, opener) as string)).toEqual({
+        sessionIdentifier: other,
+        status: WebRTCStreamingStatus.SUCCESS,
+      })
+      expect(decodeWebRTCSessionStatusResponse(await read(Characteristic.WebRTCStreamingControl, second) as string)).toEqual({
+        sessionIdentifier: first,
+        status: WebRTCStreamingStatus.SUCCESS,
+      })
+
+      second.emit('closed')
+      await settle()
+
+      await expect(read(Characteristic.WebRTCStreamingControl, second)).resolves.toBe('')
+      expect(activeSessions(service)).toBe(1)
+
+      await service.getCharacteristic(Characteristic.StreamingEnabled).handleSetRequest(false, opener)
+      await settle()
+
+      expect(engine.endSession).toHaveBeenLastCalledWith(other, REPORTER)
+      expect(activeSessions(service)).toBe(0)
+
+      for (const type of CONTROL_POINTS) {
+        await expect(read(type, opener)).resolves.toBe('')
+      }
+
+      await service.getCharacteristic(Characteristic.StreamingEnabled).handleSetRequest(true, opener)
+
+      const closing = buildEmitterConnection('IPv6', { paired: false })
+      const third = sessionOf(await solicit(service, closing))
+
+      closing.emit('closed')
+      await settle()
+
+      expect(engine.endSession).toHaveBeenCalledTimes(2)
+
+      await management.destroy()
+
+      expect(engine.endSession).toHaveBeenLastCalledWith(third, REPORTER)
+      expect(engine.endSession).toHaveBeenCalledTimes(3)
+    })
+
+    it('takes the End a plain view\'s opener writes once that opener completes Pair Verify', async () => {
+      const { engine, service } = harness()
+      const opener = buildEmitterConnection('IPv6', { paired: false })
+      const sessionIdentifier = await connect(service, opener)
+
+      expect(activeSessions(service)).toBe(1)
+
+      vi.spyOn(opener, 'isAuthenticated').mockReturnValue(true)
+      opener.emit(HAPConnectionEvent.AUTHENTICATED, CONTROLLER_USERNAME)
+
+      expect(await end(service, opener, sessionIdentifier)).toEqual({ sessionIdentifier, status: WebRTCStreamingStatus.SUCCESS })
+      expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, REPORTER)
+      expect(activeSessions(service)).toBe(0)
+    })
   })
 
   describe('teardown', () => {
@@ -1059,6 +1212,22 @@ describe('webRTCStreamManagement', () => {
 
       expect(await soliciting).toEqual({ status: WebRTCSolicitOfferStatus.ERROR })
       expect(activeSessions(service)).toBe(0)
+    })
+
+    it('ends a paired view whose writer reads not alive as its offer settles, its close not emitted', async () => {
+      const { engine, service } = harness()
+      const connection = buildEmitterConnection()
+      const slow = deferred<WebRTCOffer>()
+      engine.createOffer.mockReturnValueOnce(slow.promise)
+
+      const soliciting = solicit(service, connection)
+      await settle()
+      const [[request]] = engine.createOffer.mock.calls
+      vi.spyOn(connection, 'isAlive').mockReturnValue(false)
+      slow.resolve({ ...OFFER })
+
+      expect(await soliciting).toEqual({ status: WebRTCSolicitOfferStatus.ERROR })
+      expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(request.sessionIdentifier, REPORTER)
     })
 
     it('ends a session whose connection closes during its answer and answers unknown session identifier with the count 0', async () => {
@@ -1708,6 +1877,63 @@ describe('webRTCStreamManagement', () => {
       expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(offered, REPORTER)
       expect(await reoffer(service, connection, connected)).toEqual({ sessionIdentifier: connected, status: WebRTCStreamingStatus.SUCCESS, sdpAnswer: SDP_ANSWER })
       expect(await answer(service, connection, offered)).toEqual({ sessionIdentifier: offered, status: WebRTCStreamingStatus.UNKNOWN_SESSION_IDENTIFIER })
+    })
+
+    it('ends a plain view whose asker closes during its offer as that offer settles, answering error and raising no problem, and keeps one whose opener '
+      + 'closes after its response offered until its offer expires', async () => {
+      const { problems, reporter } = problemsOf()
+      const { engine, service } = harness({ reporter })
+      const asker = buildEmitterConnection('IPv6', { paired: false })
+      const other = buildEmitterConnection('IPv6', { paired: false })
+      const solicitOffer = service.getCharacteristic(Characteristic.WebRTCSolicitOffer)
+      const slow = deferred<WebRTCOffer>()
+
+      engine.createOffer.mockReturnValueOnce(slow.promise)
+
+      const soliciting = solicit(service, asker)
+
+      await vi.advanceTimersByTimeAsync(0)
+
+      const [[request]] = engine.createOffer.mock.calls
+
+      asker.emit('closed')
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(engine.endSession).not.toHaveBeenCalled()
+      expect(request.signal.aborted).toBe(false)
+
+      slow.resolve({ ...OFFER })
+
+      expect(await soliciting).toEqual({ status: WebRTCSolicitOfferStatus.ERROR })
+      expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(request.sessionIdentifier, reporter)
+      expect(problems).toEqual([])
+      expect(asker.listenerCount('closed')).toBe(0)
+      await expect(solicitOffer.handleGetRequest(asker)).resolves.toBe('')
+      expect(await answer(service, other, request.sessionIdentifier)).toEqual({
+        sessionIdentifier: request.sessionIdentifier,
+        status: WebRTCStreamingStatus.UNKNOWN_SESSION_IDENTIFIER,
+      })
+
+      const opener = buildEmitterConnection('IPv6', { paired: false })
+      const offered = sessionOf(await solicit(service, opener))
+
+      opener.emit('closed')
+      await vi.advanceTimersByTimeAsync(59999)
+
+      expect(opener.listenerCount('closed')).toBe(0)
+      await expect(solicitOffer.handleGetRequest(opener)).resolves.toBe('')
+      expect(engine.endSession).toHaveBeenCalledOnce()
+
+      await vi.advanceTimersByTimeAsync(1)
+
+      expect(engine.endSession).toHaveBeenLastCalledWith(offered, reporter)
+      expect(problems).toEqual([
+        expect.objectContaining({
+          kind: 'view-failed',
+          sentence: `WebRTC session ${offered} had no answer to its offer accepted within 60 seconds. The session ends.`,
+          sessionIdentifier: offered,
+        }),
+      ])
     })
 
     it.each([
@@ -2908,6 +3134,46 @@ describe('webRTCStreamManagement', () => {
       expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, reporterOf(camera))
       expect(second.getCharacteristic(Characteristic.StreamingEnabled).value).toBe(true)
       expect((await solicit(second, connection)).status).toBe(WebRTCSolicitOfferStatus.SUCCESS)
+    })
+
+    it('ends a plain view whose opener closed after its response as its camera is handed a context reading not published, and another at the camera\'s '
+      + 'factory reset, the reset an unpairing runs', async () => {
+      const camera = wiredCamera()
+      const map = configured(camera)
+      const first = webRTCServiceOf(map, FIRST_KEY)
+      const opener = buildEmitterConnection('IPv6', { paired: false })
+      const unpublished = sessionOf(await solicit(first, opener))
+
+      opener.emit('closed')
+      await settle()
+
+      expect(engine.endSession).not.toHaveBeenCalled()
+
+      camera.handleAccessoryContext({
+        accessoryInformation: new Service.AccessoryInformation() as AccessoryInformation,
+        accessoryUUID: NUMBERED_ACCESSORY_UUID,
+        published: false,
+        username: undefined,
+      })
+      await settle()
+
+      expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(unpublished, reporterOf(camera))
+
+      handPublishedContext(camera)
+
+      const next = buildEmitterConnection('IPv6', { paired: false })
+      const reset = sessionOf(await solicit(first, next))
+
+      next.emit('closed')
+      await settle()
+
+      expect(engine.endSession).toHaveBeenCalledOnce()
+
+      camera.handleFactoryReset()
+      await settle()
+
+      expect(engine.endSession).toHaveBeenLastCalledWith(reset, reporterOf(camera))
+      expect(engine.endSession).toHaveBeenCalledTimes(2)
     })
 
     it('emits a streaming enabled change naming its sensor and views from away for a write, a restore and a reset, each before the state-change delegate '
