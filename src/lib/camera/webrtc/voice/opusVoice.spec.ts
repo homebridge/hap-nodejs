@@ -56,67 +56,73 @@ const CASES: Case[] = [
   },
   {
     frames: [
-      [0x80],
+      [0x80, 0x00],
     ],
     name: 'a frame of 10 milliseconds whose flag is set',
     packet: [
       toc(SPEECH_10, 0),
       0x80,
+      0x00,
     ],
     voice: true,
   },
   {
     frames: [
-      [0x40],
+      [0x40, 0x00],
     ],
     name: 'a frame of 10 milliseconds whose second bit alone is set',
     packet: [
       toc(SPEECH_10, 0),
       0x40,
+      0x00,
     ],
     voice: false,
   },
   {
     frames: [
-      [0x40],
+      [0x40, 0x00],
     ],
     name: 'a frame of 40 milliseconds whose second flag alone is set',
     packet: [
       toc(SPEECH_40, 0),
       0x40,
+      0x00,
     ],
     voice: true,
   },
   {
     frames: [
-      [0x20],
+      [0x20, 0x00],
     ],
     name: 'a frame of 40 milliseconds whose third bit alone is set',
     packet: [
       toc(SPEECH_40, 0),
       0x20,
+      0x00,
     ],
     voice: false,
   },
   {
     frames: [
-      [0x20],
+      [0x20, 0x00],
     ],
     name: 'a frame of 60 milliseconds whose third flag alone is set',
     packet: [
       toc(SPEECH_60, 0),
       0x20,
+      0x00,
     ],
     voice: true,
   },
   {
     frames: [
-      [0x10],
+      [0x10, 0x00],
     ],
     name: 'a frame of 60 milliseconds whose fourth bit alone is set',
     packet: [
       toc(SPEECH_60, 0),
       0x10,
+      0x00,
     ],
     voice: false,
   },
@@ -170,15 +176,134 @@ const CASES: Case[] = [
   },
   {
     frames: [
+      [0x80],
+    ],
+    name: 'a frame of 20 milliseconds of one octet whose flag is set',
+    packet: [
+      toc(SPEECH_20, 0),
+      0x80,
+    ],
+    voice: false,
+  },
+  {
+    frames: [
       [0x00, 0x00],
     ],
-    name: 'a frame of no speech layer, of any length',
+    name: 'a frame of the transform layer alone of two zero octets',
     packet: [
       toc(TRANSFORM_20, 0),
       0x00,
       0x00,
     ],
     voice: true,
+  },
+  {
+    frames: [
+      [0xFF, 0xFE],
+    ],
+    name: 'a frame of the transform layer alone opening 0xFF 0xFE, its silence flag set',
+    packet: [
+      toc(TRANSFORM_20, 0),
+      0xFF,
+      0xFE,
+    ],
+    voice: false,
+  },
+  {
+    frames: [
+      [0xFF, 0xFF],
+    ],
+    name: 'a frame of the transform layer alone opening 0xFF 0xFF, its silence flag set',
+    packet: [
+      toc(TRANSFORM_20, 0),
+      0xFF,
+      0xFF,
+    ],
+    voice: false,
+  },
+  {
+    frames: [
+      [0xFF, 0xFD],
+    ],
+    name: 'a frame of the transform layer alone opening 0xFF 0xFD, its silence flag clear',
+    packet: [
+      toc(TRANSFORM_20, 0),
+      0xFF,
+      0xFD,
+    ],
+    voice: true,
+  },
+  {
+    frames: [
+      [0xFE, 0xFF],
+    ],
+    name: 'a frame of the transform layer alone opening 0xFE 0xFF, its silence flag clear',
+    packet: [
+      toc(TRANSFORM_20, 0),
+      0xFE,
+      0xFF,
+    ],
+    voice: true,
+  },
+  {
+    frames: [
+      [0xFF, 0xFE, 0x12, 0x34],
+    ],
+    name: 'a frame of the transform layer alone of four octets opening 0xFF 0xFE, its silence flag set',
+    packet: [
+      toc(TRANSFORM_20, 0),
+      0xFF,
+      0xFE,
+      0x12,
+      0x34,
+    ],
+    voice: false,
+  },
+  {
+    frames: [
+      [0xFF],
+    ],
+    name: 'a frame of the transform layer alone of the one octet 0xFF',
+    packet: [
+      toc(TRANSFORM_20, 0),
+      0xFF,
+    ],
+    voice: false,
+  },
+  {
+    frames: [
+      [0x00],
+    ],
+    name: 'a frame of the transform layer alone of the one octet 0x00',
+    packet: [
+      toc(TRANSFORM_20, 0),
+      0x00,
+    ],
+    voice: false,
+  },
+  {
+    frames: [
+      [0xFF, 0xFE],
+    ],
+    name: 'the silence libopus encodes at fullband, 0xF8 0xFF 0xFE',
+    packet: [
+      0xF8,
+      0xFF,
+      0xFE,
+    ],
+    voice: false,
+  },
+  {
+    frames: [
+      [0xFF, 0xFE],
+    ],
+    name: 'the silence libopus encodes at super-wideband, 0xD8 0xFF 0xFE',
+    packet: [
+      0xD8,
+      0xFF,
+      0xFE,
+    ],
+    voice: false,
   },
   {
     frames: [[]],
@@ -387,6 +512,24 @@ describe('readOpusVoice', () => {
       }).toEqual({ frames, name })
       expect({ name, voice: read.voice }).toEqual({ name, voice })
     }
+  })
+
+  it('reads every frame of two octets of the transform layer alone as voice but the two whose silence flag is set', () => {
+    const silent: string[] = []
+
+    for (let octets = 0; octets <= 0xFFFF; octets++) {
+      const packet = Buffer.from([
+        toc(TRANSFORM_20, 0),
+        octets >> 8,
+        octets & 0xFF,
+      ])
+
+      if (!readOpusVoice(packet).voice) {
+        silent.push(packet.toString('hex', 1))
+      }
+    }
+
+    expect(silent).toEqual(['fffe', 'ffff'])
   })
 
   it('reads a first frame whose length takes two octets', () => {

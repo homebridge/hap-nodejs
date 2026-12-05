@@ -5,6 +5,11 @@ import type { Buffer } from 'node:buffer'
  * range coder writes at uniform odds, which is why RFC 6716 4.2.3 reads them from the most significant bits of the frame's first octet: one flag for each 20
  * milliseconds of speech-layer frame the Opus frame holds, a frame of 10 milliseconds taking one. A stereo frame's mid channel's flags stand first, and
  * those are the ones read.
+ *
+ * A frame of the transform layer alone opens with that layer's silence flag, the first symbol its range coder writes, at odds of one in 32768 (RFC 6716
+ * 4.3, Table 56). A range decoder started on the frame's octets as RFC 6716 4.1.1 and 4.1.2.1 start it reads that flag set exactly when the frame's first
+ * fifteen bits are ones, a first octet of 0xFF and a second of 0xFE or 0xFF, whatever follows, and the reference decoder gives such a frame no energy in any
+ * band. A frame of one octet or none is concealed by the reference decoder as a lost one and never decoded, whatever its configuration.
  */
 
 /**
@@ -35,6 +40,14 @@ const TRANSFORM_FRAME_SIZE_BITS = 0x03
 // three for one of 40 and 60, one flag for each 20 milliseconds.
 const ONE_FLAG = 0x80
 const SPEECH_FLAGS = [ONE_FLAG, ONE_FLAG, 0xC0, 0xE0]
+
+// The silence flag a frame of the transform layer alone opens with is set exactly where the frame's first octet is this one and its second is this floor or
+// above it.
+const SILENCE_FIRST_OCTET = 0xFF
+const SILENCE_SECOND_FLOOR = 0xFE
+
+// The fewest octets of a frame that says anything: the reference decoder conceals a shorter one as a lost frame.
+const LEAST_SAYING_OCTETS = 2
 
 // The frame count octet of a packet of frame count code 3: its first bit marks frames of their own lengths, its second Opus padding, and its last six the
 // number of frames.
@@ -226,11 +239,23 @@ function speechFlags(config: number): number | undefined {
     : SPEECH_FLAGS[config & SPEECH_FRAME_SIZE_BITS]
 }
 
+// Whether one frame says voice, read by the voice activity flags of its configuration's speech layer, or by the silence flag where the configuration carries
+// the transform layer alone.
+function saysVoice(frame: Buffer, flags: number | undefined): boolean {
+  if (frame.length < LEAST_SAYING_OCTETS) {
+    return false
+  }
+
+  return (flags === undefined)
+    ? !((frame[0] === SILENCE_FIRST_OCTET) && (frame[1] >= SILENCE_SECOND_FLOOR))
+    : (frame[0] & flags) !== 0
+}
+
 /**
  * Reads an Opus packet's duration, its frames and whether it says voice. Its duration is its frame count times the frame time its configuration states,
- * a frame of no octets counting as a frame. A frame of a configuration that carries the speech layer says voice when one of its voice activity flags is
- * set, and a packet of a configuration with no speech layer when it holds a frame of any length. A frame of no octets says nothing, and a packet says
- * voice when one of its frames does.
+ * a frame of no octets counting as a frame. A frame of fewer than two octets says nothing. A longer frame of a configuration that carries the speech layer
+ * says voice when one of its voice activity flags is set, and one of the transform layer alone when its silence flag is clear. A packet says voice when one
+ * of its frames does.
  * @param packet - The Opus packet, its table-of-contents octet first.
  * @returns The packet's duration, frames and whether it says voice, or no duration, no frames and no voice for a packet whose packing runs past its end.
  */
@@ -243,7 +268,7 @@ export function readOpusVoice(packet: Buffer): OpusVoice {
 
   const config = packet[0] >> CONFIG_SHIFT
   const flags = speechFlags(config)
-  const voice = frames.some(frame => (frame.length > 0) && ((flags === undefined) || ((frame[0] & flags) !== 0)))
+  const voice = frames.some(frame => saysVoice(frame, flags))
 
   return { duration: frames.length * frameTime(config) * OPUS_TICKS_PER_MILLISECOND, frames, voice }
 }
