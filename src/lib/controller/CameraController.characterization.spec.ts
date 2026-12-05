@@ -656,7 +656,7 @@ describe('camera controller characterization', () => {
       ])
     })
 
-    it('mirrors the camera state onto the sensors and closes a recording on every write', () => {
+    it('mirrors the camera state onto the sensors and closes a recording at a write that moves it, and at none that leaves it as it stands', () => {
       const camera = configured()
       const recording = camera.recordingManagement!
       const close = vi.fn()
@@ -673,9 +673,8 @@ describe('camera controller characterization', () => {
       expect(camera.occupancyService!.getCharacteristic(Characteristic.StatusActive).value).toBe(false)
       expect(close.mock.calls).toEqual([
         [HDSProtocolSpecificErrorReason.NOT_ALLOWED],
-        [HDSProtocolSpecificErrorReason.NOT_ALLOWED],
       ])
-      expect(statusActive).toHaveBeenCalledTimes(2)
+      expect(statusActive).toHaveBeenCalledOnce()
     })
 
     it('mirrors the camera state onto the sensors of a camera with the block that records nothing, at a change, a restore and a factory reset', () => {
@@ -1114,7 +1113,7 @@ describe('camera controller characterization', () => {
       camera.deserialize(camera.serialize()!)
 
       expect(homeKitCameraActive).toHaveBeenCalledTimes(1)
-      expect(statusActive).toHaveBeenCalledTimes(2)
+      expect(statusActive).toHaveBeenCalledTimes(1)
     })
 
     it('forces every stream on when saved recording state meets a camera without recording', () => {
@@ -1224,8 +1223,8 @@ describe('camera controller characterization', () => {
       camera.handleFactoryReset()
 
       expect(homeKitCameraActive).toHaveBeenCalledTimes(1)
-      expect(motionStatus).toHaveBeenCalledTimes(2)
-      expect(occupancyStatus).toHaveBeenCalledTimes(2)
+      expect(motionStatus).toHaveBeenCalledTimes(1)
+      expect(occupancyStatus).toHaveBeenCalledTimes(1)
     })
 
     it('turns recording on for a restart, the recording gate and the delegate after a plugin update', () => {

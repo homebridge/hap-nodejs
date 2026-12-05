@@ -219,17 +219,45 @@ describe('operating-mode policy', () => {
     ])
   })
 
-  it('runs the subscribers again at an unchanged write', () => {
+  it.each([
+    { projections: 'one projection', withGlobal: false },
+    { projections: 'two projections', withGlobal: true },
+  ])('runs no subscriber, hook or delegate at a write that leaves the field as it stands, with $projections', async ({ withGlobal }) => {
     const subscriber = vi.fn()
-    const { policy, operatingMode } = camera(false)
+    const { policy, operatingMode, changes, saves } = camera(withGlobal)
+    const characteristic = operatingMode.getCharacteristic(Characteristic.HomeKitCameraActive)
     policy.subscribe('homeKitCameraActive', subscriber)
 
     operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.ON)
-    operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.ON)
+    await characteristic.handleSetRequest(Characteristic.HomeKitCameraActive.ON, HUB)
+    await characteristic.handleSetRequest(Characteristic.HomeKitCameraActive.OFF, HUB)
+    operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
 
     expect(subscriber.mock.calls).toEqual([
-      [true],
-      [true],
+      [false],
+    ])
+    expect(changes).toEqual([
+      { field: 'homeKitCameraActive', reason: 'write', value: false },
+    ])
+    expect(saves).toHaveBeenCalledOnce()
+  })
+
+  it('moves the field at a hub\'s write of the value a direct assignment gave one of two projections, the stored value standing before it', async () => {
+    const subscriber = vi.fn()
+    const { policy, operatingMode, global, changes } = camera()
+    const assigned = global.getCharacteristic(Characteristic.HomeKitCameraActive)
+    policy.subscribe('homeKitCameraActive', subscriber)
+
+    assigned.value = Characteristic.HomeKitCameraActive.OFF
+    await assigned.handleSetRequest(Characteristic.HomeKitCameraActive.OFF, HUB)
+
+    expect(policy.homeKitCameraActive).toBe(false)
+    expect(operatingMode.getCharacteristic(Characteristic.HomeKitCameraActive).value).toBe(Characteristic.HomeKitCameraActive.OFF)
+    expect(subscriber.mock.calls).toEqual([
+      [false],
+    ])
+    expect(changes).toEqual([
+      { field: 'homeKitCameraActive', reason: 'write', value: false },
     ])
   })
 

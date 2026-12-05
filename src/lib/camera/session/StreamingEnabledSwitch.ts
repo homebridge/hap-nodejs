@@ -7,7 +7,8 @@ import { changeReason } from '../OperatingModePolicy.js'
 
 /**
  * One stream service's own Streaming Enabled: it reports each change to the service's hook with the service's sensor and place and the change's value and
- * reason, then calls the state-change delegate that persists it, and writes a restored value and the reset each under its own reason. The owner registers
+ * reason, then calls the state-change delegate that persists it, and writes a restored value and the reset each under its own reason. A write or an
+ * update that leaves the value as it stands reports nothing, while the owner's restore and reset report the value each writes. The owner registers
  * the listener at the point its own order needs and names what a change to false runs first, because the release of every held answer and the end of every
  * session must come before the hook and the delegate, whose throw would otherwise leave them undone: an owner whose policy listener ends its sessions
  * registers after that listener, and one that ends its own sessions passes that work to the listener.
@@ -43,12 +44,17 @@ export class StreamingEnabledSwitch {
   }
 
   /**
-   * Registers the switch's listener of Streaming Enabled. A change to false runs `onDisabled` first; each change then reaches the hook, reporting the
-   * restore's or the reset's reason for the owner's own writes and a write's or an update's for every other change, and then the state-change delegate.
+   * Registers the switch's listener of Streaming Enabled. A change that leaves the value as it stands runs nothing, unless it is the owner's own restore or
+   * reset. A change to false runs `onDisabled` first; each change then reaches the hook, reporting the restore's or the reset's reason for the owner's own
+   * writes and a write's or an update's for every other change, and then the state-change delegate.
    * @param onDisabled - What a change to false runs before the hook and the state-change delegate, for an owner that ends its own sessions.
    */
   listen(onDisabled?: () => void): void {
-    this.characteristic.on(CharacteristicEventTypes.CHANGE, ({ newValue, reason }) => {
+    this.characteristic.on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue, reason }) => {
+      if ((this.ownChange === undefined) && (!!newValue === !!oldValue)) {
+        return
+      }
+
       if (!newValue) {
         onDisabled?.()
       }

@@ -988,20 +988,22 @@ export enum CameraControllerEvents {
   SPEAKER_PROPERTIES_CHANGED = 'speaker-change',
   /**
    * Emitted once for each change of an operating-mode field, whichever characteristic carried it, with the field, its value and the reason, after the
-   * field's side effects. A write that leaves the value unchanged emits it again. A restore and a factory reset store every field first and then emit once
-   * for each, in the order they write the fields, while a characteristic's own change event arrives as each field is stored, which is why a plugin reads the camera's
-   * whole state at this event. A field a listener writes to another value while a restore or a reset emits stands, emitted by that write alone. A field
-   * written from a characteristic's own change listener while a restore or a reset still stores is emitted at once, the camera's state part restored, and a
-   * field later in their order then takes their value and is emitted again. Plugins keep writing a field through its characteristic. Each listener is called
-   * in turn and the library waits on none: a throw or a rejection is a `plugin-failure` problem on the channel of a camera with the camera capabilities
-   * block and is logged on any other camera, the next listener is still called, and the write is answered as it stands.
+   * field's side effects. A write or an update that leaves the value as it stands emits nothing. A restore and a factory reset store every field first and
+   * then emit once for each, unchanged ones among them, in the order they write the fields, while a characteristic's own change event arrives as each field
+   * is stored, which is why a plugin reads the camera's whole state at this event. A field a listener writes to another value while a restore or a reset
+   * emits stands, emitted by that write alone. A field written from a characteristic's own change listener while a restore or a reset still stores is
+   * emitted at once, the camera's state part restored, and a field later in their order then takes their value and is emitted again. Plugins keep writing a
+   * field through its characteristic. Each listener is called in turn and the library waits on none: a throw or a rejection is a `plugin-failure` problem on
+   * the channel of a camera with the camera capabilities block and is logged on any other camera, the next listener is still called, and the write is
+   * answered as it stands.
    */
   OPERATING_MODE_CHANGED = 'operating-mode-change',
   /**
    * Emitted once for each change of a video sensor's Camera Multi-Tier RTP Stream Management or Camera WebRTC Stream Management `StreamingEnabled`, with
    * a {@link StreamingEnabledChange} naming the sensor and whether the change is for views at home or from away, with its value and the reason, before the
-   * state-change delegate. A write that leaves the value unchanged emits it again. Each listener is called in turn and the library waits on none: a throw or
-   * a rejection is a `plugin-failure` problem on the camera's channel and the next listener is still called.
+   * state-change delegate. A write or an update that leaves the value as it stands emits nothing, and a restore and a factory reset emit the value they
+   * write. Each listener is called in turn and the library waits on none: a throw or a rejection is a `plugin-failure` problem on the camera's channel and
+   * the next listener is still called.
    */
   STREAMING_ENABLED_CHANGED = 'streaming-enabled-change',
   /**
@@ -3200,9 +3202,10 @@ export class CameraController extends EventEmitter implements SerializableContro
     dispatchEvent(this, CameraControllerEvents.SNAPSHOT_REFUSED, this.reporter, { cause, ...named })
   }
 
-  /* The kind of snapshot the user switched off that a request's reason asks for, read as the legacy gate reads the switches: an event snapshot while Event
-   * Snapshots Active is off, a periodic one while Periodic Snapshots Active is off, and one naming no reason while either is off. A reason that names
-   * neither kind reads as none, as the data stream reads its request's reason. A request answers alike over a resource request and the data stream.
+  /* The kind of snapshot the user switched off that a request's reason asks for, the one reading of the switches the camera's snapshot gate and the legacy
+   * gate share: an event snapshot while Event Snapshots Active is off, a periodic one while Periodic Snapshots Active is off, and one naming no reason
+   * while either is off. A reason that names neither kind reads as none, as the data stream reads its request's reason. A request answers alike over a
+   * resource request and the data stream.
    */
   private snapshotKindOff(reason?: ResourceRequestReason): 'event' | 'periodic' | undefined {
     if (!this.operatingMode.eventSnapshotsActive && (reason !== ResourceRequestReason.PERIODIC)) {
@@ -3249,24 +3252,11 @@ export class CameraController extends EventEmitter implements SerializableContro
         return HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE
       }
 
-      if (!this.operatingMode.eventSnapshotsActive) {
-        if (reason == null) {
-          debug('[%s] Rejecting snapshot as reason is required due to disabled event snapshots.', accessoryName)
-          return HAPStatus.INSUFFICIENT_PRIVILEGES
-        } else if (reason === ResourceRequestReason.EVENT) {
-          debug('[%s] Rejecting snapshot as event snapshots are disabled.', accessoryName)
-          return HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE
-        }
-      }
+      const switchedOff = this.snapshotKindOff(reason)
 
-      if (!this.operatingMode.periodicSnapshotsActive) {
-        if (reason == null) {
-          debug('[%s] Rejecting snapshot as reason is required due to disabled periodic snapshots.', accessoryName)
-          return HAPStatus.INSUFFICIENT_PRIVILEGES
-        } else if (reason === ResourceRequestReason.PERIODIC) {
-          debug('[%s] Rejecting snapshot as periodic snapshots are disabled.', accessoryName)
-          return HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE
-        }
+      if (switchedOff !== undefined) {
+        debug('[%s] Rejecting snapshot as %s snapshots are disabled.', accessoryName, switchedOff)
+        return HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE
       }
     }
 
