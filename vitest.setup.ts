@@ -10,8 +10,8 @@ import { HAPStorage } from './src/lib/model/HAPStorage.js'
 // static properties like Service.Lightbulb only exist once the definitions are loaded, as src/index.ts does first
 import './src/lib/definitions/index.js'
 
-// Jest picked up __mocks__/bonjour-hap.ts for every test file on its own; vitest needs to be told
-vi.mock('bonjour-hap')
+// Jest picked up __mocks__/@homebridge/bonjour.ts for every test file on its own; vitest needs to be told
+vi.mock('@homebridge/bonjour')
 
 // Redirect the HAPStorage singleton into a fresh temporary directory for every test file,
 // so suites which exercise persistence (e.g. through Accessory.publish()) never touch

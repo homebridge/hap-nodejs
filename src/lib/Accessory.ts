@@ -312,7 +312,7 @@ export enum MDNSAdvertiser {
    */
   CIAO = 'ciao',
   /**
-   * Use the `bonjour-hap` module as advertiser.
+   * Use the `@homebridge/bonjour` module as advertiser.
    */
   BONJOUR = 'bonjour-hap',
   /**

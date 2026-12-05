@@ -40,11 +40,12 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - fix(advertiser): release the mDNS responder when a goodbye fails (#1156) (@hjdhjd)
 - feat(definitions): add apple's new camera definitions from the latest v891 metadata
 - chore(deps): dependency updates
+- refactor(advertiser): use `@homebridge/bonjour` from `bonjour-hap`
 
 ### Homebridge Dependencies
 
-- `@homebridge/ciao` @ `v1.4.1`
-- `bonjour-hap` @ `v3.11.1`
+- `@homebridge/bonjour` @ `v4.0.0`
+- `@homebridge/ciao` @ `v1.4.2`
 - `fast-srp-hap` @ `v2.0.5`
 
 ## v2.3.1 (2026-11-27)

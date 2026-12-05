@@ -1,5 +1,5 @@
 # Refresh Homebridge Upstream Dependencies
-# Bumps upstream Homebridge packages (ciao, bonjour-hap, fast-srp-hap) on the highest alpha-* / beta-* branch via a PR that
+# Bumps upstream Homebridge packages (ciao, bonjour, fast-srp-hap) on the highest alpha-* / beta-* branch via a PR that
 # auto-merges when the branch's required checks pass; merging publishes a prerelease.
 # Runs daily at 05:17 UTC for all streams; each branch holds its own bot config.
 name: Refresh Homebridge Upstream Dependencies
