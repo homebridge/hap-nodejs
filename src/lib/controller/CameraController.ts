@@ -1916,9 +1916,9 @@ export class CameraController extends EventEmitter implements SerializableContro
 
   protected _initWithServices(serviceMap: CameraControllerServiceMap): { serviceMap: CameraControllerServiceMap, updated: boolean } {
     // Each capability reconciles its own keys, in this order: the sensor reconcilers link their services to the recording service the recording reconciler
-    // adopts or creates, and the capability key sweep follows every reconciler that claims a prefixed key, the multi-tier and WebRTC stream services' among
-    // them. The class that owns a capability's keys walks them, and the controller hands it the factory that wires what it builds. Every reconciler runs,
-    // whatever an earlier one answered.
+    // adopts or creates, the recording service then drops the links to sensors that are no longer the camera's, and the capability key sweep follows every
+    // reconciler that claims a prefixed key, the multi-tier and WebRTC stream services' among them. The class that owns a capability's keys walks them, and the
+    // controller hands it the factory that wires what it builds. Every reconciler runs, whatever an earlier one answered.
     const reconcilers: ServiceMapReconciler[] = [
       map => RTPStreamManagement.reconcile(map, this.legacy?.streamCount ?? 0, (index, service) => this.createStreamManagement(index, service)),
       map => this.reconcileMicrophone(map),
@@ -1926,6 +1926,7 @@ export class CameraController extends EventEmitter implements SerializableContro
       map => this.reconcileRecordingServices(map),
       map => this.reconcileMotionSensor(map),
       map => this.reconcileOccupancySensor(map),
+      () => this.unlinkReplacedSensors(),
       ...this.capabilityReconcilers(),
       map => this.reconcileCapabilityKeys(map),
       map => this.migrateFromDoorbell(map),
@@ -2106,8 +2107,8 @@ export class CameraController extends EventEmitter implements SerializableContro
   /* The rule the motion and the occupancy sensor share. A sensor its option leaves out is deleted from the map. A boolean option adopts the saved sensor or
    * creates one and inserts it under its key, which is why the accessory adds it through the map as it adds any service a restore inserts. A service option is the
    * plugin's own sensor, which the plugin restores itself, and a saved sensor it replaces is deleted from the map. A deleted sensor is unlinked from the
-   * recording service first, and the wanted sensor is marked active and linked to it. A created sensor can sit beside an external sensor an earlier run
-   * linked, which stays linked, because the map never held it.
+   * recording service first, and the wanted sensor is marked active and linked to it. An external sensor an earlier run linked is not in the map, which is
+   * why unlinkReplacedSensors unlinks it once both sensors are reconciled.
    */
   private reconcileSensor(
     serviceMap: CameraControllerServiceMap,
@@ -2151,6 +2152,27 @@ export class CameraController extends EventEmitter implements SerializableContro
     service.setCharacteristic(Characteristic.StatusActive, true)
     recordingService?.addLinkedService(service)
     return { service, modified }
+  }
+
+  /* A restored recording service keeps the links it was saved with. A sensor the plugin supplied in an earlier run is not in the map, so when the plugin has
+   * replaced or dropped it since, it is still linked and still triggers recordings beside the camera's current sensors. The controller owns the recording
+   * service's sensor links, which is why every motion or occupancy sensor linked to it that is not the camera's own sensor of that type is unlinked, one the
+   * plugin linked there itself among them. The service stays on the accessory, and the map is unchanged.
+   */
+  private unlinkReplacedSensors(): boolean {
+    const recordingService = this.recordingManagement?.recordingManagementService
+    if (!recordingService) {
+      return false
+    }
+
+    for (const linked of [...recordingService.linkedServices]) {
+      if ((linked.UUID === Service.MotionSensor.UUID && linked !== this.motionService)
+        || (linked.UUID === Service.OccupancySensor.UUID && linked !== this.occupancyService)) {
+        recordingService.removeLinkedService(linked)
+      }
+    }
+
+    return false
   }
 
   // Every key under the capability prefix that the configured block does not claim is deleted, and a camera restored without the block keeps no orphaned
