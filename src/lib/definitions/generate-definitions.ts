@@ -26,6 +26,7 @@ import {
   ServiceNameOverrides,
   ServiceSinceInformation,
 } from './generator-configuration.js'
+import { generatorSpans } from './generator-spans.js'
 
 import './CharacteristicDefinitions.js'
 
@@ -850,63 +851,24 @@ function rewriteProperties(className: string, properties: [key: string, value: G
   const file = fs.readFileSync(filePath, { encoding: 'utf8' })
   const lines = file.split('\n')
 
-  let i = 0
-
-  let importStart = -1
-  let importEnd = -1
-  let foundImport = false
-
-  for (; i < lines.length; i++) {
-    const line = lines[i]
-    if (line === 'import type {') {
-      importStart = i // save last import start;
-    } else if (/^\} from ['"]\.\/definitions(?:\/index\.js)?['"];?$/.test(line)) {
-      importEnd = i
-      foundImport = true
-      break
-    }
-  }
-  if (!foundImport) {
-    throw new Error('Could not find import section!')
-  }
-
-  let startIndex = -1
-  let stopIndex = -1
-
-  for (; i < lines.length; i++) {
-    if (lines[i] === '  // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-') {
-      startIndex = i
-      break
-    }
-  }
-  if (startIndex === -1) {
-    throw new Error('Could not find start pattern in file!')
-  }
-  for (; i < lines.length; i++) {
-    if (lines[i] === '  // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=') {
-      stopIndex = i
-      break
-    }
-  }
-  if (stopIndex === -1) {
-    throw new Error('Could not find stop pattern in file!')
-  }
+  // The spans are read whole before any line moves: a file whose spans cannot be read throws here, before the first file is written, and every
+  // generated file is left as it was.
+  const spans = generatorSpans(lines)
 
   // The import block takes the natural order perfectionist/sort-named-imports checks, where PM2_5Density precedes PM10Density, while the static
   // properties below keep the plain localeCompare order the corpus was written in.
-  const importSize = importEnd - importStart - 1
+  const importSize = spans.imports.end - spans.imports.start - 1
   const naturalOrder = new Intl.Collator('en', { numeric: true }).compare
   const newImports = properties
     .filter(([key, value]) => key === value.className)
     .map(([key]) => key)
     .sort(naturalOrder)
     .map(key => `  ${key},`)
-  lines.splice(importStart + 1, importSize, ...newImports) // remove current imports
+  lines.splice(spans.imports.start + 1, importSize, ...newImports) // remove current imports
 
   const importDelta = newImports.length - importSize
-
-  startIndex += importDelta
-  stopIndex += importDelta
+  const startIndex = spans.properties.start + importDelta
+  const stopIndex = spans.properties.end + importDelta
 
   const amount = stopIndex - startIndex - 1
   const newContentLines = properties.map(([key, value]) => {

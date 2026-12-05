@@ -1,0 +1,77 @@
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { describe, expect, it } from 'vitest'
+
+import { generatorSpans } from './generator-spans.js'
+
+const START = '  // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-'
+const STOP = '  // =-=-=-=-=-=-=-=-=-=-=-=-=-=-='
+
+// A class file's lines in the layout the generator rewrites, its definitions import opened by the line given.
+function classFile(before: string[], opener: string[]): string[] {
+  return [
+    ...before,
+    ...opener,
+    '  Lightbulb,',
+    '  Switch,',
+    '} from \'./definitions/index.js\'',
+    'import type { IdentifierCache } from \'./model/IdentifierCache.js\'',
+    '',
+    'export class Service {',
+    START,
+    '  public static Lightbulb: typeof Lightbulb',
+    '  public static Switch: typeof Switch',
+    STOP,
+    '}',
+  ]
+}
+
+describe('generatorSpans', () => {
+  it.each(['Characteristic', 'Service'])('maps the %s class file as it stands to its definitions import and its static properties', (className) => {
+    const lines = fs.readFileSync(path.resolve(import.meta.dirname, `../${className}.ts`), 'utf8').split('\n')
+    const { imports, properties } = generatorSpans(lines)
+    const members = lines.slice(imports.start + 1, imports.end).map(line => line.trim().slice(0, -1))
+    // The generator imports each class a static property names under its own name, and a deprecated name's property imports nothing of its own.
+    const classes = lines.slice(properties.start + 1, properties.end).flatMap((line) => {
+      const [, key, type] = /^ {2}public static (\w+): typeof (\w+)$/.exec(line) ?? []
+
+      return key !== undefined && key === type
+        ? [key]
+        : []
+    })
+
+    expect(lines[imports.start]).toBe('import type {')
+    expect(lines[imports.end]).toBe('} from \'./definitions/index.js\'')
+    expect(lines[properties.start]).toBe(START)
+    expect(lines[properties.end]).toBe(STOP)
+    expect(imports.end).toBeLessThan(properties.start)
+    expect(members.length).toBeGreaterThan(0)
+    expect(members.toSorted()).toEqual(classes.toSorted())
+  })
+
+  it('throws for a definitions import whose opener shares its first member\'s line, after another module\'s whole import block', () => {
+    const lines = classFile([
+      'import type {',
+      '  CharacteristicValue,',
+      '  Nullable,',
+      '} from \'../types.js\'',
+    ], ['import type { Accessory,'])
+
+    expect(() => generatorSpans(lines)).toThrow('The import section closing at line 8 does not open with an \'import type {\' line followed only by its members.')
+  })
+
+  it('takes the definitions import\'s own opener where another module\'s import block stands before it', () => {
+    const lines = classFile([
+      'import type {',
+      '  CharacteristicValue,',
+      '  Nullable,',
+      '} from \'../types.js\'',
+    ], ['import type {'])
+
+    expect(generatorSpans(lines)).toEqual({
+      imports: { start: 4, end: 7 },
+      properties: { start: 11, end: 14 },
+    })
+  })
+})
