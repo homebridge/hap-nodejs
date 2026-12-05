@@ -1054,4 +1054,94 @@ describe('webRTCEngine over the loopback interface', () => {
       expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`The viewer of WebRTC session ${offerRequest.sessionIdentifier} accepted none `
         + 'of its video sections. The session ends.'))
     }, 20000)
+
+  it('serves a plain view whose answer comes through a camera\'s webrtc service on an unpaired connection other than its asker\'s, sending on past both '
+    + 'connections\' close and ending through that service at its far end\'s close', async () => {
+    const { CameraController, Characteristic } = await import('../../../index.js')
+    const {
+      endsOf,
+      handPublishedContext,
+      SECOND_VIDEO_SENSOR,
+      scriptedTierDelegate,
+      streamsOf,
+      twoSensorCameraOptions,
+    } = await import('../../../test-utils/cameraFixtures.js')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const delegate = scriptedTierDelegate()
+    const options = twoSensorCameraOptions()
+    const camera = new CameraController({
+      ...options,
+      cameraCapabilities: {
+        ...options.cameraCapabilities!,
+        streaming: {
+          ...options.cameraCapabilities!.streaming,
+          delegate,
+        },
+        webrtc: {},
+      },
+    })
+
+    onTestFinished(() => {
+      camera.handleControllerRemoved()
+    })
+
+    const sensorUUID = SECOND_VIDEO_SENSOR.uuid.toLowerCase()
+    const service = camera.constructServices()[`cameraCapabilities:webRTCStream:${sensorUUID}`] as CameraWebRTCStreamManagement
+    const asker = buildEmitterConnection('IPv6', { paired: false })
+    const answering = buildEmitterConnection('IPv6', { paired: false })
+    const activeSessions = (): unknown => service.getCharacteristic(Characteristic.WebRTCNumberOfActiveSessions).value
+    const solicit = encodeWebRTCSolicitOfferRequest({
+      options: { sframeEnabled: false },
+    })
+
+    camera.configureServices()
+    handPublishedContext(camera)
+
+    const solicited = decodeWebRTCSolicitOfferResponse(await service.getCharacteristic(Characteristic.WebRTCSolicitOffer).handleSetRequest(solicit,
+      asker) as string)
+    const { sdpOffer, sessionIdentifier } = solicited as Extract<typeof solicited, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>
+    const [firstTierSSRC] = ssrcsOf(sdpOffer)
+    const far = await farEnd()
+    const received: werift.RtpPacket[] = []
+
+    await far.setRemoteDescription({ sdp: sdpOffer, type: 'offer' })
+    await far.setLocalDescription(await far.createAnswer())
+    far.dtlsTransports[0].onRtp.subscribe((packet) => {
+      if (packet.header.ssrc === firstTierSSRC) {
+        received.push(packet)
+      }
+    })
+
+    expect(decodeWebRTCSessionStatusResponse(await service.getCharacteristic(Characteristic.WebRTCProvideAnswer).handleSetRequest(
+      encodeWebRTCProvideAnswerRequest({
+        additionalCandidates: [],
+        sdpAnswer: answerOf(far),
+        sessionIdentifier,
+      }),
+      answering,
+    ) as string)).toEqual({
+      sessionIdentifier,
+      status: WebRTCStreamingStatus.SUCCESS,
+    })
+
+    await until(() => (delegate.tierDemandStarted.mock.calls.length === 3) && (far.connectionState === 'connected'), realTimePause)
+
+    asker.emit('closed')
+    answering.emit('closed')
+    await new Promise(resolve => setTimeout(resolve, 100))
+
+    writeTierFrame(streamsOf(delegate, 1)[0], 'video', {
+      data: withParameterSets(picture(300, 1)),
+      keyframe: true,
+      time: 0,
+    })
+    await until(() => received.length > 0, realTimePause)
+
+    expect(activeSessions()).toBe(1)
+
+    await far.close()
+    await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
+
+    expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] WebRTC session ${sessionIdentifier} had its DTLS transport closed. The session ends.`)
+  }, 20000)
 })

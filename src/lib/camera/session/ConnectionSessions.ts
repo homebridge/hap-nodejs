@@ -5,15 +5,21 @@ import type { DebugWriter } from '../diagnostics/CameraReporter.js'
 import { HAPConnectionEvent } from '../../util/eventedhttp.js'
 import { releaseControlPointAnswers } from './controlPoint.js'
 
-// One connection's close listener and the identifiers of the sessions it opened.
+// One connection's close listener and the identifiers of the sessions bound to it.
 interface ConnectionEntry {
   readonly identifiers: Set<string>
   readonly listener: () => void
 }
 
 /**
- * A session as the session table holds it: its identifier, the HAP connection that opened it, and the disposal the table's exit runs. The disposal opens
- * with {@link ConnectionSessions.beginDisposal} and does nothing more when that answers false.
+ * How a session is bound: `connection`, to the HAP connection that opened it, which alone commands it and whose close ends it, or `identifier`, to its
+ * identifier, which a command names on any alive connection, and which no connection's close ends.
+ */
+export type SessionBinding = 'connection' | 'identifier'
+
+/**
+ * A session as the session table holds it: its identifier, the HAP connection that opened it, its binding, and the disposal the table's exit runs. The
+ * disposal opens with {@link ConnectionSessions.beginDisposal} and does nothing more when that answers false.
  */
 export interface TableSession extends AsyncDisposable {
   /**
@@ -21,16 +27,23 @@ export interface TableSession extends AsyncDisposable {
    */
   readonly sessionIdentifier: string
   /**
-   * The HAP connection that opened the session.
+   * The HAP connection that opened the session. The table reads it to bind a session bound to its connection, and only for the exit's address otherwise.
    */
   readonly connection: HAPConnection
+  /**
+   * How the session is bound, a fact of the session from its registration to its exit. A session bound to its connection is reached only by the connection
+   * that opened it and ends at that connection's close. A session bound to its identifier is reached by a command naming it on any alive connection, paired
+   * or not, and no connection's close ends it.
+   */
+  readonly binding: SessionBinding
 }
 
 /**
- * The sessions a stream service holds and the session plane over them: each session keyed by its identifier and tied to the HAP connection that opened
- * it, the mark that the service is destroyed, the reads a write's handler is served by, and the one exit every path that ends a session takes. A
- * connection that closes ends each of its sessions through that exit, and it never leaves a session or a slot behind. Each connection carries one close
- * listener and one extra max-listener slot while it has a session here, however many it opens.
+ * The sessions a stream service holds and the session plane over them: each session keyed by its identifier and bound as it states, the mark that the
+ * service is destroyed, the reads a write's handler is served by, and the one exit every path that ends a session takes. A connection that closes ends
+ * each session bound to it through that exit, and it never leaves a session or a slot behind. Each connection carries one close listener and one extra
+ * max-listener slot while a session here is bound to it, however many it opens. A session bound to its identifier gives its connection neither, since no
+ * connection's close ends it.
  */
 export class ConnectionSessions<Session extends TableSession> {
   private readonly sessions = new Map<string, Session>()
@@ -42,7 +55,7 @@ export class ConnectionSessions<Session extends TableSession> {
 
   /**
    * Holds one stream service's sessions.
-   * @param service - The service whose control points hold the answers the table releases: a connection's when one of its sessions ends, and every one
+   * @param service - The service whose control points hold the answers the table releases: a connection's when a session bound to it ends, and every one
    * when every session ends.
    * @param debug - The owner's debug writer. The exit's debug event goes on the owner's debug name's channel.
    * @param kind - The word the exit's debug event names a session by, such as `WebRTC`.
@@ -61,30 +74,35 @@ export class ConnectionSessions<Session extends TableSession> {
   }
 
   /**
-   * Registers a session under its identifier and ties it to its connection, adding the connection's close listener with its first session. An identifier a
-   * registered session holds is refused with an `Error` and the table left as it was, because a caller checks the table first and only a defect reaches it.
+   * Registers a session under its identifier. A session bound to its connection is tied to that connection, which gains its close listener with the first
+   * session bound to it, and a session bound to its identifier is registered under its identifier alone, its connection given no listener and no slot. An
+   * identifier a registered session holds is refused with an `Error` and the table left as it was, because a caller checks the table first and only a
+   * defect reaches it.
    * @param session - The session, whose identifier is unique among the registered sessions.
    */
   add(session: Session): void {
-    const { connection, sessionIdentifier } = session
+    const { binding, connection, sessionIdentifier } = session
 
     if (this.sessions.has(sessionIdentifier)) {
       throw new Error(`The session identifier ${sessionIdentifier} is registered already, and the table refuses a second session under it.`)
     }
 
-    let entry = this.connections.get(connection)
+    if (binding === 'connection') {
+      let entry = this.connections.get(connection)
 
-    if (!entry) {
-      entry = {
-        identifiers: new Set(),
-        listener: () => this.handleClosed(connection),
+      if (!entry) {
+        entry = {
+          identifiers: new Set(),
+          listener: () => this.handleClosed(connection),
+        }
+        this.connections.set(connection, entry)
+        connection.setMaxListeners(connection.getMaxListeners() + 1)
+        connection.on(HAPConnectionEvent.CLOSED, entry.listener)
       }
-      this.connections.set(connection, entry)
-      connection.setMaxListeners(connection.getMaxListeners() + 1)
-      connection.on(HAPConnectionEvent.CLOSED, entry.listener)
+
+      entry.identifiers.add(sessionIdentifier)
     }
 
-    entry.identifiers.add(sessionIdentifier)
     this.sessions.set(sessionIdentifier, session)
   }
 
@@ -107,7 +125,8 @@ export class ConnectionSessions<Session extends TableSession> {
   }
 
   /**
-   * Removes a session, and with a connection's last session its close listener and its extra max-listener slot.
+   * Removes a session, and with the last session bound to a connection that connection's close listener and its extra max-listener slot. A session bound
+   * to its identifier touches no connection's entry.
    * @param sessionIdentifier - The session's identifier.
    * @returns The removed session, or `undefined` when none was registered under the identifier.
    */
@@ -120,15 +139,17 @@ export class ConnectionSessions<Session extends TableSession> {
 
     this.sessions.delete(sessionIdentifier)
 
-    const { connection } = session
-    const connectionEntry = this.connections.get(connection)!
+    if (session.binding === 'connection') {
+      const { connection } = session
+      const connectionEntry = this.connections.get(connection)!
 
-    connectionEntry.identifiers.delete(sessionIdentifier)
+      connectionEntry.identifiers.delete(sessionIdentifier)
 
-    if (connectionEntry.identifiers.size === 0) {
-      this.connections.delete(connection)
-      connection.removeListener(HAPConnectionEvent.CLOSED, connectionEntry.listener)
-      connection.setMaxListeners(connection.getMaxListeners() - 1)
+      if (connectionEntry.identifiers.size === 0) {
+        this.connections.delete(connection)
+        connection.removeListener(HAPConnectionEvent.CLOSED, connectionEntry.listener)
+        connection.setMaxListeners(connection.getMaxListeners() - 1)
+      }
     }
 
     return session
@@ -161,7 +182,10 @@ export class ConnectionSessions<Session extends TableSession> {
   }
 
   /**
-   * The session a command names, when the handler serves its writer and the writer opened it. A command from any other connection finds none.
+   * The session a command names, when the handler serves its writer and the session's binding lets the writer reach it. A session bound to its connection
+   * is reached by the connection that opened it alone, and a session bound to its identifier by any connection the table serves, its opener or another,
+   * paired or not, whether or not its opener has closed. The table reads no connection's authentication: the HAP server has authorized every write before
+   * its handler runs, by its pairing or by the setup code on a connection that has not completed Pair Verify.
    * @param sessionIdentifier - The identifier the command names.
    * @param connection - The writer's connection.
    * @returns The session, or `undefined` when the command reaches none.
@@ -171,7 +195,7 @@ export class ConnectionSessions<Session extends TableSession> {
       ? this.sessions.get(sessionIdentifier)
       : undefined
 
-    return session?.connection === connection
+    return (session?.binding === 'identifier') || (session?.connection === connection)
       ? session
       : undefined
   }
@@ -197,9 +221,11 @@ export class ConnectionSessions<Session extends TableSession> {
   }
 
   /**
-   * Opens a session's disposal. Removal comes first and guards the rest: a session the table holds goes, and the answers its connection holds on every
-   * control point go with it, another live session's answer on that connection among them, because an answer is held per connection and not per session.
-   * A session the table does not hold is left alone, and so is whatever session is registered under its identifier by then. The second disposal of a
+   * Opens a session's disposal. Removal comes first and guards the rest: a session the table holds goes, and for a session bound to its connection the
+   * answers that connection holds on every control point go with it, another live session's answer on that connection among them, because an answer is
+   * held per connection and not per session. A session bound to its identifier releases no connection's answers: the connections that wrote its commands
+   * can hold another session's answer, each answer goes at its own connection's close, and only the connection that wrote an answer can read it. A
+   * session the table does not hold is left alone, and so is whatever session is registered under its identifier by then. The second disposal of a
    * session whose identifier a later session has taken never removes that later session.
    * @param session - The session whose disposal opens.
    * @returns Whether the table held the session: a disposal that finds it gone has run already and does nothing more.
@@ -210,7 +236,10 @@ export class ConnectionSessions<Session extends TableSession> {
     }
 
     this.remove(session.sessionIdentifier)
-    releaseControlPointAnswers(this.service, session.connection)
+
+    if (session.binding === 'connection') {
+      releaseControlPointAnswers(this.service, session.connection)
+    }
 
     return true
   }
