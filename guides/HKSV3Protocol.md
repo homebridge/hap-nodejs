@@ -390,6 +390,8 @@ The response to Solicit Offer carries an SFrame Configuration: a key of 32 rando
 - A hub keeps a session whose response carries no key. The viewer just never shows a picture.
 - My key IDs carry `0x8000` in their low sixteen bits, as the hub's own do. Nothing I found requires it.
 
+**In HAP-NodeJS** a view asked for on a connection that hasn't completed HAP's Pair Verify is sent without SFrame. Only an accessory published in insecure mode lets such a connection reach the camera, and the library serves it for a web page that shows the camera in a browser. Its Solicit Offer response carries no SFrame Configuration, the picture goes out as plain H.265 RTP and the sound as plain Opus, and its offer is the one a hub gets but for the audio section, which reads `opus/48000/2` and is offered two-way when the camera's plugin takes talkback. The library sends only the sections the browser's answer accepts, and it reads the browser's voice from the audio section when that answer takes it to send, as Talkback From Away describes. A view stays what it started as: a connection that completes Pair Verify partway through doesn't change a view it already asked for.
+
 #### The Answer, And Connecting
 
 The answer arrives as a Provide Answer write. It keeps every section in one bundle, adds a lip-sync group and `a=rtcp-rsize`, returns each video section receive-only with `a=rid:<n> recv` and `a=simulcast:recv <n>`, keeps the `sdes:rtp-stream-id` extension, drops `sdes:mid`, and carries two candidates for the relay, one UDP and one TCP.
@@ -504,7 +506,13 @@ A viewer's voice simply starts arriving. No SDP names it.
 
 You may also see RTCP feedback of format 9. It's RFC 7728's PAUSED indication for the viewer's own voice stream, and it asks nothing of the camera. I only saw it on offers that had no audio section.
 
-**In HAP-NodeJS** a plugin is handed each viewer's voice as one continuous Opus stream. The library starts on whichever stream speaks first, moves to the better one when it carries the talk, and falls back when it stops. A plugin that would rather have the dependable stream alone can say so.
+A browser sends its voice differently. It sends nothing on an audio section unless its answer takes that section to send, two-way or send-only, which an answer can do only where the offer would receive, and then it sends one Opus stream with no SFrame, on the section's own payload type and the SSRC its answer names.
+
+- **A browser offers a microphone only to a page served over HTTPS or opened on the same machine.** A page on a plain `http://` address on the network has no `navigator.mediaDevices` at all, though its view plays.
+- **A browser sends through silence.** In my testing Chrome sent a packet every 20 milliseconds whether or not anyone talked, and kept sending while the microphone's track was disabled. A silent packet took one of two forms: a frame of about 35 bytes whose voice flag is clear, or, in the pauses after talk, a three-byte frame of the transform layer alone, whose first symbol is that layer's silence flag.
+- Chrome dropped the MID header extension from its voice packets after the first few dozen. Find a browser's voice by its payload type, never by the MID.
+
+**In HAP-NodeJS** a plugin is handed each viewer's voice as one continuous Opus stream. The library starts on whichever stream speaks first, moves to the better one when it carries the talk, and falls back when it stops. A plugin that would rather have the dependable stream alone can say so. For a view sent without SFrame, the library offers the audio section two-way when the camera's plugin takes talkback, and the browser's voice reaches the plugin through the same call, one talker for the whole view, from its first packet that says voice to the view's end. A page that talks answers the audio section two-way and keeps its microphone's track disabled, or attaches none, until its user talks, because the first sound it sends starts talkback for the rest of the view.
 
 #### Reading The Signs
 
@@ -525,6 +533,8 @@ A camera is never told whether a picture is on screen. These are the signs that 
 - A stream that stopped for 5, 15 and 25 seconds came back each time, and the picture with it. About 36 seconds after a stream stopped, the hub removed the session's keys, and a stream that came back after that was not shown.
 - A view with three packets in a hundred lost stayed open, and choppy. Views whose loss climbed to ten and then thirty in a hundred were ended about half a minute after it first rose.
 - While a view stays open, the hub solicits again after a session ends, usually within a second.
+
+**In HAP-NodeJS** a view sent without SFrame, the kind a connection that hasn't completed Pair Verify asks for, is found by its session identifier rather than by the connection that asked for it. A client that drives such a view for a web page can send each later write on any connection it opens to the accessory. A write from a connection that hasn't completed Pair Verify carries the accessory's setup code in an `Authorization` header, because an accessory in insecure mode refuses one without it. Once the Solicit Offer response has gone out, closing a connection doesn't end the view. It ends when the client writes End for it, when its own media connection closes or fails, or when its offer goes unanswered for a minute, besides the ends any view has. A browser that closes its own media connection, as a page's `RTCPeerConnection.close()` does, ends its view with no warning. A browser that goes away without closing holds its view, and keeps the camera's encoders running, until the connection times out about half a minute later, and the view then ends with a warning. A page that closes its peer connection, or writes End, when it's hidden ends its view at once.
 
 #### When A Camera Refuses
 
