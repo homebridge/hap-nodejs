@@ -55,7 +55,7 @@
     "lint:fix": "npm run lint -- --fix"
   },
   "dependencies": {
-    "@homebridge/ciao": "1.4.1",
+    "@homebridge/ciao": "1.4.2",
     "bonjour-hap": "3.11.1",
     "dbus-native": "0.16.3",
     "debug": "4.4.3",
