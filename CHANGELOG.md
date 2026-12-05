@@ -46,11 +46,12 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - fix(accessory): keep a cached service on the accessory which a controller hands over to the plugin (#1161) (@ZeliardM)
 - fix(definitions): keep the reader key and the answers of the nfc access control point from other controllers and the cache (#1164) (@ZeliardM)
 - fix(camera): unlink a manually supplied sensor which was replaced or dropped from the recording management of a saved camera (#1162) (@ZeliardM)
+- refactor(advertiser): use `@homebridge/bonjour` from `bonjour-hap`
 
 ### Homebridge Dependencies
 
-- `@homebridge/ciao` @ `v1.4.1`
-- `bonjour-hap` @ `v3.11.1`
+- `@homebridge/bonjour` @ `v4.0.0`
+- `@homebridge/ciao` @ `v1.4.2`
 - `fast-srp-hap` @ `v2.0.5`
 
 ## v2.3.1 (2026-11-27)

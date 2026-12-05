@@ -1,6 +1,6 @@
+import type { Advertisement, Bonjour } from '@homebridge/bonjour'
 import type { CiaoService, MDNSServerOptions, Responder, ServiceTxt } from '@homebridge/ciao'
 import type { InterfaceName, IPAddress } from '@homebridge/ciao/lib/NetworkManager.js'
-import type { Advertisement, Bonjour } from 'bonjour-hap'
 import type { DBusInterface, Message, MessageBus } from 'dbus-native'
 
 import type { AccessoryInfo } from './model/AccessoryInfo.js'
@@ -10,8 +10,8 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 
+import bonjour from '@homebridge/bonjour'
 import ciao, { ServiceEvent, ServiceType } from '@homebridge/ciao'
-import bonjour from 'bonjour-hap'
 import dbus, { variantValue } from 'dbus-native'
 import createDebug from 'debug'
 
@@ -216,7 +216,7 @@ export class CiaoAdvertiser extends EventEmitter implements Advertiser {
 }
 
 /**
- * Advertiser based on the legacy "bonjour-hap" library.
+ * Advertiser based on the legacy "@homebridge/bonjour" library.
  *
  * @group Advertiser
  */
@@ -239,7 +239,7 @@ export class BonjourHAPAdvertiser extends EventEmitter implements Advertiser {
     this.serviceOptions = serviceOptions
 
     this.bonjour = bonjour()
-    debug(`Preparing Advertiser for '${this.accessoryInfo.displayName}' using bonjour-hap backend!`)
+    debug(`Preparing Advertiser for '${this.accessoryInfo.displayName}' using bonjour backend!`)
   }
 
   public initPort(port: number): void {
@@ -249,10 +249,10 @@ export class BonjourHAPAdvertiser extends EventEmitter implements Advertiser {
   public startAdvertising(): Promise<void> {
     assert(!this.destroyed, 'Can\'t advertise on a destroyed bonjour instance!')
     if (this.port == null) {
-      throw new Error('Tried starting bonjour-hap advertisement without initializing port!')
+      throw new Error('Tried starting bonjour advertisement without initializing port!')
     }
 
-    debug(`Starting to advertise '${this.accessoryInfo.displayName}' using bonjour-hap backend!`)
+    debug(`Starting to advertise '${this.accessoryInfo.displayName}' using bonjour backend!`)
 
     if (this.advertisement) {
       // the old advertisement must be gone before the new one is published under the same name
@@ -267,7 +267,7 @@ export class BonjourHAPAdvertiser extends EventEmitter implements Advertiser {
     assert(!this.destroyed, 'Can\'t advertise on a destroyed bonjour instance!')
 
     if (this.accessoryInfo.displayName.includes('.')) {
-      // bonjour-hap splits a name at every dot when it builds the packet, so the name announced is not the one given
+      // bonjour splits a name at every dot when it builds the packet, so the name announced is not the one given
       console.warn(`[${this.accessoryInfo.displayName}] The name contains a dot, so Apple devices will not find this accessory `
         + 'with the "bonjour-hap" advertiser. Remove the dot from the name, or use the "ciao" advertiser.')
     }
@@ -490,10 +490,10 @@ export class AvahiAdvertiser extends EventEmitter implements Advertiser {
 
   public async startAdvertising(): Promise<void> {
     if (this.port == null) {
-      throw new Error('Tried starting Avahi advertisement without initializing port!')
+      throw new Error('Tried starting avahi advertisement without initializing port!')
     }
     if (!this.bus) {
-      throw new Error('Tried to start Avahi advertisement on a destroyed advertiser!')
+      throw new Error('Tried to start avahi advertisement on a destroyed advertiser!')
     }
 
     debug(`Starting to advertise '${this.accessoryInfo.displayName}' using Avahi backend!`)
