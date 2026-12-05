@@ -8,6 +8,7 @@ export default defineConfig({
         'src/accessories/**',
         'src/lib/definitions/generate-definitions.ts',
         'src/lib/definitions/generator-configuration.ts',
+        'src/lib/definitions/generator-spans.ts',
         'src/test-utils/**',
       ],
     },

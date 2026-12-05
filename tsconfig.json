@@ -26,6 +26,7 @@
     "src/accessories/*_accessory.ts",
     "src/accessories/gstreamer-audioProducer.ts",
     "src/lib/definitions/generate-definitions.ts",
-    "src/lib/definitions/generator-configuration.ts"
+    "src/lib/definitions/generator-configuration.ts",
+    "src/lib/definitions/generator-spans.ts"
   ]
 }
