@@ -25,8 +25,10 @@ import {
   SETUP_ENDPOINTS_NARROW_PORTS,
 } from '../../test-utils/cameraFixtures.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
+import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { PairVerifyClient } from '../../test-utils/PairVerifyClient.js'
 import { settle } from '../../test-utils/settle.js'
+import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
 import { Accessory, AccessoryEventTypes, Categories, CharacteristicWarningType, MDNSAdvertiser } from '../Accessory.js'
 import {
   AudioStreamingCodecType,
@@ -254,7 +256,7 @@ describe('RTPStreamManagement', () => {
       (rtp as any)._handleStartStream(Buffer.alloc(0), Buffer.alloc(0), callback)
 
       expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(callback.mock.calls[0][0]).toMatchObject({ hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
     })
 
     it('video configuration missing CODEC_PARAMETERS should not throw', () => {
@@ -270,7 +272,119 @@ describe('RTPStreamManagement', () => {
       }).not.toThrow()
 
       expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(callback.mock.calls[0][0]).toMatchObject({ hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
+    })
+
+    it('should answer a selected stream configuration write cut short, written as a hub does, as an invalid value with one warning of the library\'s', async () => {
+      const accessory = new Accessory('Camera', uuid.generate('rtp stream management spec'))
+      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      accessory.configureController(camera)
+
+      const characteristic = camera.streamManagements[0].getService().getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
+
+      try {
+        expect(await hubWrite(accessory, characteristic, Buffer.from(startTlv(SESSION), 'base64').subarray(0, -1).toString('base64')))
+          .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect(warn.mock.calls).toEqual([
+          [
+            unreadableWriteSentence('Camera', characteristic.displayName),
+          ],
+        ])
+      } finally {
+        warn.mockRestore()
+        accessory.removeController(camera)
+      }
+    })
+
+    it('should answer a reconfigure of the running session whose video parameters cannot be read, written as a hub does, as an invalid value with one '
+      + 'warning of the library\'s', async () => {
+      const accessory = new Accessory('Camera', uuid.generate('rtp stream management reconfigure'))
+      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      recordStreamRequests()
+      accessory.configureController(camera)
+
+      const service = camera.streamManagements[0].getService()
+      const characteristic = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
+
+      try {
+        expect(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv())).toBe(HAPStatus.SUCCESS)
+        expect(await hubWrite(accessory, characteristic, selectedConfiguration(SESSION, START_SESSION, {
+          0x02: START_VIDEO_PARAMETERS,
+          0x03: START_AUDIO_PARAMETERS,
+        }))).toBe(HAPStatus.SUCCESS)
+        expect(await hubWrite(accessory, characteristic, selectedConfiguration(SESSION, RECONFIGURE_SESSION, { 0x02: CUT_SHORT })))
+          .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect(warn.mock.calls).toEqual([
+          [
+            unreadableWriteSentence('Camera', characteristic.displayName),
+          ],
+        ])
+      } finally {
+        warn.mockRestore()
+        vi.restoreAllMocks()
+        accessory.removeController(camera)
+      }
+    })
+
+    // Each one-octet entry a start's reads take is named here with the types that lead to it in the value. The delegate hears no request at a command the
+    // write cannot read, and only the stop of the session at a start the library could not read, which ends the session as any refused start does.
+    it.each(Object.entries({
+      'Command': [0x01, 0x02],
+      'Profile ID': [0x02, 0x02, 0x01],
+      'Level': [0x02, 0x02, 0x02],
+      'Packetization Mode': [0x02, 0x02, 0x03],
+      'Codec Type': [0x03, 0x01],
+      'Channel': [0x03, 0x02, 0x01],
+      'Bit Rate': [0x03, 0x02, 0x02],
+      'Sample Rate': [0x03, 0x02, 0x03],
+    }))('should refuse a start whose %s entry is empty, written as a hub does on a session whose endpoints are set up, as an invalid value with one '
+      + 'warning of the library\'s, no start reaching the delegate and a read answering as it did before', async (entry, path) => {
+      const accessory = new Accessory('Camera', uuid.generate('rtp stream management empty entry'))
+      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const start = Buffer.from(selectedConfiguration(SESSION, START_SESSION, {
+        0x02: START_VIDEO_PARAMETERS,
+        0x03: START_AUDIO_PARAMETERS,
+      }), 'base64')
+
+      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      accessory.configureController(camera)
+
+      const service = camera.streamManagements[0].getService()
+      const characteristic = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
+
+      try {
+        expect(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv())).toBe(HAPStatus.SUCCESS)
+
+        const requests = recordStreamRequests()
+        const before = await characteristic.handleGetRequest()
+
+        expect(await hubWrite(accessory, characteristic, withEmptyEntry(start, path).toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect([
+          requests,
+          await characteristic.handleGetRequest(),
+          warn.mock.calls,
+        ]).toEqual([
+          (entry === 'Command')
+            ? []
+            : [`stop:${SESSION}`],
+          before,
+          [
+            [
+              unreadableWriteSentence('Camera', characteristic.displayName),
+            ],
+          ],
+        ])
+      } finally {
+        warn.mockRestore()
+        vi.restoreAllMocks()
+        accessory.removeController(camera)
+      }
     })
   })
 
@@ -568,7 +682,7 @@ describe('RTPStreamManagement', () => {
       }).not.toThrow()
 
       expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback.mock.calls[0][0]).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(callback.mock.calls[0][0]).toMatchObject({ hapStatus: HAPStatus.INVALID_VALUE_IN_REQUEST, name: 'UnreadableWriteError' })
       expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
       expect(rtp.sessionIdentifier).toBeUndefined()
 

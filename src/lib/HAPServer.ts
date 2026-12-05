@@ -565,7 +565,7 @@ export class HAPServer extends EventEmitter {
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
     }
-    if (!tlvData[TLVValues.SEQUENCE_NUM]) {
+    if (!tlvData[TLVValues.SEQUENCE_NUM]?.length) {
       response.writeHead(HAPPairingHTTPCode.BAD_REQUEST, { 'Content-Type': 'application/pairing+tlv8' })
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
@@ -783,7 +783,7 @@ export class HAPServer extends EventEmitter {
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
     }
-    if (!tlvData[TLVValues.SEQUENCE_NUM]) {
+    if (!tlvData[TLVValues.SEQUENCE_NUM]?.length) {
       response.writeHead(HAPPairingHTTPCode.BAD_REQUEST, { 'Content-Type': 'application/pairing+tlv8' })
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
@@ -949,7 +949,7 @@ export class HAPServer extends EventEmitter {
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
     }
-    if (!objects[TLVValues.METHOD] || !objects[TLVValues.STATE]) {
+    if (!objects[TLVValues.METHOD]?.length || !objects[TLVValues.STATE]?.length) {
       response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return

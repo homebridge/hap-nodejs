@@ -21,6 +21,7 @@ import { Service } from '../Service.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
 import * as tlv from '../util/tlv.js'
+import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import { DataStreamServer } from './DataStreamServer.js'
 
 const debug = createDebug('HAP-NodeJS:DataStream:Management')
@@ -172,14 +173,18 @@ export class DataStreamManagement {
       return
     }
 
-    // A value whose TLV does not decode, like a value missing an entry (answered below), is a malformed write answered as an invalid request, not a throw
-    // which is logged as a bug of the plugin.
+    /* A value the library cannot read is answered as an invalid value with the library's own kind, which the accessory warns of: one whose TLV does not
+     * decode, one missing its Session Command Type, and a Start Session missing its Transport Type or its Controller Key Salt or carrying a salt of
+     * another length than the 32 bytes the specification fixes, a missing entry and an empty one alike. A value the library reads and refuses for what it
+     * states, a command other than Start Session or a transport other than the data stream, is answered as an invalid value with no warning. The
+     * transport and the salt are read for a Start Session alone, so a command the library does not take is answered alike whatever else it carries.
+     */
     let objects: Record<number, Buffer>
     try {
       objects = tlv.decode(Buffer.from(value, 'base64'))
     } catch (error) {
       debug('Received a setup write whose TLV does not decode: %s', errorMessage(error))
-      callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      callback(new UnreadableWriteError())
       return
     }
 
@@ -189,8 +194,15 @@ export class DataStreamManagement {
 
     debug('Received setup write with command %s and transport type %s', SessionCommandType[sessionCommandType], TransportType[transportType])
 
+    if (sessionCommandType === undefined
+      || (sessionCommandType === SessionCommandType.START_SESSION && (transportType === undefined || controllerKeySalt?.length !== 32))) {
+      debug('Received a setup write missing an entry its command reads, or with a salt of other than 32 bytes.')
+      callback(new UnreadableWriteError())
+      return
+    }
+
     if (sessionCommandType === SessionCommandType.START_SESSION) {
-      if (transportType !== TransportType.HOMEKIT_DATA_STREAM || controllerKeySalt?.length !== 32) {
+      if (transportType !== TransportType.HOMEKIT_DATA_STREAM) {
         callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
         return
       }

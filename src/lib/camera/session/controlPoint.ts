@@ -7,6 +7,7 @@ import type { CommandQueue } from './CommandQueue.js'
 import { HAPStatus } from '../../HAPServer.js'
 import { errorMessage } from '../../util/errors.js'
 import { HapStatusError } from '../../util/hapStatusError.js'
+import { UnreadableWriteError } from '../../util/unreadableWriteError.js'
 
 /**
  * Wires a control point's writes. A write without a connection, which only a plugin makes, and a write the decoder refuses are refused with
@@ -50,7 +51,7 @@ export function wireControlPoint<Request, Response extends object>(
         message: errorMessage(error),
         sentence: `${characteristic.displayName} refuses a write it cannot decode: ${errorMessage(error)}`,
       }))
-      throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      throw new UnreadableWriteError()
     }
 
     // The response is encoded inside its command, and a refusal answers from the state the command left, before any later write runs.

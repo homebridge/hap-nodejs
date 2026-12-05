@@ -44,6 +44,7 @@ import { errorMessage, errorStack } from '../util/errors.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { callDelegate, logDelegateFailure, logDelegateRejection } from '../util/promise-utils.js'
 import * as tlv from '../util/tlv.js'
+import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import { debugChannel } from './diagnostics/debugChannels.js'
 import { AudioBitrate } from './index.js'
 import { OperatingModePolicy, writeSensorStatusActive } from './OperatingModePolicy.js'
@@ -1012,7 +1013,15 @@ export class RecordingManagement {
       throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
 
-    const configuration = this.parseSelectedConfiguration(value)
+    // The value is read whole before anything acts on it: one the parse cannot read is a write the library could not read, answered as an invalid value
+    // with the selected configuration left as it stands and the delegate told nothing. The restore reads a stored value through the same parse unguarded.
+    let configuration: CameraRecordingConfiguration
+    try {
+      configuration = this.parseSelectedConfiguration(value)
+    } catch (error) {
+      debug('Received a SelectedCameraRecordingConfiguration write that cannot be read: %s', errorMessage(error))
+      throw new UnreadableWriteError()
+    }
 
     const changed = this.selectedConfiguration?.base64 !== value
 
@@ -1054,29 +1063,29 @@ export class RecordingManagement {
     const prebufferLength = recording[SupportedCameraRecordingConfigurationTypes.PREBUFFER_LENGTH].readInt32LE(0)
     let eventTriggerOptions = recording[SupportedCameraRecordingConfigurationTypes.EVENT_TRIGGER_OPTIONS].readInt32LE(0)
     const mediaContainerConfiguration = tlv.decode(recording[SupportedCameraRecordingConfigurationTypes.MEDIA_CONTAINER_CONFIGURATIONS])
-    const containerType = mediaContainerConfiguration[MediaContainerConfigurationTypes.MEDIA_CONTAINER_TYPE][0]
+    const containerType = mediaContainerConfiguration[MediaContainerConfigurationTypes.MEDIA_CONTAINER_TYPE].readUInt8(0)
     const mediaContainerParameters = tlv.decode(mediaContainerConfiguration[MediaContainerConfigurationTypes.MEDIA_CONTAINER_PARAMETERS])
     const fragmentLength = mediaContainerParameters[MediaContainerParameterTypes.FRAGMENT_LENGTH].readInt32LE(0)
 
-    const videoCodec = video[VideoCodecConfigurationTypes.CODEC_TYPE][0]
+    const videoCodec = video[VideoCodecConfigurationTypes.CODEC_TYPE].readUInt8(0)
     const videoParameters = tlv.decode(video[VideoCodecConfigurationTypes.CODEC_PARAMETERS])
     const videoAttributes = tlv.decode(video[VideoCodecConfigurationTypes.ATTRIBUTES])
 
-    const profile = videoParameters[VideoCodecParametersTypes.PROFILE_ID][0]
-    const level = videoParameters[VideoCodecParametersTypes.LEVEL][0]
+    const profile = videoParameters[VideoCodecParametersTypes.PROFILE_ID].readUInt8(0)
+    const level = videoParameters[VideoCodecParametersTypes.LEVEL].readUInt8(0)
     const videoBitrate = videoParameters[VideoCodecParametersTypes.BITRATE].readInt32LE(0)
     const iFrameInterval = videoParameters[VideoCodecParametersTypes.IFRAME_INTERVAL].readInt32LE(0)
 
     const width = videoAttributes[VideoAttributesTypes.IMAGE_WIDTH].readInt16LE(0)
     const height = videoAttributes[VideoAttributesTypes.IMAGE_HEIGHT].readInt16LE(0)
-    const framerate = videoAttributes[VideoAttributesTypes.FRAME_RATE][0]
+    const framerate = videoAttributes[VideoAttributesTypes.FRAME_RATE].readUInt8(0)
 
-    const audioCodec = audio[AudioCodecConfigurationTypes.CODEC_TYPE][0]
+    const audioCodec = audio[AudioCodecConfigurationTypes.CODEC_TYPE].readUInt8(0)
     const audioParameters = tlv.decode(audio[AudioCodecConfigurationTypes.CODEC_PARAMETERS])
 
-    const audioChannels = audioParameters[AudioCodecParametersTypes.CHANNEL][0]
-    const samplerate = audioParameters[AudioCodecParametersTypes.SAMPLE_RATE][0]
-    const audioBitrateMode = audioParameters[AudioCodecParametersTypes.BIT_RATE][0]
+    const audioChannels = audioParameters[AudioCodecParametersTypes.CHANNEL].readUInt8(0)
+    const samplerate = audioParameters[AudioCodecParametersTypes.SAMPLE_RATE].readUInt8(0)
+    const audioBitrateMode = audioParameters[AudioCodecParametersTypes.BIT_RATE].readUInt8(0)
     const audioBitrate = audioParameters[AudioCodecParametersTypes.MAX_AUDIO_BITRATE].readUInt32LE(0)
 
     const typedEventTriggers: EventTriggerOption[] = []

@@ -6,9 +6,12 @@ import { Buffer } from 'node:buffer'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
+import { hubWrite, unreadableWriteSentence } from '../../../test-utils/hubWrite.js'
 import { deferred } from '../../../test-utils/settle.js'
+import { Accessory } from '../../Accessory.js'
 import { Characteristic, Formats, Perms } from '../../Characteristic.js'
 import { HAPStatus } from '../../HAPServer.js'
+import { Service } from '../../Service.js'
 import * as uuid from '../../util/uuid.js'
 import { CommandQueue } from './CommandQueue.js'
 import { wireControlPoint } from './controlPoint.js'
@@ -67,6 +70,28 @@ describe('wireControlPoint', () => {
     await expect(characteristic.handleSetRequest(MALFORMED, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
     expect(decoder).toHaveBeenCalledExactlyOnceWith(MALFORMED)
     expect(handler).not.toHaveBeenCalled()
+  })
+
+  it('refuses a write the decoder refuses, written as a hub does to a control point on an accessory, as an invalid value with one warning of the '
+    + 'library\'s', async () => {
+    const accessory = new Accessory('Camera', uuid.generate('wireControlPoint accessory'))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    accessory.addService(new Service('Control', uuid.generate('wireControlPoint service'))).addCharacteristic(characteristic)
+
+    try {
+      expect(await hubWrite(accessory, characteristic, MALFORMED)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([handler.mock.calls, warn.mock.calls]).toEqual([
+        [],
+        [
+          [
+            unreadableWriteSentence('Camera', 'Control Point'),
+          ],
+        ],
+      ])
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('answers a decoded write with the encoded response as its write response and on its writer\'s next plain read', async () => {

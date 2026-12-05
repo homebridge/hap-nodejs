@@ -6,13 +6,26 @@ import crypto from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { DataStreamClient, FAKE_SERVER_PORT, setupAnswer, setupWrite, verifiedConnection } from '../../test-utils/dataStreamClient.js'
+import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
+import { Accessory } from '../Accessory.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import * as tlv from '../util/tlv.js'
+import * as uuid from '../util/uuid.js'
 import { DataStreamManagement } from './DataStreamManagement.js'
 
 function setupCharacteristic(management: DataStreamManagement): Characteristic {
   return management.getService().getCharacteristic(Characteristic.SetupDataStreamTransport)
+}
+
+// A management whose service an accessory of its own serves, which a row writes through as a hub does.
+function servedManagement(): { accessory: Accessory, management: DataStreamManagement } {
+  const management = new DataStreamManagement()
+  const accessory = new Accessory('Data Stream Accessory', uuid.generate('data stream management spec'))
+
+  accessory.addService(management.getService())
+
+  return { accessory, management }
 }
 
 describe('DataStreamManagement', () => {
@@ -60,17 +73,21 @@ describe('DataStreamManagement', () => {
   })
 
   it('refuses a write whose TLV is cut short as an invalid value, with no characteristic warning and no session prepared', async () => {
-    const management = new DataStreamManagement()
+    const { accessory, management } = servedManagement()
     const characteristic = setupCharacteristic(management)
     const warning = vi.fn()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
     characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
     // A type and a declared length, and no value after them.
-    await expect(characteristic.handleSetRequest(Buffer.from([0x01, 0x05, 0x00]).toString('base64'), verifiedConnection()))
-      .rejects
-      .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    expect(await hubWrite(accessory, characteristic, Buffer.from([0x01, 0x05, 0x00]).toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
     expect(warning).not.toHaveBeenCalled()
+    expect(warn.mock.calls).toEqual([
+      [
+        unreadableWriteSentence(accessory.displayName, characteristic.displayName),
+      ],
+    ])
     // @ts-expect-error: private access
     expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
   })
@@ -126,27 +143,55 @@ describe('DataStreamManagement', () => {
     management.destroy()
   })
 
-  it.each([
+  it.each<[string, string, Buffer, number]>([
     [
       'without a session command',
+      'one warning',
       tlv.encode(0x02, 0x00, 0x03, Buffer.alloc(32)),
+      1,
     ],
     [
       'without a transport type',
+      'one warning',
       tlv.encode(0x01, 0x00, 0x03, Buffer.alloc(32)),
+      1,
     ],
     [
       'without a controller key salt',
+      'one warning',
       tlv.encode(0x01, 0x00, 0x02, 0x00),
+      1,
     ],
-  ])('should reject a setup write %s as an invalid value', (_title, write) => {
-    const management = new DataStreamManagement()
-    const callback = vi.fn()
+    [
+      'with a salt a byte short',
+      'one warning',
+      tlv.encode(0x01, 0x00, 0x02, 0x00, 0x03, Buffer.alloc(31)),
+      1,
+    ],
+    [
+      'with a salt a byte long',
+      'one warning',
+      tlv.encode(0x01, 0x00, 0x02, 0x00, 0x03, Buffer.alloc(33)),
+      1,
+    ],
+    [
+      'naming a transport other than the data stream',
+      'no warning',
+      tlv.encode(0x01, 0x00, 0x02, 0x01, 0x03, Buffer.alloc(32)),
+      0,
+    ],
+    [
+      'naming a command other than start without a salt',
+      'no warning',
+      tlv.encode(0x01, 0x01, 0x02, 0x00),
+      0,
+    ],
+  ])('should answer a hub\'s setup write %s as an invalid value, with %s and no session prepared', async (_title, _warned, write, warnings) => {
+    const { accessory, management } = servedManagement()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-    // @ts-expect-error: private access
-    management.handleSetupDataStreamTransportWrite(write.toString('base64'), callback, {})
-
-    expect(callback).toHaveBeenCalledExactlyOnceWith(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    expect(await hubWrite(accessory, setupCharacteristic(management), write.toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    expect(warn).toHaveBeenCalledTimes(warnings)
     // @ts-expect-error: private access
     expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
 

@@ -38,6 +38,7 @@ import { errorMessage, errorStack } from '../util/errors.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { epochMillisFromMillisSince2001_01_01Buffer } from '../util/time.js'
 import * as tlv from '../util/tlv.js'
+import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import * as uuid from '../util/uuid.js'
 import {
   DefaultControllerType,
@@ -372,6 +373,102 @@ export declare interface AdaptiveLightingController {
  */
 export interface SerializedAdaptiveLightingControllerState {
   activeTransition: ActiveAdaptiveLightingTransition
+}
+
+// A transition update as a hub's write states it: the characteristic it names, and the transition it sets, absent for a write that names the
+// characteristic alone, which turns adaptive lighting off.
+interface TransitionUpdate {
+  readonly iid: number
+  readonly transition?: ActiveAdaptiveLightingTransition
+}
+
+/* Reads a transition update whole, changing nothing, and throws for a value it cannot read: a missing entry, an empty one and one too short for its
+ * reader. Whether the characteristic it names is the lightbulb's, and whether its curve has the points a transition needs, are the apply's to refuse.
+ */
+function parseTransitionUpdate(buffer: Buffer): TransitionUpdate {
+  const updateTransition = tlv.decode(buffer)
+  const transitionConfiguration = tlv.decode(updateTransition[UpdateValueTransitionConfigurationsTypes.VALUE_TRANSITION_CONFIGURATION])
+  const iid = tlv.readVariableUIntLE(transitionConfiguration[ValueTransitionConfigurationTypes.CHARACTERISTIC_IID])
+
+  const param3 = transitionConfiguration[ValueTransitionConfigurationTypes.UNKNOWN_3]?.readUInt8(0) // when present it is always 1
+  if (!param3) {
+    return { iid }
+  }
+
+  const parametersTLV = tlv.decode(transitionConfiguration[ValueTransitionConfigurationTypes.TRANSITION_PARAMETERS])
+  const curveConfiguration = tlv.decodeWithLists(transitionConfiguration[ValueTransitionConfigurationTypes.TRANSITION_CURVE_CONFIGURATION])
+  // both are integers of variable size (and we answer a read with one): read them by the length which was sent
+  const updateIntervalBuffer = transitionConfiguration[ValueTransitionConfigurationTypes.UPDATE_INTERVAL]
+  const updateInterval = updateIntervalBuffer
+    ? tlv.readVariableUIntLE(updateIntervalBuffer)
+    : undefined
+  const notifyIntervalThreshold = tlv.readVariableUIntLE(transitionConfiguration[ValueTransitionConfigurationTypes.NOTIFY_INTERVAL_THRESHOLD])
+
+  const transitionId = parametersTLV[ValueTransitionParametersTypes.TRANSITION_ID]
+  const startTime = parametersTLV[ValueTransitionParametersTypes.START_TIME]
+  const id3 = parametersTLV[ValueTransitionParametersTypes.UNKNOWN_3] // this may be undefined
+
+  const startTimeMillis = epochMillisFromMillisSince2001_01_01Buffer(startTime)
+  const timeMillisOffset = Date.now() - startTimeMillis
+
+  const transitionCurve: AdaptiveLightingTransitionCurveEntry[] = []
+  let previous: AdaptiveLightingTransitionCurveEntry | undefined
+
+  // decodeWithLists() only returns a list when the type occurred more than once: a curve of one entry is a plain Buffer
+  const transitions: Buffer[] = [curveConfiguration[TransitionCurveConfigurationTypes.TRANSITION_ENTRY]].flat()
+  for (const entry of transitions) {
+    const tlvEntry = tlv.decode(entry)
+
+    const adjustmentFactor = tlvEntry[TransitionEntryTypes.ADJUSTMENT_FACTOR].readFloatLE(0)
+    const value = tlvEntry[TransitionEntryTypes.VALUE].readFloatLE(0)
+
+    const transitionOffset = tlv.readVariableUIntLE(tlvEntry[TransitionEntryTypes.TRANSITION_OFFSET])
+
+    const duration = tlvEntry[TransitionEntryTypes.DURATION]
+      ? tlv.readVariableUIntLE(tlvEntry[TransitionEntryTypes.DURATION])
+      : undefined
+
+    if (previous) {
+      previous.duration = duration
+    }
+
+    previous = {
+      temperature: value,
+      brightnessAdjustmentFactor: adjustmentFactor,
+      transitionTime: transitionOffset,
+    }
+    transitionCurve.push(previous)
+  }
+
+  const adjustmentIID = tlv.readVariableUIntLE((curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID] as Buffer))
+  const adjustmentMultiplierRange = tlv.decode(curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_MULTIPLIER_RANGE] as Buffer)
+  const minAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
+  const maxAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
+
+  return {
+    iid,
+    transition: {
+      iid,
+
+      transitionStartMillis: startTimeMillis,
+      timeMillisOffset,
+
+      transitionId: uuid.unparse(transitionId),
+      transitionStartBuffer: startTime.toString('hex'),
+      id3: id3?.toString('hex'),
+
+      brightnessCharacteristicIID: adjustmentIID,
+      brightnessAdjustmentRange: {
+        minBrightnessValue: minAdjustmentMultiplier,
+        maxBrightnessValue: maxAdjustmentMultiplier,
+      },
+
+      transitionCurve,
+
+      updateInterval: updateInterval ?? 60000,
+      notifyIntervalThreshold,
+    },
+  }
 }
 
 /**
@@ -1149,37 +1246,49 @@ export class AdaptiveLightingController
     )
   }
 
+  /* The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could not
+   * read, answered as an invalid value with adaptive lighting left as it stands. What the value states is then applied, and a request the library read
+   * and refuses for what it says, or a throw of the library's own in that apply step, is answered as it always is.
+   */
   private handleTransitionControlWrite(value: CharacteristicValue): string {
     if (typeof value !== 'string') {
       throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
 
-    const tlvData = tlv.decode(Buffer.from(value, 'base64'))
+    let readIID: number | undefined
+    let update: TransitionUpdate | undefined
+    try {
+      const tlvData = tlv.decode(Buffer.from(value, 'base64'))
+      const readTransition = tlvData[TransitionControlTypes.READ_CURRENT_VALUE_TRANSITION_CONFIGURATION]
+      const updateTransition = tlvData[TransitionControlTypes.UPDATE_VALUE_TRANSITION_CONFIGURATION]
+
+      readIID = readTransition === undefined
+        ? undefined
+        : tlv.readVariableUIntLE(tlv.decode(readTransition)[ReadValueTransitionConfiguration.CHARACTERISTIC_IID])
+      update = updateTransition === undefined
+        ? undefined
+        : parseTransitionUpdate(updateTransition)
+    } catch (error) {
+      debug('[%s] Received a CharacteristicValueTransitionControl write that cannot be read: %s', this.lightbulb.displayName, errorMessage(error))
+      throw new UnreadableWriteError()
+    }
+
     const responseBuffers: Buffer[] = []
 
-    const readTransition = tlvData[TransitionControlTypes.READ_CURRENT_VALUE_TRANSITION_CONFIGURATION]
-    if (readTransition) {
-      const readTransitionResponse = this.handleTransitionControlReadTransition(readTransition)
+    if (readIID !== undefined) {
+      const readTransitionResponse = this.handleTransitionControlReadTransition(readIID)
       if (readTransitionResponse) {
         responseBuffers.push(readTransitionResponse)
       }
     }
-    const updateTransition = tlvData[TransitionControlTypes.UPDATE_VALUE_TRANSITION_CONFIGURATION]
-    if (updateTransition) {
-      const updateTransitionResponse = this.handleTransitionControlUpdateTransition(updateTransition)
-      if (updateTransitionResponse) {
-        responseBuffers.push(updateTransitionResponse)
-      }
+    if (update !== undefined) {
+      responseBuffers.push(this.handleTransitionControlUpdateTransition(update))
     }
 
     return Buffer.concat(responseBuffers).toString('base64')
   }
 
-  private handleTransitionControlReadTransition(buffer: Buffer): Buffer | undefined {
-    const readTransition = tlv.decode(buffer)
-
-    const iid = tlv.readVariableUIntLE(readTransition[ReadValueTransitionConfiguration.CHARACTERISTIC_IID])
-
+  private handleTransitionControlReadTransition(iid: number): Buffer | undefined {
     if (this.activeTransition) {
       if (this.activeTransition.iid !== iid) {
         console.warn(`[${this.lightbulb.displayName}] iid of current adaptive lighting transition (${this.activeTransition.iid
@@ -1231,97 +1340,23 @@ export class AdaptiveLightingController
     }
   }
 
-  private handleTransitionControlUpdateTransition(buffer: Buffer): Buffer {
-    const updateTransition = tlv.decode(buffer)
-    const transitionConfiguration = tlv.decode(updateTransition[UpdateValueTransitionConfigurationsTypes.VALUE_TRANSITION_CONFIGURATION])
-
-    const iid = tlv.readVariableUIntLE(transitionConfiguration[ValueTransitionConfigurationTypes.CHARACTERISTIC_IID])
+  private handleTransitionControlUpdateTransition({ iid, transition }: TransitionUpdate): Buffer {
     if (!this.lightbulb.getCharacteristicByIID(iid)) {
       throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
 
-    const param3 = transitionConfiguration[ValueTransitionConfigurationTypes.UNKNOWN_3]?.readUInt8(0) // when present it is always 1
-    if (!param3) { // if HomeKit just sends the iid, we consider that as "disable adaptive lighting" (assumption)
+    if (transition === undefined) { // if HomeKit just sends the iid, we consider that as "disable adaptive lighting" (assumption)
       this.handleAdaptiveLightingDisabled()
       return tlv.encode(TransitionControlTypes.UPDATE_VALUE_TRANSITION_CONFIGURATION, Buffer.alloc(0))
     }
 
-    const parametersTLV = tlv.decode(transitionConfiguration[ValueTransitionConfigurationTypes.TRANSITION_PARAMETERS])
-    const curveConfiguration = tlv.decodeWithLists(transitionConfiguration[ValueTransitionConfigurationTypes.TRANSITION_CURVE_CONFIGURATION])
-    // both are integers of variable size (and we answer a read with one): read them by the length which was sent
-    const updateIntervalBuffer = transitionConfiguration[ValueTransitionConfigurationTypes.UPDATE_INTERVAL]
-    const updateInterval = updateIntervalBuffer
-      ? tlv.readVariableUIntLE(updateIntervalBuffer)
-      : undefined
-    const notifyIntervalThreshold = tlv.readVariableUIntLE(transitionConfiguration[ValueTransitionConfigurationTypes.NOTIFY_INTERVAL_THRESHOLD])
-
-    const transitionId = parametersTLV[ValueTransitionParametersTypes.TRANSITION_ID]
-    const startTime = parametersTLV[ValueTransitionParametersTypes.START_TIME]
-    const id3 = parametersTLV[ValueTransitionParametersTypes.UNKNOWN_3] // this may be undefined
-
-    const startTimeMillis = epochMillisFromMillisSince2001_01_01Buffer(startTime)
-    const timeMillisOffset = Date.now() - startTimeMillis
-
-    const transitionCurve: AdaptiveLightingTransitionCurveEntry[] = []
-    let previous: AdaptiveLightingTransitionCurveEntry | undefined
-
-    // decodeWithLists() only returns a list when the type occurred more than once: a curve of one entry is a plain Buffer
-    const transitions: Buffer[] = [curveConfiguration[TransitionCurveConfigurationTypes.TRANSITION_ENTRY]].flat()
-    if (transitions.length < 2) {
+    if (transition.transitionCurve.length < 2) {
       // a curve needs two points to go from one to the next. With one, AUTOMATIC mode would answer the write with success
       // and turn Adaptive Lighting off at once: refuse it and keep the transition which is running
       throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
-    for (const entry of transitions) {
-      const tlvEntry = tlv.decode(entry)
 
-      const adjustmentFactor = tlvEntry[TransitionEntryTypes.ADJUSTMENT_FACTOR].readFloatLE(0)
-      const value = tlvEntry[TransitionEntryTypes.VALUE].readFloatLE(0)
-
-      const transitionOffset = tlv.readVariableUIntLE(tlvEntry[TransitionEntryTypes.TRANSITION_OFFSET])
-
-      const duration = tlvEntry[TransitionEntryTypes.DURATION]
-        ? tlv.readVariableUIntLE(tlvEntry[TransitionEntryTypes.DURATION])
-        : undefined
-
-      if (previous) {
-        previous.duration = duration
-      }
-
-      previous = {
-        temperature: value,
-        brightnessAdjustmentFactor: adjustmentFactor,
-        transitionTime: transitionOffset,
-      }
-      transitionCurve.push(previous)
-    }
-
-    const adjustmentIID = tlv.readVariableUIntLE((curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID] as Buffer))
-    const adjustmentMultiplierRange = tlv.decode(curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_MULTIPLIER_RANGE] as Buffer)
-    const minAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
-    const maxAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
-
-    this.activeTransition = {
-      iid,
-
-      transitionStartMillis: startTimeMillis,
-      timeMillisOffset,
-
-      transitionId: uuid.unparse(transitionId),
-      transitionStartBuffer: startTime.toString('hex'),
-      id3: id3?.toString('hex'),
-
-      brightnessCharacteristicIID: adjustmentIID,
-      brightnessAdjustmentRange: {
-        minBrightnessValue: minAdjustmentMultiplier,
-        maxBrightnessValue: maxAdjustmentMultiplier,
-      },
-
-      transitionCurve,
-
-      updateInterval: updateInterval ?? 60000,
-      notifyIntervalThreshold,
-    }
+    this.activeTransition = transition
     // the saved position belongs to the previous curve
     this.lastTransitionPointInfo = undefined
 

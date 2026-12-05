@@ -28,10 +28,13 @@ import {
 } from '../../test-utils/cameraFixtures.js'
 import { DataStreamClient } from '../../test-utils/dataStreamClient.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
+import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { initializationSegment, mediaFragment, skeletonPackets, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
 import { problemsOf, REPORTER_ACCESSORY_UUID } from '../../test-utils/reporterFixtures.js'
 import { deferred, settle } from '../../test-utils/settle.js'
-import { Characteristic } from '../Characteristic.js'
+import { withEmptyEntry, withoutEntry } from '../../test-utils/tlvFixtures.js'
+import { Accessory } from '../Accessory.js'
+import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { CameraController, ResourceRequestReason } from '../controller/index.js'
 import {
   DataStreamManagement,
@@ -46,6 +49,7 @@ import {
 import { HAPStatus } from '../HAPServer.js'
 import { Service, ServiceEventTypes } from '../Service.js'
 import { HapStatusError } from '../util/hapStatusError.js'
+import * as uuid from '../util/uuid.js'
 import { onCameraProblem } from './diagnostics/problems.js'
 import { OperatingModePolicy } from './OperatingModePolicy.js'
 import { ServedRecording, ServedRecordings } from './recording/ServedRecording.js'
@@ -239,6 +243,119 @@ describe('RecordingManagement', () => {
       .toThrow(new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST))
     // @ts-expect-error: private access
     expect(management.selectedConfiguration).toBeUndefined()
+  })
+
+  it('answers a selected recording configuration write cut short as an invalid value, with no characteristic warning, its configuration as it stood, no '
+    + 'delegate call and one warning', async () => {
+    const delegate = new MockDelegate()
+    const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+    const management = recordingCamera(delegate)
+    const accessory = new Accessory('Camera', uuid.generate('recording management spec'))
+    const characteristic = management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
+    const warning = vi.fn()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    accessory.addService(management.recordingManagementService)
+    characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+    updateRecordingConfiguration.mockClear()
+
+    try {
+      expect(await hubWrite(accessory, characteristic, Buffer.from(SELECTED_CONFIGURATION, 'base64').subarray(0, -1).toString('base64')))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        // @ts-expect-error: private access
+        management.selectedConfiguration?.base64,
+        updateRecordingConfiguration.mock.calls,
+        warning.mock.calls,
+        warn.mock.calls,
+      ]).toEqual([
+        SELECTED_CONFIGURATION,
+        [],
+        [],
+        [
+          [
+            unreadableWriteSentence('Camera', characteristic.displayName),
+          ],
+        ],
+      ])
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  // Each one-octet entry the selection's parse reads is named here with the types that lead to it in the value.
+  it.each(Object.entries({
+    'Media Container Type': [0x01, 0x03, 0x01],
+    'Video Codec Type': [0x02, 0x01],
+    'Profile ID': [0x02, 0x02, 0x01],
+    'Level': [0x02, 0x02, 0x02],
+    'Frame Rate': [0x02, 0x03, 0x03],
+    'Audio Codec Type': [0x03, 0x01],
+    'Channel': [0x03, 0x02, 0x01],
+    'Bit Rate': [0x03, 0x02, 0x02],
+    'Sample Rate': [0x03, 0x02, 0x03],
+  }))('answers a selected recording configuration write whose %s entry is empty as an invalid value, with no delegate call, a read answering the '
+    + 'configuration as it stood and one warning', async (_entry, path) => {
+    const delegate = new MockDelegate()
+    const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+    const management = recordingCamera(delegate)
+    const accessory = new Accessory('Camera', uuid.generate('recording management spec empty entry'))
+    const characteristic = management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    accessory.addService(management.recordingManagementService)
+    updateRecordingConfiguration.mockClear()
+
+    try {
+      expect(await hubWrite(accessory, characteristic, withEmptyEntry(Buffer.from(SELECTED_CONFIGURATION, 'base64'), path).toString('base64')))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        await characteristic.handleGetRequest(),
+        updateRecordingConfiguration.mock.calls,
+        warn.mock.calls,
+      ]).toEqual([
+        SELECTED_CONFIGURATION,
+        [],
+        [
+          [
+            unreadableWriteSentence('Camera', characteristic.displayName),
+          ],
+        ],
+      ])
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('throws at the restore of a stored selection whose Profile ID entry is empty, as at one whose entry is missing, and holds no selection after '
+    + 'either', () => {
+    const stored = recordingCamera(new MockDelegate()).serialize()!
+    const value = Buffer.from(SELECTED_CONFIGURATION, 'base64')
+    // A fresh management's restore of the stored state with the selection given: whether it threw, and the selection it holds after.
+    const restored = (selection: Buffer): [boolean, unknown] => {
+      const management = new RecordingManagement(mockRecordingOptions, new MockDelegate(), new Set([EventTriggerOption.MOTION]))
+      let threw = false
+
+      try {
+        management.deserialize({
+          ...stored,
+          selectedConfiguration: selection.toString('base64'),
+        })
+      } catch {
+        threw = true
+      }
+
+      // @ts-expect-error: private access
+      return [threw, management.selectedConfiguration]
+    }
+
+    expect([
+      restored(withEmptyEntry(value, [0x02, 0x02, 0x01])),
+      restored(withoutEntry(value, [0x02, 0x02, 0x01])),
+    ]).toEqual([
+      [true, undefined],
+      [true, undefined],
+    ])
   })
 
   it('should tell the delegate when recording is turned on again after a factory reset', async () => {

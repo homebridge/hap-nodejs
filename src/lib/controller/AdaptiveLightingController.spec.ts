@@ -2,9 +2,12 @@ import { Buffer } from 'node:buffer'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
+import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
 import { Accessory } from '../Accessory.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
+import { IdentifierCache } from '../model/IdentifierCache.js'
 import { Service } from '../Service.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
@@ -174,26 +177,102 @@ describe('AdaptiveLightingController', () => {
     expect(controller.isAdaptiveLightingActive()).toBeFalsy()
   })
 
-  it('should emit disable in manual mode when a malformed request turns adaptive lighting off', async () => {
-    const { lightbulb, controller } = createController(AdaptiveLightingControllerMode.MANUAL)
+  it('should keep adaptive lighting on in manual mode and tell no disable at a transition write cut short, answering it as an invalid value with no '
+    + 'characteristic warning and one warning of the library\'s', async () => {
+    const accessory = new Accessory('Light', uuid.generate('adaptive lighting unreadable write'))
+    const lightbulb = accessory.addService(Service.Lightbulb, 'Light')
+
+    lightbulb.addCharacteristic(Characteristic.ColorTemperature)
+    lightbulb.getCharacteristic(Characteristic.Brightness).value = 50
+
+    const controller = new AdaptiveLightingController(lightbulb, { controllerMode: AdaptiveLightingControllerMode.MANUAL })
     const update = vi.fn()
     const disable = vi.fn()
+    const warning = vi.fn()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    accessory.configureController(controller)
+    accessory._identifierCache = new IdentifierCache('AA:BB:CC:DD:EE:F0')
+    accessory._assignIDs(accessory._identifierCache)
     controller.on(AdaptiveLightingControllerEvents.UPDATE, update)
     controller.on(AdaptiveLightingControllerEvents.DISABLED, disable)
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const transitionControl = lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl)
+    const value = buildUpdateTransition(lightbulb, Date.now(), curve(5))
+
+    transitionControl.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
     try {
-      await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
+      expect(await hubWrite(accessory, transitionControl, value)).toBe(HAPStatus.SUCCESS)
       expect(update).toHaveBeenCalledTimes(1)
-
-      // an update request which is missing everything but the characteristic iid and the transition flag
-      const iid = lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!
-      const value = tlv.encode(0x02, tlv.encode(0x01, tlv.encode(0x01, tlv.writeVariableUIntLE(iid), 0x03, 1))).toString('base64')
-      await expect(writeTransitionControl(lightbulb, value)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-
-      expect(controller.isAdaptiveLightingActive()).toBeFalsy()
-      expect(disable).toHaveBeenCalledTimes(1)
+      expect(await hubWrite(accessory, transitionControl, Buffer.from(value, 'base64').subarray(0, -1).toString('base64')))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        controller.isAdaptiveLightingActive(),
+        disable.mock.calls,
+        warning.mock.calls,
+        warn.mock.calls,
+      ]).toEqual([
+        true,
+        [],
+        [],
+        [
+          [
+            unreadableWriteSentence('Light', transitionControl.displayName),
+          ],
+        ],
+      ])
     } finally {
       warn.mockRestore()
+      controller.disableAdaptiveLighting()
+    }
+  })
+
+  it('should keep adaptive lighting on in manual mode and tell no disable at a transition write whose Characteristic IID entry is empty, answering it as '
+    + 'an invalid value with no characteristic warning and one warning of the library\'s', async () => {
+    const accessory = new Accessory('Light', uuid.generate('adaptive lighting empty entry'))
+    const lightbulb = accessory.addService(Service.Lightbulb, 'Light')
+
+    lightbulb.addCharacteristic(Characteristic.ColorTemperature)
+    lightbulb.getCharacteristic(Characteristic.Brightness).value = 50
+
+    const controller = new AdaptiveLightingController(lightbulb, { controllerMode: AdaptiveLightingControllerMode.MANUAL })
+    const disable = vi.fn()
+    const warning = vi.fn()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    accessory.configureController(controller)
+    accessory._identifierCache = new IdentifierCache('AA:BB:CC:DD:EE:F0')
+    accessory._assignIDs(accessory._identifierCache)
+    controller.on(AdaptiveLightingControllerEvents.DISABLED, disable)
+
+    const transitionControl = lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl)
+    const value = buildUpdateTransition(lightbulb, Date.now(), curve(5))
+
+    transitionControl.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+    try {
+      expect(await hubWrite(accessory, transitionControl, value)).toBe(HAPStatus.SUCCESS)
+      expect(await hubWrite(accessory, transitionControl, withEmptyEntry(Buffer.from(value, 'base64'), [0x02, 0x01, 0x01]).toString('base64')))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        controller.isAdaptiveLightingActive(),
+        disable.mock.calls,
+        warning.mock.calls,
+        warn.mock.calls,
+      ]).toEqual([
+        true,
+        [],
+        [],
+        [
+          [
+            unreadableWriteSentence('Light', transitionControl.displayName),
+          ],
+        ],
+      ])
+    } finally {
+      warn.mockRestore()
+      controller.disableAdaptiveLighting()
     }
   })
 
@@ -392,13 +471,15 @@ describe('AdaptiveLightingController', () => {
     })
 
     it('should name the light in the warning and keep the raw value out of it', async () => {
-      const { lightbulb } = createController()
+      const { lightbulb, controller } = createController()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
       try {
-        // an update request which is missing everything but the characteristic iid and the transition flag
-        const iid = lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!
-        const value = tlv.encode(0x02, tlv.encode(0x01, tlv.encode(0x01, tlv.writeVariableUIntLE(iid), 0x03, 1))).toString('base64')
+        // A throw of the library's own in the write's apply step, past a value it read whole.
+        const value = buildUpdateTransition(lightbulb, Date.now(), curve(5))
 
+        vi.spyOn(controller as unknown as { handleActiveTransitionUpdated: () => void }, 'handleActiveTransitionUpdated').mockImplementation(() => {
+          throw new Error('The transition could not be applied.')
+        })
         await expect(writeTransitionControl(lightbulb, value)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
 
         const messages = warn.mock.calls.map(call => String(call[0]))

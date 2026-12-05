@@ -46,6 +46,7 @@ import {
 import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
 import { setupWrite } from '../test-utils/dataStreamClient.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
+import { hubWrite, unreadableWriteSentence } from '../test-utils/hubWrite.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
 import { deferred, settle, until } from '../test-utils/settle.js'
 import { failedWriteWarning, failWrites, holdWrites, storeDirectory, storedText } from '../test-utils/storeFixtures.js'
@@ -71,6 +72,7 @@ import { HAPStorage } from './model/HAPStorage.js'
 import { IdentifierCache } from './model/IdentifierCache.js'
 import { RecordingProvisioning } from './model/RecordingProvisioning.js'
 import { Service } from './Service.js'
+import { AccessControlManagement } from './tv/AccessControlManagement.js'
 import { EventedHTTPServer, HAPConnection, HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { awaitEventOnce, PromiseTimeout } from './util/promise-utils.js'
@@ -5108,6 +5110,104 @@ describe('Accessory', () => {
       const on = service.getCharacteristic(Characteristic.On)
 
       expect(() => on.updateValue({})).not.toThrow()
+    })
+  })
+
+  describe('a hub\'s write the library cannot read', () => {
+    const HOUR = 60 * 60 * 1000
+    // A password setting cut short: its required flag's type and declared length, and no value after them.
+    const CUT_SHORT = Buffer.from([0x02, 0x01]).toString('base64')
+    let warn: MockInstance
+
+    beforeEach(() => {
+      warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    })
+
+    afterEach(() => {
+      warn.mockRestore()
+      vi.useRealTimers()
+    })
+
+    // A television of the name given, its access control's password setting on.
+    function television(name: string): { accessory: Accessory, password: Characteristic } {
+      const television = new Accessory(name, uuid.generate(`unreadable write ${name}`))
+      const management = new AccessControlManagement(true)
+
+      television.addService(management.getService())
+
+      return {
+        accessory: television,
+        password: management.getService().getCharacteristic(Characteristic.PasswordSetting),
+      }
+    }
+
+    it('prints nothing for a write the plugin\'s own handler refuses as an invalid value, answering that status', async () => {
+      const on = accessory.addService(Service.Switch, 'Switch').getCharacteristic(Characteristic.On)
+
+      on.onSet(() => {
+        throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      })
+
+      expect(await hubWrite(accessory, on, true)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(warn).not.toHaveBeenCalled()
+    })
+
+    it('warns of a characteristic\'s unreadable writes at the first, and after it only once an hour has passed, counting every such write since', async () => {
+      vi.useFakeTimers({
+        toFake: ['Date'],
+      })
+
+      const { accessory: watched, password } = television('Television')
+      const start = Date.now()
+      const sentence = unreadableWriteSentence('Television', password.displayName)
+
+      // At the first refusal, a millisecond on, a millisecond before the hour, at the hour, and with the clock set back to an hour before the first.
+      for (const at of [0, 1, HOUR - 1, HOUR, -HOUR]) {
+        vi.setSystemTime(start + at)
+
+        expect(await hubWrite(watched, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      }
+
+      expect(warn.mock.calls).toEqual([
+        [sentence],
+        [`${sentence} HAP-NodeJS has refused 3 such writes since the last warning.`],
+        [`${sentence} HAP-NodeJS has refused 1 such write since the last warning.`],
+      ])
+    })
+
+    it('warns at once of each characteristic\'s first unreadable write, counting each characteristic apart', async () => {
+      const bridge = new Bridge('Bridge', uuid.generate('unreadable write two televisions'))
+      const first = television('Television')
+      const second = television('Second Television')
+
+      bridge.addBridgedAccessories([first.accessory, second.accessory])
+
+      for (const { password } of [first, second, first]) {
+        expect(await hubWrite(bridge, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      }
+
+      expect(warn.mock.calls).toEqual([
+        [
+          unreadableWriteSentence('Television', first.password.displayName),
+        ],
+        [
+          unreadableWriteSentence('Second Television', second.password.displayName),
+        ],
+      ])
+    })
+
+    it('names the bridged accessory an unreadable write of its password setting names, written through its bridge, and not the bridge', async () => {
+      const bridge = new Bridge('Bridge', uuid.generate('unreadable write bridge'))
+      const { accessory: bridged, password } = television('Television')
+
+      bridge.addBridgedAccessory(bridged)
+
+      expect(await hubWrite(bridge, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(warn.mock.calls).toEqual([
+        [
+          unreadableWriteSentence('Television', password.displayName),
+        ],
+      ])
     })
   })
 

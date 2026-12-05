@@ -316,6 +316,7 @@ import {
   numericLowerBound,
   numericUpperBound,
 } from './util/request-util.js'
+import { UnreadableWriteError } from './util/unreadableWriteError.js'
 import { BASE_UUID, toShortForm } from './util/uuid.js'
 import { lendGuardInstall } from './util/valueGuard.js'
 
@@ -2791,12 +2792,19 @@ export class Characteristic extends EventEmitter {
    * @param value - The updated value
    * @param connection - The connection from which the request originated from
    * @param context - Passed on to the handler and to the listeners of the change event.
+   * @param unreadable - The accessory's report of a write a handler of the library refused as a value it could not read, called before the write is
+   * rejected with the status that refusal carries, and never for a refusal of a plugin's own.
    * @returns Promise resolve to void in normal operation. When characteristic supports write-response, HAP
    * requests a write-response and the set handler returns a write-response value, the respective
    * write response value is resolved.
    * @private
    */
-  async handleSetRequest(value: CharacteristicValue, connection?: HAPConnection, context?: CharacteristicContext): Promise<CharacteristicValue | void> {
+  async handleSetRequest(
+    value: CharacteristicValue,
+    connection?: HAPConnection,
+    context?: CharacteristicContext,
+    unreadable?: () => void,
+  ): Promise<CharacteristicValue | void> {
     if (connection !== undefined) {
       // if connection is undefined, the set "request" comes from the setValue method.
       // for setValue a value of "null" is allowed and checked via validateUserInput.
@@ -2866,6 +2874,10 @@ export class Characteristic extends EventEmitter {
           this.statusCode = hapStatusError.hapStatus
         } else if (error instanceof HapStatusError) {
           this.statusCode = error.hapStatus
+
+          if (error instanceof UnreadableWriteError) {
+            unreadable?.()
+          }
         } else {
           this.characteristicWarning(`Unhandled error thrown inside write handler for characteristic: ${errorMessage(error)}`,
             CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
@@ -2902,6 +2914,10 @@ export class Characteristic extends EventEmitter {
                 this.statusCode = hapStatusError.hapStatus
               } else if (status instanceof HapStatusError) {
                 this.statusCode = status.hapStatus
+
+                if (status instanceof UnreadableWriteError) {
+                  unreadable?.()
+                }
               } else {
                 debug('[%s] Received error from set handler %s', this.displayName, status.stack)
                 this.statusCode = extractHAPStatusFromError(status)
