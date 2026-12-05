@@ -420,6 +420,8 @@ class SoundHolder implements TierHolder {
 class MultiTierSession implements AsyncDisposable, TierHolder {
   readonly sessionIdentifier: string
   readonly connection: HAPConnection
+  // A session at home is tied to the connection that prepared it, paired or not.
+  readonly binding = 'connection'
   state: SessionState = 'prepared'
   readonly media: Readonly<Record<StreamTierMedium, SessionMedium>>
   // The SSRCs the controller's Start names for its own streams, which its RTCP reports and its talkback carry.
