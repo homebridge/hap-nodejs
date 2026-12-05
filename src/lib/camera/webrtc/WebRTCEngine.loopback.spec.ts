@@ -1066,7 +1066,7 @@ describe('webRTCEngine over the loopback interface', () => {
     await far.close()
     await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
 
-    expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] WebRTC session ${sessionIdentifier} had its DTLS transport closed. The session ends.`)
+    expect(warn).not.toHaveBeenCalled()
   }, 20000)
 
   it('starts a plain view on the tiers whose sections its viewer\'s answer takes alone, its far end sent tier 1\'s picture and the sound and nothing on '
@@ -1210,6 +1210,6 @@ describe('webRTCEngine over the loopback interface', () => {
     await far.close()
     await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
 
-    expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] WebRTC session ${sessionIdentifier} had its DTLS transport closed. The session ends.`)
+    expect(warn).not.toHaveBeenCalled()
   }, 20000)
 })

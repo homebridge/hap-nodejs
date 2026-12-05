@@ -4159,4 +4159,113 @@ describe('webRTCEngine', () => {
       expect(events.filter(({ kind }) => ['plain-voice-summary', 'voice-summary'].includes(kind))).toEqual([])
     })
   })
+
+  // How a view ends at its own DTLS transport's close or failure, its own transport's or one an applied Reoffer added.
+  describe('a plain view\'s end', () => {
+    it.each([
+      {
+        outcome: 'raising no problem',
+        paired: false,
+        reoffered: false,
+        state: 'closed' as const,
+        talkback: true,
+        transport: 'a plain view\'s connected DTLS transport',
+        warning: undefined,
+      },
+      {
+        outcome: 'raising no problem, without talkback',
+        paired: false,
+        reoffered: false,
+        state: 'closed' as const,
+        talkback: false,
+        transport: 'a plain view\'s connected DTLS transport',
+        warning: undefined,
+      },
+      {
+        outcome: 'warning of a lost connection',
+        paired: false,
+        reoffered: false,
+        state: 'failed' as const,
+        talkback: true,
+        transport: 'a plain view\'s own DTLS transport',
+        warning: 'lost its connection. The session ends.',
+      },
+      {
+        outcome: 'warning of a failed DTLS transport',
+        paired: false,
+        reoffered: true,
+        state: 'failed' as const,
+        talkback: true,
+        transport: 'a plain view\'s Reoffer-added transport',
+        warning: 'had its DTLS transport failed. The session ends.',
+      },
+      {
+        outcome: 'raising no problem',
+        paired: false,
+        reoffered: true,
+        state: 'closed' as const,
+        talkback: true,
+        transport: 'a plain view\'s Reoffer-added transport',
+        warning: undefined,
+      },
+      {
+        outcome: 'warning of a failed DTLS transport',
+        paired: true,
+        reoffered: true,
+        state: 'failed' as const,
+        talkback: true,
+        transport: 'a sealed view\'s Reoffer-added transport',
+        warning: 'had its DTLS transport failed. The session ends.',
+      },
+    ])('ends a session once through the signaling class when $transport reads $state, $outcome', async ({ paired, reoffered, state, talkback, warning }) => {
+      const { problems, reporter } = heardProblems()
+      const events = captureDebugEvents()
+      const { ends, engine, offerRequest, peer } = await sending({ paired, reporter, talkback })
+      const { sessionIdentifier } = offerRequest
+      // Another engine's offered session, whose transport stands for the one a Reoffer adds.
+      const other = await offered()
+      const [own] = peer.dtlsTransports
+      const added = other.peer.dtlsTransports[0]
+
+      if (reoffered) {
+        const steps = await reofferSteps(peer)
+
+        steps.local.mockImplementationOnce(async () => {
+          const listed = [...peer.dtlsTransports, added]
+
+          Object.defineProperty(peer, 'dtlsTransports', {
+            configurable: true,
+            get: () => listed,
+          })
+        })
+        await engine.reoffer(sessionIdentifier, {
+          sdpOffer: REOFFER_SDP,
+          options: { sframeEnabled: false },
+        })
+        scriptTransport(added, state)
+      } else {
+        accepted(peer)
+        peer.connectionStateChange.execute('connected')
+        scriptTransport(own, state)
+
+        if (state === 'failed') {
+          peer.connectionStateChange.execute('failed')
+        }
+      }
+
+      await settle()
+
+      expect(ends).toHaveBeenCalledExactlyOnceWith(SENSOR_UUID, sessionIdentifier)
+      expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual((warning === undefined)
+        ? []
+        : [
+            ['view-failed', `WebRTC session ${sessionIdentifier} ${warning}`],
+          ])
+      expect(events.filter(({ kind }) => kind === 'viewer-closed').map(({ sentence }) => sentence)).toEqual((warning === undefined)
+        ? [`WebRTC session ${sessionIdentifier} ends, its viewer having closed its DTLS transport.`]
+        : [])
+
+      await other.end(other.offerRequest)
+    })
+  })
 })
