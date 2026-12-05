@@ -457,6 +457,7 @@ describe('definitionsConformance', () => {
         'CameraClientCSR',
         'CameraClientCertificate',
         'CameraKey',
+        'NFCAccessControlPoint',
         'RTPStreamingControl',
         'SetupEndpoints',
         'WebRTCProvideAnswer',
@@ -471,6 +472,7 @@ describe('definitionsConformance', () => {
       expect(flagged('sensitive')).toEqual([
         'CameraClientCertificate',
         'CameraKey',
+        'NFCAccessControlPoint',
         'SetupEndpoints',
         'WebRTCReoffer',
         'WebRTCSolicitOffer',
