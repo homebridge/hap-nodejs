@@ -136,14 +136,16 @@ function answerOf(far: RTCPeerConnection): string {
 }
 
 // What a row asks of its loopback session: an edit of the far end's answer before the engine takes it, none by default, how many demands it waits to see
-// started, one for each tier by default, and whether its connection is paired, paired by default.
+// started, one for each tier by default, whether its connection is paired, paired by default, and whether its far end talks, answering the audio section
+// two-way as a browser that sends its voice does, silent by default.
 interface LoopbackOptions {
   readonly answer?: (sdp: string) => string
   readonly demands?: number
   readonly paired?: boolean
+  readonly talks?: boolean
 }
 
-async function loopback({ answer = sdp => sdp, demands = 3, paired = true }: LoopbackOptions = {}): Promise<Loopback> {
+async function loopback({ answer = sdp => sdp, demands = 3, paired = true, talks = false }: LoopbackOptions = {}): Promise<Loopback> {
   const controller = new AbortController()
   const talkback = keepingSink()
   const delegate = {
@@ -189,6 +191,11 @@ async function loopback({ answer = sdp => sdp, demands = 3, paired = true }: Loo
   }
 
   await far.setRemoteDescription({ sdp: offer.sdpOffer, type: 'offer' })
+
+  if (talks) {
+    far.getTransceivers().find(({ kind }) => kind === 'audio')?.setDirection('sendrecv')
+  }
+
   await far.setLocalDescription(await far.createAnswer())
   far.dtlsTransports[0].onRtp.subscribe((packet) => {
     received.set(packet.header.ssrc, [
@@ -925,6 +932,67 @@ describe('webRTCEngine over the loopback interface', () => {
     }
 
     expect(streamIdentified).toEqual([])
+  }, 20000)
+
+  it('hands the plugin\'s sink the voice a plain view\'s far end sends on its audio section answered two-way, from its first packet that says voice on and '
+    + 'under the library\'s own header, while the far end receives the sound as written', async () => {
+    const { delegate, end, far, near, offer, received, streamOf, talkback } = await loopback({ paired: false, talks: true })
+    const { RtpHeader, RtpPacket } = await loadWerift()
+    const ssrcs = ssrcsOf(offer.sdpOffer)
+    const { sender } = far.getTransceivers().find(({ kind }) => kind === 'audio')!
+    // The far end's Opus packets: libopus's silence at fullband, then speech-layer frames of 20 milliseconds whose voice flag is set, then silence, each
+    // after the first naming itself by its last octet.
+    const voice = [
+      [0xF8, 0xFF, 0xFE],
+      ...Array.from({ length: 4 }, (_, index) => [0x48, 0x80, 0x00, index]),
+      [0xF8, 0xFF, 0xFE, 0x10],
+      [0xF8, 0xFF, 0xFE, 0x11],
+    ]
+    const sounds = [
+      Buffer.alloc(60, 7),
+      Buffer.alloc(80, 8),
+    ]
+    const stream = streamOf(1)
+
+    expect(near.getTransceivers().at(-1)?.currentDirection).toBe('sendrecv')
+
+    writeTierFrame(stream, 'video', {
+      data: withParameterSets(picture(300, 1)),
+      keyframe: true,
+      time: 0,
+    })
+
+    for (const [index, data] of sounds.entries()) {
+      writeTierFrame(stream, 'audio', { data, time: index * 20000 })
+    }
+
+    // The far end's audio sender sends each packet in real time, 20 milliseconds apart, putting its own SSRC, numbers and MID extension on it.
+    for (const [index, opus] of voice.entries()) {
+      await sender.sendRtp(new RtpPacket(new RtpHeader({
+        payloadType: 110,
+        sequenceNumber: 300 + index,
+        timestamp: 9600 + index * 960,
+      }), Buffer.from(opus)))
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+
+    await until(() => (talkback.packets.length === voice.length - 1) && ((received.get(ssrcs[3])?.length ?? 0) === sounds.length), realTimePause)
+    await end()
+
+    // Each packet handed, its first octet reading version 2 with no padding, no extension and no CSRC, which makes its header the fixed 12 octets.
+    const handed = talkback.packets.map(packet => ({
+      first: packet[0],
+      opus: packet.toString('hex', 12),
+      sequenceNumber: packet.readUInt16BE(2),
+      ssrc: packet.readUInt32BE(8),
+    }))
+
+    expect((delegate as Loopback['delegate'] & { readonly talkbackStarted: Mock }).talkbackStarted).toHaveBeenCalledOnce()
+    expect(handed.map(({ opus }) => opus)).toEqual(voice.slice(1).map(opus => Buffer.from(opus).toString('hex')))
+    expect(handed.every(({ first, ssrc }) => (first === 0x80) && (ssrc === sender.ssrc))).toBe(true)
+    expect(handed.slice(1).every(({ sequenceNumber }, index) => (sequenceNumber - handed[index].sequenceNumber + SEQUENCE_RANGE) % SEQUENCE_RANGE === 1))
+      .toBe(true)
+    expect(inSequence(received.get(ssrcs[3])!).map(({ payload }) => payload)).toEqual(sounds)
   }, 20000)
 
   it('answers a solicit written through a camera\'s webrtc service on an unpaired connection with no key, connecting its answer and starting three '

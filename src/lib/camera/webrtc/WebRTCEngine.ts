@@ -4,7 +4,7 @@ import type { VideoStreamTier } from '../capabilities/streamTiers.js'
 import type { SFrameKeyData } from '../capabilities/webrtc.js'
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
 import type { StreamTierMedium } from '../StreamingOptions.js'
-import type { Tier, TierHold, TierTable } from '../TierTable.js'
+import type { Tier, TierContext, TierHold, TierTable } from '../TierTable.js'
 import type {
   WebRTCAnswer,
   WebRTCOffer,
@@ -30,6 +30,7 @@ import { settleWithin } from '../session/settleWithin.js'
 import { CALL_TIMEOUT, CONNECT_TIMEOUT, ENGINE_DEBUG, ENGINE_PACKET_SIZE, EngineSession, EngineStream, settleWerift } from './EngineSession.js'
 import { describeShape, dropMDNSCandidates, isMDNSCandidate, retransmissionSSRCs, writeTierRestrictions } from './sessionDescription.js'
 import { deriveStreamKeys, SFRAME_AUDIO_SUITE, SFRAME_VIDEO_SUITE, SFrameSealer } from './sframe.js'
+import { PlainVoice } from './voice/PlainVoice.js'
 import { ReceiveKeys } from './voice/ReceiveKeys.js'
 import { ViewerVoice, viewerVoiceSetting } from './voice/ViewerVoice.js'
 import { loadWerift } from './werift.js'
@@ -89,9 +90,9 @@ export interface WebRTCEngineOptions {
    */
   endSession: (sensorUUID: string, sessionIdentifier: string) => Promise<void>
   /**
-   * Whether the camera's Speaker is muted, which the engine hands each session's reader of its viewers' voices, read as it stands at each voice packet. A
-   * muted Speaker has every viewer's packet dropped before it is opened, and a sink a viewer started stays started, written nothing until the Speaker is
-   * unmuted.
+   * Whether the camera's Speaker is muted, which the engine hands each session's reader of its viewers' voices, a sealed session's and a plain session's
+   * alike, read as it stands at each voice packet. A muted Speaker has every viewer's packet dropped before it is read, and a sink a viewer started stays
+   * started, written nothing until the Speaker is unmuted.
    */
   speakerMuted: () => boolean
   /**
@@ -99,7 +100,8 @@ export interface WebRTCEngineOptions {
    */
   tierTable: (sensorUUID: string) => TierTable | undefined
   /**
-   * Which of a viewer's voice streams each session plays, as the camera's WebRTC streaming gives it, which the engine's constructor checks.
+   * Which of a HomeKit viewer's voice streams each sealed session plays, as the camera's WebRTC streaming gives it, which the engine's constructor checks.
+   * A plain session plays its viewer's one stream whatever the setting.
    */
   voice?: WebRTCStreamingOptions['voice']
 }
@@ -177,12 +179,15 @@ function lowBitsDiffer(transceivers: readonly TierTransceiver[]): boolean {
 }
 
 /* Builds a session's connection: a send-only video transceiver for each tier in the advertised order, the tier's rid its place from 1 and its one simulcast
- * layer with no send encoding, which means werift writes the section's rid and simulcast lines and puts no stream ID on a packet. After the video transceivers comes a
- * send-only audio transceiver for the sound of the sensor's sound tier, under the audio tier's payload type. While a sender's SSRC shares its low sixteen bits with
- * another's, the connection is closed and the transceivers built again on a fresh one, configured for the session's form as the first was. werift draws each
- * SSRC as it makes the sender and binds no socket before the gather: a connection discarded here opened nothing, and the engine never writes an SSRC itself.
+ * layer with no send encoding, which means werift writes the section's rid and simulcast lines and puts no stream ID on a packet. After the video
+ * transceivers comes an audio transceiver for the sound of the sensor's sound tier, under the audio tier's payload type: two-way for a plain session whose
+ * viewer's voice it reads, since a browser sends only on a section its answer takes to send, and an answer can take to send only a section its offer would
+ * receive on; and send-only for every other session, since a HomeKit viewer sends its voice on streams no section names. While a sender's SSRC shares its
+ * low sixteen bits with another's, the connection is closed and the transceivers built again on a fresh one, configured for the session's form and with its
+ * audio's direction as the first was. werift draws each SSRC as it makes the sender and binds no socket before the gather: a connection discarded here
+ * opened nothing, and the engine never writes an SSRC itself.
  */
-function build(werift: Werift, table: TierTable, form: EngineSessionForm, sessionIdentifier: string, reporter: CameraReporter): SessionBuild {
+function build(werift: Werift, table: TierTable, form: EngineSessionForm, hearsViewer: boolean, sessionIdentifier: string, reporter: CameraReporter): SessionBuild {
   for (let built = 1; built <= SSRC_BUILDS; built++) {
     const peerConnection = new werift.RTCPeerConnection(configuration(werift, table, form))
     const layers = new Map<string, VideoStreamTier>()
@@ -208,7 +213,11 @@ function build(werift: Werift, table: TierTable, form: EngineSessionForm, sessio
       medium: 'audio',
       payloadType: table.audioTier.payloadType,
       tier: table.soundTier,
-      transceiver: peerConnection.addTransceiver('audio', { direction: 'sendonly' }),
+      transceiver: peerConnection.addTransceiver('audio', {
+        direction: hearsViewer
+          ? 'sendrecv'
+          : 'sendonly',
+      }),
     })
 
     if (lowBitsDiffer(transceivers)) {
@@ -320,11 +329,13 @@ interface ViewEndReport {
  *
  * The receive keys a hub writes for a sealed session are held in the session's one store, by key ID, and zeroed at their removal, their replacement, past
  * the store's bound and at the session's teardown. For a sensor whose delegate takes talkback, a sealed session's reader opens each viewer's voice under
- * those keys and writes it to a talkback sink of that viewer's own while the camera's Speaker is unmuted. A plain session holds no store and no reader, and
- * each key handed to it is zeroed at once. Once its connection connects, a sealed session joins every video tier it offered for its picture and the
- * sensor's sound tier for its sound, which the tier table holds back while the camera's Microphone is muted, and a plain session joins only those whose
- * section its viewer's answer takes. A sealed session seals each frame whole and a plain one cuts each into RTP packets of RFC 7798 and RFC 7587, and each
- * sends through its stream's own sender, while each picture stream's keyframe requests go to its own join's hold, whose demand answers that stream alone.
+ * those keys and writes it to a talkback sink of that viewer's own while the camera's Speaker is unmuted. A plain session holds no store, and each key handed
+ * to it is zeroed at once. For a sensor whose delegate takes talkback, a plain session offers its audio section two-way, and its reader writes its viewer's
+ * voice, from the first packet that says voice to the session's end, to one talkback sink for the view while the camera's Speaker is unmuted. Once its
+ * connection connects, a sealed session joins every video tier it offered for its picture and the sensor's sound tier for its sound, which the tier table
+ * holds back while the camera's Microphone is muted, and a plain session joins only those whose section its viewer's answer takes. A sealed session seals
+ * each frame whole and a plain one cuts each into RTP packets of RFC 7798 and RFC 7587, and each sends through its stream's own sender, while each picture
+ * stream's keyframe requests go to its own join's hold, whose demand answers that stream alone.
  *
  * Every session holds its resources on its one stack, released in the reverse of the order acquired at its teardown, which is {@link endSession} and
  * nothing beside it. Every method reads whether its session's end has begun after each of its awaits and registers nothing once it has, and every wait
@@ -332,7 +343,7 @@ interface ViewEndReport {
  */
 export class WebRTCEngine implements WebRTCStreamEngine {
   /**
-   * Which of a viewer's voice streams each session plays, as the constructor checked it.
+   * Which of a HomeKit viewer's voice streams each sealed session plays, as the constructor checked it.
    */
   readonly voice: ViewerVoiceSetting
   private readonly endWebRTCSession: WebRTCEngineOptions['endSession']
@@ -396,15 +407,23 @@ export class WebRTCEngine implements WebRTCStreamEngine {
       throw new Error(`WebRTC session ${sessionIdentifier} streams from the video sensor "${sensorUUID}", which has no stream tiers, and its offer fails.`)
     }
 
+    // Whether the session reads its viewer's voice from its audio section, read once for the offer: a plain session of a sensor whose delegate takes
+    // talkback, which offers that section two-way and makes its reader here.
+    const hearsPlainViewer = (session.form === 'plain') && (table.audioTier.context.delegate.talkbackStarted !== undefined)
     const werift = await callStep(call, loadWerift(), 'the werift load')
-    const { layers, peerConnection, transceivers } = build(werift, table, session.form, sessionIdentifier, reporter)
+    const { layers, peerConnection, transceivers } = build(werift, table, session.form, hearsPlainViewer, sessionIdentifier, reporter)
 
     session.holdPeerConnection(peerConnection)
 
-    // A sealed session's key, its store and its reader stand on the stack before its streams, and a plain session makes none of them.
+    // A sealed session's key, its store and its reader stand on the stack before its streams, and a plain session's reader, for a sensor whose delegate
+    // takes talkback, stands in their place.
     const sframeConfiguration = (session.form === 'sealed')
       ? this.prepareSealing(session, table, werift)
       : undefined
+
+    if (hearsPlainViewer) {
+      this.hearPlainViewer(session, table, werift)
+    }
 
     // Each stream of a sealed session is sealed under the session's key for its section's SSRC, and each of a plain session cuts its frames in a buffer of its
     // own as long as the engine's packets.
@@ -701,13 +720,13 @@ export class WebRTCEngine implements WebRTCStreamEngine {
    * the camera's value. A talkback's end, which releases what its talker registered, is registered as its sink starts: it stands above the reader, whose
    * disposal raises the failed-writes problem of each viewer it still holds once every talker's registrations have been released. A talkback names its
    * viewer by the key ID, as the opened-packet event writes it, and its session: its reports tell viewers apart and stay true when a viewer leaves
-   * before its session ends. A plain session, and a session of a sensor whose delegate has no talkbackStarted, gets none of them, and no transport of
-   * its session is subscribed for RTP.
+   * before its session ends. A session of a sensor whose delegate has no talkbackStarted gets none of them, and no transport of its session is
+   * subscribed for RTP.
    */
   private hearViewer(session: EngineSession, keys: ReceiveKeys, table: TierTable, werift: Werift): void {
-    const { context: { delegate, sensorUUID }, payloadType } = table.audioTier
+    const { context, payloadType } = table.audioTier
 
-    if (!delegate.talkbackStarted) {
+    if (!context.delegate.talkbackStarted) {
       return
     }
 
@@ -719,18 +738,47 @@ export class WebRTCEngine implements WebRTCStreamEngine {
       reporter: session.reporter,
       sessionIdentifier,
       speakerMuted: this.speakerMuted,
-      talkback: keyId => new SessionTalkback({
-        defer: release => session.defer(release),
-        ended: () => session.ending || session.signal.aborted,
-        reporter: session.reporter,
-        sensorUUID,
-        session: `viewer ${keyId} of WebRTC session ${sessionIdentifier}`,
-        sessionIdentifier,
-        start: talker => delegate.talkbackStarted?.(talker),
-      }),
+      talkback: keyId => this.talkbackOf(session, context, `viewer ${keyId} of WebRTC session ${sessionIdentifier}`),
       voice: this.voice,
       werift,
     }))
+  }
+
+  /* Makes the reader of a plain session's viewer's voice, for a sensor whose delegate takes talkback, on the stack where a sealed session's sealing stands,
+   * with the view's one talkback, whose talker carries the sensor's UUID and is named by its session, and the engine's reader of the Speaker's mute. The
+   * talkback's end is registered as its sink starts, above the reader, whose disposal raises its failed-writes problem once the talker's registrations have
+   * been released.
+   */
+  private hearPlainViewer(session: EngineSession, table: TierTable, werift: Werift): void {
+    const { context, payloadType } = table.audioTier
+    const { sessionIdentifier } = session
+
+    session.plainVoice = session.use(new PlainVoice({
+      payloadType,
+      reporter: session.reporter,
+      sessionIdentifier,
+      speakerMuted: this.speakerMuted,
+      talkback: this.talkbackOf(session, context, `the viewer of WebRTC session ${sessionIdentifier}`),
+      werift,
+    }))
+  }
+
+  /* Makes one talker's talkback on a session, named in its problems by the words given: its talker carries the sensor's UUID, its start is the delegate's
+   * talkbackStarted, its end goes onto the session's stack as its sink starts, and it reads the session's exit as begun once the session is ending or its
+   * signal has aborted.
+   */
+  private talkbackOf(session: EngineSession, context: TierContext, words: string): SessionTalkback {
+    const { delegate, sensorUUID } = context
+
+    return new SessionTalkback({
+      defer: release => session.defer(release),
+      ended: () => session.ending || session.signal.aborted,
+      reporter: session.reporter,
+      sensorUUID,
+      session: words,
+      sessionIdentifier: session.sessionIdentifier,
+      start: talker => delegate.talkbackStarted?.(talker),
+    })
   }
 
   // Makes a session's key and key ID, the key zeroed at the session's teardown, a sealer it keys standing above it on the stack and zeroed before it.
@@ -796,11 +844,11 @@ export class WebRTCEngine implements WebRTCStreamEngine {
 
     session.defer(() => feedback.unSubscribe())
 
-    const { voice } = session
+    const reader = session.voice ?? session.plainVoice
 
-    if (voice) {
+    if (reader) {
       const packets = transport.onRtp.subscribe(guarded(session, 'a viewer\'s RTP packet', (packet) => {
-        voice.take(packet)
+        reader.take(packet)
       }))
 
       session.defer(() => packets.unSubscribe())

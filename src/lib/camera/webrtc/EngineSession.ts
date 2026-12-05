@@ -6,6 +6,7 @@ import type { StreamTierMedium, TierFrame } from '../StreamingOptions.js'
 import type { FrameConsumer, Tier, TierHolder, TierTable } from '../TierTable.js'
 import type { WebRTCOfferRequest } from '../WebRTCStreamManagement.js'
 import type { SFrameSealer } from './sframe.js'
+import type { PlainVoice } from './voice/PlainVoice.js'
 import type { ReceiveKeys } from './voice/ReceiveKeys.js'
 import type { ViewerVoice } from './voice/ViewerVoice.js'
 import type { Werift } from './werift.js'
@@ -303,8 +304,8 @@ export type EngineSessionForm = 'sealed' | 'plain'
 
 /**
  * One session of the engine, from its offer to its teardown: the request's identifier, sensor, signal and reporter, the session's form, the WebRTC
- * connection, a sealed session's store of the keys a hub writes and reader of its viewers' voices, the streams its offer made, the mark that its end has
- * begun, and the one stack every resource the session holds stands on.
+ * connection, a sealed session's store of the keys a hub writes and reader of its viewers' voices or a plain session's reader of its viewer's voice, the
+ * streams its offer made, the mark that its end has begun, and the one stack every resource the session holds stands on.
  *
  * A session's form is read once, from the HAP connection that asked for it, as the session is made, and kept for the session's life: a session asked for
  * on a connection that has completed Pair Verify is sealed, and one asked for on a connection that has not, which only an accessory published in insecure
@@ -348,9 +349,14 @@ export class EngineSession {
   receiveKeys?: ReceiveKeys
   /**
    * The reader of its viewers' voices, each written to a talkback sink of that viewer's own, once a sealed session's offer has made it, for a sensor whose
-   * delegate takes talkback. A plain session never holds one.
+   * delegate takes talkback. A plain session never holds one: its own reader, where its sensor's delegate takes talkback, stands in plainVoice.
    */
   voice?: ViewerVoice
+  /**
+   * The reader of a plain session's one viewer's voice, written to one talkback sink for the view, once a plain session's offer has made it, for a sensor
+   * whose delegate takes talkback. A sealed session never holds one.
+   */
+  plainVoice?: PlainVoice
   /**
    * The streams the session's offer made, each video tier's picture in the advertised order and then the sound tier's sound.
    */
