@@ -452,6 +452,7 @@ describe('definitionsConformance', () => {
 
     it('marks exactly the write response control points, Setup Endpoints, Camera Key and Camera Client Certificate transient', () => {
       expect(flagged('transient')).toEqual([
+        'AccessCodeControlPoint',
         'BufferEventCommand',
         'BufferUploadCommand',
         'CameraClientCSR',
@@ -469,6 +470,7 @@ describe('definitionsConformance', () => {
 
     it('marks exactly the characteristics whose values carry keys or credentials sensitive', () => {
       expect(flagged('sensitive')).toEqual([
+        'AccessCodeControlPoint',
         'CameraClientCertificate',
         'CameraKey',
         'SetupEndpoints',
