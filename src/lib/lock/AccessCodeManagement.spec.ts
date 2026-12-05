@@ -1,10 +1,15 @@
+import type { AccessCodeManagementDelegate, StoredAccessCode } from './AccessCodeManagement.js'
+
 import { Buffer } from 'node:buffer'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { Characteristic } from '../Characteristic.js'
+import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
-import { AccessCodeManagement, AccessCodeManagementEvent, AccessCodeResponseStatus } from './AccessCodeManagement.js'
+import { HapStatusError } from '../util/hapStatusError.js'
+import * as tlv from '../util/tlv.js'
+import { AccessCodeManagement, AccessCodeManagementEvent, AccessCodeOperation, AccessCodeResponseStatus } from './AccessCodeManagement.js'
 
 // The expected bytes are the worked examples of https://github.com/rednblkx/homekit-lock-access-code, which was
 // reverse engineered against a real Home app.
@@ -25,6 +30,59 @@ function seeded(): AccessCodeManagement {
       { identifier: 2, accessCode: '2468' },
     ],
   })
+}
+
+/** The identifier and the status of every result in a response. */
+function answers(response: string): { identifier?: number, status: number }[] {
+  const entries = tlv.decodeWithLists(Buffer.from(response, 'hex'))[0x03]
+  return (entries === undefined
+    ? []
+    : Array.isArray(entries)
+      ? entries
+      : [entries]).map((entry) => {
+    const fields = tlv.decode(entry)
+    return {
+      identifier: fields[0x01]
+        ? tlv.readVariableUIntLE(fields[0x01])
+        : undefined,
+      status: fields[0x04][0],
+    }
+  })
+}
+
+/** A lock which holds its codes itself, and records what its delegate is asked. Each added code gets the next identifier from 20 on. */
+function cloudLock(delegate: Partial<AccessCodeManagementDelegate> = {}, accessCodes: StoredAccessCode[] = [
+  { identifier: 7, accessCode: '1234' },
+]) {
+  const calls: string[] = []
+  let next = 20
+  const full: AccessCodeManagementDelegate = {
+    prepareRequest: (operation) => {
+      calls.push(`prepare ${AccessCodeOperation[operation]}`)
+    },
+    handleAddRequest: async (accessCode) => {
+      calls.push(`add ${accessCode}`)
+      return { identifier: next++ }
+    },
+    handleUpdateRequest: async (identifier, accessCode) => {
+      calls.push(`update ${identifier} ${accessCode}`)
+    },
+    handleRemoveRequest: async (identifier) => {
+      calls.push(`remove ${identifier}`)
+    },
+    ...delegate,
+  }
+  const management = new AccessCodeManagement({ accessCodes, delegate: full })
+  const configurationState = () => management.getService().getCharacteristic(Characteristic.ConfigurationState).value
+  return { management, calls, configurationState }
+}
+
+function deferred<T = void>(): { promise: Promise<T>, resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
 }
 
 /** The status of the first result in a response. */
@@ -206,6 +264,265 @@ describe('AccessCodeManagement', () => {
         { identifier: 0, accessCode: '1234' },
         { identifier: 1, accessCode: '5555' },
       ])
+    })
+  })
+
+  describe('a delegate', () => {
+    it('should add a code through the delegate and answer with the identifier the delegate gives', async () => {
+      const { management, calls, configurationState } = cloudLock()
+      const listener = vi.fn()
+      management.on(AccessCodeManagementEvent.ACCESS_CODES_UPDATED, listener)
+
+      expect(await write(management, '010103 0206 020435363738')).toBe(hex('010103 030f 010114 020435363738 030100 040100'))
+      expect(calls).toEqual(['prepare ADD', 'add 5678'])
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '1234' },
+        { identifier: 20, accessCode: '5678' },
+      ])
+      expect(configurationState()).toBe(1)
+      vi.runAllTimers()
+      expect(listener).toHaveBeenCalledOnce()
+    })
+
+    it('should check each code before the delegate, and go on after a status the delegate answers', async () => {
+      const { management, calls } = cloudLock({
+        handleAddRequest: async accessCode => accessCode === '5678'
+          ? { status: AccessCodeResponseStatus.EXCEEDED_MAXIMUM_ALLOWED_ACCESS_CODES }
+          : { identifier: 30 },
+      })
+
+      const response = await write(management, `010103
+        0204 020231320000
+        0206 020431323334  0000
+        0206 020435363738  0000
+        0206 020439393939`)
+
+      expect(answers(response)).toEqual([
+        { status: AccessCodeResponseStatus.SMALLER_THAN_MINIMUM_LENGTH },
+        { status: AccessCodeResponseStatus.DUPLICATE },
+        { status: AccessCodeResponseStatus.EXCEEDED_MAXIMUM_ALLOWED_ACCESS_CODES },
+        { identifier: 30, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(calls).toEqual(['prepare ADD'])
+      expect(management.getAccessCodes().map(code => code.identifier)).toEqual([7, 30])
+    })
+
+    it('should change and remove a code through the delegate, and only once the delegate has done it', async () => {
+      const { management, calls } = cloudLock()
+
+      expect(answers(await write(management, '010104 0209 010107 020434333231'))).toEqual([
+        { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '4321' },
+      ])
+
+      expect(answers(await write(management, '010105 0203 010163'))).toEqual([
+        { identifier: 99, status: AccessCodeResponseStatus.DOES_NOT_EXIST },
+      ])
+      expect(answers(await write(management, '010105 0203 010107'))).toEqual([
+        { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(management.getAccessCodes()).toEqual([])
+      expect(calls).toEqual([
+        'prepare UPDATE',
+        'update 7 4321',
+        'prepare REMOVE',
+        'prepare REMOVE',
+        'remove 7',
+      ])
+    })
+
+    it('should keep a code the delegate did not change or remove', async () => {
+      const { management } = cloudLock({
+        handleUpdateRequest: async () => AccessCodeResponseStatus.UNKNOWN,
+        handleRemoveRequest: async () => AccessCodeResponseStatus.UNKNOWN,
+      })
+
+      expect(status(await write(management, '010104 0209 010107 020434333231'))).toBe(AccessCodeResponseStatus.UNKNOWN)
+      expect(status(await write(management, '010105 0203 010107'))).toBe(AccessCodeResponseStatus.UNKNOWN)
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '1234' },
+      ])
+    })
+
+    it('should answer a list and a read from the codes it holds, after prepareRequest', async () => {
+      const lock = cloudLock({
+        prepareRequest: () => lock.management.setAccessCodes([
+          { identifier: 9, accessCode: '2468' },
+        ]),
+      })
+
+      expect(answers(await write(lock.management, '010101'))).toEqual([
+        { identifier: 9, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(answers(await write(lock.management, '010102 0203 010107'))).toEqual([
+        { identifier: 7, status: AccessCodeResponseStatus.DOES_NOT_EXIST },
+      ])
+      expect(lock.calls).toEqual([])
+    })
+
+    it('should answer a write with the status of a HapStatusError which prepareRequest throws, and ask for nothing', async () => {
+      const { management, calls } = cloudLock({
+        prepareRequest: () => {
+          throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        },
+      })
+
+      await expect(write(management, '010103 0206 020435363738')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      expect(calls).toEqual([])
+      expect(management.getAccessCodes()).toHaveLength(1)
+    })
+
+    it('should fail a write the delegate throws in, and keep the codes it changed before', async () => {
+      const { management, configurationState } = cloudLock({
+        handleAddRequest: async (accessCode) => {
+          if (accessCode === '9999') {
+            throw new Error('the lock went away')
+          }
+          return { identifier: 20 }
+        },
+      })
+      const listener = vi.fn()
+      management.on(AccessCodeManagementEvent.ACCESS_CODES_UPDATED, listener)
+      management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint).on('characteristic-warning', () => {})
+
+      await expect(write(management, '010103 0206 020435363738  0000 0206 020439393939')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      expect(management.getAccessCodes().map(code => code.accessCode)).toEqual(['1234', '5678'])
+      expect(configurationState()).toBe(1)
+      vi.runAllTimers()
+      expect(listener).toHaveBeenCalledWith([
+        { identifier: 7, accessCode: '1234' },
+        { identifier: 20, accessCode: '5678' },
+      ])
+    })
+
+    it('should answer as failed a code the delegate gives an identifier another code has', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { management } = cloudLock({
+        handleAddRequest: async () => ({ identifier: 7 }),
+      })
+
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.UNKNOWN)
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '1234' },
+      ])
+      expect(warn).toHaveBeenCalledOnce()
+      warn.mockRestore()
+    })
+
+    it('should handle one write at a time', async () => {
+      const first = deferred<{ identifier: number }>()
+      const { management, calls } = cloudLock({
+        handleAddRequest: async (accessCode) => {
+          calls.push(`add ${accessCode}`)
+          return accessCode === '5678'
+            ? first.promise
+            : { identifier: 21 }
+        },
+      })
+
+      const one = write(management, '010103 0206 020435363738')
+      const two = write(management, '010103 0206 020439393939')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls).toEqual(['prepare ADD', 'add 5678'])
+
+      first.resolve({ identifier: 20 })
+      await Promise.all([one, two])
+      expect(calls).toEqual([
+        'prepare ADD',
+        'add 5678',
+        'prepare ADD',
+        'add 9999',
+      ])
+    })
+
+    it('should abort the signal once HAP-NodeJS stops waiting, and ask for no change after that', async () => {
+      const first = deferred<{ identifier: number }>()
+      let signal: AbortSignal | undefined
+      const { management, calls } = cloudLock({
+        handleAddRequest: async (accessCode, given) => {
+          calls.push(`add ${accessCode}`)
+          signal = given
+          return first.promise
+        },
+      })
+
+      const pending = write(management, '010103 0206 020435363738  0000 0206 020439393939')
+      await vi.advanceTimersByTimeAsync(8999)
+      expect(signal?.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(signal?.aborted).toBe(true)
+
+      // the change already asked for finishes, and the next code is not asked for
+      first.resolve({ identifier: 20 })
+      await expect(pending).rejects.toBe(HAPStatus.OPERATION_TIMED_OUT)
+      expect(calls).toEqual(['prepare ADD', 'add 5678'])
+      expect(management.getAccessCodes().map(code => code.accessCode)).toEqual(['1234', '5678'])
+    })
+
+    it('should abort the signal of a write the delegate has not answered when destroyed', async () => {
+      const first = deferred<{ identifier: number }>()
+      let signal: AbortSignal | undefined
+      const { management } = cloudLock({
+        handleAddRequest: async (_accessCode, given) => {
+          signal = given
+          return first.promise
+        },
+      })
+
+      const pending = write(management, '010103 0206 020435363738')
+      await vi.advanceTimersByTimeAsync(0)
+      management.destroy()
+      expect(signal?.aborted).toBe(true)
+      first.resolve({ identifier: 20 })
+      await pending
+    })
+
+    it('should answer a write it cannot read without asking the delegate', async () => {
+      const { management, calls } = cloudLock()
+
+      expect(await write(management, '0105ff')).toBe(hex('010100 0306 030100 040108'))
+      expect(status(await write(management, '010109'))).toBe(AccessCodeResponseStatus.INVALID_REQUEST)
+      expect(calls).toEqual([])
+    })
+  })
+
+  describe('setAccessCodes', () => {
+    it('should replace the codes, raising the configuration state only when they differ, and emit nothing', async () => {
+      const management = seeded()
+      const listener = vi.fn()
+      management.on(AccessCodeManagementEvent.ACCESS_CODES_UPDATED, listener)
+      const configurationState = () => management.getService().getCharacteristic(Characteristic.ConfigurationState).value
+
+      management.setAccessCodes(management.getAccessCodes().reverse())
+      expect(configurationState()).toBe(0)
+
+      management.setAccessCodes([
+        { identifier: 5, accessCode: '0000' },
+      ])
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 5, accessCode: '0000' },
+      ])
+      expect(configurationState()).toBe(1)
+      vi.runAllTimers()
+      expect(listener).not.toHaveBeenCalled()
+    })
+
+    it('should refuse two codes with one identifier, or an identifier which is not a whole number of 0 or more', () => {
+      const management = seeded()
+
+      expect(() => management.setAccessCodes([
+        { identifier: 1, accessCode: '1111' },
+        { identifier: 1, accessCode: '2222' },
+      ])).toThrow()
+      expect(() => management.setAccessCodes([
+        { identifier: -1, accessCode: '1111' },
+      ])).toThrow()
+      expect(() => management.setAccessCodes([
+        { identifier: 1.5, accessCode: '1111' },
+      ])).toThrow()
+      expect(management.getAccessCodes()).toHaveLength(3)
     })
   })
 })

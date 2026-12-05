@@ -41,6 +41,7 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - feat(definitions): add apple's new camera definitions from the latest v891 metadata
 - chore(deps): dependency updates
 - test(storage): skip the unwritable persist directory check when the tests run as root (#1166) (@ZeliardM)
+- feat(lock): let a delegate make the access code changes on a lock which holds its codes itself (#1165) (@ZeliardM)
 
 ### Homebridge Dependencies
 
