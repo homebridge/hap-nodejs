@@ -1,3 +1,5 @@
+import type { Mock } from 'vitest'
+
 import type { ErrorHandler, FrameHandler, SiriAudioStreamProducer } from './RemoteController.js'
 
 import { Buffer } from 'node:buffer'
@@ -5,7 +7,9 @@ import { EventEmitter } from 'node:events'
 
 import { describe, expect, it, vi } from 'vitest'
 
+import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { Characteristic } from '../Characteristic.js'
+import { Protocols, Topics } from '../datastream/index.js'
 import { HAPStatus } from '../HAPServer.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as tlv from '../util/tlv.js'
@@ -161,7 +165,8 @@ describe('RemoteController', () => {
     it('should ignore a message without a numeric target identifier', () => {
       const controller = createController()
       const connection = {
-        addProtocolHandler: vi.fn(),
+        addProtocolHandler: vi.fn(() => true),
+        removeProtocolHandler: vi.fn(),
       }
 
       // @ts-expect-error: private access, and the connection is a minimal fake
@@ -178,13 +183,71 @@ describe('RemoteController', () => {
       expect(controller.dataStreamConnections.get(1)).toBe(connection)
       expect(connection.addProtocolHandler).toHaveBeenCalledOnce()
     })
+
+    // A data stream connection's handler calls as a remote reaches them, its registration answered as the row asks.
+    function handlerConnection(registers = true): { addProtocolHandler: Mock<() => boolean>, removeProtocolHandler: Mock<() => void> } {
+      return {
+        addProtocolHandler: vi.fn(() => registers),
+        removeProtocolHandler: vi.fn(),
+      }
+    }
+
+    it('keeps no target on a connection whose dataSend another handler holds', () => {
+      const controller = createController()
+      const connection = handlerConnection(false)
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(connection, { identifier: 1 })
+
+      // @ts-expect-error: private access
+      expect(controller.dataStreamConnections.size).toBe(0)
+      expect(connection.addProtocolHandler).toHaveBeenCalledOnce()
+    })
+
+    it('registers its handler once on a connection that carries a target of its own already', () => {
+      const controller = createController()
+      const connection = handlerConnection()
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(connection, { identifier: 1 })
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(connection, { identifier: 2 })
+
+      // @ts-expect-error: private access
+      expect(Array.from(controller.dataStreamConnections.keys())).toEqual([1, 2])
+      expect(connection.addProtocolHandler).toHaveBeenCalledOnce()
+    })
+
+    it('takes its handler off a connection a target left once no target of its own is on it, and keeps it there while one is', () => {
+      const controller = createController()
+      const first = handlerConnection()
+      const second = handlerConnection()
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(first, { identifier: 1 })
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(first, { identifier: 2 })
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(second, { identifier: 1 })
+
+      expect(first.removeProtocolHandler).not.toHaveBeenCalled()
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(second, { identifier: 2 })
+
+      expect(first.removeProtocolHandler.mock.calls).toEqual([
+        [Protocols.DATA_SEND, controller],
+      ])
+      expect(second.addProtocolHandler).toHaveBeenCalledOnce()
+    })
   })
 
   describe('a data stream connection which closes', () => {
     it('should forget every target the connection announced, not only the first', () => {
       const controller = createController()
       const connection = {
-        addProtocolHandler: vi.fn(),
+        addProtocolHandler: vi.fn(() => true),
+        removeProtocolHandler: vi.fn(),
       }
       // @ts-expect-error: private access, and the connection is a minimal fake
       controller.handleTargetControlWhoAmI(connection, { identifier: 1 })
@@ -654,6 +717,58 @@ describe('RemoteController', () => {
 
       expect(startAudioProduction).toHaveBeenCalledTimes(1)
       expect(stopAudioProduction).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps the handler on a connection its target left while a Siri session runs there, and takes it off at the session\'s close', async () => {
+      class Producer implements SiriAudioStreamProducer {
+        startAudioProduction = vi.fn()
+        stopAudioProduction = vi.fn()
+      }
+
+      let answerOpen: (error?: Error, status?: number, message?: Record<string, unknown>) => void = () => undefined
+      // A data stream connection a Siri session runs on, its events on an emitter, its open answered by the row.
+      const sessionConnection = () => Object.assign(new EventEmitter(), {
+        addProtocolHandler: vi.fn(() => true),
+        removeProtocolHandler: vi.fn(),
+        sendEvent: vi.fn(),
+        sendRequest: vi.fn((_protocol, _topic, _message, callback) => answerOpen = callback),
+      })
+      const controller = new RemoteController(Producer)
+      const first = sessionConnection()
+      const second = sessionConnection()
+
+      controller.constructServices()
+      controller.configureServices()
+      await writeTargetControl(controller, Operation.ADD, targetTLV(1, 'Living Room', [
+        buttonTLV(101, 1),
+      ]))
+      // @ts-expect-error: private access
+      await controller.targetControlService!.getCharacteristic(Characteristic.Active).handleSetRequest(1, buildEmitterConnection())
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(first, { identifier: 1 })
+      // @ts-expect-error: private access
+      controller.handleSiriAudioStart()
+      answerOpen(undefined, 0, { streamId: 1 })
+      // @ts-expect-error: private access
+      controller.handleSiriAudioStop()
+
+      // @ts-expect-error: private access
+      const session: SiriAudioSession = controller.activeAudioSession
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(second, { identifier: 1 })
+
+      expect([
+        session.isClosing(),
+        first.removeProtocolHandler.mock.calls,
+      ]).toEqual([true, []])
+
+      controller.eventHandler![Topics.ACK]({ endOfStream: true, streamId: 1 })
+
+      expect(session.state).toBe(3) // SiriAudioSessionState.CLOSED
+      expect(first.removeProtocolHandler.mock.calls).toEqual([
+        [Protocols.DATA_SEND, controller],
+      ])
     })
   })
 })

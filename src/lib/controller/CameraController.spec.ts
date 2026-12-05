@@ -1360,12 +1360,12 @@ describe('CameraController', () => {
     // Opens a recording the camera lets through and acknowledges its end as the hub does. The stream frees the camera.
     async function recordAndAcknowledge(camera: CameraController): Promise<void> {
       const connection = {
-        addProtocolHandler: vi.fn(),
+        addProtocolHandler: vi.fn().mockReturnValue(true),
         on: vi.fn(),
         remoteAddress: 'test',
         removeListener: vi.fn(),
         removeProtocolHandler: vi.fn(),
-        sendEvent: vi.fn(),
+        sendEvent: vi.fn(() => true),
         sendResponse: vi.fn(),
       }
 

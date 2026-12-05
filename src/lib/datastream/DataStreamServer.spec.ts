@@ -21,6 +21,7 @@ import {
   sentFrame,
   verifiedConnection,
 } from '../../test-utils/dataStreamClient.js'
+import { settle } from '../../test-utils/settle.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import { DataStreamManagement } from './DataStreamManagement.js'
 import {
@@ -441,6 +442,54 @@ describe('DataStreamServer', () => {
 
       // @ts-expect-error: private property access
       expect(server.connections).toEqual([connection])
+    })
+  })
+
+  describe('a drain wait', () => {
+    // A wait that has nothing to wait for settles within a turn of the event loop, which a turn of the real timers measures.
+    beforeEach(() => {
+      vi.useRealTimers()
+    })
+
+    it.each([
+      [
+        'with its signal aborted on a ready connection',
+        (): [TestSession, AbortSignal] => [
+          identifiedSession(),
+          AbortSignal.abort(),
+        ],
+      ],
+      [
+        'on a closed connection',
+        (): [TestSession, AbortSignal] => {
+          const session = identifiedSession()
+
+          session.socket.emit('close')
+
+          return [session, new AbortController().signal]
+        },
+      ],
+    ] as const)('settles within a turn when asked %s, leaving the socket\'s drain and close listeners as they stood', async (_asked, waiting) => {
+      const [{ connection, socket }, signal] = waiting()
+      const listeners = (): number[] => [
+        socket.listenerCount('drain'),
+        socket.listenerCount('close'),
+      ]
+      const counts = listeners()
+      let settled = false
+
+      void connection.drained(signal).then(() => {
+        settled = true
+      })
+      await settle()
+
+      expect([
+        settled,
+        listeners(),
+      ]).toEqual([
+        true,
+        counts,
+      ])
     })
   })
 

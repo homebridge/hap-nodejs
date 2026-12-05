@@ -59,7 +59,8 @@ const RECORDING_MANAGEMENT_DEBUG = debugChannel('HAP-NodeJS:Camera:RecordingMana
 // A data event carries at most 256 KiB of a packet, inside the 1 KiB to 900 KiB a hub takes.
 const MAX_CHUNK = 0x40000
 
-// A stream that has sent all it has waits this long for the hub's ack or close before it closes itself as cancelled.
+// A stream waits this long for its hub before it closes itself as cancelled: for the hub's ack or close once it has sent all it has, and for a full
+// connection to take more while a recording sends.
 const CLOSE_WAIT = 12000
 
 // The reason a snapshot open is refused with over the data stream for each cause the camera's snapshot gate answers.
@@ -554,8 +555,9 @@ export class RecordingManagement {
 
   private readonly snapshotStreams = new Set<CameraSnapshotStream>()
 
-  // What destroy releases: every open snapshot stream, then the data stream management, then the open request handler. The characteristic handlers die
-  // with their service or are replaced by the next management over it, and the policy releases its subscriptions when it is disposed itself.
+  // What destroy releases: the live recording and every open snapshot stream, then the data stream management, then the open request handler. The
+  // characteristic handlers die with their service or are replaced by the next management over it, and the policy releases its subscriptions when it is
+  // disposed itself.
   private readonly stack = new DisposableStack()
 
   // The dataSend route of each data stream connection that has passed an open's checks, which leaves the table when its connection closes.
@@ -605,8 +607,11 @@ export class RecordingManagement {
     this.setupServiceHandlers()
     this.stack.adopt(this.dataStreamManagement, dataStreamManagement => dataStreamManagement.destroy())
 
-    // Every open snapshot stream closes as cancelled, and a picture still being fetched is discarded with nothing sent.
+    // The live recording and then every open snapshot stream close as cancelled while the data stream server still runs, so the hub reads each close
+    // before its connection ends, and a picture still being fetched is discarded with nothing sent.
     this.stack.defer(() => {
+      this.recordingStream?.close(HDSProtocolSpecificErrorReason.CANCELLED)
+
       for (const stream of this.snapshotStreams) {
         stream.close(HDSProtocolSpecificErrorReason.CANCELLED)
       }
@@ -829,6 +834,15 @@ export class RecordingManagement {
       return
     }
 
+    // The connection's route is claimed before the recorder is asked: an open the connection cannot route is refused with nothing asked of anyone, and
+    // nothing claimed needs undoing after a refusal.
+    const route = this.routeOf(connection)
+
+    if (route === undefined) {
+      this.refuseUnrouted(connection, id, streamId)
+      return
+    }
+
     // A camera with the capabilities block asks its recorder last, once every check of the management's own has passed. The plugin's shouldRecord is
     // called only for an open nothing else refuses. The recorder decides once, before the answer: a refusal is the open's answer with its reason, which means no
     // stream opens and no data event follows, and an admission carries the function the stream serves the recording through.
@@ -850,7 +864,6 @@ export class RecordingManagement {
 
     debug('[HDS %s] HDS DATA_SEND Open with reason \'%s\'.', connection.remoteAddress, reason)
 
-    const route = this.routeOf(connection)
     // eslint-disable-next-line ts/no-use-before-define
     const stream = new CameraRecordingStream(connection, this.delegate, id, streamId, this.producerReferenceTime, this.report, this.feed, admission)
 
@@ -937,9 +950,16 @@ export class RecordingManagement {
       return
     }
 
+    const route = this.routeOf(connection)
+
+    if (route === undefined) {
+      this.refuseUnrouted(connection, id, streamId)
+      return
+    }
+
     const stream = new CameraSnapshotStream(connection, id, streamId, reporter)
 
-    this.routeOf(connection).add(stream)
+    route.add(stream)
     this.snapshotStreams.add(stream)
     stream.on(CameraRecordingStreamEvents.CLOSED, () => this.snapshotStreams.delete(stream))
     stream.start(async signal => await snapshot.fetch({
@@ -950,19 +970,33 @@ export class RecordingManagement {
     }))
   }
 
-  // The connection's route, made at the first open on the connection that passes the checks. The connection's dataSend handler is claimed once.
-  private routeOf(connection: DataStreamConnection): DataSendRoute {
+  // The connection's route, made at the first open on the connection that passes the management's own checks, which claims the connection's dataSend
+  // handler once. A connection whose dataSend another handler holds answers none, and the management keeps nothing of it.
+  private routeOf(connection: DataStreamConnection): DataSendRoute | undefined {
     let route = this.routes.get(connection)
 
     if (route === undefined) {
-      route = new DataSendRoute(connection, {
+      route = DataSendRoute.claim(connection, {
         onClosed: () => this.routes.delete(connection),
         open: (id, message) => this.handleDataSendOpen(connection, id, message),
       })
+
+      if (route === undefined) {
+        return undefined
+      }
+
       this.routes.set(connection, route)
     }
 
     return route
+  }
+
+  // Refuses an open on a connection the management cannot route, as an unexpected failure, the open's status for a fault no other status names.
+  private refuseUnrouted(connection: DataStreamConnection, id: number, streamId: number): void {
+    debug('[HDS %s] Rejecting DATA_SEND OPEN of stream %d as another handler holds the connection\'s dataSend.', connection.remoteAddress, streamId)
+    connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+      status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+    })
   }
 
   private handleSelectedCameraRecordingConfigurationRead(): string {
@@ -1322,6 +1356,13 @@ export class RecordingManagement {
 
   handleFactoryReset(): void {
     hksvDebug('handleFactoryReset: clearing selectedConfiguration and resetting recording state')
+
+    // A live recording its delegate serves closes first, as cancelled, so the hub reads the close and the delegate hears it before the reset's calls. A
+    // camera whose recorder serves its recordings has ended its recording through the recorder's own reset already.
+    if (this.admit === undefined) {
+      this.recordingStream?.close(HDSProtocolSpecificErrorReason.CANCELLED)
+    }
+
     this.selectedConfiguration = undefined
     this.reportedRecordingActive = false
 
@@ -1428,7 +1469,7 @@ function snapshotReason(reason: unknown): ResourceRequestReason | undefined {
   }
 }
 
-/* One data stream connection's dataSend handler, made at the first open on the connection that passes the open's checks. Its open goes to the
+/* One data stream connection's dataSend handler, made at the first open on the connection that passes the management's own checks. Its open goes to the
  * management's open handler. Every open on the connection meets the same checks whatever runs there, and an ack or a close goes to the stream it
  * names, a stream the route does not hold being ignored. It holds its streams by ID, each until it closes, and never two under one ID, because every open
  * naming an ID it holds is refused as busy. The route ends with its connection: it tells each stream the connection closed, releases its handler and its
@@ -1442,7 +1483,7 @@ class DataSendRoute implements DataStreamProtocolHandler {
 
   private readonly stack = new DisposableStack()
 
-  constructor(connection: DataStreamConnection, { onClosed, open }: { onClosed: () => void, open: RequestHandler }) {
+  private constructor(open: RequestHandler) {
     this.eventHandler = {
       [Topics.ACK]: message => this.streamNamed(message)?.acknowledge(message),
       [Topics.CLOSE]: message => this.streamNamed(message)?.hubClose(message),
@@ -1450,8 +1491,31 @@ class DataSendRoute implements DataStreamProtocolHandler {
     this.requestHandler = {
       [Topics.OPEN]: open,
     }
+  }
 
-    connection.addProtocolHandler(Protocols.DATA_SEND, this)
+  /**
+   * Claims a connection's dataSend handler for a new route, and answers none where another handler holds it: that connection keeps its handler, and
+   * nothing of the route is made.
+   * @param connection - The connection whose dataSend the route takes.
+   * @param handlers - Where the route's open goes, and what its connection's close tells the management.
+   * @param handlers.onClosed - Lets the route go from the management's table once its connection closes.
+   * @param handlers.open - The management's open handler, which every open on the connection reaches.
+   * @returns The route, or undefined where the connection refused its handler.
+   */
+  static claim(connection: DataStreamConnection, { onClosed, open }: { onClosed: () => void, open: RequestHandler }): DataSendRoute | undefined {
+    const route = new DataSendRoute(open)
+
+    if (!connection.addProtocolHandler(Protocols.DATA_SEND, route)) {
+      return undefined
+    }
+
+    route.attach(connection, onClosed)
+
+    return route
+  }
+
+  // Ties the route to the connection that took its handler, whose close ends it: the handler and the close listener are released at that close.
+  private attach(connection: DataStreamConnection, onClosed: () => void): void {
     this.stack.defer(() => connection.removeProtocolHandler(Protocols.DATA_SEND, this))
 
     const closed = (): void => {
@@ -1602,9 +1666,11 @@ class CameraRecordingStream extends EventEmitter {
       this.loop = new AbortController()
       this.stack.defer(() => this.loop?.abort())
 
+      // The loop's signal, read once: the loop's exit clears the controller, and a drain wait reads the signal its own close aborts.
+      const { signal } = this.loop
       const recording = holdRecording(this.admission
-        ? this.admission.serve(this.loop.signal)
-        : this.delegate.handleRecordingStreamRequest(this.streamId, this.loop.signal))
+        ? this.admission.serve(signal)
+        : this.delegate.handleRecordingStreamRequest(this.streamId, signal))
 
       this.iterator = recording.iterator
 
@@ -1682,11 +1748,19 @@ class CameraRecordingStream extends EventEmitter {
 
           debug('[HDS %s] Sending DATA_SEND DATA for stream %d with metadata: %o and length %d; EoS: %s',
             this.connection.remoteAddress, this.streamId, event.packets[0].metadata, data.length, event.endOfStream)
-          this.connection.sendEvent(Protocols.DATA_SEND, Topics.DATA, event)
+
+          // A full socket holds the next chunk until it drains, which leaves the backlog of a hub that reads slowly in the recording the loop reads, a
+          // delegate's or the recorder's, rather than in the socket's memory. The wait lasts the close wait at most, and any close during it settles it,
+          // the stream's own close at that bound among them, after which the loop's head reads the stream closed.
+          if (!this.connection.sendEvent(Protocols.DATA_SEND, Topics.DATA, event)) {
+            await this.drained(signal)
+          }
 
           dataChunkSequenceNumber++
-          initialization = false
         } while (offset < fragment.length)
+
+        // Every chunk of the first packet is labeled as initialization, an initialization segment past one chunk's size among them.
+        initialization = false
 
         lastFragmentWasMarkedLast = packet.isLast
 
@@ -1890,6 +1964,26 @@ class CameraRecordingStream extends EventEmitter {
     // The wait only frees a stream the hub left open, which is no reason to keep the process alive.
     closingTimeout.unref()
     this.stack.defer(() => clearTimeout(closingTimeout))
+  }
+
+  /* Waits for a full connection to take more, for the close wait at most. A hub that reads nothing for that long is treated as a hub that leaves a
+   * finished stream open is: the stream closes itself as cancelled, which frees the camera and tells the delegate. That close aborts the loop's signal,
+   * which settles the wait, and the timer is cleared as the wait settles, however it settles, which is why it never fires after its wait.
+   */
+  private async drained(signal: AbortSignal): Promise<void> {
+    const limit = setTimeout(() => {
+      debug('[HDS %s] Recording stream %d waited the close wait on a full connection. Force closing now!', this.connection.remoteAddress, this.streamId)
+      this.close(HDSProtocolSpecificErrorReason.CANCELLED)
+    }, CLOSE_WAIT)
+
+    // The limit only frees a stream whose hub reads nothing, which is no reason to keep the process alive.
+    limit.unref()
+
+    try {
+      await this.connection.drained(signal)
+    } finally {
+      clearTimeout(limit)
+    }
   }
 }
 

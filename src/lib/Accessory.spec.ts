@@ -1,3 +1,4 @@
+import type { Server } from 'node:net'
 import type { Mock, MockInstance } from 'vitest'
 
 import type { HeldWrites } from '../test-utils/storeFixtures.js'
@@ -43,6 +44,7 @@ import {
   snapshotFunction,
 } from '../test-utils/cameraFixtures.js'
 import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
+import { setupWrite } from '../test-utils/dataStreamClient.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
 import { deferred, settle, until } from '../test-utils/settle.js'
@@ -4940,53 +4942,63 @@ describe('Accessory', () => {
     })
   })
 
+  /* Publishes the accessory with a camera over a record that pairs a client as an admin, the record the accessory loads in place of a stored one, and
+   * connects that client and pair-verifies it, as a hub's connection to a paired camera stands.
+   */
+  async function pairedCameraClient(camera: CameraController, clientUsername: string): Promise<HAPHTTPClient> {
+    const clientKeyPair = tweetnacl.sign.keyPair()
+    const clientInfo = {
+      privateKey: Buffer.from(clientKeyPair.secretKey),
+      publicKey: Buffer.from(clientKeyPair.publicKey),
+      username: clientUsername,
+    }
+    const paired = AccessoryInfo.create(serverUsername)
+
+    // @ts-expect-error: private access
+    paired.setupID = Accessory._generateSetupID()
+    paired.displayName = 'Camera'
+    paired.category = Categories.IP_CAMERA
+    paired.pincode = '031-45-154'
+    paired.save = saveMock
+    paired.addPairedClient(clientUsername, clientInfo.publicKey, PermissionTypes.ADMIN)
+    vi.spyOn(AccessoryInfo, 'load').mockReturnValue(paired)
+    accessory.configureController(camera)
+
+    const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(accessory, AccessoryEventTypes.LISTENING)
+
+    await accessory.publish({
+      advertiser: MDNSAdvertiser.BONJOUR,
+      category: Categories.IP_CAMERA,
+      pincode: paired.pincode,
+      port: 0,
+      username: serverUsername,
+    })
+
+    const [port] = await listening
+    const client = new HAPHTTPClient('127.0.0.1', port)
+
+    await client.connect()
+    client.enableEncryption(await new PairVerifyClient(client).sendPairVerify({
+      publicKey: Buffer.from(paired.signPk),
+      username: serverUsername,
+    }, clientInfo))
+
+    return client
+  }
+
   describe('a snapshot over a paired connection', () => {
     const clientUsername = 'CA:FE:00:00:00:05'
 
     it('aborts the signal of a pending snapshot of a camera with the block as the connection its resource request arrived on is destroyed', async () => {
-      const clientKeyPair = tweetnacl.sign.keyPair()
-      const clientInfo = {
-        privateKey: Buffer.from(clientKeyPair.secretKey),
-        publicKey: Buffer.from(clientKeyPair.publicKey),
-        username: clientUsername,
-      }
-      const paired = AccessoryInfo.create(serverUsername)
       const snapshot = snapshotFunction()
 
-      // @ts-expect-error: private access
-      paired.setupID = Accessory._generateSetupID()
-      paired.displayName = 'Camera'
-      paired.category = Categories.IP_CAMERA
-      paired.pincode = '031-45-154'
-      paired.save = saveMock
-      paired.addPairedClient(clientUsername, clientInfo.publicKey, PermissionTypes.ADMIN)
-      // The published accessory loads the paired record above in place of a stored one.
-      vi.spyOn(AccessoryInfo, 'load').mockReturnValue(paired)
       snapshot.mockImplementation(async () => await deferred<Buffer>().promise)
-      accessory.configureController(new CameraController(capabilitiesCameraOptions({
+
+      const client = await pairedCameraClient(new CameraController(capabilitiesCameraOptions({
         snapshot,
         streaming: idleStreaming(),
         videoSensors: [FIRST_VIDEO_SENSOR],
-      })))
-
-      const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(accessory, AccessoryEventTypes.LISTENING)
-
-      await accessory.publish({
-        advertiser: MDNSAdvertiser.BONJOUR,
-        category: Categories.IP_CAMERA,
-        pincode: paired.pincode,
-        port: 0,
-        username: serverUsername,
-      })
-
-      const [port] = await listening
-      const client = new HAPHTTPClient('127.0.0.1', port)
-
-      await client.connect()
-      client.enableEncryption(await new PairVerifyClient(client).sendPairVerify({
-        publicKey: Buffer.from(paired.signPk),
-        username: serverUsername,
-      }, clientInfo))
+      })), clientUsername)
 
       // The request is never answered, since its asker is gone. The row waits on the function's signal and not on the request.
       void client.sendResourceRequest({
@@ -5005,6 +5017,51 @@ describe('Accessory', () => {
       await until(() => signal.aborted)
 
       expect(signal.aborted).toBe(true)
+    })
+  })
+
+  describe('a data stream session over a paired connection', () => {
+    const clientUsername = 'CA:FE:00:00:00:06'
+
+    // The data stream server's own handles, which the server keeps to itself.
+    interface DataStreamServerHandles {
+      readonly connections: readonly unknown[]
+      readonly preparedSessions: readonly unknown[]
+      readonly tcpServer?: Server
+    }
+
+    it('closes the data stream server a prepared session started once an unpublish closes the session\'s HAP connection', async () => {
+      const camera = new CameraController(createCameraControllerOptions())
+      const client = await pairedCameraClient(camera, clientUsername)
+      const management = camera.recordingManagement!.dataStreamManagement
+      const server = (management as unknown as { dataStreamServer: DataStreamServerHandles }).dataStreamServer
+      const setup = management.getService().getCharacteristic(Characteristic.SetupDataStreamTransport)
+
+      // The hub's Setup Data Stream Transport write prepares a session, which starts the server's TCP server and is answered once it listens.
+      const salt = crypto.randomBytes(32)
+      const written = await client.sendCharacteristicWrite({
+        characteristics: [
+          {
+            aid: accessory.aid!,
+            iid: setup.iid!,
+            r: true,
+            value: setupWrite({ salt }),
+          },
+        ],
+      })
+      const tcpServer = server.tcpServer!
+
+      expect(written.body!.characteristics[0].status).toBe(HAPStatus.SUCCESS)
+      expect(server.preparedSessions).toHaveLength(1)
+      expect(tcpServer.listening).toBe(true)
+
+      await accessory.unpublish()
+      await client.waitForClose()
+      await until(() => !tcpServer.listening)
+
+      expect(server.preparedSessions).toEqual([])
+      expect(server.connections).toEqual([])
+      expect(server.tcpServer).toBeUndefined()
     })
   })
 

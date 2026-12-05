@@ -13,6 +13,7 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
+import process from 'node:process'
 
 import { vi } from 'vitest'
 
@@ -22,13 +23,25 @@ import * as hapCrypto from '../lib/util/hapCrypto.js'
 import * as tlv from '../lib/util/tlv.js'
 import { buildEmitterConnection } from './connectionFixtures.js'
 
+/* Stands in for a TCP socket as a real one behaves where a row reads it: a write is taken with room to spare and answers true unless the row fills the
+ * socket, and a destroy emits the socket's close once, on the next tick, however often it is called.
+ */
 export class FakeSocket extends EventEmitter {
   remoteAddress = '192.0.2.1'
   setNoDelay: Mock<() => void> = vi.fn()
   setKeepAlive: Mock<() => void> = vi.fn()
-  write: Mock<(data: Buffer) => boolean> = vi.fn()
+  write: Mock<(data: Buffer) => boolean> = vi.fn(() => true)
   end: Mock<() => void> = vi.fn()
-  destroy: Mock<() => void> = vi.fn()
+  destroy: Mock<() => void> = vi.fn(() => {
+    if (this.destroyed) {
+      return
+    }
+
+    this.destroyed = true
+    process.nextTick(() => this.emit('close'))
+  })
+
+  private destroyed = false
 }
 
 export const FAKE_SERVER_PORT = 49152

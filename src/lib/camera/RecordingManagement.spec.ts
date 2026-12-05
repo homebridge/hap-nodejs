@@ -68,6 +68,9 @@ const OPEN_RECORDING = {
 }
 const MAX_CHUNK = 0x40000
 
+// How long a stream waits for its hub before it closes itself as cancelled.
+const CLOSE_WAIT = 12000
+
 type RecordingRequest = CameraRecordingDelegate['handleRecordingStreamRequest']
 
 // A delegate whose recording is the row's own, every call it hears a spy.
@@ -366,7 +369,7 @@ describe('RecordingManagement', () => {
       await settle()
 
       // The close wait is the 12 second timer the finished stream armed, read through the handle setTimeout answered.
-      const closeWait = timers.mock.calls.findLastIndex(([, delay]) => delay === 12000)
+      const closeWait = timers.mock.calls.findLastIndex(([, delay]) => delay === CLOSE_WAIT)
 
       expect(closeWait).toBeGreaterThanOrEqual(0)
       expect((timers.mock.results[closeWait].value as ReturnType<typeof setTimeout>).hasRef()).toBe(false)
@@ -866,9 +869,10 @@ describe('RecordingManagement', () => {
       })
     })
 
+    // A spy on the fake setTimeout is restored ahead of the real timers, which its restore would otherwise put the fake back over.
     afterEach(() => {
-      vi.useRealTimers()
       vi.restoreAllMocks()
+      vi.useRealTimers()
     })
 
     it('answers the open, then sends each packet in chunks of 256 KiB labeled by position, numbered and sized as the hub reads them', async () => {
@@ -911,7 +915,7 @@ describe('RecordingManagement', () => {
           metadata: {
             dataChunkSequenceNumber: 2,
             dataSequenceNumber: 1,
-            dataType: PacketDataType.MEDIA_FRAGMENT,
+            dataType: PacketDataType.MEDIA_INITIALIZATION,
             isLastDataChunk: true,
           },
           streamId: 1,
@@ -1087,7 +1091,7 @@ describe('RecordingManagement', () => {
           { endOfStream: true, sequence: 3 },
         ])
 
-      vi.advanceTimersByTime(12000)
+      vi.advanceTimersByTime(CLOSE_WAIT)
 
       expect(closeEvents(client)).toEqual([
         { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
@@ -1172,7 +1176,7 @@ describe('RecordingManagement', () => {
       open(firstClient)
       await settle()
       acknowledge(firstClient, 99)
-      vi.advanceTimersByTime(12000)
+      vi.advanceTimersByTime(CLOSE_WAIT)
 
       expect(finished.acknowledgeStream).not.toHaveBeenCalled()
       expect(closeEvents(firstClient)).toEqual([
@@ -1481,31 +1485,46 @@ describe('RecordingManagement', () => {
       expect(warn).not.toHaveBeenCalled()
     })
 
-    it('leaves a running recording to its socket\'s close at destroy, telling the delegate nothing until then and reading no later frame', async () => {
+    it('closes a running recording as cancelled at destroy, the hub reading the close before its connection ends and the delegate told once, and reads '
+      + 'no later frame', async () => {
       const delegate = recordingDelegate(async function* (_streamId, signal) {
         yield packet(100)
         await aborted(signal!)
+        yield packet(100, true)
       })
       const management = recordingCamera(delegate)
       const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const closesAtEnd: number[] = []
 
+      client.socket.end.mockImplementation(() => {
+        closesAtEnd.push(closeEvents(client).length)
+      })
       open(client)
       await settle()
       management.destroy()
+      await settle()
 
-      expect(client.socket.end).toHaveBeenCalledTimes(1)
-      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+      expect([
+        closesAtEnd,
+        closeEvents(client),
+        dataEvents(client).length,
+      ]).toEqual([
+        [1],
+        [
+          { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
+        ],
+        1,
+      ])
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.CANCELLED)
 
       acknowledge(client)
-
-      expect(delegate.acknowledgeStream).not.toHaveBeenCalled()
-
       client.closeSocket()
 
-      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, undefined)
+      expect(delegate.acknowledgeStream).not.toHaveBeenCalled()
+      expect(delegate.closeRecordingStream).toHaveBeenCalledOnce()
     })
 
-    it('keeps a running recording through a factory reset', async () => {
+    it('closes a running recording its delegate serves as cancelled at a factory reset, the delegate told once before the reset\'s calls', async () => {
       const held = deferred()
       const delegate = recordingDelegate(async function* () {
         yield packet(100)
@@ -1514,6 +1533,7 @@ describe('RecordingManagement', () => {
       })
       const management = recordingCamera(delegate)
       const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const updateRecordingActive = vi.spyOn(delegate, 'updateRecordingActive')
 
       open(client)
       await settle()
@@ -1521,31 +1541,275 @@ describe('RecordingManagement', () => {
       held.resolve()
       await settle()
 
-      expect(dataEvents(client)).toHaveLength(2)
-      expect(closeEvents(client)).toEqual([])
-      expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
+      expect([
+        dataEvents(client).length,
+        closeEvents(client),
+        recordingStreamOf(management),
+      ]).toEqual([
+        1,
+        [
+          { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
+        ],
+        undefined,
+      ])
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.CANCELLED)
+      expect(delegate.closeRecordingStream.mock.invocationCallOrder[0]).toBeLessThan(updateRecordingActive.mock.invocationCallOrder.at(-1)!)
     })
 
-    it('writes every chunk of a packet to a socket that reports a full buffer before it pulls the next packet', async () => {
-      const writesAtPull: number[] = []
-      let client: DataStreamClient | undefined
+    it('writes nothing more to a socket that answers a chunk full until it drains, and ends the wait at the stream\'s close and at the socket\'s close, '
+      + 'the socket\'s drain and close listeners back as they stood', async () => {
+      // A camera recording a packet that spans several chunks and a last packet, over a connection whose socket answers each write full.
+      const fullSocket = async (): Promise<{ client: DataStreamClient, delegate: RecordingDelegate, listeners: () => number[] }> => {
+        const delegate = recordingDelegate(async function* () {
+          yield packet(3 * MAX_CHUNK)
+          yield packet(100, true)
+        })
+        const client = await DataStreamClient.connect(recordingCamera(delegate).dataStreamManagement)
+        const { socket } = client
+
+        socket.write.mockReturnValue(false)
+
+        return {
+          client,
+          delegate,
+          listeners: () => [
+            socket.listenerCount('drain'),
+            socket.listenerCount('close'),
+          ],
+        }
+      }
+
+      const drained = await fullSocket()
+      const [drain, close] = drained.listeners()
+      const before = drained.client.socket.write.mock.calls.length
+      const written: number[] = []
+
+      open(drained.client)
+      await settle()
+      written.push(drained.client.socket.write.mock.calls.length - before)
+
+      expect(drained.listeners()).toEqual([drain + 1, close + 1])
+
+      for (let count = 0; count < 4; count++) {
+        drained.client.socket.emit('drain')
+        await settle()
+        written.push(drained.client.socket.write.mock.calls.length - before)
+      }
+
+      // The open's answer and the first chunk, then one chunk at each drain: the packet's second and third and the last packet's one, whose drain ends
+      // the loop.
+      expect(written).toEqual([2, 3, 4, 5, 5])
+      expect(drained.listeners()).toEqual([drain, close])
+
+      for (const end of ['stream', 'socket'] as const) {
+        const { client, delegate, listeners } = await fullSocket()
+        const counts = listeners()
+
+        open(client)
+        await settle()
+
+        const sent = client.socket.write.mock.calls.length
+
+        if (end === 'stream') {
+          hubClose(client, 1, HDSProtocolSpecificErrorReason.CANCELLED)
+        } else {
+          client.closeSocket()
+        }
+
+        await settle()
+
+        expect(listeners()).toEqual(counts)
+        expect(client.socket.write.mock.calls.length).toBe(sent)
+        expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, end === 'stream'
+          ? HDSProtocolSpecificErrorReason.CANCELLED
+          : undefined)
+      }
+    })
+
+    it('settles a drain wait when its connection closes, the socket emitting its close at the end timer\'s destroy, and leaves nothing subscribed', async () => {
       const delegate = recordingDelegate(async function* () {
         yield packet(3 * MAX_CHUNK)
-        writesAtPull.push(client!.socket.write.mock.calls.length)
         yield packet(100, true)
       })
       const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const { socket } = client
+      const listeners = (): number[] => [
+        socket.listenerCount('drain'),
+        socket.listenerCount('close'),
+      ]
+      const counts = listeners()
 
-      client = await DataStreamClient.connect(management.dataStreamManagement)
-      client.socket.write.mockReturnValue(false)
-
-      const before = client.socket.write.mock.calls.length
-
+      socket.write.mockReturnValue(false)
       open(client)
       await settle()
 
-      // The open's answer, then the packet's three chunks.
-      expect(writesAtPull).toEqual([before + 4])
+      const stream = recordingStreamOf(management)
+
+      client.connection.close()
+      await settle()
+
+      // A socket that is ending emits no drain, and the wait stands until the end timer's destroy closes the socket.
+      expect(socket.end).toHaveBeenCalledOnce()
+      expect(listeners()).toEqual([counts[0] + 1, counts[1] + 1])
+
+      vi.advanceTimersByTime(5000)
+      await settle()
+
+      expect(socket.destroy).toHaveBeenCalledOnce()
+      expect(listeners()).toEqual(counts)
+      // The loop has left the wait and exited, which clears its controller.
+      expect((stream as { loop?: AbortController }).loop).toBeUndefined()
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, undefined)
+    })
+
+    it('closes a recording as cancelled once its wait on a full socket that never drains lasts the close wait, telling the delegate once, with the '
+      + 'socket\'s listeners back, the loop ended, the wait\'s timer keeping no process alive and the camera free for the next open', async () => {
+      const delegate = recordingDelegate(async function* () {
+        yield packet(3 * MAX_CHUNK)
+        yield packet(100, true)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const { socket } = client
+      const listeners = (): number[] => [
+        socket.listenerCount('drain'),
+        socket.listenerCount('close'),
+      ]
+      const counts = listeners()
+      const timers = vi.spyOn(globalThis, 'setTimeout')
+
+      socket.write.mockReturnValue(false)
+      open(client)
+      await settle()
+
+      const stream = recordingStreamOf(management)
+
+      vi.advanceTimersByTime(CLOSE_WAIT - 1)
+      await settle()
+
+      expect([
+        closeEvents(client),
+        delegate.closeRecordingStream.mock.calls,
+      ]).toEqual([
+        [],
+        [],
+      ])
+
+      vi.advanceTimersByTime(1)
+      await settle()
+
+      // Each timer of the close wait the row armed, read through the handle setTimeout answered: the wait's own, and no other.
+      const limits = timers.mock.calls.flatMap(([, delay], index) => (delay === CLOSE_WAIT)
+        ? [timers.mock.results[index].value as ReturnType<typeof setTimeout>]
+        : [])
+
+      expect([
+        closeEvents(client),
+        listeners(),
+        (stream as { loop?: AbortController }).loop,
+        limits.map(limit => limit.hasRef()),
+      ]).toEqual([
+        [
+          { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
+        ],
+        counts,
+        undefined,
+        [false],
+      ])
+      expect(delegate.closeRecordingStream).toHaveBeenCalledExactlyOnceWith(1, HDSProtocolSpecificErrorReason.CANCELLED)
+
+      const next = open(client, 2)
+
+      await settle()
+
+      expect(answer(client, next).status).toBe(HDSStatus.SUCCESS)
+    })
+
+    it('gives each wait on a full socket the whole close wait, a drain inside the first leaving the stream open past its bound and the next full answer '
+      + 'closing it as cancelled once at its own', async () => {
+      const delegate = recordingDelegate(async function* (_streamId, signal) {
+        yield packet(3 * MAX_CHUNK)
+        await aborted(signal!)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      // The closes the hub was sent and the delegate heard so far, which read empty while the stream is open.
+      const closes = (): unknown[] => [
+        closeEvents(client),
+        [...delegate.closeRecordingStream.mock.calls],
+      ]
+
+      client.socket.write.mockReturnValue(false)
+      open(client)
+      await settle()
+
+      // A drain a second short of the first wait's bound sends the next chunk, which the socket answers full again.
+      vi.advanceTimersByTime(CLOSE_WAIT - 1000)
+      client.socket.emit('drain')
+      await settle()
+      vi.advanceTimersByTime(1000)
+      await settle()
+
+      const pastFirst = closes()
+
+      vi.advanceTimersByTime(CLOSE_WAIT - 2000)
+      await settle()
+
+      const insideSecond = closes()
+
+      vi.advanceTimersByTime(1000)
+      await settle()
+
+      expect([
+        pastFirst,
+        insideSecond,
+        closes(),
+      ]).toEqual([
+        [[], []],
+        [[], []],
+        [
+          [
+            { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
+          ],
+          [
+            [1, HDSProtocolSpecificErrorReason.CANCELLED],
+          ],
+        ],
+      ])
+    })
+
+    it('leaves no timer behind at a hub\'s close during a wait on a full socket, the delegate told once with the hub\'s reason and no close sent', async () => {
+      const delegate = recordingDelegate(async function* () {
+        yield packet(3 * MAX_CHUNK)
+        yield packet(100, true)
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const timers = vi.getTimerCount()
+
+      client.socket.write.mockReturnValue(false)
+      open(client)
+      await settle()
+      hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL)
+      await settle()
+
+      const left = vi.getTimerCount()
+
+      vi.advanceTimersByTime(CLOSE_WAIT)
+      await settle()
+
+      expect([
+        left,
+        closeEvents(client),
+        delegate.closeRecordingStream.mock.calls,
+      ]).toEqual([
+        timers,
+        [],
+        [
+          [1, HDSProtocolSpecificErrorReason.NORMAL],
+        ],
+      ])
     })
 
     it('releases the delegate\'s recording at the break that follows its last packet', async () => {
@@ -1642,7 +1906,9 @@ describe('RecordingManagement', () => {
       open(recording)
       await settle()
 
-      // A factory reset clears the configuration and switches recording off, and leaves the recording running.
+      expect(refused()).toEqual(specificError(HDSProtocolSpecificErrorReason.BUSY))
+
+      // A factory reset closes the running recording, clears the configuration and switches recording off.
       management.handleFactoryReset()
 
       expect(refused({ target: 'accessory' })).toEqual(specificError(HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE))
@@ -1651,9 +1917,7 @@ describe('RecordingManagement', () => {
       management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
       await settle()
 
-      expect(refused()).toEqual(specificError(HDSProtocolSpecificErrorReason.BUSY))
-
-      // HomeKit Camera Active off closes the running recording.
+      // HomeKit Camera Active off refuses an open as not allowed.
       management.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).setValue(Characteristic.HomeKitCameraActive.OFF)
 
       expect(refused()).toEqual(specificError(HDSProtocolSpecificErrorReason.NOT_ALLOWED))
@@ -1705,7 +1969,7 @@ describe('RecordingManagement', () => {
       open(client, 2)
       await settle()
       acknowledge(client, 2)
-      vi.advanceTimersByTime(12000)
+      vi.advanceTimersByTime(CLOSE_WAIT)
 
       expect(delegate.acknowledgeStream.mock.calls).toEqual([
         [1],
@@ -2340,11 +2604,59 @@ describe('RecordingManagement', () => {
       await settle()
 
       // The wait is the 12 second timer the sent snapshot armed, read through the handle setTimeout answered.
-      const wait = timers.mock.calls.findLastIndex(([, delay]) => delay === 12000)
+      const wait = timers.mock.calls.findLastIndex(([, delay]) => delay === CLOSE_WAIT)
 
       expect(streamEvents(client, Topics.DATA)).toHaveLength(1)
       expect(wait).toBeGreaterThanOrEqual(0)
       expect((timers.mock.results[wait].value as ReturnType<typeof setTimeout>).hasRef()).toBe(false)
+    })
+
+    it('refuses a recording open and a snapshot open as unexpected failures on a connection whose dataSend another handler holds, asking the recorder '
+      + 'nothing and making no snapshot stream, with one debug line each', async () => {
+      const logged: string[] = []
+      const enabled = createDebug.disable()
+      const log = (createDebug as unknown as { log: (...args: unknown[]) => void }).log
+
+      ;(createDebug as unknown as { log: (...args: unknown[]) => void }).log = (...args: unknown[]) => {
+        logged.push(format(...args))
+      }
+      createDebug.enable('HAP-NodeJS:Camera:RecordingManagement')
+      onTestFinished(() => {
+        (createDebug as unknown as { log: (...args: unknown[]) => void }).log = log
+        createDebug.disable()
+
+        if (enabled) {
+          createDebug.enable(enabled)
+        }
+      })
+
+      const { management, snapshot } = snapshotCamera()
+      const admit = vi.spyOn(management.delegate as BufferRecorder, 'admit')
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      vi.spyOn(client.connection, 'addProtocolHandler').mockReturnValue(false)
+
+      const answers = [
+        open(client, 1),
+        openSnapshot(client, 2),
+      ].map(id => answer(client, id))
+
+      await settle()
+
+      const unexpected = { reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR }
+
+      expect(answers).toEqual([unexpected, unexpected])
+      expect([
+        admit.mock.calls,
+        snapshot.mock.calls,
+        recordingStreamOf(management),
+      ]).toEqual([[], [], undefined])
+      // @ts-expect-error: private access
+      expect(management.snapshotStreams.size).toBe(0)
+      expect(logged.filter(line => line.includes('as another handler holds'))).toEqual([
+        expect.stringContaining('[HDS 192.0.2.1] Rejecting DATA_SEND OPEN of stream 1 as another handler holds the connection\'s dataSend.'),
+        expect.stringContaining('[HDS 192.0.2.1] Rejecting DATA_SEND OPEN of stream 2 as another handler holds the connection\'s dataSend.'),
+      ])
     })
 
     it('answers a snapshot open with one data event carrying no data type while a recording runs on the same connection', async () => {
@@ -2728,7 +3040,7 @@ describe('RecordingManagement', () => {
         const closers = {
           ack: async () => client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 2 }),
           hub: async () => hubClose(client, 2, HDSProtocolSpecificErrorReason.NORMAL),
-          wait: async () => await vi.advanceTimersByTimeAsync(12000),
+          wait: async () => await vi.advanceTimersByTimeAsync(CLOSE_WAIT),
         }
 
         expect(streamEvents(client, Topics.DATA)).toHaveLength(1)

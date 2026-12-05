@@ -28,6 +28,7 @@ import { segmentLength, writeKeyframeInitializationSegment, writeSegment } from 
 import { decodable } from '../rtp/FrameCutter.js'
 import { DELEGATE_CALL_TIMEOUT } from '../session/settleWithin.js'
 import { OPUS_TICKS_PER_MILLISECOND, readOpusVoice } from '../webrtc/voice/opusVoice.js'
+import { SERVED_RECORDINGS_CEILING } from './ServedRecording.js'
 
 const BUFFER_RECORDER_DEBUG = debugChannel('HAP-NodeJS:Camera:BufferRecorder')
 
@@ -1083,9 +1084,11 @@ class LevelWriter implements BufferPlace {
  * run's first picture takes the decode time it would have held. After a run's end the recording carries on from the next keyframe the buffer keeps, the
  * lead-up a restart brings included, which means a clip can repeat video the restart hands over again and loses none, the repeat standing in the clip's
  * time like any other video. Its packets wait in a queue its iterable reads, the initialization segment first, each segment's packet carrying the wall
- * clock its first picture was taken at. An end the recorder makes itself ends its iterable with the end marker once a media segment has gone, and before
- * any, the recording waiting or opened on its initialization segment alone, with a throw naming the close's reason, which the recording stream turns into
- * a close to the hub.
+ * clock its first picture was taken at. The queue's octets, every video level's packets among them, are held to the camera's limit on recorded video,
+ * `SERVED_RECORDINGS_CEILING`: a queue that passes it, the backlog of a hub that reads slowly, ends the recording as failed, as a displacement of its
+ * place does, in the microtask after the turn that queued the packet, since a writer may still be inside its own step. An end the recorder makes itself
+ * ends its iterable with the end marker once a media segment has gone, and before any, the recording waiting or opened on its initialization segment
+ * alone, with a throw naming the close's reason, which the recording stream turns into a close to the hub.
  *
  * Beside it the recording writes each recorded tier but the served one as a video level, telling each level of every run it opens, every segment it sends
  * and every end, and keeping the timeline the levels read: each run's opening keyframe and picture time, a mark of each of the run's keyframes, and how far
@@ -1106,6 +1109,9 @@ class OpenRecording implements BufferPlace {
   private opened?: OpenedTracks
   private readonly routes: RecordingRoutes
   private readonly queue: RecorderPacket[] = []
+  // The octets the queue holds, which each packet adds as it is queued and takes away as it leaves, and whether a queue past the limit asked for the end.
+  private queuedOctets = 0
+  private overflowed = false
   // How the recording's iterable ends once its queue is read: with the end marker, with a throw of the close's reason, or with nothing more.
   private finished?: { readonly close?: HDSProtocolSpecificErrorReason, readonly marked: boolean }
   // The failsafe's timer, which ends a recording still waiting for its first keyframe, absent where the recording's serve armed none.
@@ -1142,7 +1148,7 @@ class OpenRecording implements BufferPlace {
 
     const carrier: LevelCarrier = {
       push: (packet) => {
-        this.queue.push(packet)
+        this.enqueue(packet)
         this.wake?.()
       },
       timeline: this.timeline,
@@ -1175,7 +1181,7 @@ class OpenRecording implements BufferPlace {
       video,
     }
     this.keyframe = head
-    this.queue.push({
+    this.enqueue({
       data: writeKeyframeInitializationSegment({ audio, keyframe: head.data, video }),
       isLast: false,
     })
@@ -1387,6 +1393,7 @@ class OpenRecording implements BufferPlace {
     for (const packet of this.queue.splice(0)) {
       if (isLevelPacket(packet)) {
         levels.push(packet)
+        this.queuedOctets -= packet.data.length
       } else {
         served.push(packet)
       }
@@ -1415,6 +1422,7 @@ class OpenRecording implements BufferPlace {
       const packet = this.queue.shift()
 
       if (packet !== undefined) {
+        this.queuedOctets -= packet.data.length
         yield packet
         continue
       }
@@ -1444,6 +1452,22 @@ class OpenRecording implements BufferPlace {
   // place holds one only once its recording has opened.
   private get tracks(): OpenedTracks {
     return this.opened!
+  }
+
+  /* Queues a packet for the recording's iterable, a video level's or the served writer's, and counts its octets. A queue past the limit asks the
+   * recording's end once, as failed, in the microtask after this turn: the writer that queued the packet, a level's or the served one, may still be inside
+   * its own step, which an end at once would finish under it, and a stale end, the recording already ended by then, ends nothing at the recorder.
+   */
+  private enqueue(packet: RecorderPacket): void {
+    this.queue.push(packet)
+    this.queuedOctets += packet.data.length
+
+    if ((this.queuedOctets <= SERVED_RECORDINGS_CEILING) || this.overflowed || (this.finished !== undefined)) {
+      return
+    }
+
+    this.overflowed = true
+    queueMicrotask(() => this.routes.end('failed'))
   }
 
   // Sends each segment the buffer holds whole from the place on.
@@ -1626,7 +1650,7 @@ class OpenRecording implements BufferPlace {
       this.soundDuration = own
     }
 
-    this.queue.push({
+    this.enqueue({
       data: writeSegment({
         audio: (this.tracks.audio !== undefined) && (timed.length > 0)
           ? {

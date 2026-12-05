@@ -57,6 +57,7 @@ import { Service } from '../../Service.js'
 import { ntpTime } from '../../util/ntp.js'
 import * as uuid from '../../util/uuid.js'
 import { readTrackBoxEntryBytes, readTrackBoxes, readTrackBoxParameterSets, readTrackSamples, walkBoxes } from '../mp4/mp4Boxes.js'
+import { SERVED_RECORDINGS_CEILING } from './ServedRecording.js'
 
 // The recorded sensor as the camera names it.
 const SENSOR_UUID = FIRST_VIDEO_SENSOR.uuid.toLowerCase()
@@ -2424,6 +2425,26 @@ describe('bufferRecorder', () => {
       expect(alertsOf(opened)).toEqual([])
     })
 
+    it('leaves the hub reading the end marker on its last data event and no close at the camera\'s factory reset of a recording that has sent it a media '
+      + 'segment', async () => {
+      const opened = await hubRecording()
+
+      opened.camera.handleFactoryReset()
+      await settle()
+
+      const data = opened.client.events(Protocols.DATA_SEND, Topics.DATA)
+
+      expect([
+        data.map(({ endOfStream }) => endOfStream),
+        data.at(-1)?.packets[0].data,
+        opened.client.events(Protocols.DATA_SEND, Topics.CLOSE),
+      ]).toEqual([
+        [false, false, true],
+        MARKER.data,
+        [],
+      ])
+    })
+
     it('raises no recording-timed-out and tells no second end at a hub\'s close with the reason TIMEOUT of a recording a long gap ended with the end '
       + 'marker', async () => {
       vi.useFakeTimers({
@@ -3710,7 +3731,7 @@ describe('bufferRecorder', () => {
         stopping: 'a factory reset',
       },
       {
-        closes: [],
+        closes: [HDSProtocolSpecificErrorReason.CANCELLED],
         stop: ({ camera }: Rig): void => camera.handleControllerRemoved(),
         stopping: 'the removal',
       },
@@ -5908,6 +5929,127 @@ describe('bufferRecorder', () => {
         true,
         [12, 3],
       ])
+    })
+
+    // The octets of a picture that a recording's queue fills with quickly while each tier's buffer stays under its own ceiling: a second of a tier's
+    // pictures makes a 9 MB segment of the recording or fragment of a level, under the segment cap, and what a buffer holds at most, its prebuffer and a
+    // segment in progress, stands under the 27.5 MB a buffer at a prebuffer of a second holds.
+    const HEAVY = 300000
+
+    // A camera recording its tiers 1 and 2 buffered at a prebuffer of a second, each ready on a second and a half of its heavy pictures, its tiers sharing
+    // their keyframes, once a second.
+    function heavyRig(): Rig {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+
+      for (const tierId of [1, 2]) {
+        initialize(tierStream(made, tierId))
+        clocked(tierStream(made, tierId), 0, 45, 0, 30, { octets: HEAVY })
+      }
+
+      return made
+    }
+
+    // Writes a second of heavy pictures to each tier, the served tier's first, from the frame given.
+    function heavySecond(made: Rig, from: number): void {
+      for (const tierId of [1, 2]) {
+        clocked(tierStream(made, tierId), from, from + 30, 0, 30, { octets: HEAVY })
+      }
+    }
+
+    it('ends a recording as failed once its queue, a video level\'s packets among it, passes the camera\'s limit on recorded video while no loop reads it, '
+      + 'its served segments alone under the limit, and hands a later read what it queued and the end marker', async () => {
+      const made = heavyRig()
+      const recording = made.recorder.handleRecordingStreamRequest(1)
+      // @ts-expect-error: private access
+      const open: { queue: unknown[], queuedOctets: number } = made.recorder.recording
+      const marks: [boolean, number][] = []
+
+      for (let from = 45; from < 300; from += 30) {
+        heavySecond(made, from)
+        await settle()
+        marks.push([open.queuedOctets > SERVED_RECORDINGS_CEILING, made.ends.length])
+      }
+
+      const reading = read(recording)
+
+      await settle()
+
+      const levels = new Set<RecordingPacket>(levelsOf(reading))
+      const octets = (packets: RecordingPacket[]): number => packets.reduce((total, { data }) => total + data.length, 0)
+
+      // The recording ends as the turn that took its queue past the limit has finished, and at no turn before.
+      expect(new Set(marks.map(String))).toEqual(new Set(['false,0', 'true,1']))
+      expect(made.ends.map(({ outcome }) => outcome)).toEqual(['failed'])
+      expect([
+        reading.done,
+        reading.packets.at(-1),
+        octets(reading.packets.filter(packet => !levels.has(packet))) < SERVED_RECORDINGS_CEILING,
+        octets(reading.packets) > SERVED_RECORDINGS_CEILING,
+        open.queue.length,
+      ]).toEqual([
+        true,
+        MARKER,
+        true,
+        true,
+        0,
+      ])
+    })
+
+    it('ends a recording of one tier with no video level as failed once its queue passes the camera\'s limit on recorded video while no loop reads it, '
+      + 'its end counting the media segments a later read is handed', async () => {
+      const made = rig({ prebuffer: 1000 })
+      const stream = tierStream(made, 1)
+
+      initialize(stream)
+      clocked(stream, 0, 45, 0, 30, { octets: HEAVY })
+
+      const recording = made.recorder.handleRecordingStreamRequest(1)
+
+      for (let from = 45; from < 600; from += 30) {
+        clocked(stream, from, from + 30, 0, 30, { octets: HEAVY })
+        await settle()
+      }
+
+      const reading = read(recording)
+
+      await settle()
+
+      const handed = segmentsOf(reading).length
+
+      expect([
+        reading.done,
+        handed > 0,
+        made.ends.map(({ outcome, segments }) => [outcome, segments]),
+      ]).toEqual([
+        true,
+        true,
+        [
+          ['failed', handed],
+        ],
+      ])
+    })
+
+    it('keeps a recording open whose loop reads each packet as it queues, after more than the camera\'s limit on recorded video has passed through its '
+      + 'queue', async () => {
+      const made = heavyRig()
+      const recording = made.recorder.handleRecordingStreamRequest(1)
+      let passed = 0
+
+      void (async () => {
+        for await (const { data } of recording) {
+          passed += data.length
+        }
+      })()
+
+      for (let from = 45; from < 300; from += 30) {
+        heavySecond(made, from)
+        await settle()
+      }
+
+      expect([passed > SERVED_RECORDINGS_CEILING, made.ends]).toEqual([true, []])
     })
   })
 })
