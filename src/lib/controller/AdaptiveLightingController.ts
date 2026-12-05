@@ -708,11 +708,18 @@ export class AdaptiveLightingController
     }
   }
 
+  /* A plugin in MANUAL mode hears the disable, while a transition runs, with that transition still associated, as the DISABLED event's doc promises, which
+   * is why the event comes first. The controller's own disable runs in the finally whatever a listener throws: the throw goes on to the caller, a
+   * factory reset's guard or the transition write's own handler, and adaptive lighting is off by then.
+   */
   private handleAdaptiveLightingDisabled(): void {
-    if (this.mode === AdaptiveLightingControllerMode.MANUAL && this.activeTransition) { // only emit the event if a transition is actually enabled
-      this.emit(AdaptiveLightingControllerEvents.DISABLED)
+    try {
+      if (this.mode === AdaptiveLightingControllerMode.MANUAL && this.activeTransition) {
+        this.emit(AdaptiveLightingControllerEvents.DISABLED)
+      }
+    } finally {
+      this.disableAdaptiveLighting()
     }
-    this.disableAdaptiveLighting()
   }
 
   private handleAdjustmentFactorChanged(change: CharacteristicChange): void {

@@ -88,7 +88,7 @@ import { errorMessage, errorStack } from './util/errors.js'
 import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { once } from './util/once.js'
-import { callDelegate } from './util/promise-utils.js'
+import { callDelegate, callFactoryReset } from './util/promise-utils.js'
 import {
   CHARACTERISTIC_TIMEOUT_AFTER_WARNING,
   CHARACTERISTIC_TIMEOUT_WARNING,
@@ -469,6 +469,13 @@ export class Accessory extends EventEmitter {
    * @private
    */
   private initialized = false
+
+  /**
+   * Whether {@link publish} has added the identifying material to {@link displayName}. A publish sets {@link initialized} only at its end, so this is held
+   * apart from it: a publish that fails after the name was tagged and is called again leaves the name with one tag.
+   * @private
+   */
+  private identifyingMaterialAdded = false
 
   private controllers: Record<ControllerIdentifier, ControllerContext> = {}
   private serializedControllers?: Record<ControllerIdentifier, ControllerServiceMap> // store uninitialized controller data after an Accessory.deserialize call
@@ -1000,9 +1007,8 @@ export class Accessory extends EventEmitter {
           `[${this.displayName}] A controller failed to take its accessory's context`)
       }
 
-      if (controller.handleFactoryReset) {
-        controller.handleFactoryReset()
-      }
+      // The factory reset runs through its own guard, and a failure there, a plugin's listener inside it among them, is logged and the removal runs on.
+      callFactoryReset(controller, this.displayName)
       controller.handleControllerRemoved()
 
       delete this.controllers[id]
@@ -1059,12 +1065,13 @@ export class Accessory extends EventEmitter {
     }
   }
 
+  // Resets each controller and then purges its data, controller by controller. Each reset runs through its guard: a failure is logged, and the
+  // controller's purge, every later controller's reset and purge and every bridged accessory's run on.
   private handleAccessoryUnpairedForControllers(): void {
     for (const context of Object.values(this.controllers)) {
       const controller = context.controller
-      if (controller.handleFactoryReset) { // handleFactoryReset is optional for a controller
-        controller.handleFactoryReset()
-      }
+
+      callFactoryReset(controller, this.displayName)
 
       if (isSerializableController(controller)) {
         this.controllerStorage.purgeControllerData(controller)
@@ -1416,13 +1423,14 @@ export class Accessory extends EventEmitter {
       Accessory.cleanupAccessoryData(this.lastKnownUsername) // delete old Accessory data
     }
 
-    if (!this.initialized && (info.addIdentifyingMaterial ?? true)) {
+    if (!this.initialized && !this.identifyingMaterialAdded && (info.addIdentifyingMaterial ?? true)) {
       // adding some identifying material to our displayName if it's our first publish() call
       this.displayName = `${this.displayName} ${crypto.createHash('sha512')
         .update(info.username, 'utf8')
         .digest('hex')
         .slice(0, 4)
         .toUpperCase()}`
+      this.identifyingMaterialAdded = true
       this.getService(Service.AccessoryInformation)!.updateCharacteristic(Characteristic.Name, this.displayName)
     }
 
@@ -1473,7 +1481,10 @@ export class Accessory extends EventEmitter {
     }
 
     if (!this.initialized) { // controller storage is only loaded from disk the first time we publish!
-      this.controllerStorage.load(info.username) // initializing controller data
+      // A publish that an unpublish stopped, or that failed after its load, leaves the storage loaded and the accessory still to run its first publish.
+      if (!this.controllerStorage.loaded) {
+        this.controllerStorage.load(info.username)
+      }
 
       // Each bridged accessory removed before this first publish has its recording provisioning entry cleared to its marks here, the outcome its removal
       // after the publish would have had.

@@ -2813,18 +2813,17 @@ export class CameraController extends EventEmitter implements SerializableContro
       call.abort()
     }
 
-    // Every keeper is closed next: the reset below, which releases each keeper's reasons in its own order, raises no tier whatever the policy reads. The
-    // accessory hands a controller it removes a context reading not published first, which is why neither its reset before this call nor the one below raises a tier
-    // there. The close holds the same for a removal that hands none.
+    // Every keeper is closed next, which raises no tier whatever the policy reads while the teardown below runs. The accessory's factory reset ran before
+    // this call, the controller handed a context reading not published first, which is why that reset raised no tier, and a caller of this method alone
+    // runs no reset: the close holds the same for it.
     for (const keeper of this.keepers.every) {
       keeper.close()
     }
 
-    // The state-change delegate is taken off before the reset, since a removal reports no change: the reset moves every part back to its first state, and
-    // a part that told the delegate of it would queue a save of a controller that is leaving. An accessory that removes a controller has untracked it by
-    // now, and a caller of this method alone meets the same silence. A controller configured again is handed its delegate afresh.
+    // The state-change delegate is taken off before the teardown, since a removal reports no change: a part that told the delegate as it is released would
+    // queue a save of a controller that is leaving. An accessory that removes a controller has untracked it before its reset, and a caller of this method
+    // alone meets the same silence. A controller configured again is handed its delegate afresh.
     this.setupStateChangeDelegate(undefined)
-    this.handleFactoryReset()
 
     // The stack releases every part in reverse order, the policy last, and a new stack and policy follow. A controller configured again starts over.
     this.ownership.dispose()

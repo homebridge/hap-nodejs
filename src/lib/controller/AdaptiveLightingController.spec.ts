@@ -2,10 +2,12 @@ import { Buffer } from 'node:buffer'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { Characteristic } from '../Characteristic.js'
+import { Accessory } from '../Accessory.js'
+import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import * as tlv from '../util/tlv.js'
+import * as uuid from '../util/uuid.js'
 import { AdaptiveLightingController, AdaptiveLightingControllerEvents, AdaptiveLightingControllerMode } from './AdaptiveLightingController.js'
 
 const EPOCH_MILLIS_2001_01_01 = Date.UTC(2001, 0, 1)
@@ -208,6 +210,68 @@ describe('AdaptiveLightingController', () => {
 
     expect(controller.listenerCount(AdaptiveLightingControllerEvents.UPDATE)).toBe(1)
     expect(controller.listenerCount(AdaptiveLightingControllerEvents.DISABLED)).toBe(1)
+  })
+
+  it('should tell a throwing disable listener with the transition associated and still turn adaptive lighting off at its accessory\'s removal', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const accessory = new Accessory('Light', uuid.generate('adaptive lighting removal'))
+    const lightbulb = accessory.addService(Service.Lightbulb, 'Light')
+
+    lightbulb.addCharacteristic(Characteristic.ColorTemperature)
+    lightbulb.getCharacteristic(Characteristic.Brightness).value = 50
+
+    const controller = new AdaptiveLightingController(lightbulb, { controllerMode: AdaptiveLightingControllerMode.MANUAL })
+    const heard: boolean[] = []
+
+    accessory.configureController(controller)
+
+    let iid = 1
+    for (const characteristic of lightbulb.characteristics) {
+      characteristic.iid = iid++
+    }
+
+    await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
+    controller.on(AdaptiveLightingControllerEvents.DISABLED, () => {
+      heard.push(controller.isAdaptiveLightingActive())
+      throw new Error('The plugin failed to take the disable.')
+    })
+
+    expect(controller.isAdaptiveLightingActive()).toBe(true)
+    expect(() => accessory.removeController(controller)).not.toThrow()
+    expect(heard).toEqual([true])
+    expect(controller.isAdaptiveLightingActive()).toBe(false)
+    expect(lightbulb.testCharacteristic(Characteristic.CharacteristicValueTransitionControl)).toBe(false)
+    expect(error).toHaveBeenCalledOnce()
+  })
+
+  it('should take off the change listeners it put on the lightbulb in automatic mode when adaptive lighting is disabled', async () => {
+    const { lightbulb, controller } = createController()
+
+    lightbulb.addCharacteristic(Characteristic.Hue)
+    lightbulb.addCharacteristic(Characteristic.Saturation)
+
+    // The change listeners of each characteristic of the lightbulb that automatic mode listens to.
+    const counts = (): number[] => [
+      Characteristic.ColorTemperature,
+      Characteristic.Brightness,
+      Characteristic.Hue,
+      Characteristic.Saturation,
+    ].map(type => lightbulb.getCharacteristic(type).listenerCount(CharacteristicEventTypes.CHANGE))
+    const start = counts()
+
+    await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
+
+    const running = counts()
+
+    controller.disableAdaptiveLighting()
+
+    expect([
+      running.map((count, index) => count > start[index]),
+      counts(),
+    ]).toEqual([
+      [true, true, true, true],
+      start,
+    ])
   })
 
   it.each([AdaptiveLightingControllerMode.AUTOMATIC, AdaptiveLightingControllerMode.MANUAL])(

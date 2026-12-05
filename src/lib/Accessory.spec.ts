@@ -20,7 +20,7 @@ import type {
   CharacteristicGetCallback,
   CharacteristicSetCallback,
 } from './Characteristic.js'
-import type { Controller, ControllerAccessoryContext, ControllerIdentifier, ControllerServiceMap } from './controller/index.js'
+import type { Controller, ControllerAccessoryContext, ControllerIdentifier, ControllerServiceMap, SerializableController } from './controller/index.js'
 import type { IdentifyCallback } from './HAPServer.js'
 import type { PairingInformation } from './model/AccessoryInfo.js'
 
@@ -566,6 +566,34 @@ describe('Accessory', () => {
       expect(restoredAccessory.services).toContain(cached)
       expect(controller.recordingManagement!.recordingManagementService.linkedServices).toContain(cached)
     })
+
+    it('resets each controller and then purges its data, controller by controller, at an unpairing whose first reset throws, logging that once', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const log: string[] = []
+      const target = new Accessory('Lights', uuid.generate('unpaired controller resets'))
+
+      target.configureController(new LoggedController('first', log, true))
+      target.configureController(new LoggedController('second', log))
+      vi.spyOn(target.controllerStorage, 'purgeControllerData').mockImplementation((controller) => {
+        log.push(`purge ${controller.controllerId()}`)
+      })
+
+      try {
+        // @ts-expect-error: private access
+        target.handleAccessoryUnpairedForControllers()
+
+        expect(log).toEqual([
+          'reset first',
+          'purge first',
+          'reset second',
+          'purge second',
+        ])
+        expect(error).toHaveBeenCalledOnce()
+        expect(error.mock.calls[0][0]).toContain('[Lights] A controller failed its factory reset')
+      } finally {
+        error.mockRestore()
+      }
+    })
   })
 
   // The rows that follow publish under usernames of their own, every one cleaned after its row with whatever the row published.
@@ -1002,7 +1030,7 @@ describe('Accessory', () => {
       error.mockClear()
       failing.removeController(thrower)
 
-      // The removal's own factory reset runs before handleControllerRemoved, which resets the camera again itself.
+      // The removal's own factory reset, its one reset of the camera, runs before handleControllerRemoved.
       expect(removed).toHaveBeenCalledOnce()
       expect(reset.mock.invocationCallOrder[0]).toBeLessThan(removed.mock.invocationCallOrder[0])
       expect(failures()).toEqual([FAILED])
@@ -1344,6 +1372,69 @@ describe('Accessory', () => {
       expect(first).toMatch(/^X-HM:\/\/.*ABCD$/)
       expect(second).toMatch(/^X-HM:\/\/.*WXYZ$/)
       expect(second).not.toEqual(first)
+    })
+
+    it('should add the identifying tag to the name once when a publish that failed after adding it is called again', async () => {
+      // This row holds the tag on the name alone. It does not say that a publish called again after a failed one is supported: what else a failed
+      // first publish leaves behind is not read here.
+      const publishInfo: PublishInfo = {
+        username: serverUsername,
+        pincode: '123-45-678',
+        category: Categories.SWITCH,
+        advertiser: MDNSAdvertiser.BONJOUR,
+      }
+      const load = vi.spyOn(AccessoryInfo, 'load').mockImplementationOnce(() => {
+        throw new Error('the stored record could not be read')
+      })
+
+      try {
+        await expect(accessory.publish(publishInfo)).rejects.toThrow('the stored record could not be read')
+        const tagged = accessory.displayName
+        expect(tagged).toMatch(new RegExp(`^${TEST_DISPLAY_NAME} [0-9A-F]{4}$`))
+
+        await accessory.publish(publishInfo)
+
+        expect(accessory.displayName).toEqual(tagged)
+        expect(accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name).value).toEqual(tagged)
+      } finally {
+        load.mockRestore()
+      }
+    })
+
+    it.each([
+      ['the same username', serverUsername],
+      ['another username', 'AB:CD:EF:00:11:9D'],
+    ])('should publish again under %s after a publish that an unpublish stopped, its controller storage loaded once', async (_under, username) => {
+      // This row holds a publish that follows one an unpublish stopped. A publish that follows one that failed for another reason may meet more, which
+      // is not read here.
+      const publishInfo: PublishInfo = {
+        username: serverUsername,
+        pincode: '123-45-678',
+        category: Categories.SWITCH,
+        advertiser: MDNSAdvertiser.BONJOUR,
+      }
+      const read = vi.spyOn(HAPStorage.storage(), 'getItem')
+
+      try {
+        const stopped = accessory.publish(publishInfo)
+
+        await accessory.unpublish()
+        await expect(stopped).resolves.toBeUndefined()
+        expect(accessory._server).toBeUndefined()
+
+        await accessory.publish({ ...publishInfo, username })
+        await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
+
+        // The controller storage was read under the first publish's username, once, and under no other.
+        const loads = read.mock.calls.map(([key]) => key).filter(key => key.startsWith('ControllerStorage.'))
+
+        expect(accessory._server).toBeDefined()
+        expect(loads).toEqual([
+          ControllerStorage.persistKey(serverUsername),
+        ])
+      } finally {
+        read.mockRestore()
+      }
     })
 
     it.each([
@@ -5304,5 +5395,58 @@ class HandOverController implements Controller {
 
   handleControllerRemoved(): void {
     // do nothing
+  }
+}
+
+// A serializable controller with no services, whose factory reset writes its id into the log it is given, and throws once written where it is made to.
+class LoggedController implements SerializableController {
+  private readonly id: string
+  private readonly log: string[]
+  private readonly throws: boolean
+
+  constructor(id: string, log: string[], throws = false) {
+    this.id = id
+    this.log = log
+    this.throws = throws
+  }
+
+  controllerId(): ControllerIdentifier {
+    return this.id
+  }
+
+  constructServices(): ControllerServiceMap {
+    return {}
+  }
+
+  initWithServices(): void | ControllerServiceMap {
+    return undefined
+  }
+
+  configureServices(): void {
+    // nothing to configure
+  }
+
+  handleControllerRemoved(): void {
+    // nothing to clean up
+  }
+
+  handleFactoryReset(): void {
+    this.log.push(`reset ${this.id}`)
+
+    if (this.throws) {
+      throw new Error('The plugin failed to take the reset.')
+    }
+  }
+
+  serialize(): undefined {
+    return undefined
+  }
+
+  deserialize(): void {
+    // nothing to restore
+  }
+
+  setupStateChangeDelegate(): void {
+    // nothing to report
   }
 }
