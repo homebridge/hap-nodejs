@@ -121,7 +121,8 @@ describe('HAPStorage', () => {
       }
     })
 
-    it('warns when the persist directory is not writable', () => {
+    // root may write to a directory whatever its mode, so for root the directory is writable and no warning is right
+    it.skipIf(process.getuid?.() === 0)('warns when the persist directory is not writable', () => {
       fs.mkdirSync(unwritableDir, { recursive: true })
       fs.chmodSync(unwritableDir, 0o500) // read + execute, no write
 

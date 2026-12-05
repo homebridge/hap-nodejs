@@ -40,6 +40,7 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - fix(advertiser): release the mDNS responder when a goodbye fails (#1156) (@hjdhjd)
 - feat(definitions): add apple's new camera definitions from the latest v891 metadata
 - chore(deps): dependency updates
+- test(storage): skip the unwritable persist directory check when the tests run as root (#1166) (@ZeliardM)
 
 ### Homebridge Dependencies
 
