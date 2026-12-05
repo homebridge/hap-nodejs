@@ -762,7 +762,7 @@ describe('motion attribution', () => {
       configured(camera)
       const sensor = camera.motionService!
 
-      // The removal's factory reset writes Motion Enabled on before the guard goes, and only a write of off after the removal shows a guard left behind.
+      // Motion Enabled reads on as configured, so only a write of off after the removal shows a guard left behind.
       camera.handleControllerRemoved()
       sensor.getCharacteristic(Characteristic.MotionEnabled).updateValue(false)
 

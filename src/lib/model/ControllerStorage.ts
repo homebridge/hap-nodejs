@@ -7,6 +7,7 @@ import util from 'node:util'
 import createDebug from 'debug'
 
 import { errorMessage, errorStack } from '../util/errors.js'
+import { callFactoryReset } from '../util/promise-utils.js'
 import { HAPStorage } from './HAPStorage.js'
 
 const debug = createDebug('HAP-NodeJS:ControllerStorage')
@@ -35,6 +36,8 @@ interface ControllerData {
  * @group Model
  */
 export class ControllerStorage {
+  // The accessory whose controllers the storage keeps, its name read as it stands where a reset's failure is logged, and its UUID, which keys its data.
+  private readonly accessory: Accessory
   private readonly accessoryUUID: string
   private initialized = false
 
@@ -42,6 +45,10 @@ export class ControllerStorage {
   private username?: MacAddress
   private fileCreated = false
   purgeUnidentifiedAccessoryData = true
+
+  // Set as the load ends, after its username is taken and its own storage and each linked one are initialized, which is what tells a whole load from one
+  // that threw partway.
+  private loadCompleted = false
 
   private trackedControllers: SerializableController[] = [] // used to track controllers before data was loaded from disk
   private controllerData: Record<ControllerIdentifier, ControllerData> = {}
@@ -61,6 +68,7 @@ export class ControllerStorage {
   private retired = false
 
   public constructor(accessory: Accessory) {
+    this.accessory = accessory
     this.accessoryUUID = accessory.UUID
   }
 
@@ -238,9 +246,10 @@ export class ControllerStorage {
         controller.deserialize(controllerData.data)
       } catch (error) {
         console.warn(`Could not initialize controller of type '${controller.controllerId()}' from data stored on disk. Resetting to default: ${errorStack(error) ?? errorMessage(error)}`)
-        // the reset must be saved, otherwise the unreadable data stays on disk
+        // The reset must be saved, otherwise the unreadable data stays on disk. It runs through its guard under the accessory's name as it reads at this
+        // call, a name Homebridge can change: a failure is logged, and the restore of every controller after this one runs on.
         this.restoring = false
-        controller.handleFactoryReset()
+        callFactoryReset(controller, this.accessory.displayName)
       } finally {
         this.restoring = wasRestoring
       }
@@ -307,6 +316,14 @@ export class ControllerStorage {
     }
   }
 
+  /**
+   * Whether {@link load} has run to its end on this storage, which it does once: a second call throws, and a load that threw partway leaves this false.
+   * @private
+   */
+  public get loaded(): boolean {
+    return this.loadCompleted
+  }
+
   public load(username: MacAddress): void { // will be called once accessory gets published
     if (this.username) {
       throw new Error('ControllerStorage was already loaded!')
@@ -359,6 +376,8 @@ export class ControllerStorage {
         debug('Purging unidentified controller data for bridge %s', username)
       }
     }
+
+    this.loadCompleted = true
   }
 
   /**

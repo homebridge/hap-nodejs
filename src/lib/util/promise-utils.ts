@@ -131,6 +131,21 @@ export function callDelegate(call: () => unknown, failure: string, report: Deleg
 }
 
 /**
+ * Runs a controller's factory reset through {@link callDelegate} under one sentence naming its accessory: a throw from the reset, a plugin's listener
+ * inside it among them, is logged once and the caller's own work runs on. Every factory reset the library calls goes through here, at a controller's
+ * removal, at an unpairing and at a restore that cannot read a controller's stored data. It reads the reset alone, which is why it takes no controller
+ * type.
+ *
+ * @param controller - The controller.
+ * @param controller.handleFactoryReset - Its factory reset, which a controller may leave out.
+ * @param name - The name of the controller's accessory, which the sentence opens with.
+ * @group Utils
+ */
+export function callFactoryReset(controller: { handleFactoryReset?: () => void }, name: string): void {
+  callDelegate(() => controller.handleFactoryReset?.(), `[${name}] A controller failed its factory reset`)
+}
+
+/**
  * Calls each listener of an emitter's event in turn, in the order it was added, through {@link callDelegate}: nothing is awaited, a listener's throw or
  * the rejection of a promise it returns is reported under the sentence its call site names, and the next listener is still called. A listener added with
  * `once` is heard once, since its wrapper takes it off before it runs. Each failure is reported through `report`, which logs it where the call site hands

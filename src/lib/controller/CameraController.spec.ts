@@ -1092,6 +1092,26 @@ describe('CameraController', () => {
 
       expect(serialized0).toEqual(serialized1)
     })
+
+    it('runs once at an accessory\'s removal of a recording camera, its delegate told recording off and no configuration once each', () => {
+      const delegate = new MockDelegate()
+      const active = vi.spyOn(delegate, 'updateRecordingActive')
+      const configuration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
+      const accessory = new Accessory('Camera', uuid.generate('camera removal reset'))
+
+      accessory.configureController(camera)
+      active.mockClear()
+      configuration.mockClear()
+      accessory.removeController(camera)
+
+      expect(active.mock.calls).toEqual([
+        [false],
+      ])
+      expect(configuration.mock.calls).toEqual([
+        [undefined],
+      ])
+    })
   })
 
   describe('whether recording and streaming are allowed', () => {
@@ -1170,10 +1190,12 @@ describe('CameraController', () => {
       recordingActive(made).updateValue(Characteristic.Active.ACTIVE)
       read.push(allowed(made))
 
-      // A removal resets the camera and makes a new policy, which a configure binds to the new services: recording turned on there reads on while the
-      // dropped policy, bound to the dropped services the removal's reset turned off, reads off.
+      // A removal resets the camera, the reset running before handleControllerRemoved as an accessory's removal runs it, and makes a new policy, which a
+      // configure binds to the new services: recording turned on there reads on while the dropped policy, bound to the dropped services the removal's
+      // reset turned off, reads off.
       const dropped = policyOf(made)
 
+      made.handleFactoryReset()
       made.handleControllerRemoved()
       made.constructServices()
       made.configureServices()
@@ -5860,6 +5882,8 @@ describe('CameraController', () => {
 
         const dropped = tablesOf(made)
 
+        // The removal's reset runs before handleControllerRemoved, as an accessory's removal runs it.
+        made.handleFactoryReset()
         made.handleControllerRemoved()
         made.constructServices()
         made.configureServices()

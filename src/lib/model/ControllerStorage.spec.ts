@@ -91,6 +91,17 @@ class UnreadableController extends SteppedController {
   }
 }
 
+// A controller that cannot read its stored data and whose reset throws, as a plugin's listener inside a reset can.
+class ThrowingResetController extends UnreadableController {
+  override controllerId(): ControllerIdentifier {
+    return 'throwing-reset'
+  }
+
+  override handleFactoryReset(): void {
+    throw new Error('The plugin failed to take the reset.')
+  }
+}
+
 // The end of the turn, where a changed storage saves, then the store's write of that save.
 async function turnSaved(): Promise<void> {
   await Promise.resolve()
@@ -268,6 +279,39 @@ describe('ControllerStorage', () => {
     }
   })
 
+  it('reads loaded once its load has run to its end, throws at a second load, and reads not loaded after a load that threw partway', () => {
+    const storage = new ControllerStorage(new Accessory('Test', uuid.generate('controller-storage-loaded')))
+
+    expect(storage.loaded).toBe(false)
+
+    storage.load('AB:CD:EF:00:22:01')
+
+    expect(storage.loaded).toBe(true)
+    expect(() => storage.load('AB:CD:EF:00:22:01')).toThrow('ControllerStorage was already loaded!')
+
+    // A bridged accessory's stored entry that is no list makes the load throw after it has taken its username and initialized the bridge's own storage.
+    const bridge = new Bridge('Test', uuid.generate('controller-storage-load-throws'))
+    const bridged = new Accessory('Test', uuid.generate('controller-storage-load-throws-bridged'))
+
+    bridge.addBridgedAccessory(bridged)
+
+    const broken = bridge.controllerStorage
+    const read = vi.spyOn(HAPStorage.storage(), 'getItem').mockReturnValue({
+      accessories: {
+        [bridged.UUID]: 'no list',
+      },
+    })
+
+    try {
+      expect(() => broken.load('AB:CD:EF:00:22:02')).toThrow()
+      expect(broken.loaded).toBe(false)
+      expect(() => broken.load('AB:CD:EF:00:22:02')).toThrow('ControllerStorage was already loaded!')
+      expect(broken.loaded).toBe(false)
+    } finally {
+      read.mockRestore()
+    }
+  })
+
   it('the reset after unreadable stored data is saved', () => {
     const accessory = new Accessory('Test', uuid.generate('controller-storage-reset'))
     const storage = new ControllerStorage(accessory)
@@ -289,6 +333,49 @@ describe('ControllerStorage', () => {
     // @ts-expect-error: private access
     expect(storage.controllerData.unreadable.data).toEqual({})
     warn.mockRestore()
+  })
+
+  it('restores and resets the next controller whose stored data cannot be read after a reset that throws, logging that failure once', () => {
+    const accessory = new Accessory('Test', uuid.generate('controller-storage-reset-throws'))
+    const storage = new ControllerStorage(accessory)
+    const throwing = new ThrowingResetController()
+    const second = new UnreadableController()
+    const restore = vi.spyOn(second, 'deserialize')
+    const reset = vi.spyOn(second, 'handleFactoryReset')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    storage.trackController(throwing)
+    storage.trackController(second)
+
+    try {
+      // @ts-expect-error: private access
+      expect(() => storage.init([
+        {
+          type: 'throwing-reset',
+          controllerData: {
+            data: { first: 'a' },
+          },
+        },
+        {
+          type: 'unreadable',
+          controllerData: {
+            data: { first: 'b' },
+          },
+        },
+      ])).not.toThrow()
+
+      expect(restore).toHaveBeenCalledOnce()
+      expect(reset).toHaveBeenCalledOnce()
+      expect(warn).toHaveBeenCalledTimes(2)
+      expect(error).toHaveBeenCalledOnce()
+      expect(error.mock.calls[0][0]).toContain('[Test] A controller failed its factory reset')
+      // @ts-expect-error: private access
+      expect(storage.controllerData.unreadable.data).toEqual({})
+    } finally {
+      warn.mockRestore()
+      error.mockRestore()
+    }
   })
 
   describe('removing a bridged accessory', () => {

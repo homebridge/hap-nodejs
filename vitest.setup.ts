@@ -10,8 +10,11 @@ import { HAPStorage } from './src/lib/model/HAPStorage.js'
 // static properties like Service.Lightbulb only exist once the definitions are loaded, as src/index.ts does first
 import './src/lib/definitions/index.js'
 
-// Jest picked up __mocks__/@homebridge/bonjour.ts for every test file on its own; vitest needs to be told
+// Each multicast DNS library the advertisers use is mocked for every test file, from __mocks__/@homebridge, which keeps a suite's accessories off the
+// network. Vitest takes a mock from __mocks__ only for a module a vi.mock call names, which is why each is named here. The advertiser suite takes the
+// real ciao library in its own file.
 vi.mock('@homebridge/bonjour')
+vi.mock('@homebridge/ciao')
 
 // Redirect the HAPStorage singleton into a fresh temporary directory for every test file,
 // so suites which exercise persistence (e.g. through Accessory.publish()) never touch
