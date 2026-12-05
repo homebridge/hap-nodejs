@@ -29,8 +29,14 @@ describe('uuid', () => {
     it('should not be case-sensitive when checking if the UUID matches the base UUID', () => {
       const VALUE = '0000003e-0000-1000-8000-0026bb765291'
       const BASE = '-0000-1000-8000-0026BB765291'
-      const EXPECTED = '0000003E-0000-1000-8000-0026BB765291'
-      expect(toShortForm(VALUE, BASE)).toEqual(EXPECTED)
+      expect(toShortForm(VALUE, BASE)).toBe('3E')
+    })
+
+    it('should not be case-sensitive when the base UUID is given in lowercase', () => {
+      const BASE = '-0000-1000-8000-0026bb765291'
+      expect(toShortForm('0000003E-0000-1000-8000-0026BB765291', BASE)).toBe('3E')
+      expect(toShortForm('0000003e-0000-1000-8000-0026bb765291', BASE)).toBe('3E')
+      expect(toShortForm('0000003E-0000-1000-8000-0026BB765292', BASE)).toBe('0000003E-0000-1000-8000-0026BB765292')
     })
   })
 

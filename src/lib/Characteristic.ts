@@ -3284,8 +3284,12 @@ export class Characteristic extends EventEmitter {
        * In a future update we will do the breaking change of returning null below!
        */
 
-      if (this.UUID.endsWith(BASE_UUID)) { // we have an apple defined characteristic (at least assuming nobody else uses the UUID namespace)
-        if (this.UUID === Characteristic.ProgrammableSwitchEvent.UUID) {
+      // The UUID is read once in uppercase, the case Apple's base and its definitions are written in. An Apple characteristic built with its UUID in
+      // lowercase is then read as Apple's, and Programmable Switch Event keeps its exemption whatever the case of its UUID.
+      const uuid = this.UUID.toUpperCase()
+
+      if (uuid.endsWith(BASE_UUID)) { // we have an apple defined characteristic (at least assuming nobody else uses the UUID namespace)
+        if (uuid === Characteristic.ProgrammableSwitchEvent.UUID) {
           return value // null is allowed as a value for ProgrammableSwitchEvent
         }
 
