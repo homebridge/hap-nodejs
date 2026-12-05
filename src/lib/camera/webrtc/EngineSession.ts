@@ -1,7 +1,7 @@
 import type { RTCPeerConnection, RTCRtpSender } from 'werift'
 
-import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
+import type { FrameCutter } from '../rtp/FrameCutter.js'
 import type { StreamTierMedium, TierFrame } from '../StreamingOptions.js'
 import type { FrameConsumer, Tier, TierHolder, TierTable } from '../TierTable.js'
 import type { WebRTCOfferRequest } from '../WebRTCStreamManagement.js'
@@ -9,6 +9,8 @@ import type { SFrameSealer } from './sframe.js'
 import type { ReceiveKeys } from './voice/ReceiveKeys.js'
 import type { ViewerVoice } from './voice/ViewerVoice.js'
 import type { Werift } from './werift.js'
+
+import { Buffer } from 'node:buffer'
 
 import { AsyncDisposableStack } from '../../util/asyncDisposableStack.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
@@ -21,10 +23,17 @@ import { sframePayloads } from './sframe.js'
  */
 export const ENGINE_DEBUG = debugChannel('HAP-NodeJS:Camera:WebRTC:engine')
 
-// The most octets a picture's packet takes, the size of the packets a hub's viewer plays, and the most its RTP payload takes, its SFrame octet
-// among them: that size less the packet's fixed RTP header.
-const PICTURE_PACKET_SIZE = 1100
-const PICTURE_PAYLOAD_SIZE = PICTURE_PACKET_SIZE - RTP_HEADER_LENGTH
+/**
+ * The most octets a packet the engine hands werift takes, its fixed RTP header included: a sealed stream cuts its picture's ciphertext into packets of this
+ * size, the size of the packets a hub's viewer plays, and a plain stream's cutter makes every packet, its picture's and its sound's alike, in a buffer this
+ * long. werift adds to every packet the negotiated MID in a one-octet header extension, 8 octets, and SRTP's tag, 10 octets or 16 under
+ * `AEAD_AES_128_GCM`, which takes such a packet to at most 1124 octets and, with UDP's and IPv6's headers, 1172, inside IPv6's minimum MTU of 1280 on any
+ * path a viewer's connection crosses. The home path's sizes are HAP's for packets the library protects itself with no extension, and are too large here.
+ */
+export const ENGINE_PACKET_SIZE = 1100
+
+// The most octets a sealed picture's RTP payload takes, its SFrame octet among them: the engine's packet size less the packet's fixed RTP header.
+const PICTURE_PAYLOAD_SIZE = ENGINE_PACKET_SIZE - RTP_HEADER_LENGTH
 
 /**
  * The budget of every engine call but the offer, its teardown among them. HAP answers a pending write with a timeout after about nine seconds, and the
@@ -56,12 +65,8 @@ export async function settleWerift<T>(pending: Promise<T>, signal: AbortSignal):
   return (await settleWithin(settled, signal))?.value
 }
 
-/**
- * What a stream is made from: the medium it sends and the payload type its packets carry, the route that ends its session for a failed tier, its sealer,
- * the werift sender of its section, the video tier whose stream it takes its medium from with that tier's table, and the werift exports its packets are
- * built from.
- */
-export interface EngineStreamOptions {
+// What every stream is made from, sealed or plain.
+interface EngineStreamParts {
   /**
    * The medium the stream sends, the picture or the sound of its tier's stream.
    */
@@ -74,10 +79,6 @@ export interface EngineStreamOptions {
    * Ends the stream's session for a tier whose stream failed, or one whose hand-over the stream threw from.
    */
   readonly route: () => void
-  /**
-   * The stream's sealer, keyed by the SSRC the stream's section names.
-   */
-  readonly sealer: SFrameSealer
   /**
    * The werift sender of the stream's section.
    */
@@ -96,8 +97,37 @@ export interface EngineStreamOptions {
   readonly werift: Pick<Werift, 'RtpHeader' | 'RtpPacket'>
 }
 
+// A sealed stream's framing, which takes no cutter.
+interface SealedFraming {
+  /**
+   * The stream's sealer, keyed by the SSRC the stream's section names.
+   */
+  readonly sealer: SFrameSealer
+  cutter?: never
+}
+
+// A plain stream's framing, which takes no sealer.
+interface PlainFraming {
+  /**
+   * The stream's cutter, over a buffer of its own as long as {@link ENGINE_PACKET_SIZE}.
+   */
+  readonly cutter: FrameCutter
+  sealer?: never
+}
+
+// How a stream frames what it sends: a sealer or a cutter, never both and never neither.
+type EngineStreamFraming = SealedFraming | PlainFraming
+
 /**
- * What a stream has sent: the frames it sealed, the packets it handed werift and the sends werift rejected.
+ * What a stream is made from: the medium it sends and the payload type its packets carry, the route that ends its session for a failed tier, the werift
+ * sender of its section, the video tier whose stream it takes its medium from with that tier's table, the werift exports its packets are built from, and
+ * its framing, a sealer for a sealed stream or a cutter for a plain one. Each framing refuses the other's member, which is how the types refuse a stream
+ * given both or neither.
+ */
+export type EngineStreamOptions = EngineStreamParts & EngineStreamFraming
+
+/**
+ * What a stream has sent: the frames it took, sealed or cut, the packets it handed werift and the sends werift rejected.
  */
 export interface EngineStreamCounts {
   readonly failedSends: number
@@ -107,15 +137,17 @@ export interface EngineStreamCounts {
 
 /**
  * One stream a session offers: the medium it sends and the video tier whose stream it takes that medium from, the werift sender of the stream's section,
- * the SSRC that section names, and the stream's sealer, keyed by that SSRC. The stream is both the frame consumer of its tier's join and the holder of that
- * join, which is how its tier's failure ends its session. Its medium and its payload type are its own, never read from the tier it joins: sound joined to a video
- * tier is sealed and sent as sound.
+ * the SSRC that section names, and the stream's framing, a sealer keyed by that SSRC for a sealed stream or a cutter for a plain one. The stream is both the
+ * frame consumer of its tier's join and the holder of that join, which is how its tier's failure ends its session. Its medium and its payload type are its
+ * own, never read from the tier it joins: sound joined to a video tier is framed and sent as sound.
  *
- * Each frame is sealed whole under the stream's sealer, whose count runs for the session whatever a keyframe request, a source's restart or a Reoffer
- * does, and is sent through the stream's own sender: a picture cut into payloads of at most PICTURE_PAYLOAD_SIZE octets, the marker on the last alone,
- * and a sound in one payload, marked when it opens a run. Every packet carries the stream's own sequence, from a random start, and the frame's
- * timestamp modulo 2^32. werift keeps the payload buffer it is handed for retransmission, which is why each packet's payload is a buffer of its own that nothing
- * writes after its send.
+ * A sealed stream seals each frame whole under its sealer, whose count runs for the session whatever a keyframe request, a source's restart or a Reoffer
+ * does, and sends it through the stream's own sender: a picture cut into payloads of at most PICTURE_PAYLOAD_SIZE octets, the marker on the last alone,
+ * and a sound in one payload, marked when it opens a run. A plain stream cuts each frame with its cutter into the payloads of RFC 7798 for a picture and of
+ * RFC 7587 for a sound, marked as the cutter marks them, and a sound longer than one payload, which the cutter refuses, is counted among the frames and sent
+ * as nothing. Every packet carries the stream's own sequence, from a random start, and the frame's timestamp modulo 2^32. werift keeps the payload buffer
+ * it is handed for retransmission, which is why each packet's payload is a buffer of its own that nothing writes after its send: a plain stream copies each
+ * payload out of its cutter's one buffer before it asks for the next packet.
  */
 export class EngineStream implements FrameConsumer, TierHolder {
   /**
@@ -127,15 +159,11 @@ export class EngineStream implements FrameConsumer, TierHolder {
    */
   readonly payloadType: number
   /**
-   * The stream's sealer.
-   */
-  readonly sealer: SFrameSealer
-  /**
    * The werift sender of the stream's section.
    */
   readonly sender: RTCRtpSender
   /**
-   * The SSRC the stream's section names, which keys its sealer.
+   * The SSRC the stream's section names, which keys a sealed stream's sealer.
    */
   readonly ssrc: number
   /**
@@ -146,6 +174,7 @@ export class EngineStream implements FrameConsumer, TierHolder {
    * The video tier whose stream the stream takes its medium from.
    */
   readonly tier: Tier
+  private readonly framing: EngineStreamFraming
   private readonly route: () => void
   private readonly werift: Pick<Werift, 'RtpHeader' | 'RtpPacket'>
   private sequenceNumber = firstSequence()
@@ -161,7 +190,9 @@ export class EngineStream implements FrameConsumer, TierHolder {
     this.medium = options.medium
     this.payloadType = options.payloadType
     this.route = options.route
-    this.sealer = options.sealer
+    this.framing = options.cutter === undefined
+      ? { sealer: options.sealer }
+      : { cutter: options.cutter }
     this.sender = options.sender
     this.ssrc = options.sender.ssrc
     this.table = options.table
@@ -181,13 +212,21 @@ export class EngineStream implements FrameConsumer, TierHolder {
   }
 
   /**
-   * Seals a frame of the stream's medium whole and sends its packets through the stream's sender.
-   * @param frame - The frame, whose bytes are sealed before the call returns.
+   * Seals a frame of the stream's medium whole, or cuts it for a plain stream, and sends its packets through the stream's sender.
+   * @param frame - The frame, whose bytes are sealed or cut before the call returns.
    * @param timestamp - The frame's timestamp, whole, which the wire writes modulo 2^32.
    * @param opensRun - Whether the frame opens a run of times.
    */
   take(frame: TierFrame, timestamp: number, opensRun: boolean): void {
-    const ciphertext = this.sealer.seal(frame.data)
+    const { framing } = this
+
+    if (framing.cutter) {
+      this.cut(framing.cutter, frame, timestamp, opensRun)
+
+      return
+    }
+
+    const ciphertext = framing.sealer.seal(frame.data)
     const picture = this.medium === 'video'
     const payloads = sframePayloads(ciphertext, picture
       ? PICTURE_PAYLOAD_SIZE
@@ -217,6 +256,40 @@ export class EngineStream implements FrameConsumer, TierHolder {
     this.route()
   }
 
+  /* Cuts a frame of a plain stream's medium and sends each packet the cutter makes. The cutter makes every packet in its one buffer, which is why each
+   * payload is copied into a buffer of its own before the packet is numbered and before the next is asked for, and whether a packet is its frame's last is
+   * read from the cutter's next answer, which agrees with the marker the cutter wrote. A sound the cutter refuses is counted and sends nothing.
+   */
+  private cut(cutter: FrameCutter, frame: TierFrame, timestamp: number, opensRun: boolean): void {
+    const picture = this.medium === 'video'
+    const rtpTimestamp = wireTimestamp(timestamp)
+
+    this.frames++
+
+    if (!cutter.cut(frame.data, timestamp, opensRun)) {
+      return
+    }
+
+    let packet = cutter.next()
+
+    while (packet !== undefined) {
+      const payload = Buffer.from(packet.subarray(RTP_HEADER_LENGTH))
+
+      packet = cutter.next()
+
+      const header = new this.werift.RtpHeader({
+        marker: marksPacket(picture, packet === undefined, opensRun),
+        payloadType: this.payloadType,
+        sequenceNumber: this.sequenceNumber,
+        timestamp: rtpTimestamp,
+      })
+
+      this.sequenceNumber = nextSequence(this.sequenceNumber)
+      this.packets++
+      void this.sender.sendRtp(new this.werift.RtpPacket(header, payload)).catch(this.countFailedSend)
+    }
+  }
+
   // werift resolves a send it drops as it resolves one it writes: a resolved send is never read as delivered, and a rejected one is counted.
   private readonly countFailedSend = (): void => {
     this.failedSends++
@@ -224,9 +297,19 @@ export class EngineStream implements FrameConsumer, TierHolder {
 }
 
 /**
- * One session of the engine, from its offer to its teardown: the request's identifier, sensor, HAP connection, signal and reporter, the WebRTC connection,
- * the store of the keys a hub writes, the reader of its viewers' voices and the streams its offer made, the mark that its end has begun, and the one stack
- * every resource the session holds stands on.
+ * How a session sends: `sealed`, each frame sealed under SFrame, or `plain`, each frame cut into RTP packets with no SFrame key made or returned.
+ */
+export type EngineSessionForm = 'sealed' | 'plain'
+
+/**
+ * One session of the engine, from its offer to its teardown: the request's identifier, sensor, signal and reporter, the session's form, the WebRTC
+ * connection, a sealed session's store of the keys a hub writes and reader of its viewers' voices, the streams its offer made, the mark that its end has
+ * begun, and the one stack every resource the session holds stands on.
+ *
+ * A session's form is read once, from the HAP connection that asked for it, as the session is made, and kept for the session's life: a session asked for
+ * on a connection that has completed Pair Verify is sealed, and one asked for on a connection that has not, which only an accessory published in insecure
+ * mode lets reach the camera, is plain. The session keeps that answer and never the connection, which means a connection that completes Pair Verify later
+ * changes nothing for a session it asked for.
  *
  * Every resource is registered on the stack where it is made and released in the reverse of the order it was made: the session's WebRTC connection,
  * made first, closes last. The teardown is the stack's disposal and nothing beside it. The ending mark is what every route and every method of the engine
@@ -234,9 +317,9 @@ export class EngineStream implements FrameConsumer, TierHolder {
  */
 export class EngineSession {
   /**
-   * The HAP connection that opened the session.
+   * How the session sends, read once as it is made.
    */
-  readonly connection: HAPConnection
+  readonly form: EngineSessionForm
   /**
    * The lowercase UUID of the video sensor the session streams from.
    */
@@ -259,12 +342,13 @@ export class EngineSession {
    */
   peerConnection?: RTCPeerConnection
   /**
-   * The store of the receive keys a hub writes for the session, the one holder of each, once its offer has built the connection.
+   * The store of the receive keys a hub writes for a sealed session, the one holder of each, once its offer has built the connection. A plain session never
+   * holds one.
    */
   receiveKeys?: ReceiveKeys
   /**
-   * The reader of its viewers' voices, each written to a talkback sink of that viewer's own, once the session's offer has made it, for a sensor whose
-   * delegate takes talkback.
+   * The reader of its viewers' voices, each written to a talkback sink of that viewer's own, once a sealed session's offer has made it, for a sensor whose
+   * delegate takes talkback. A plain session never holds one.
    */
   voice?: ViewerVoice
   /**
@@ -283,11 +367,13 @@ export class EngineSession {
   private connectBound?: { readonly expire: () => void, readonly signal: AbortSignal }
 
   /**
-   * Makes a session from its offer request.
+   * Makes a session from its offer request, reading its form from the request's HAP connection.
    * @param request - The request's identifier, sensor, HAP connection, signal and reporter.
    */
   constructor(request: Pick<WebRTCOfferRequest, 'connection' | 'reporter' | 'sensorUUID' | 'sessionIdentifier' | 'signal'>) {
-    this.connection = request.connection
+    this.form = request.connection.isAuthenticated()
+      ? 'sealed'
+      : 'plain'
     this.sensorUUID = request.sensorUUID
     this.sessionIdentifier = request.sessionIdentifier
     this.signal = request.signal

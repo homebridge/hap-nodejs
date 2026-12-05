@@ -79,8 +79,9 @@ export interface WebRTCOfferRequest extends WebRTCSolicitOfferRequest {
    */
   sensorUUID: string
   /**
-   * The HAP connection that opened the session, which the engine's session names as it joins the sensor's tiers, as a session at home does: a demand
-   * it raises cuts packets of the size that connection's HAP server decides.
+   * The HAP connection that opened the session, whose authentication the library's engine reads once, as it makes the session: a session asked for on a
+   * connection that has completed Pair Verify is sealed, and one asked for on a connection that has not, which only an accessory published in insecure
+   * mode lets through, is sent plain, with no SFrame key.
    */
   connection: HAPConnection
   /**
@@ -96,7 +97,8 @@ export interface WebRTCOfferRequest extends WebRTCSolicitOfferRequest {
 
 /**
  * The offer {@link WebRTCStreamEngine.createOffer} answers with: the SDP offer, the ICE candidates it does not carry, and the SFrame key of the session's
- * media, which the library's engine returns with every offer.
+ * media, which the library's engine returns with the offer of every session a connection that has completed Pair Verify asks for and leaves out of a
+ * plain session's.
  */
 export type WebRTCOffer = Omit<Extract<WebRTCSolicitOfferResponse, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>, 'sessionIdentifier' | 'status'>
 
@@ -666,7 +668,8 @@ export class WebRTCStreamManagement {
     this.service.updateCharacteristic(Characteristic.WebRTCNumberOfActiveSessions, this.activeSessions)
   }
 
-  // The view a session from away is, as the live-view events tell of it: of the sensor, from every video tier.
+  // The view a session from away is, as the live-view events tell of it: of the sensor and of no one tier, a sealed view streaming from every video tier and a
+  // plain view from each video tier its viewer's answer accepts.
   private liveView(sessionIdentifier: string): CameraLiveView {
     return { sensorUUID: this.sensorUUID, sessionIdentifier, where: 'away' }
   }

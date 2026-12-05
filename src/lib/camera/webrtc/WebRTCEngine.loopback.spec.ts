@@ -13,6 +13,7 @@ import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { H265RtpPayload } from 'werift'
 
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { withParameterSets, writeTierFrame } from '../../../test-utils/mp4Fixtures.js'
@@ -30,8 +31,11 @@ import {
   WebRTCSolicitOfferStatus,
   WebRTCStreamingStatus,
 } from '../capabilities/webrtc.js'
+import { FrameCutter } from '../rtp/FrameCutter.js'
 import { firstSequence, SEQUENCE_RANGE } from '../rtp/packetRules.js'
+import { FRAME_LENGTH_SIZE } from '../StreamingOptions.js'
 import { TierTable } from '../TierTable.js'
+import { ENGINE_PACKET_SIZE } from './EngineSession.js'
 import { deriveStreamKeys, FIRST_PAYLOAD, LAST_PAYLOAD, sealSFrame, SFRAME_AUDIO_SUITE } from './sframe.js'
 import { BETTER_VOICE, DEPENDABLE_VOICE } from './voice/ViewerVoice.js'
 import { WebRTCEngine } from './WebRTCEngine.js'
@@ -131,7 +135,12 @@ function answerOf(far: RTCPeerConnection): string {
   return answer
 }
 
-async function loopback(): Promise<Loopback> {
+// What a row asks of its loopback session: whether its connection is paired, paired by default.
+interface LoopbackOptions {
+  readonly paired?: boolean
+}
+
+async function loopback({ paired = true }: LoopbackOptions = {}): Promise<Loopback> {
   const controller = new AbortController()
   const talkback = keepingSink()
   const delegate = {
@@ -141,7 +150,7 @@ async function loopback(): Promise<Loopback> {
   const reporter = detachedReporter()
   const table = new TierTable(delegate, STREAM_TIERS, tier => new TierBuffer(tier), reporter)
   const offerRequest: WebRTCOfferRequest = {
-    connection: buildEmitterConnection(),
+    connection: buildEmitterConnection('IPv6', { paired }),
     options: { sframeEnabled: false },
     reporter,
     sensorUUID: SENSOR_UUID,
@@ -217,6 +226,60 @@ function ciphertextsOf(packets: readonly werift.RtpPacket[]): Buffer[] {
   }
 
   return ciphertexts.map(pieces => Buffer.concat(pieces))
+}
+
+// A stream's packets in the order sent, each read by its distance from the stream's first packet within the sequence range.
+function inSequence(packets: readonly werift.RtpPacket[]): werift.RtpPacket[] {
+  const first = packets[0]?.header.sequenceNumber ?? 0
+
+  return packets.toSorted((left, right) => ((left.header.sequenceNumber - first + SEQUENCE_RANGE) % SEQUENCE_RANGE)
+    - ((right.header.sequenceNumber - first + SEQUENCE_RANGE) % SEQUENCE_RANGE))
+}
+
+// The RTP payloads a cutter of the engine's packet size cuts a picture into.
+function cutPicture(frame: Buffer): Buffer[] {
+  const cutter = new FrameCutter('video', Buffer.alloc(ENGINE_PACKET_SIZE))
+  const payloads: Buffer[] = []
+
+  cutter.cut(frame, 0, false)
+
+  for (let packet = cutter.next(); packet !== undefined; packet = cutter.next()) {
+    payloads.push(Buffer.from(packet.subarray(12)))
+  }
+
+  return payloads
+}
+
+// HEVC's four-octet start code, which the Annex B form puts ahead of each unit.
+const START_CODE = Buffer.from([0, 0, 0, 1])
+
+// A picture's units in the Annex B form, each behind the start code in place of its length.
+function annexB(frame: Buffer): Buffer {
+  const pieces: Buffer[] = []
+
+  for (let offset = 0; offset < frame.length; offset += FRAME_LENGTH_SIZE + frame.readUInt32BE(offset)) {
+    pieces.push(START_CODE, frame.subarray(offset + FRAME_LENGTH_SIZE, offset + FRAME_LENGTH_SIZE + frame.readUInt32BE(offset)))
+  }
+
+  return Buffer.concat(pieces)
+}
+
+// What werift's own reader of RFC 7798 payloads makes of a stream's payloads, in the order given: each unit it reads whole, in the Annex B form.
+function unitsRead(payloads: readonly Buffer[]): Buffer {
+  const units: Buffer[] = []
+  let fragment: Buffer | undefined
+
+  for (const payload of payloads) {
+    const read = H265RtpPayload.deSerialize(payload, fragment)
+
+    fragment = read.fragment
+
+    if (read.payload) {
+      units.push(read.payload)
+    }
+  }
+
+  return Buffer.concat(units)
 }
 
 // Waits for a sink to be written and then for its writes to stop, reading its count a tenth of a second apart.
@@ -740,5 +803,152 @@ describe('webRTCEngine over the loopback interface', () => {
 
     // Every packet lasts its stream's step: each one handed starts where the one before it ends, a change of stream among them.
     expect(handed.slice(1).map(({ timestamp }, index) => timestamp - handed[index].timestamp - handed[index].duration)).toEqual(handed.slice(1).map(() => 0))
+  }, 20000)
+
+  it('sends a plain view asked for on an unpaired connection to an ICE-lite far end, each tier\'s pictures as a cutter of the engine\'s size cuts them, '
+    + 'read back by werift\'s reader of RFC 7798 to the units written, and the sound as written, with no stream ID', async () => {
+    const { end, offer, received, streamOf } = await loopback({ paired: false })
+    const ssrcs = ssrcsOf(offer.sdpOffer)
+    const written = new Map<number, Buffer[]>([
+      [
+        ssrcs[0],
+        [
+          withParameterSets(picture(3000, 1)),
+          picture(900, 2),
+        ],
+      ],
+      [
+        ssrcs[1],
+        [
+          withParameterSets(picture(1500, 3)),
+          picture(400, 4),
+        ],
+      ],
+      [
+        ssrcs[2],
+        [
+          withParameterSets(picture(500, 5)),
+          picture(200, 6),
+        ],
+      ],
+      [
+        ssrcs[3],
+        [
+          Buffer.alloc(60, 7),
+          Buffer.alloc(80, 8),
+        ],
+      ],
+    ])
+    // The packets each stream sends: a picture's every cut, and a sound's one packet a frame.
+    const expected = new Map(ssrcs.map((ssrc, index) => [
+      ssrc,
+      index < 3
+        ? written.get(ssrc)!.flatMap(cutPicture)
+        : written.get(ssrc)!,
+    ]))
+
+    for (const [index, ssrc] of ssrcs.entries()) {
+      const video = index < 3
+      const stream = streamOf(video
+        ? index + 1
+        : 1)
+
+      for (const [frame, data] of written.get(ssrc)!.entries()) {
+        writeTierFrame(stream, video
+          ? 'video'
+          : 'audio', { data, keyframe: video && (frame === 0), time: frame * 20000 })
+      }
+    }
+
+    await until(() => ssrcs.every(ssrc => received.get(ssrc)?.length === expected.get(ssrc)!.length), realTimePause)
+    await end()
+
+    const payloads = new Map(ssrcs.map(ssrc => [
+      ssrc,
+      inSequence(received.get(ssrc)!).map(({ payload }) => payload),
+    ]))
+    const streamIdentified = Array.from(received.values()).flat().filter(({ header }) => header.extensions.some(({ id }) => id === RID_EXTENSION))
+
+    expect(payloads).toEqual(expected)
+
+    for (const ssrc of ssrcs.slice(0, 3)) {
+      expect(unitsRead(payloads.get(ssrc)!)).toEqual(Buffer.concat(written.get(ssrc)!.map(annexB)))
+    }
+
+    expect(streamIdentified).toEqual([])
+  }, 20000)
+
+  it('answers a solicit written through a camera\'s webrtc service on an unpaired connection with no key, connecting its answer and starting three '
+    + 'demands, and one written on a paired connection with a key', async () => {
+    const { CameraController, Characteristic } = await import('../../../index.js')
+    const { SECOND_VIDEO_SENSOR, endsOf, handPublishedContext, scriptedTierDelegate, twoSensorCameraOptions } = await import('../../../test-utils/cameraFixtures.js')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const delegate = scriptedTierDelegate()
+    const options = twoSensorCameraOptions()
+    const camera = new CameraController({
+      ...options,
+      cameraCapabilities: {
+        ...options.cameraCapabilities!,
+        streaming: {
+          ...options.cameraCapabilities!.streaming,
+          delegate,
+        },
+        webrtc: {},
+      },
+    })
+
+    onTestFinished(() => {
+      camera.handleControllerRemoved()
+    })
+
+    const sensorUUID = SECOND_VIDEO_SENSOR.uuid.toLowerCase()
+    const service = camera.constructServices()[`cameraCapabilities:webRTCStream:${sensorUUID}`] as CameraWebRTCStreamManagement
+    const unpaired = buildEmitterConnection('IPv6', { paired: false })
+    const solicitOffer = service.getCharacteristic(Characteristic.WebRTCSolicitOffer)
+    const activeSessions = (): unknown => service.getCharacteristic(Characteristic.WebRTCNumberOfActiveSessions).value
+    const solicit = encodeWebRTCSolicitOfferRequest({
+      options: { sframeEnabled: false },
+    })
+
+    camera.configureServices()
+    handPublishedContext(camera)
+
+    const plain = decodeWebRTCSolicitOfferResponse(await solicitOffer.handleSetRequest(solicit, unpaired) as string)
+
+    expect(plain.status).toBe(WebRTCSolicitOfferStatus.SUCCESS)
+
+    const { sdpOffer, sessionIdentifier, sframeConfiguration } = plain as Extract<typeof plain, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>
+    const far = await farEnd()
+
+    expect(sframeConfiguration).toBeUndefined()
+
+    await far.setRemoteDescription({ sdp: sdpOffer, type: 'offer' })
+    await far.setLocalDescription(await far.createAnswer())
+
+    expect(decodeWebRTCSessionStatusResponse(await service.getCharacteristic(Characteristic.WebRTCProvideAnswer).handleSetRequest(
+      encodeWebRTCProvideAnswerRequest({
+        additionalCandidates: [],
+        sdpAnswer: answerOf(far),
+        sessionIdentifier,
+      }),
+      unpaired,
+    ) as string)).toEqual({
+      sessionIdentifier,
+      status: WebRTCStreamingStatus.SUCCESS,
+    })
+
+    await until(() => (delegate.tierDemandStarted.mock.calls.length === 3) && (far.connectionState === 'connected'), realTimePause)
+
+    expect(activeSessions()).toBe(1)
+
+    const sealed = decodeWebRTCSolicitOfferResponse(await solicitOffer.handleSetRequest(solicit, buildEmitterConnection()) as string)
+
+    expect(sealed.status).toBe(WebRTCSolicitOfferStatus.SUCCESS)
+    expect((sealed as Extract<typeof sealed, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>).sframeConfiguration?.key).toHaveLength(32)
+
+    await far.close()
+    await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
+
+    expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] WebRTC session ${sessionIdentifier} had its DTLS transport closed. The session ends.`)
   }, 20000)
 })

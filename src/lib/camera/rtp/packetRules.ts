@@ -2,8 +2,8 @@ import { randomInt } from 'node:crypto'
 
 /* The rules of RFC 3550 5.1's fixed RTP header that every packet the library sends follows, whatever its payload: the header's length, the sequence
  * number's range with its random start and its wrap, the timestamp as the wire writes it, and the marker. The at-home cutter writes its packets' octets for
- * SRTP and the WebRTC engine builds werift's packets from sealed frames, and each packetizer reads these rules. Every packet the library sends is
- * numbered, timed and marked alike.
+ * SRTP, and the WebRTC engine builds werift's packets from a sealed frame's SFrame payloads or, for a plain view, from the payloads of a cutter of its own,
+ * and each packetizer reads these rules. Every packet the library sends is numbered, timed and marked alike.
  */
 
 /**
