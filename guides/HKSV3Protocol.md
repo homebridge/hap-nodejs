@@ -87,11 +87,13 @@ In both cases the viewer will occasionally ask the camera for a keyframe, which 
 
 Apple's guide is the foundation for everything here, and I'm grateful for it. Where the guide states something, I take it as given and say so.
 
+Apple has also indicated how parts of the recording upload are meant to work, beyond what its guide states, and those points are folded into Part 2. Each is marked **Apple has indicated**, which keeps it apart from what the guide states and from what I observed myself. Where one asks for more than the hubs or the service insisted on in my tests, you'll find both: what was accepted, and what Apple asks for. When the two differ, build to what Apple asks for.
+
 Everything else comes from testing against real home hubs running iOS 27, in my own home. I built a test camera whose every behavior could be changed one piece at a time, and then changed one piece at a time...a lot of times. When a hub accepted something, I wrote down what it accepted. When it refused something, I wrote down exactly how, because a refusal often teaches more than a success does. One malformed offer for a view from away was turned down 185 times out of 185, which settles the question rather nicely.
 
 I leaned on three kinds of evidence: what the hubs wrote to the camera and when, what iCloud answered to each upload, and what the Home app actually showed at the end. That last one matters more than it sounds. A clip that uploads perfectly and then plays as a black picture is not a working clip.
 
-It also helped to recognize what Apple built on. Very little of this is exotic. The recordings are HTTP Live Streaming over CMAF, the same family of formats that carries most video on the internet. The encryption is AES-GCM with keys derived through HKDF. Views from away are WebRTC, with each frame sealed using SFrame, which is a published standard. Where a piece of the protocol follows a standard, Part 2 names it, because knowing what something is based on is usually the fastest way to get it right.
+It also helped to recognize what Apple built on. Very little of this is exotic. The recordings are HTTP Live Streaming over CMAF, the same family of formats that carries most video on the internet. **Apple has indicated** that the upload of a recording builds on two public specifications, the DASH-IF Live Media Ingest Protocol and Matter's Push AV Stream Transport cluster. The encryption is AES-GCM with keys derived through HKDF. Views from away are WebRTC, with each frame sealed using SFrame, which is a published standard. Where a piece of the protocol follows a standard, Part 2 names it, because knowing what something is based on is usually the fastest way to get it right.
 
 A word on how sure I am. **Unless Part 2 says otherwise, every statement in it is something I observed.** Where I'm reading between the lines of what I observed, the statement is marked _inferred_. Where something that matters hasn't been tried, it's marked _untested_, and those are gathered at the end so nobody has to hunt for them.
 
@@ -119,7 +121,7 @@ A few words and habits hold for everything below.
 - A **recording** is the video a hub pulls from the camera to analyze. It arrives in **fragments**.
 - A **clip** is what the camera uploads, and what you later see in the Home app's timeline. It's uploaded in **segments**. A fragment and a segment can hold the very same bytes...the two words just say which path they're on.
 
-**How sure I am.** Unless a statement is marked, I observed it. _Inferred_ means I'm reading between the lines of something I observed. _Untested_ means nobody tried it, and it matters enough to say so. Three more words appear where a test settled a question: something is **required** when I watched things fail without it, **accepted** when the far end took it, and **not required** when things worked without it.
+**How sure I am.** Unless a statement is marked, I observed it. _Inferred_ means I'm reading between the lines of something I observed. _Untested_ means nobody tried it, and it matters enough to say so. Three more words appear where a test settled a question: something is **required** when I watched things fail without it, **accepted** when the far end took it, and **not required** when things worked without it. **Apple has indicated** marks something Apple has indicated about how the upload is meant to work, beyond what its guide states. It isn't something I observed. Where I've tested it, what I saw stands beside it.
 
 When I describe the form of something...an offer, a playlist, a box in a file...that's the form I tested. I haven't tried every variation of every form that works, and I don't list the ones I skipped. The open points in section 12 are the questions whose answers would change what you build.
 
@@ -672,6 +674,7 @@ At the first fragment it judges Should Record, a hub writes **Buffer Upload Comm
 - The Start timestamp names the beginning of the fragment **before** the one that earned the verdict, which is how the clip comes to include the lead-up. When the very first fragment of a recording is the one judged Should Record, it names that fragment.
 - Start and Stop are the same 64-bit NTP timestamps the verdicts carry. The guide doesn't state their unit.
 - The camera answers with a Clip ID. Nothing I tried depends on its value. The hub's own Session ID, handed back, works fine.
+- **Apple has indicated** that answering with the clip's own session number, the `<N>` of its `session_<N>/` folder, is fine, and that the value isn't really used at this time.
 - The Start arrives 5 to 11 milliseconds after its verdict, typically two to four seconds after the motion.
 
 When the hub is done it writes Command 3, Stop, for the same Session ID, with a Stop timestamp and the Stop Action Finalize. The Stop timestamp names the end of the last fragment judged Should Record.
@@ -681,6 +684,7 @@ So a clip is always a run of whole fragments of the recording the hub just pulle
 - **Keep your fragments until the commands settle.** A hub closes the recording a few milliseconds _before_ it writes its last verdict, and the Stop comes 5 to 38 milliseconds after the close. A verdict, and any Start it draws, can arrive after the recording it's about has ended.
 - **One recording can hold several clips.** Verdicts of record, record, record, don't, record, record, record drew a Stop when the fourth fragment was judged, and a new Start under a new Session ID when the fifth was.
 - **A long recording is cut into clips of 300 seconds.** At exactly 300 seconds a hub writes Stop for the running clip, and 12 milliseconds later a Start under a new Session ID whose timestamp is that same instant.
+- **Apple has indicated** that this cut is the camera's to make. A session lasts 5 minutes at most, and a camera whose recording runs longer ends the session, finalizes its playlists and starts a new session under the next number. A camera that waits is cut by the hub, as above. Make the cut yourself.
 - A recording judged Should Not Record from end to end draws no upload command at all.
 - If the camera ends the recording stream itself, the hub writes its upload command at once and the clip can still be finalized.
 - After Stop, a hub asks nothing more about the clip.
@@ -708,13 +712,17 @@ The Home app showed nothing in its timeline for a declined motion. I checked tha
 
 A clip goes to the publishing point as HTTP Live Streaming over CMAF: playlists and media, each object its own request.
 
+**Apple has indicated** that the upload builds on two public specifications: the DASH-IF Live Media Ingest Protocol, in its Interface 2 for HLS, and the Push AV Stream Transport cluster of the Matter 1.6.1 Application Clusters specification, its section 11.7, for the address, the methods and the paths. Both are worth reading beside this section. Where my tests found the service stricter or looser than they are, I say so.
+
 #### The Connection
 
 - **HTTP/2 only.** A request over HTTP/1.1 is answered 426.
 - **Mutual TLS**, with the client certificate the hub issued and the key the camera made for its certificate request.
 - The ordinary public root certificates verify the service. The server authority list the hub hands over completes a handshake too.
-- **The method is `PUT`.** The same object sent by `POST` is answered 404 and never reaches the service.
-- **The `User-Agent` must read `HKSV/3.0 <software> (<vendor>; <model>; <firmware>)`**, as in `HKSV/3.0 ExampleCam/1.2.0 (Example; Model One; 4.5.6)`. A plain one is answered 400. The service doesn't hold those fields to the camera it provisioned: a made-up vendor and a vendor of `Unknown` were both accepted.
+- **The method is `PUT`.** The same object sent by `POST` is answered 404 and never reaches the service. Matter's section 11.7 allows `PUT` or `POST`. This service takes `PUT` alone.
+- **The `User-Agent` must read `HKSV/3.0 <software> (<vendor>; <model>; <firmware>)`**, as in `HKSV/3.0 ExampleCam-1.2.0 (Example; Model One; 4.5.6)`. A plain one is answered 400. The service doesn't hold those fields to the camera it provisioned: a made-up vendor and a vendor of `Unknown` were both accepted.
+- **Apple has indicated** the form as `HKSV/3.0 <ADK_Version> (<Vendor>; <Model>; <Firmware_Version>)`. A camera that isn't built on Apple's ADK puts a unique name for its software package in the first field, made of letters, digits, dashes and underscores, as in Apple's example `HomeHelper-1.0`. The fields in the parentheses may hold spaces, dashes and underscores, and no colon, semicolon or parenthesis. The firmware field matches the camera's Firmware Revision characteristic. A software field with a slash in it, `HAP-NodeJS/2.4.0`, was **accepted**.
+- **In HAP-NodeJS** the software field is `HAP-NodeJS-<version>`, and the three fields are the camera's Manufacturer, Model and Firmware Revision, with each colon, semicolon, parenthesis and character outside printable ASCII turned into a space, and `Unknown` for a field left empty.
 
 #### The Objects
 
@@ -732,7 +740,10 @@ initialization segment and its segments in that order, one object at a time, and
 
 Each of these is answered 201.
 
+**Nothing announces a clip before its first object.** **Apple has indicated** that the service doesn't need to learn of a session before it accepts an upload, and that's what I saw: clips sent with no hub command in flight were taken, and they play.
+
 - **The picture and the sound can share one track file, or go as a video track and an audio track with a playlist each**, as above. Both play.
+- **Apple has indicated** that the sound goes in a track of its own, named `audio1`, which the multivariant playlist names on an `#EXT-X-MEDIA` line. Matter's section 11.7 says a single CMAF track shall not hold audio and video in the same segment, though it lets a segment carry both where it's configured to. The service is looser: a shared track file plays, as above. Send the sound as `audio1`.
 - **A clip can carry several video levels**, each a track of its own with a stream line of its own in the multivariant playlist. A clip of several levels sent
   this way, the tracks side by side and each track's objects in order, was accepted and plays, and so was a clip whose one video track was called `mid`.
 - **A level can leave a segment out.** A clip whose `mid` left out one segment, its closing playlist listing that segment's `#EXTINF` line, then `#EXT-X-GAP`,
@@ -757,9 +768,9 @@ Each of these is answered 201.
 - **In HAP-NodeJS** a clip's tracks share one connection, with one object of each track in flight. Any failure of that connection, a 503 for one object among
   them, fails every object in flight, and each of those tracks sends its object again on a new connection a second later. Each such repeat counts against its
   own track, which repeats at most twice in a clip, and a failure past that, or one a repeat can't cure, such as a 400, ends the clip.
-- The names aren't fixed. Tracks called `video` and `audio`, and segments numbered from 1, were accepted. So were segments without the `x-extinf-duration` header my uploads carry, and playlists without `#EXT-X-PLAYLIST-TYPE:EVENT`.
+- **Apple has indicated** the track names: `high`, `mid` and `low` for video, and `audio1` for the sound. The service doesn't hold a camera to them. Tracks called `video` and `audio`, and segments numbered from 1, were **accepted**. So were segments without the `x-extinf-duration` header my uploads carry, and playlists without `#EXT-X-PLAYLIST-TYPE:EVENT`. Matter's section 11.7 asks for segments numbered from 1001, for that header and for that tag. Use Apple's names. **In HAP-NodeJS** a level above `high` is named `highest`, a name Apple hasn't given: a clip of four levels with it, and a clip of that level alone, were **accepted** and play.
 - **The media playlist's target duration can stand well above its segments' length.** Playlists that stated 15 and 40 over four-second segments were **accepted**, as were the playlists before them that stated 4 or 5, and their clips play. State one number, the same in the opening playlist and the closing one.
-- A segment may be the very bytes the camera served the hub: a `prft`, a `moof` and an `mdat`. Segments that open with `styp` and `sidx` boxes are accepted as well.
+- A segment may be the very bytes the camera served the hub: a `prft`, a `moof` and an `mdat`. Segments that open with `styp` and `sidx` boxes are accepted as well. **Apple has indicated** that every media segment a camera uploads carries the `prft` box, holding the wall-clock time the fragment begins, and that the camera's clock should be synced from NTP sources to keep that time accurate. Every segment I've uploaded had one.
 - **A camera can upload while the hub is still pulling.** Send the playlists and the initialization segment at the Start, each segment as it's produced, and the closing playlist after the Stop. There's no need to hold a clip until it's whole.
 
 **In HAP-NodeJS** a clip's media playlists each state one target duration, the same for every track and in each playlist's opening form and its closing form: the longest segment the camera's recording can cut, which is its prebuffer plus ten seconds: 15 for a camera that buffers a tier at 5000 milliseconds, and 10 where every tier the camera records is on demand.
@@ -770,8 +781,9 @@ The playlists are in appendix A.
 
 Every media segment is sealed, whole, before it's sent. The initialization segment can be sealed the same way: a clip plays with it sealed, and it plays with it in the clear.
 
-- **A sealed segment** is a 16-byte IV, then the AES-256-GCM ciphertext of the entire segment, then the 16-byte tag. There's no additional authenticated data. Each segment gets a fresh random IV.
+- **A sealed segment** is a 16-byte IV, then the AES-256-GCM ciphertext of the entire segment, then the 16-byte tag. There's no additional authenticated data. Each segment gets a fresh random IV. **Apple has indicated** that this is the AES-256-GCM method the HTTP Live Streaming draft defines, `draft-pantos-hls-rfc8216bis-22`, in its section 4.4.4.4.
 - **The key is not the Camera Key itself.** It's a content key derived from it: HKDF-SHA-256 with the Camera Key as the input, an empty salt, the info `HomeKit 1.0 CMAF Content`, and 32 bytes out.
+- **Apple has indicated** that the key a hub sets goes through derivation and ratcheting on a timer, and that a camera won't be able to use it directly until the rest of Apple's documentation is released. The derivation above is the part I found, and every clip sealed under it plays. I've seen no ratchet, and I can't tell you how one would advance. Expect this part of the protocol to grow.
 - **The playlists say which key.** Each media playlist carries `#EXT-X-KEY:METHOD=AES-256-GCM,URI="hksv3:<identifier>.key"` beside its `#EXT-X-MAP` line, in the opening playlist and the closing one. The multivariant playlist carries the same attributes on an `#EXT-X-SESSION-KEY` line.
 - **Where the key line stands says what's sealed.** After the map, the initialization segment is in the clear. Before the map, the initialization segment is sealed too. Both were **accepted**. _Untested_: a sealed initialization segment under a key line that follows the map.
 - **The multivariant playlist states when the clip starts, sealed.** One line after the session key line, an `#EXT-X-SESSION-DATA` line with the ID `com.apple.encrypted-datetime.timestamp`, carries the clip's start as text sealed under the same content key. It's what places the clip in the timeline. Appendix A has its layout.
@@ -780,7 +792,7 @@ Every media segment is sealed, whole, before it's sent. The initialization segme
 
 This is the part of the protocol that took longest to find, because the service is no help: it answers 201 to media it can't possibly parse. A clip sealed under the wrong key, or naming its key with the wrong address, uploads perfectly and then refuses to play. Three things told me this form is right. The Home app's own player asks for a key at exactly the address a playlist names. A clip built this way plays, picture and sound, where every other form I tried showed a struck-through play button, a black picture or nothing at all. And it plays in every shape I've sent since: one track file or two, H.264 or HEVC, AAC or Opus, commanded by a hub or not, and from more than one camera's key.
 
-The service also accepts a clip with no encryption at all, and the Home app plays it. Please don't. HomeKit Secure Video promises recordings only your own devices can read, and the hub hands you a key for a reason. **In HAP-NodeJS** there is no unencrypted upload: a camera without a usable key declines the hub's Start and uploads nothing. Every clip's initialization segment is sealed with its media, and every clip carries the date line.
+The service also accepts a clip with no encryption at all, and the Home app plays it. Please don't. **Apple has indicated** that unencrypted content may still play through the Home app in customer and seed builds, and that the timeline may suffer for it, because the time of a recording is encrypted end to end. That matches what I saw: a clip without the sealed date line is placed by its arrival. HomeKit Secure Video promises recordings only your own devices can read, and the hub hands you a key for a reason. **In HAP-NodeJS** there is no unencrypted upload: a camera without a usable key declines the hub's Start and uploads nothing. Every clip's initialization segment is sealed with its media, and every clip carries the date line.
 
 #### What The Service Answers
 
@@ -798,6 +810,7 @@ The service also accepts a clip with no encryption at all, and the Home app play
 #### Folders
 
 - **A folder's number belongs to the camera, and it must keep climbing**, through a renewal and a new publishing point too. A camera that started again at `session_1/` with fresh credentials had its clip refused: 208 for the multivariant playlist it had sent days before, and 400 for the first media playlist.
+- **Apple has indicated** that a camera starts its session number at 1 when it's paired, raises it for every new session it begins, and stores it, because the number must be unique for each recording it uploads.
 - **The closing playlist closes the folder.** After it, the folder takes no more media.
 - While a folder is open, an object sent twice is answered 201 and then 208. The opening media playlist is the exception: it's replaced, and answered 201 both times.
 - **A folder can be picked up again.** After a 503 on one object, the rest of the clip was accepted in the same folder half an hour later.
@@ -807,7 +820,7 @@ The service also accepts a clip with no encryption at all, and the Home app play
 
 - **A media segment larger than about 10 MB is refused with 413.** I measured the limit between 9.10 MB, accepted, and 11.92 MB, refused. For scale, four seconds at the guide's highest 4K bitrate is about 2.5 MB.
 - HEVC clips at 1920 by 1080 and at 3840 by 2160 are accepted and play. So is a camera's own stream passed straight through, untouched, at a size the guide doesn't list.
-- Opus sound plays, and so does AAC-LC. A `CODECS` attribute naming Opus is taken.
+- Opus sound plays, and so does AAC-LC. A `CODECS` attribute naming Opus is taken. Both play in a track of their own as well as inside the video's.
 
 #### What The Home App Does With A Clip
 
@@ -888,7 +901,7 @@ These are the questions whose answers would change what you build, or explain so
 
 - _Untested_: how long a publishing point stays good, and what else can spoil it. Uploads were accepted 34 and 99 hours after an address was written. Once, though, a camera's kept credentials were refused with a 401 after a short spell in the legacy form, and I don't know why, or how the hub knew to provision it again.
 - _Untested_: what happens to a clip that's still uploading when a hub provisions the camera again. The worst case is the end of one clip.
-- _Untested_: whether the session folder count starts over when a camera is unpaired and paired again. Keep counting through an unpairing if you can.
+- _Untested_: whether the session folder count starts over when a camera is unpaired and paired again. **Apple has indicated** that the number starts at 1 at pairing and must be unique for each recording uploaded. A count that keeps climbing through an unpairing keeps every number unique, and a camera that started again at `session_1/` with fresh credentials had its clip refused, as section 8 says. Keep counting.
 - _Untested_: a pairing that has never held a certificate, given the new services without a change of Firmware Revision. Every camera I upgraded this way had been provisioned at least once before. _Inferred_: it's provisioned like any other.
 
 **Recording**
@@ -899,6 +912,8 @@ These are the questions whose answers would change what you build, or explain so
 - _Untested_: what makes the join of two clips rough. A pair that met exactly and a pair that shared four seconds each played with a brief stutter at the join.
 - _Untested_: the StartAndStop command and the Pause stop action, which no hub has written.
 - _Untested_: whether a doorbell press over a perfectly still picture makes a hub keep a clip. Mine had something moving in view.
+- _Untested_: the key ratchet. **Apple has indicated** that the Camera Key is derived and ratcheted on a timer, and hasn't yet published how.
+- _Untested_: a media segment uploaded without a `prft` box.
 
 **Live views**
 
@@ -966,6 +981,8 @@ mid/index.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000,RESOLUTION=640x360,CODECS="hvc1.1.6.L63.b0",AUDIO="aud"
 low/index.m3u8
 ```
+
+**Apple has indicated** this same form with a sample of its own, for a 2K camera in 16:9: version 11, the sound on an `#EXT-X-MEDIA` line, and three video levels, `high` at 2560 by 1440, `mid` at 1920 by 1080 and `low` at 640 by 360, each naming the audio group.
 
 **In HAP-NodeJS** each video level has a stream line of its own, stating its own size and codec. In a clip with sound every line names the audio group,
 and the first alone names `Opus`. Each line states its tier's bitrates as the camera states them, its peak as `BANDWIDTH` and its average as
@@ -1127,3 +1144,9 @@ All from my home, my network and my hubs. They show the pace of things and promi
 | A session with no picture             | The hub ending it                                                 | About a minute                                            |
 | An unanswered snapshot request        | Its stream closed                                                 | About 5 seconds                                           |
 | A certificate issued                  | Its expiry                                                        | 60 days                                                   |
+
+## Acknowledgments
+
+Thank you to the people who tested the betas and shared what they found. In particular:
+
+- **seydx**, for reaching out to Apple about the recording upload and sharing the answers that shaped section 8.
