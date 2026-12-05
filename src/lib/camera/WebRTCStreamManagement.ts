@@ -190,9 +190,10 @@ export interface WebRTCStreamingOptions {
    */
   maxSessions?: number
   /**
-   * Which of a viewer's two voice streams a view from away writes to that viewer's talkback sink: `'automatic'`, the default, plays the better stream,
-   * which carries a wider band, while it keeps pace with the dependable one and, once it has fallen behind, again after it has kept pace for a
-   * second, each change falling between packets so nothing is played twice, and `'dependable'` plays the dependable stream alone.
+   * Which of a HomeKit viewer's two voice streams a view from away writes to that viewer's talkback sink: `'automatic'`, the default, plays the better
+   * stream, which carries a wider band, while it keeps pace with the dependable one and, once it has fallen behind, again after it has kept pace for a
+   * second, each change falling between packets so nothing is played twice, and `'dependable'` plays the dependable stream alone. A browser's view, sent
+   * without SFrame, carries one voice stream, which every setting writes.
    */
   voice?: 'automatic' | 'dependable'
 }

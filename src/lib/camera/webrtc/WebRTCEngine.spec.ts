@@ -46,7 +46,9 @@ import { validateVideoSensors } from '../StreamingOptions.js'
 import { TierHold, TierTable } from '../TierTable.js'
 import { CALL_TIMEOUT, CONNECT_TIMEOUT, ENGINE_PACKET_SIZE, EngineSession, EngineStream } from './EngineSession.js'
 import { deriveStreamKeys, SFrameSealer } from './sframe.js'
+import { PlainVoice } from './voice/PlainVoice.js'
 import { ReceiveKeys } from './voice/ReceiveKeys.js'
+import { SinkHeader } from './voice/SinkHeader.js'
 import { BETTER_VOICE, DEPENDABLE_VOICE, Viewer, ViewerVoice, VoiceStream } from './voice/ViewerVoice.js'
 import { WebRTCEngine } from './WebRTCEngine.js'
 import { loadWerift } from './werift.js'
@@ -570,8 +572,8 @@ function subscriptionsOf(events: readonly Subscribable[]): Mock<() => void>[] {
 }
 
 // Whether any of the targets is reachable from the engine through the engine's own objects, its sessions, their streams, their key stores, their voice
-// readers with their viewers, each viewer's talkback and voice streams, and the plain values they hold, werift's objects and the tier table being the
-// library's or werift's own.
+// readers, a sealed session's with its viewers and a plain session's, each reader's talkbacks, sink headers and voice streams, and the plain values they
+// hold, werift's objects and the tier table being the library's or werift's own.
 function reaches(engine: WebRTCEngine, targets: readonly unknown[]): boolean {
   const seen = new Set<unknown>()
   const pending: unknown[] = [engine]
@@ -581,8 +583,10 @@ function reaches(engine: WebRTCEngine, targets: readonly unknown[]): boolean {
     EngineStream.prototype,
     Map.prototype,
     Object.prototype,
+    PlainVoice.prototype,
     ReceiveKeys.prototype,
     SessionTalkback.prototype,
+    SinkHeader.prototype,
     Viewer.prototype,
     ViewerVoice.prototype,
     VoiceStream.prototype,
@@ -664,6 +668,22 @@ async function writeVoiceKey(engine: WebRTCEngine, sessionIdentifier: string, vi
     ],
     receiveKIDsToRemove: [],
   }, detachedReporter())
+}
+
+// The SSRCs a browser sends its voice on in the rows' plain views, each made up, and the silence libopus encodes at fullband, a frame of the transform
+// layer alone whose silence flag is set.
+const PLAIN_SSRC = 0x2C3D4E5F
+const SECOND_PLAIN_SSRC = 0x3E4F5061
+const PLAIN_SILENCE = [0xF8, 0xFF, 0xFE]
+
+// A browser's voice packet carrying an Opus packet on the audio tier's payload type, with no SFrame, its timestamp stepping 960 a sequence number.
+function plainPacket(opus: readonly number[], sequenceNumber: number, ssrc = PLAIN_SSRC): RtpPacket {
+  return new RtpPacket(new RtpHeader({
+    payloadType: STREAM_TIERS.audioStreamTiers.payloadType,
+    sequenceNumber,
+    ssrc,
+    timestamp: 48000 + sequenceNumber * 960,
+  }), Buffer.from(opus))
 }
 
 beforeEach(() => {
@@ -3579,9 +3599,9 @@ describe('webRTCEngine', () => {
 
   // A view asked for on an unpaired connection, which a server in insecure mode lets through: alive, and never authenticated.
   describe('a plain view', () => {
-    it('offers a view asked for on an unpaired connection with no key, no receive store, no reader and no RTP subscriber, its text a paired offer\'s but '
-      + 'for its Opus line', async () => {
-      const { end, engine, request } = signaling()
+    it('offers a view asked for on an unpaired connection of a sensor whose delegate has no talkbackStarted with no key, no receive store, no reader and no '
+      + 'RTP subscriber, its text a paired offer\'s but for its Opus line', async () => {
+      const { end, engine, request } = signaling({ talkback: false })
       const unpaired = request(false, false)
       const plain = await engine.createOffer(unpaired)
       const made = peers[0].dtlsTransports.map(transport => subscriptionsOf([transport.onRtp]))
@@ -3845,6 +3865,298 @@ describe('webRTCEngine', () => {
           expect(line).not.toContain(needle)
         }
       }
+    })
+  })
+
+  // A plain view of a sensor whose delegate takes talkback, whose viewer, a browser, sends its voice on the view's audio section with no SFrame.
+  describe('a plain view\'s voice', () => {
+    it('offers a plain view of a sensor whose delegate takes talkback its audio section two-way, its text a paired offer\'s but for that direction and its '
+      + 'Opus line, and holds its plain reader where a sealed session holds its keyed one', async () => {
+      const { end, engine, request } = signaling()
+      const unpaired = request(false, false)
+      const plain = await engine.createOffer(unpaired)
+      const paired = request()
+      const sealed = await engine.createOffer(paired)
+      const plainLines = maskedLines(plain.sdpOffer)
+      const sealedLines = maskedLines(sealed.sdpOffer)
+      const plainSession = heldSession(engine, unpaired.sessionIdentifier)
+      const sealedSession = heldSession(engine, paired.sessionIdentifier)
+
+      expect(plainLines).toHaveLength(sealedLines.length)
+      expect(sealedLines.map((line, index) => [line, plainLines[index]]).filter(([sealedLine, plainLine]) => sealedLine !== plainLine)).toEqual([
+        ['a=sendonly', 'a=sendrecv'],
+        ['a=rtpmap:110 opus/48000', 'a=rtpmap:110 opus/48000/2'],
+      ])
+      expect([plainLines, sealedLines].map(lines => lines.filter(line => line.startsWith('a=fmtp:110')))).toEqual([
+        ['a=fmtp:110 minptime=20;useinbandfec=0'],
+        ['a=fmtp:110 minptime=20;useinbandfec=0'],
+      ])
+      expect(plainSession?.plainVoice).toBeInstanceOf(PlainVoice)
+      expect([plainSession?.voice, plainSession?.receiveKeys]).toEqual([undefined, undefined])
+      expect(sealedSession?.voice).toBeInstanceOf(ViewerVoice)
+      expect(sealedSession?.plainVoice).toBeUndefined()
+
+      await end(unpaired)
+      await end(paired)
+    })
+
+    it('subscribes a plain session\'s reader to each transport listed at the answer and each a Reoffer newly lists, and takes every subscription off at the '
+      + 'teardown', async () => {
+      const { end, engine, offerRequest, peer } = await offered({ paired: false })
+      // Another engine's offered session, whose transport stands for the one a Reoffer adds.
+      const other = await offered({ paired: false })
+      const added = other.peer.dtlsTransports[0]
+      const listed = peer.dtlsTransports.map(transport => subscriptionsOf([transport.onRtp]))
+      const addedMade = subscriptionsOf([added.onRtp])
+
+      await answered(engine, offerRequest)
+
+      expect(listed.map(made => made.length)).toEqual(peer.dtlsTransports.map(() => 1))
+
+      const steps = await reofferSteps(peer)
+
+      steps.local.mockImplementationOnce(async () => {
+        const transports = [...peer.dtlsTransports, added]
+
+        Object.defineProperty(peer, 'dtlsTransports', {
+          configurable: true,
+          get: () => transports,
+        })
+      })
+      await engine.reoffer(offerRequest.sessionIdentifier, {
+        sdpOffer: REOFFER_SDP,
+        options: { sframeEnabled: false },
+      })
+
+      expect(addedMade).toHaveLength(1)
+
+      await end(offerRequest)
+
+      expect([
+        ...listed.flat(),
+        ...addedMade,
+      ].map(unSubscribe => unSubscribe.mock.calls.length)).toEqual([
+        ...listed.flat(),
+        ...addedMade,
+      ].map(() => 1))
+
+      await other.end(other.offerRequest)
+    })
+
+    it('hands a plain view\'s sink what a transport receives from its viewer\'s first packet that says voice on, under the library\'s header, asking the '
+      + 'talker once, and starts nothing while the camera\'s Speaker is muted', async () => {
+      const { delegate, end, offerRequest, peer, table, talkback } = await sending({ paired: false })
+      const [transport] = peer.dtlsTransports
+
+      transport.onRtp.execute(plainPacket(PLAIN_SILENCE, 10))
+      transport.onRtp.execute(plainPacket(VOICE_OPUS, 11))
+      transport.onRtp.execute(plainPacket(PLAIN_SILENCE, 12))
+
+      expect(delegate.talkbackStarted?.mock.calls.map(([talker]) => talker.sensorUUID)).toEqual([table.sensorUUID])
+      expect(talkback.packets.map(packet => [
+        packet[0],
+        packet[1],
+        packet.readUInt16BE(2),
+        packet.readUInt32BE(4),
+        packet.readUInt32BE(8),
+        packet.toString('hex', 12),
+      ])).toEqual([
+        [
+          0x80,
+          0x80 | STREAM_TIERS.audioStreamTiers.payloadType,
+          11,
+          48000 + 11 * 960,
+          PLAIN_SSRC,
+          Buffer.from(VOICE_OPUS).toString('hex'),
+        ],
+        [
+          0x80,
+          STREAM_TIERS.audioStreamTiers.payloadType,
+          12,
+          48000 + 12 * 960,
+          PLAIN_SSRC,
+          Buffer.from(PLAIN_SILENCE).toString('hex'),
+        ],
+      ])
+
+      await end(offerRequest)
+
+      const muted = await sending({
+        paired: false,
+        speakerMuted: () => true,
+      })
+
+      muted.peer.dtlsTransports[0].onRtp.execute(plainPacket(VOICE_OPUS, 11))
+
+      expect(muted.delegate.talkbackStarted).not.toHaveBeenCalled()
+      expect(muted.talkback.packets).toEqual([])
+
+      await muted.end(muted.offerRequest)
+    })
+
+    it.each([
+      { route: 'the signaling class' },
+      { route: 'a failed connection' },
+      { route: 'the plain view\'s closed transport' },
+      { route: 'an end begun inside talkbackStarted' },
+    ])('releases a plain view\'s talker once when $route ends the session, writing nothing after and asking no second time', async ({ route }) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const events = captureDebugEvents()
+      const { delegate, end, offerRequest, peer, talkback } = await sending({ paired: false })
+      // The transport is read before the session ends, since the connection's close leaves its list empty.
+      const [transport] = peer.dtlsTransports
+      const inside = route === 'an end begun inside talkbackStarted'
+
+      delegate.talkbackStarted?.mockImplementationOnce((talker) => {
+        if (inside) {
+          void end(offerRequest)
+        }
+
+        return talkback.start(talker)
+      })
+      transport.onRtp.execute(plainPacket(VOICE_OPUS, 0))
+
+      if (route === 'a failed connection') {
+        peer.connectionStateChange.execute('failed')
+      } else if (route === 'the plain view\'s closed transport') {
+        scriptTransport(transport, 'closed')
+      } else {
+        await end(offerRequest)
+      }
+
+      await settle()
+      await end(offerRequest)
+      transport.onRtp.execute(plainPacket(VOICE_OPUS, 1))
+
+      expect(delegate.talkbackStarted).toHaveBeenCalledOnce()
+      expect(talkback.release).toHaveBeenCalledOnce()
+      expect(talkback.packets).toHaveLength(inside
+        ? 0
+        : 1)
+      expect(events.filter(({ kind }) => kind === 'plain-voice-summary')).toHaveLength(1)
+    })
+
+    it('starts a talker of its own for each of two plain views of one engine, each written its own packets, and reaches talkbackStarted through a call of '
+      + 'its own for a plain and a sealed view of one sensor', async () => {
+      const { delegate, end, engine, request, talkbacks } = signaling()
+      const requests = [
+        request(false, false),
+        request(false, false),
+        request(),
+      ]
+      const transports: RTCDtlsTransport[] = []
+
+      for (const offerRequest of requests) {
+        await engine.createOffer(offerRequest)
+        transports.push(peers[peers.length - 1].dtlsTransports[0])
+        await answered(engine, offerRequest)
+      }
+
+      await writeVoiceKey(engine, requests[2].sessionIdentifier)
+      transports[0].onRtp.execute(plainPacket(VOICE_OPUS, 0))
+      transports[1].onRtp.execute(plainPacket(VOICE_OPUS, 100, SECOND_PLAIN_SSRC))
+      transports[1].onRtp.execute(plainPacket(VOICE_OPUS, 101, SECOND_PLAIN_SSRC))
+      transports[2].onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 0n))
+
+      expect(delegate.talkbackStarted).toHaveBeenCalledTimes(3)
+      expect(talkbacks.map(({ packets }) => packets.map(packet => [
+        packet.readUInt32BE(8),
+        packet.readUInt16BE(2),
+      ]))).toEqual([
+        [
+          [PLAIN_SSRC, 0],
+        ],
+        [
+          [SECOND_PLAIN_SSRC, 100],
+          [SECOND_PLAIN_SSRC, 101],
+        ],
+        [
+          [VOICE_SSRC, 500],
+        ],
+      ])
+
+      for (const offerRequest of requests) {
+        await end(offerRequest)
+      }
+
+      expect(talkbacks.map(({ release }) => release.mock.calls.length)).toEqual([1, 1, 1])
+    })
+
+    it('names a plain view\'s talker in its lines by its session, its failed writes stated at the teardown', async () => {
+      const lines: string[] = []
+
+      vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(' '))
+      })
+
+      const { end, offerRequest, peer, talkback } = await sending({ paired: false })
+      const [transport] = peer.dtlsTransports
+      const firstFailure = expect.stringContaining('TalkbackSink failed to write a packet: Error: The sink failed to write.')
+
+      transport.onRtp.execute(plainPacket(VOICE_OPUS, 0))
+      talkback.sink.write.mockImplementation(() => {
+        throw new Error('The sink failed to write.')
+      })
+      transport.onRtp.execute(plainPacket(VOICE_OPUS, 1))
+      transport.onRtp.execute(plainPacket(VOICE_OPUS, 2))
+
+      expect(lines).toEqual([firstFailure])
+
+      await end(offerRequest)
+
+      expect(lines).toEqual([
+        firstFailure,
+        `TalkbackSink failed 1 more write before the viewer of WebRTC session ${offerRequest.sessionIdentifier} ended.`,
+      ])
+    })
+
+    it('serves a plain view of a sensor whose delegate has no talkbackStarted with its audio section send-only, no reader and no RTP subscriber, sending '
+      + 'its sound once and writing no voice summary at its end', async () => {
+      const events = captureDebugEvents()
+      const { delegate, end, engine, offer, offerRequest, peer } = await offered({ paired: false, talkback: false })
+      const made = peer.dtlsTransports.map(transport => subscriptionsOf([transport.onRtp]))
+      const ssrcs = ssrcsOf(offer.sdpOffer)
+      const sent: { readonly payload: Buffer, readonly ssrc: number }[] = []
+
+      for (const sender of peer.getSenders()) {
+        vi.spyOn(sender, 'sendRtp').mockImplementation(async (rtp) => {
+          sent.push({
+            payload: Buffer.from((rtp as werift.RtpPacket).payload),
+            ssrc: sender.ssrc,
+          })
+        })
+      }
+
+      await answered(engine, offerRequest)
+
+      const session = heldSession(engine, offerRequest.sessionIdentifier)
+
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      accepted(peer)
+      peer.connectionStateChange.execute('connected')
+      await settle()
+
+      const sound = Buffer.alloc(60, 9)
+
+      writeTierFrame(streamOf(delegate, 1), 'video', {
+        data: withParameterSets(picture(300, 1)),
+        keyframe: true,
+        time: 0,
+      })
+      writeTierFrame(streamOf(delegate, 1), 'audio', { data: sound, time: 0 })
+      await vi.advanceTimersByTimeAsync(0)
+      vi.useRealTimers()
+      await end(offerRequest)
+
+      expect(sectionsOf(offer.sdpOffer).at(-1)).toContain('a=sendonly')
+      expect(made.flat()).toEqual([])
+      expect([session?.plainVoice, session?.voice]).toEqual([undefined, undefined])
+      expect(sent.filter(({ ssrc }) => ssrc === ssrcs[3]).map(({ payload }) => payload)).toEqual([sound])
+      expect(events.filter(({ kind }) => kind === 'session-sent')).toHaveLength(1)
+      expect(events.filter(({ kind }) => ['plain-voice-summary', 'voice-summary'].includes(kind))).toEqual([])
     })
   })
 })
