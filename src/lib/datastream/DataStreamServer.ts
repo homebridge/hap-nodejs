@@ -962,19 +962,55 @@ export class DataStreamConnection extends EventEmitter {
   /**
    * Sends a new event message to the connected client.
    *
+   * Answers whether the socket took the frame with room to spare. A full socket still queues the frame and answers `false`, and a sender with much to
+   * send waits for {@link drained} before its next frame. A connection that is not ready writes nothing and answers `true`, since there is nothing to
+   * wait for.
+   *
    * @param protocol - name of the protocol
    * @param event - name of the event (also referred to as topic. See {@link Topics} for some known ones)
    * @param message - message dictionary which gets sent along the event
+   * @returns `false` where the socket's buffer is full, and `true` otherwise
    */
 
-  sendEvent(protocol: string | Protocols, event: string | Topics, message: HDSMessage = {}): void {
+  sendEvent(protocol: string | Protocols, event: string | Topics, message: HDSMessage = {}): boolean {
     const header: HDSMessage = {}
     header.protocol = protocol
     header.event = event
 
-    if (this.state === ConnectionState.READY) {
-      this.sendHDSFrame(header, message)
+    if (this.state !== ConnectionState.READY) {
+      return true
     }
+
+    return this.sendHDSFrame(header, message)
+  }
+
+  /**
+   * Waits for the socket to take more after a send that answered `false`. The wait settles at the socket's drain, at its close or at the signal's abort,
+   * whichever comes first, and at once where the signal is aborted already or the socket has closed, and it never rejects. A full socket emits no drain
+   * once it is ending, which is why its close settles the wait: the end timer of {@link close} destroys a socket whose remote never closes it.
+   *
+   * @param signal - the sender's signal, whose abort ends the wait
+   * @returns a promise that settles once the wait ends, leaving no listener on the socket or the signal
+   */
+  async drained(signal: AbortSignal): Promise<void> {
+    if (signal.aborted || (this.state === ConnectionState.CLOSED)) {
+      return
+    }
+
+    return new Promise((resolve) => {
+      // Safe to run more than once: a close the socket is already emitting can still reach its listener here once an earlier listener of that close
+      // aborted the signal and took it off.
+      const end = (): void => {
+        this.socket.off('drain', end)
+        this.socket.off('close', end)
+        signal.removeEventListener('abort', end)
+        resolve()
+      }
+
+      this.socket.once('drain', end)
+      this.socket.once('close', end)
+      signal.addEventListener('abort', end, { once: true })
+    })
   }
 
   /**
@@ -1435,7 +1471,8 @@ export class DataStreamConnection extends EventEmitter {
     return messages
   }
 
-  private sendHDSFrame(header: HDSMessage, message: HDSMessage) {
+  // Writes one frame and answers the socket write's answer: false where the socket's buffer is full, the frame queued all the same.
+  private sendHDSFrame(header: HDSMessage, message: HDSMessage): boolean {
     if (this.state >= ConnectionState.CLOSING) {
       throw new HDSConnectionError('Cannot send message on closing/closed socket!', HDSConnectionErrorType.CLOSED_SOCKET)
     }
@@ -1480,7 +1517,7 @@ export class DataStreamConnection extends EventEmitter {
       payloadBuffer,
     )
 
-    this.socket.write(Buffer.concat([frameHeader, encrypted.ciphertext, encrypted.authTag]))
+    return this.socket.write(Buffer.concat([frameHeader, encrypted.ciphertext, encrypted.authTag]))
   }
 
   close(): void { // closing socket by sending FIN packet; incoming data will be ignored from that point on

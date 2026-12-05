@@ -126,10 +126,10 @@ async function recordAndAcknowledge(controller: CameraController): Promise<void>
     remoteAddress: 'test',
     on: vi.fn(),
     removeListener: vi.fn(),
-    addProtocolHandler: vi.fn(),
+    addProtocolHandler: vi.fn().mockReturnValue(true),
     removeProtocolHandler: vi.fn(),
     sendResponse: vi.fn(),
-    sendEvent: vi.fn(),
+    sendEvent: vi.fn(() => true),
   }
   // @ts-expect-error: private access
   controller.recordingManagement!.handleDataSendOpen(connection, 7, OPEN_MESSAGE)
@@ -1785,10 +1785,10 @@ describe('camera controller characterization', () => {
         remoteAddress: 'test',
         on: vi.fn(),
         removeListener: vi.fn(),
-        addProtocolHandler: vi.fn(),
+        addProtocolHandler: vi.fn().mockReturnValue(true),
         removeProtocolHandler: vi.fn(),
         sendResponse: vi.fn(),
-        sendEvent: vi.fn(),
+        sendEvent: vi.fn(() => true),
         isConsideredClosed: () => false,
       }
 

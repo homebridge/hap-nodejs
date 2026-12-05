@@ -1098,6 +1098,10 @@ export class RemoteController<O = unknown> extends EventEmitter
 
   // --------------------------------- SIRI/DATA STREAM --------------------------------
 
+  /* A connection holds the remote's dataSend handler exactly while one of the remote's targets or a Siri session of the remote is on it. A whoami on a
+   * connection that carries neither registers the handler, and a connection whose dataSend another handler holds keeps no target of the remote. A target
+   * that moves to another connection takes the handler off the connection it left once nothing of the remote is left there.
+   */
   private handleTargetControlWhoAmI(connection: DataStreamConnection, message: HDSMessage): void {
     const targetIdentifier = message.identifier
     if (typeof targetIdentifier !== 'number') {
@@ -1105,10 +1109,38 @@ export class RemoteController<O = unknown> extends EventEmitter
       debug('Ignoring whoami message without a numeric targetIdentifier: %o', targetIdentifier)
       return
     }
+
+    if (!this.usesConnection(connection) && !connection.addProtocolHandler(Protocols.DATA_SEND, this)) {
+      debug('Ignoring whoami message for targetIdentifier %s as another handler holds the dataSend of its HDS connection', targetIdentifier)
+      return
+    }
+
+    const left = this.dataStreamConnections.get(targetIdentifier)
+
     this.dataStreamConnections.set(targetIdentifier, connection)
     debug('Discovered HDS connection for targetIdentifier %s', targetIdentifier)
 
-    connection.addProtocolHandler(Protocols.DATA_SEND, this)
+    if ((left !== undefined) && (left !== connection)) {
+      this.releaseConnection(left)
+    }
+  }
+
+  // Whether one of the remote's targets or a Siri session of the remote, the active or the next, is on the connection.
+  private usesConnection(connection: DataStreamConnection): boolean {
+    for (const used of this.dataStreamConnections.values()) {
+      if (used === connection) {
+        return true
+      }
+    }
+
+    return [this.activeAudioSession, this.nextAudioSession].some(session => session?.connection === connection)
+  }
+
+  // Takes the remote's dataSend handler off a connection once nothing of the remote is left on it.
+  private releaseConnection(connection: DataStreamConnection): void {
+    if (!this.usesConnection(connection)) {
+      connection.removeProtocolHandler(Protocols.DATA_SEND, this)
+    }
   }
 
   private handleSiriAudioStart(): void {
@@ -1198,6 +1230,8 @@ export class RemoteController<O = unknown> extends EventEmitter
     }
   }
 
+  // A session's close reads its connection as a target's move does: a session whose target moved away finishes there with the hub's acknowledgment, and
+  // the handler comes off once nothing of the remote is left on the connection.
   private handleSiriAudioSessionClosed(session: SiriAudioSession): void {
     if (session === this.activeAudioSession) {
       this.activeAudioSession = this.nextAudioSession
@@ -1205,6 +1239,8 @@ export class RemoteController<O = unknown> extends EventEmitter
     } else if (session === this.nextAudioSession) {
       this.nextAudioSession = undefined
     }
+
+    this.releaseConnection(session.connection)
   }
 
   private handleDataStreamConnectionClosed(connection: DataStreamConnection): void {
