@@ -135,12 +135,15 @@ function answerOf(far: RTCPeerConnection): string {
   return answer
 }
 
-// What a row asks of its loopback session: whether its connection is paired, paired by default.
+// What a row asks of its loopback session: an edit of the far end's answer before the engine takes it, none by default, how many demands it waits to see
+// started, one for each tier by default, and whether its connection is paired, paired by default.
 interface LoopbackOptions {
+  readonly answer?: (sdp: string) => string
+  readonly demands?: number
   readonly paired?: boolean
 }
 
-async function loopback({ paired = true }: LoopbackOptions = {}): Promise<Loopback> {
+async function loopback({ answer = sdp => sdp, demands = 3, paired = true }: LoopbackOptions = {}): Promise<Loopback> {
   const controller = new AbortController()
   const talkback = keepingSink()
   const delegate = {
@@ -174,6 +177,16 @@ async function loopback({ paired = true }: LoopbackOptions = {}): Promise<Loopba
   const near = peers[0]
   const far = await farEnd()
   const received = new Map<number, werift.RtpPacket[]>()
+  // Each end that has reported connected, kept as it reports: a session can end at its first report, which closes the engine's end at once.
+  const connected = new Set<RTCPeerConnection>()
+
+  for (const side of [near, far]) {
+    side.connectionStateChange.subscribe((state) => {
+      if (state === 'connected') {
+        connected.add(side)
+      }
+    })
+  }
 
   await far.setRemoteDescription({ sdp: offer.sdpOffer, type: 'offer' })
   await far.setLocalDescription(await far.createAnswer())
@@ -185,14 +198,11 @@ async function loopback({ paired = true }: LoopbackOptions = {}): Promise<Loopba
   })
 
   await engine.acceptAnswer(offerRequest.sessionIdentifier, {
-    sdpAnswer: answerOf(far),
+    sdpAnswer: answer(answerOf(far)),
     additionalCandidates: [],
   })
   // Both ends report connected before a row sends: the far end, the DTLS client, may finish its handshake a moment after the engine's side does.
-  await until(
-    () => (near.connectionState === 'connected') && (far.connectionState === 'connected') && (delegate.tierDemandStarted.mock.calls.length === 3),
-    realTimePause,
-  )
+  await until(() => (connected.size === 2) && (delegate.tierDemandStarted.mock.calls.length === demands), realTimePause)
 
   return {
     delegate,
@@ -226,6 +236,45 @@ function ciphertextsOf(packets: readonly werift.RtpPacket[]): Buffer[] {
   }
 
   return ciphertexts.map(pieces => Buffer.concat(pieces))
+}
+
+/* An answer with the sections its MIDs name refused as a browser refuses one, on port 0 and out of the bundle group, and the section of one more MID
+ * answered inactive.
+ */
+function edited(sdp: string, refused: readonly string[], inactive?: string): string {
+  const [head, ...sections] = sdp.split('\r\nm=')
+  const midOf = (section: string): string => /\r\na=mid:(\S+)/.exec(section)?.[1] ?? ''
+  const bundled = sections.map(midOf).filter(mid => !refused.includes(mid))
+  const answered = sections.map((section) => {
+    if (refused.includes(midOf(section))) {
+      return section.replace(/^(\w+) 9 /, '$1 0 ')
+    }
+
+    return (midOf(section) === inactive)
+      ? section.replace('a=recvonly', 'a=inactive')
+      : section
+  })
+
+  return [
+    head.replace(/a=group:BUNDLE[^\r]*/, `a=group:BUNDLE ${bundled.join(' ')}`),
+    ...answered,
+  ].join('\r\nm=')
+}
+
+// The far end's answer with the second video section refused and the third answered inactive, the directions werift's apply of it leaves on the engine's
+// transceivers in the offer's order, and the answer with every video section refused.
+const refusedAndIdle = (sdp: string): string => edited(sdp, ['1'], '2')
+const REFUSED_AND_IDLE_DIRECTIONS = [
+  'sendonly',
+  'stopped',
+  'inactive',
+  'sendonly',
+]
+const videoRefused = (sdp: string): string => edited(sdp, ['0', '1', '2'])
+
+// The tiers whose demands a session started, in the order started.
+function startedTiers(delegate: Loopback['delegate']): number[] {
+  return delegate.tierDemandStarted.mock.calls.map(([started]) => (started as TierStream).tier.id)
 }
 
 // A stream's packets in the order sent, each read by its distance from the stream's first packet within the sequence range.
@@ -951,4 +1000,58 @@ describe('webRTCEngine over the loopback interface', () => {
 
     expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] WebRTC session ${sessionIdentifier} had its DTLS transport closed. The session ends.`)
   }, 20000)
+
+  it('starts a plain view on the tiers whose sections its viewer\'s answer takes alone, its far end sent tier 1\'s picture and the sound and nothing on '
+    + 'a section refused or answered inactive', async () => {
+    const { delegate, end, near, offer, received, streamOf } = await loopback({
+      answer: refusedAndIdle,
+      demands: 1,
+      paired: false,
+    })
+    const ssrcs = ssrcsOf(offer.sdpOffer)
+    const stream = streamOf(1)
+
+    expect(near.getTransceivers().map(({ currentDirection }) => currentDirection)).toEqual(REFUSED_AND_IDLE_DIRECTIONS)
+    expect(startedTiers(delegate)).toEqual([1])
+
+    writeTierFrame(stream, 'video', {
+      data: withParameterSets(picture(300, 1)),
+      keyframe: true,
+      time: 0,
+    })
+    writeTierFrame(stream, 'audio', {
+      data: Buffer.alloc(60, 2),
+      time: 0,
+    })
+    await until(() => (received.get(ssrcs[0])?.length ?? 0) > 0 && (received.get(ssrcs[3])?.length ?? 0) > 0, realTimePause)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await end()
+
+    expect([ssrcs[1], ssrcs[2]].map(ssrc => received.get(ssrc))).toEqual([undefined, undefined])
+  }, 20000)
+
+  it('starts a paired view on every tier whatever its viewer\'s answer takes, a section refused and another answered inactive', async () => {
+    const { delegate, end, near } = await loopback({ answer: refusedAndIdle })
+
+    expect(near.getTransceivers().map(({ currentDirection }) => currentDirection)).toEqual(REFUSED_AND_IDLE_DIRECTIONS)
+    expect(startedTiers(delegate)).toEqual([1, 2, 3])
+
+    await end()
+  }, 20000)
+
+  it('ends a plain view whose viewer\'s answer refuses every video section at its connected report, with one view-failed warning and no tier started',
+    async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { delegate, near, offerRequest } = await loopback({
+        answer: videoRefused,
+        demands: 0,
+        paired: false,
+      })
+
+      await until(() => near.connectionState === 'closed', realTimePause)
+
+      expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`The viewer of WebRTC session ${offerRequest.sessionIdentifier} accepted none `
+        + 'of its video sections. The session ends.'))
+    }, 20000)
 })
