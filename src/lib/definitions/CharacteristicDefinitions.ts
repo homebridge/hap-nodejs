@@ -14,6 +14,8 @@ export class AccessCodeControlPoint extends Characteristic {
     super('Access Code Control Point', AccessCodeControlPoint.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+      sensitive: true,
     })
     this.value = this.getDefaultValue()
   }

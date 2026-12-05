@@ -383,6 +383,10 @@ export const CharacteristicOverriding: Map<string, (generated: GeneratedCharacte
     'access-code-control-point',
     (generated) => {
       generated.properties |= PropertyId.WRITE_RESPONSE
+      // Every answer to a list or a read carries the access codes themselves, which is why no answer may stay behind as the value for every controller to read and
+      // for the accessory cache to save.
+      generated.transient = true
+      generated.sensitive = true
     },
   ],
   [

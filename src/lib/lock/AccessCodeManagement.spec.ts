@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
@@ -129,7 +130,7 @@ describe('AccessCodeManagement', () => {
       const management = seeded()
       management.destroy()
 
-      // without the handler the write is stored as the value and nothing is answered
+      // without the handler nothing is answered and no code changes
       await management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint).handleSetRequest('AQEB')
       expect(management.getAccessCodes()).toHaveLength(3)
     })
@@ -214,6 +215,22 @@ describe('AccessCodeManagement', () => {
       expect(await write(management, '010109')).toBe(hex('010109 0306 030100 040108'))
       expect(status(await write(management, '0105ff'))).toBe(AccessCodeResponseStatus.INVALID_REQUEST)
       expect(management.getAccessCodes()).toHaveLength(3)
+    })
+
+    it('should hand an answer to the controller which wrote, and keep it from other controllers and the cache', async () => {
+      const controlPoint = seeded().getService().getCharacteristic(Characteristic.AccessCodeControlPoint)
+      const writer = buildEmitterConnection()
+      const other = buildEmitterConnection()
+
+      const answer = await controlPoint.handleSetRequest(Buffer.from(hex('010101'), 'hex').toString('base64'), writer) as string
+      // the list carries the codes themselves
+      expect(Buffer.from(answer, 'base64').toString('hex')).toContain(Buffer.from('56789').toString('hex'))
+
+      expect(await controlPoint.handleGetRequest(writer)).toBe(answer)
+      expect(await controlPoint.handleGetRequest(other)).toBe('')
+      expect(controlPoint.value).toBe('')
+      expect(Characteristic.serialize(controlPoint).value).toBeNull()
+      expect(controlPoint.props).toMatchObject({ transient: true, sensitive: true })
     })
   })
 
