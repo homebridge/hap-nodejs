@@ -815,18 +815,27 @@ export class WebRTCEngine implements WebRTCStreamEngine {
     }
   }
 
-  // Watches one DTLS transport of a session's connection: its early records, its state, whose closed or failed ends the session, its RTCP packets, whose
-  // pause and resume feedback is written as one debug event a session, and, for a session that reads a viewer's voice, the RTP packets it receives, each
-  // handed to the reader.
+  // Watches one DTLS transport of a session's connection: its early records, its state, whose failed ends the session with the view-failed problem and
+  // whose closed ends a sealed session with it and a plain session with none, its RTCP packets, whose pause and resume feedback is written as one debug
+  // event a session, and, for a session that reads a viewer's voice, the RTP packets it receives, each handed to the reader.
   private watchTransport(session: EngineSession, peerConnection: RTCPeerConnection, transport: RTCDtlsTransport): void {
     this.keepEarlyRecords(session, transport)
 
     // A transport the connection no longer lists is read as nothing, as werift's own reading does, since werift stops its transceivers before it marks a
-    // transport closed. A far end's close_notify closes a transport and leaves the connection's state as it was, and it stops every send.
+    // transport closed. A far end's close_notify closes a transport and leaves the connection's state as it was, and it stops every send: for a plain view
+    // it is its viewer's own close, an ordinary end, and for a sealed view it is a failure.
     const transportState = transport.onStateChange.subscribe(guarded(session, 'a DTLS transport state', (state) => {
-      if ((state === 'closed' || state === 'failed') && peerConnection.dtlsTransports.includes(transport)) {
-        this.routeEnd(session, { sentence: `WebRTC session ${session.sessionIdentifier} had its DTLS transport ${state}. The session ends.` })
+      if (((state !== 'closed') && (state !== 'failed')) || !peerConnection.dtlsTransports.includes(transport)) {
+        return
       }
+
+      if ((state === 'closed') && (session.form === 'plain')) {
+        this.endForViewerClose(session)
+
+        return
+      }
+
+      this.routeEnd(session, { sentence: `WebRTC session ${session.sessionIdentifier} had its DTLS transport ${state}. The session ends.` })
     }))
 
     session.defer(() => transportState.unSubscribe())
@@ -1041,11 +1050,23 @@ export class WebRTCEngine implements WebRTCStreamEngine {
     }
   }
 
+  // Ends a plain session whose viewer closed its own DTLS transport, an ordinary end of the view that raises no problem, and writes its debug event only
+  // where it ended the session.
+  private endForViewerClose(session: EngineSession): void {
+    if (this.routeEnd(session)) {
+      session.reporter.debug(ENGINE_DEBUG, 'viewer-closed', () => ({
+        sentence: `WebRTC session ${session.sessionIdentifier} ends, its viewer having closed its DTLS transport.`,
+        sessionIdentifier: session.sessionIdentifier,
+      }))
+    }
+  }
+
   /* Ends a session from a route of the engine's own, through the signaling class, with one view-failed problem, the view's failure on the session's sensor
-   * and the tier that refused it where one did, or with none for a route whose failure the tier table reports itself. The route marks the session ending
-   * synchronously, before it calls the signaling class, which calls endSession back in that same turn, and a route that finds the mark set does nothing.
-   * The routes for one failure end a session once between them: werift runs the connection's failed subscribers inside the DTLS transport's own pass,
-   * where an unSubscribe made during the pass does not stop them. A handler is kept on the call's promise.
+   * and the tier that refused it where one did, or with none for a route whose failure the tier table reports itself and for a plain view whose viewer
+   * closed its own connection. The route marks the session ending synchronously, before it calls the signaling class, which calls endSession back in
+   * that same turn, and a route that finds the mark set does nothing. The routes for one failure end a session once between them: werift runs the
+   * connection's failed subscribers inside the DTLS transport's own pass, where an unSubscribe made during the pass does not stop them. A handler is kept
+   * on the call's promise.
    */
   private routeEnd(session: EngineSession, report?: ViewEndReport): boolean {
     if (!session.markEnding()) {
