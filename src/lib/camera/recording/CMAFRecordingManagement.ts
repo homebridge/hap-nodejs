@@ -95,7 +95,8 @@ const PROVISIONING_DEBUG = debugChannel('HAP-NodeJS:RecordingProvisioning')
 const RENEWAL_WINDOW = 7 * 24 * 60 * 60 * 1000
 const DAILY = 24 * 60 * 60 * 1000
 
-// A camera that cannot encrypt a clip raises an upload-refused problem at its first refused Start and again only once this long has passed since its last.
+// A camera that cannot upload a clip, holding no upload credential, no publishing point or no Camera Key it can encrypt with, raises an upload-refused
+// problem at its first refused clip and again only once this long has passed since its last.
 const REFUSAL_WARNING_INTERVAL = 60 * 60 * 1000
 
 // A restored sequence mark at or past this reads as absent, and a queue built from it cannot wrap past 2^64.
@@ -179,8 +180,8 @@ export interface CMAFRecordingManagementOptions {
     readonly tiers: ReadonlyMap<number, { readonly average: number, readonly peak: number, readonly quality: CameraVideoQuality }>
   }
   /**
-   * The camera's reporter, through which a clip's failed upload, a Start refused for want of a usable Camera Key and a failed write of the camera's
-   * recording provisioning record are the camera's problems.
+   * The camera's reporter, through which a clip's failed upload, a clip refused for want of an upload credential, a publishing point or a usable Camera
+   * Key, and a failed write of the camera's recording provisioning record are the camera's problems.
    */
   reporter: CameraReporter
   /**
@@ -643,9 +644,10 @@ async function sessionEnd(session: IngestSession): Promise<Attempt> {
   }
 }
 
-// A field of the User-Agent's comment: printable ASCII with the comment's own syntax spaced out, runs of spaces collapsed, and `Unknown` when nothing is left.
+// A field of the User-Agent's comment: printable ASCII with the colons, semicolons and parentheses a field may not hold spaced out, runs of spaces
+// collapsed, and `Unknown` when nothing is left.
 function userAgentField(value: unknown): string {
-  const field = String(value ?? '').replace(/[^\x20-\x7E]|[();]/g, ' ').replace(/ {2,}/g, ' ').trim()
+  const field = String(value ?? '').replace(/[^\x20-\x7E]|[():;]/g, ' ').replace(/ {2,}/g, ' ').trim()
 
   return field === ''
     ? 'Unknown'
@@ -1777,9 +1779,9 @@ type OpenAt
   = | { readonly chain?: ClipChain, readonly kind: 'start', readonly start: bigint }
     | { readonly chain: ClipChain, readonly kind: 'cut', readonly next: NextOpen }
 
-// Why a clip does not open: the identity it was asked under not served or its chain not live, the camera unprovisioned or recording
-// disallowed or unpublished, no Camera Key it can encrypt with, or no recording to draw on.
-type Refusal = 'ended' | 'keyless' | 'no-recording' | 'not-ready'
+// Why a clip does not open: the identity it was asked under not served or its chain not live, recording disallowed or the accessory unpublished, the
+// camera holding no upload credential or no publishing point, no Camera Key it can encrypt with, or no recording to draw on.
+type Refusal = 'ended' | 'keyless' | 'no-recording' | 'not-ready' | 'unprovisioned'
 
 // The debug event and sentence of a hub's Start each refusal answers.
 const START_REFUSALS: Readonly<Record<Refusal, { kind: string, sentence: string }>> = {
@@ -1797,8 +1799,11 @@ const START_REFUSALS: Readonly<Record<Refusal, { kind: string, sentence: string 
   },
   'not-ready': {
     kind: 'start-refused-not-ready',
-    sentence: 'Buffer Upload Command refuses a Start while the camera holds no credential or no publishing point, recording is disallowed or the '
-      + 'accessory is unpublished.',
+    sentence: 'Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.',
+  },
+  'unprovisioned': {
+    kind: 'start-refused-unprovisioned',
+    sentence: 'Buffer Upload Command refuses a Start while the camera holds no upload credential or no publishing point from a home hub.',
   },
 }
 
@@ -1807,7 +1812,20 @@ const NEXT_REFUSALS: Readonly<Record<Refusal, string>> = {
   'ended': 'the camera stopped serving the identity the cut ran under, or a boundary ended the clips of its chain.',
   'keyless': 'the camera holds no Camera Key it can encrypt a clip\'s video and audio with.',
   'no-recording': 'the bytes of the fragment it would open at are released.',
-  'not-ready': 'the camera holds no credential or no publishing point, recording is disallowed or the accessory is unpublished.',
+  'not-ready': 'recording is disallowed or the accessory is unpublished.',
+  'unprovisioned': 'the camera holds no upload credential or no publishing point from a home hub.',
+}
+
+// The reason an upload-refused problem states for a camera that cannot upload, by why it cannot.
+function refusalReason(readiness: Extract<UploadReadiness, { kind: 'keyless' | 'unprovisioned' | 'unusable' }>): string {
+  switch (readiness.kind) {
+    case 'unprovisioned':
+      return 'the camera holds no upload credential or no publishing point from a home hub.'
+    case 'keyless':
+      return 'the camera holds no Camera Key to encrypt its video and audio with.'
+    case 'unusable':
+      return `the camera cannot encrypt its video and audio with the Camera Key it holds: ${readiness.reason}`
+  }
 }
 
 /* The HKSV3 recording management of a camera with the capabilities block: the Camera Buffer Management, Camera Key Management and Camera Client
@@ -1835,9 +1853,12 @@ const NEXT_REFUSALS: Readonly<Record<Refusal, string>> = {
  *
  * A clip's video and audio are always encrypted: each initialization segment and each media segment uploads sealed under the content key of the Camera
  * Key the clip opened with, while its playlists upload readable, each playlist naming that key and the multivariant playlist stating the clip's start, the
- * wall clock of its first fragment's place, sealed under it. A camera holding no Camera Key, or one no content key derives from, refuses every Start that
- * would open a clip, with an upload-refused problem saying why at the first such refusal and again at most once per interval while they go on. A clip
- * already open keeps the key it opened with.
+ * wall clock of its first fragment's place, sealed under it. A clip already open keeps the key it opened with.
+ *
+ * A camera that cannot upload, holding no upload credential or no publishing point from a home hub, no Camera Key, or one no content key derives from,
+ * refuses every open of a clip, a hub's Start and its own next clip at a cut alike, with an upload-refused problem saying why at the first such refusal
+ * and again at most once per interval while they go on. A refusal while recording is disallowed or the accessory is unpublished follows the user's own
+ * choice and raises no problem.
  */
 export class CMAFRecordingManagement {
   /**
@@ -1902,8 +1923,8 @@ export class CMAFRecordingManagement {
   // Whether the held entry lets the camera upload, read once as the entry is set.
   private readiness: UploadReadiness = { kind: 'unprovisioned' }
 
-  // When the camera last warned of a Start it refused for want of a usable Camera Key, and how many such Starts it has refused since, each cleared when
-  // the reason it cannot upload turns.
+  // When the camera last warned of a clip it refused for want of an upload credential, a publishing point or a usable Camera Key, and how many such
+  // clips it has refused since, each cleared when the reason it cannot upload turns.
   private refusalWarnedAt?: number
 
   private refusalsSinceWarning = 0
@@ -2333,9 +2354,9 @@ export class CMAFRecordingManagement {
   }
 
   /* Opens a clip at the fragment a hub's Start names, or at the fragment a cut names for the camera's own next clip. It is refused where the management
-   * stops serving the identity it was asked under or the chain it carries on is not live, while the camera holds no credential or no publishing point, while
-   * recording is disallowed or the accessory is unpublished, whatever the plugin states of the camera's source, while the camera holds no Camera Key a
-   * content key derives from, a refusal that also raises the problem refusalWarning states, and with no recording to draw on: for a Start, a place that
+   * stops serving the identity it was asked under or the chain it carries on is not live, while recording is disallowed or the accessory is unpublished,
+   * whatever the plugin states of the camera's source, while the camera holds no upload credential or no publishing point, or no Camera Key a content key
+   * derives from, each a refusal that also raises the problem refusalWarning states, and with no recording to draw on: for a Start, a place that
    * matches no fragment start within half a fragment across every recording the feed keeps, and for a cut, a fragment the recording does not hold, each
    * read as it stands, or one whose bytes are released. Its Clip ID is saved before the answer, and a save that fails opens and queues nothing. Video keeps
    * arriving while the save is waited for, and the camera can be destroyed or handed another identity: the open is checked again once its number is
@@ -2389,7 +2410,7 @@ export class CMAFRecordingManagement {
   }
 
   /* The checks an open passes before its number is taken and again once it is saved, each refusal written as its debug event: the identity it was asked
-   * under still served and the chain it carries on still live, the camera provisioned, recording allowed and published, a Camera Key the camera can
+   * under still served and the chain it carries on still live, recording allowed and published, the camera provisioned, a Camera Key the camera can
    * encrypt with, and a fragment whose bytes are served where it opens. A cut's fragment is read from its recording as it stands, its bytes absent once
    * released.
    */
@@ -2403,15 +2424,18 @@ export class CMAFRecordingManagement {
       this.refuse(at, 'ended')
     }
 
-    if (readiness.kind === 'unprovisioned' || !this.policy.recordingPublished()) {
+    // Recording switched off and an unpublished accessory follow the user's own choice, which is why their refusal raises no warning.
+    if (!this.policy.recordingPublished()) {
       this.refuse(at, 'not-ready')
     }
 
-    // A camera that cannot encrypt a clip's video and audio refuses before any fragment is read or any event queued, and at the first check before any
-    // clip number is spent.
+    // A camera that cannot upload, holding no upload credential or no publishing point, or unable to encrypt a clip's video and audio, refuses before any
+    // fragment is read or any event queued, and at the first check before any clip number is spent, a hub's Start and its own cut warned of alike.
     if (readiness.kind !== 'ready') {
       this.refusalWarning(readiness)
-      this.refuse(at, 'keyless')
+      this.refuse(at, readiness.kind === 'unprovisioned'
+        ? 'unprovisioned'
+        : 'keyless')
     }
 
     const found = at.kind === 'cut'
@@ -2447,13 +2471,13 @@ export class CMAFRecordingManagement {
     throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
   }
 
-  /* Raises an upload-refused problem for a Start refused for want of a Camera Key the camera can encrypt a clip with: at the first such refusal since the
-   * reason it cannot upload last turned, and after it only once the interval has passed on the clock since the last such problem, then naming how many
-   * Starts the camera has refused since that problem, this one among them. A hub that repeats a refused Start cannot flood the camera's channel or the
-   * console, and a camera that goes on refusing is never quiet for longer than the interval, a clock set back reading as the interval passed. Each refusal
-   * reads the clock itself, and no timer is armed.
+  /* Raises an upload-refused problem for a clip refused for want of an upload credential, a publishing point or a Camera Key the camera can encrypt a clip
+   * with: at the first such refusal since the reason it cannot upload last turned, and after it only once the interval has passed on the clock since the
+   * last such problem, then naming how many clips the camera has refused since that problem, this one among them. A hub that repeats a refused Start cannot
+   * flood the camera's channel or the console, and a camera that goes on refusing is never quiet for longer than the interval, a clock set back reading as
+   * the interval passed. Each refusal reads the clock itself, and no timer is armed.
    */
-  private refusalWarning(readiness: Extract<UploadReadiness, { kind: 'keyless' | 'unusable' }>): void {
+  private refusalWarning(readiness: Extract<UploadReadiness, { kind: 'keyless' | 'unprovisioned' | 'unusable' }>): void {
     const now = Date.now()
 
     this.refusalsSinceWarning++
@@ -2462,14 +2486,11 @@ export class CMAFRecordingManagement {
       return
     }
 
-    const reason = readiness.kind === 'keyless'
-      ? 'the camera holds no Camera Key to encrypt its video and audio with.'
-      : `the camera cannot encrypt its video and audio with the Camera Key it holds: ${readiness.reason}`
     const since = this.refusalWarnedAt === undefined
       ? ''
       : ` The camera has refused ${counted(this.refusalsSinceWarning, 'request')} for a clip since the last warning.`
 
-    this.reporter.problem({ kind: 'upload-refused', level: 'warning', sentence: `No clip is uploaded, because ${reason}${since}` })
+    this.reporter.problem({ kind: 'upload-refused', level: 'warning', sentence: `No clip is uploaded, because ${refusalReason(readiness)}${since}` })
     this.refusalWarnedAt = now
     this.refusalsSinceWarning = 0
   }
@@ -2591,12 +2612,13 @@ export class CMAFRecordingManagement {
     }
   }
 
-  // The User-Agent of a clip's requests, from the camera's Accessory Information as it reads when the clip opens.
+  // The User-Agent of a clip's requests: the library as its name and version joined by a dash, then the camera's Accessory Information as it reads when
+  // the clip opens.
   private userAgent(): string {
     const information = this.accessoryInformation
     const field = (type: typeof Characteristic.Manufacturer): string => userAgentField(information?.getCharacteristic(type).value)
 
-    return `HKSV/3.0 HAP-NodeJS/${libraryVersion()} (${field(Characteristic.Manufacturer)}; ${field(Characteristic.Model)}; ${field(Characteristic.FirmwareRevision)})`
+    return `HKSV/3.0 HAP-NodeJS-${libraryVersion()} (${field(Characteristic.Manufacturer)}; ${field(Characteristic.Model)}; ${field(Characteristic.FirmwareRevision)})`
   }
 
   // Reports a write of the camera's recording provisioning record that failed as the camera's storage-failed problem, at the level `warning`, the sentence

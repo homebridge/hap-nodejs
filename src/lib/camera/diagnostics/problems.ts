@@ -216,7 +216,8 @@ export type CameraProblem = {
  * - `view-failed`: a view from away ended on a failure, or never started: no answer accepted, a lost connection, a failed DTLS transport, no connection
  *   in time, or a tier that refused it.
  * - `upload-failed`: a clip's upload failed.
- * - `upload-refused`: no clip is uploaded, because the camera holds no usable Camera Key, told of at most once an hour.
+ * - `upload-refused`: no clip is uploaded, because the camera holds no upload credential or no publishing point from a home hub, or no usable Camera
+ *   Key, told of at most once an hour.
  * - `storage-failed`: a record the camera keeps could not be written.
  * - `value-refused`: a value handed to the library was refused or corrected: a motion report's sensor names, a motion update with no motion sensor, a
  *   zones write, or saved zones that cannot be restored.

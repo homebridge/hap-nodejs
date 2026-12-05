@@ -306,7 +306,7 @@ const POINT_PATH = '/point/'
 const SESSION = 101n
 
 // The User-Agent a clip's requests carry for the Accessory Information the clip camera names.
-const USER_AGENT = `HKSV/3.0 HAP-NodeJS/${libraryVersion()} (Acme Labs Inc.; Cam ra 2; Unknown)`
+const USER_AGENT = `HKSV/3.0 HAP-NodeJS-${libraryVersion()} (Acme Labs Inc.; Cam ra 2; Unknown)`
 
 // A camera whose management is provisioned against a mock publishing point, its policy allowing recording, with a recording begun on its feed.
 interface ClipCamera extends AsyncDisposable {
@@ -354,8 +354,8 @@ async function clipCamera(
   const operatingMode = new Service.CameraOperatingMode('', '')
   const information = new Service.AccessoryInformation() as AccessoryInformation
 
-  // Each User-Agent field is made printable and free of the comment's syntax, and an empty one reads Unknown.
-  information.setCharacteristic(Characteristic.Manufacturer, 'Acme (Labs); Inc.')
+  // Each User-Agent field is made printable and free of the colons, semicolons and parentheses a field may not hold, and an empty one reads Unknown.
+  information.setCharacteristic(Characteristic.Manufacturer, 'Acme:Labs (Inc.);')
   information.setCharacteristic(Characteristic.Model, 'Caméra\t2')
   information.setCharacteristic(Characteristic.FirmwareRevision, '')
   policy.bindRecording(recordingService, operatingMode)
@@ -2472,6 +2472,96 @@ describe('cMAFRecordingManagement', () => {
       expect(warn).not.toHaveBeenCalled()
     })
 
+    it('refuses a Start, uploading nothing, while the camera holds no publishing point, warning why at the first refusal and an hour on with the count', async () => {
+      vi.useFakeTimers({
+        toFake: ['Date'],
+      })
+
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const reason = 'the camera holds no upload credential or no publishing point from a home hub.'
+      const refusal = 'Buffer Upload Command refuses a Start while the camera holds no upload credential or no publishing point from a home hub.'
+
+      await using camera = await clipCamera({
+        reporter: namedReporter('Front Door'),
+      })
+
+      serve(camera)
+      await judge(camera, 0)
+      await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
+
+      // A hub's repeated Start: the second a millisecond inside the hour after the first warning, the third at the hour, the fourth an hour after that,
+      // and the last with the clock set back past the last warning.
+      const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
+
+      for (const wait of [0, HOUR - 1, 1, HOUR]) {
+        vi.advanceTimersByTime(wait)
+        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      }
+
+      vi.setSystemTime(Date.now() - 2 * HOUR)
+      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+
+      expect(warn.mock.calls).toEqual([
+        [`[Front Door] No clip is uploaded, because ${reason}`],
+        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 2 requests for a clip since the last warning.`],
+        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
+        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
+      ])
+      expect(lines).toEqual(Array.from({ length: 5 }).fill(refusal))
+      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBeUndefined()
+      expect(await queried(camera.management, camera.connection)).toEqual([])
+      expect(camera.mock.requests).toEqual([])
+    })
+
+    it('refuses a Start with no warning while recording is disallowed on a camera holding no publishing point', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      await using camera = await clipCamera()
+
+      serve(camera)
+      await judge(camera, 0)
+      await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
+      camera.recordingService.updateCharacteristic(Characteristic.Active, false)
+
+      const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
+
+      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      expect(warn).not.toHaveBeenCalled()
+      expect(lines).toEqual(['Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.'])
+    })
+
+    it('clears its refusal warning when the reason it cannot upload turns from no publishing point to no Camera Key, warning of the new reason at once', async () => {
+      vi.useFakeTimers({
+        toFake: ['Date'],
+      })
+
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      await using camera = await clipCamera({ key: false })
+
+      serve(camera)
+      await judge(camera, 0)
+      await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
+      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+
+      // The point is written again a minute on, well inside the hour, which leaves the camera refusing for want of a Camera Key alone.
+      vi.advanceTimersByTime(60 * 1000)
+      await writePoint(camera.management, {
+        serverCACertificates: [
+          {
+            certificate: new X509Certificate(INGEST_CERTIFICATES.serverCA).raw,
+          },
+        ],
+        url: camera.mock.url,
+      }, camera.connection)
+      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+
+      expect(warn.mock.calls).toEqual([
+        ['No clip is uploaded, because the camera holds no upload credential or no publishing point from a home hub.'],
+        ['No clip is uploaded, because the camera holds no Camera Key to encrypt its video and audio with.'],
+      ])
+    })
+
     it('drains a Pause to its stop leaving the playlists open, and a resume clears that stop and uploads on to its own Stop', async () => {
       await using camera = await clipCamera()
 
@@ -2681,6 +2771,19 @@ describe('cMAFRecordingManagement', () => {
           await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
         },
         site: 'a Start refused for no Camera Key',
+      },
+      {
+        kind: 'upload-refused',
+        // A Start while the camera holds no publishing point, which refuses the Start and uploads nothing.
+        raise: async (reporter: CameraReporter): Promise<void> => {
+          await using camera = await clipCamera({ reporter })
+
+          serve(camera)
+          await judge(camera, 0)
+          await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
+          await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        },
+        site: 'a Start refused for no publishing point',
       },
       {
         kind: 'upload-failed',
@@ -4019,6 +4122,8 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('refuses a Stop naming no session, a malformed command, and a Start with recording disallowed or before provisioning', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
       await using camera = await clipCamera()
 
       serve(camera)
@@ -4046,6 +4151,10 @@ describe('cMAFRecordingManagement', () => {
 
       await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       expect(camera.mock.requests).toEqual([])
+      // The Start before provisioning alone is warned of, recording switched off following the user's own choice.
+      expect(warn.mock.calls).toEqual([
+        ['No clip is uploaded, because the camera holds no upload credential or no publishing point from a home hub.'],
+      ])
     })
 
     it('ends a clip CANCELED once, nothing rejecting, when recording is switched off while its idle session closes before its first object goes', async () => {
@@ -7565,6 +7674,31 @@ describe('cMAFRecordingManagement', () => {
         expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[150])
       })
 
+      it('opens no next clip at a cut once a hub has cleared the publishing point while the cut clip runs, warning why once', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
+
+        await using camera = await clipCamera()
+
+        expect(await liveClip(camera, 74)).toBe(1n)
+        await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
+        await serveLive(camera, 1)
+
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        await sleep(100)
+
+        expect(events.filter(event => event.kind === 'next-clip-refused')).toMatchObject([
+          {
+            refusal: 'unprovisioned',
+            sentence: 'The camera opens no next clip at fragment 75, because the camera holds no upload credential or no publishing point from a home hub.',
+          },
+        ])
+        expect(warn.mock.calls).toEqual([
+          ['No clip is uploaded, because the camera holds no upload credential or no publishing point from a home hub.'],
+        ])
+        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
+      })
+
       it('refuses a Stop under any of a chain\'s Session IDs sixty seconds after its last clip ended, its clips gone from the ones the management holds', async () => {
         vi.useFakeTimers({
           shouldAdvanceTime: true,
@@ -8705,9 +8839,27 @@ describe('cMAFRecordingManagement', () => {
       expect(await ended(clip, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
       await expect(startAt(clip, placeOf(clip, 0), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       expect(lines.filter(line => line.startsWith('Buffer Upload Command refuses a Start'))).toEqual([
-        'Buffer Upload Command refuses a Start while the camera holds no credential or no publishing point, recording is disallowed or the accessory is '
-        + 'unpublished.',
+        'Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.',
       ])
+    })
+
+    it('refuses a Start with no warning on a camera no hub has provisioned while its accessory is unpublished', async () => {
+      const { camera } = wiredCamera()
+      const accessory = await publishedWith(camera)
+      const { recordingManagementService } = camera.recordingManagement!
+
+      recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      await settle()
+      await accessory.unpublish()
+
+      const connection = buildEmitterConnection()
+      const management = managementOf(camera)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
+
+      await expect(startAt({ connection, management }, 0n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      expect(warn).not.toHaveBeenCalled()
+      expect(lines).toEqual(['Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.'])
     })
 
     it('ends its clip as canceled once the camera is manually disabled, and refuses a Start while it is', async () => {
