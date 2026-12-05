@@ -1,7 +1,7 @@
-import type { Buffer } from 'node:buffer'
 import type { RTCDtlsTransport, RTCPeerConnection, RTCPeerConnectionConfig, RTCRtpTransceiver } from 'werift'
 
 import type { VideoStreamTier } from '../capabilities/streamTiers.js'
+import type { SFrameKeyData } from '../capabilities/webrtc.js'
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
 import type { StreamTierMedium } from '../StreamingOptions.js'
 import type { Tier, TierHold, TierTable } from '../TierTable.js'
@@ -15,17 +15,19 @@ import type {
   WebRTCStreamEngine,
   WebRTCStreamingOptions,
 } from '../WebRTCStreamManagement.js'
-import type { WeriftOutcome } from './EngineSession.js'
+import type { EngineSessionForm, WeriftOutcome } from './EngineSession.js'
 import type { ViewerVoiceSetting } from './voice/ViewerVoice.js'
 import type { Werift } from './werift.js'
 
+import { Buffer } from 'node:buffer'
 import { randomBytes } from 'node:crypto'
 
 import { counted } from '../../util/counted.js'
 import { inspectInline } from '../diagnostics/debugChannels.js'
+import { FrameCutter } from '../rtp/FrameCutter.js'
 import { SessionTalkback } from '../session/SessionTalkback.js'
 import { settleWithin } from '../session/settleWithin.js'
-import { CALL_TIMEOUT, CONNECT_TIMEOUT, ENGINE_DEBUG, EngineSession, EngineStream, settleWerift } from './EngineSession.js'
+import { CALL_TIMEOUT, CONNECT_TIMEOUT, ENGINE_DEBUG, ENGINE_PACKET_SIZE, EngineSession, EngineStream, settleWerift } from './EngineSession.js'
 import { describeShape, dropMDNSCandidates, isMDNSCandidate, retransmissionSSRCs, writeTierRestrictions } from './sessionDescription.js'
 import { deriveStreamKeys, SFRAME_AUDIO_SUITE, SFRAME_VIDEO_SUITE, SFrameSealer } from './sframe.js'
 import { ReceiveKeys } from './voice/ReceiveKeys.js'
@@ -41,6 +43,10 @@ const OFFER_TIMEOUT = 5 * 1000
 // only a broken draw reaches it.
 const SSRC_BUILDS = 8
 const SSRC_LOW_BITS = 0xFFFF
+
+// The channels a plain session's offer writes in its Opus rtpmap line, the form RFC 7587 7 gives every Opus line whatever the sound carries, which a
+// browser's answer needs to keep its audio section. A sealed session's offer writes the audio tier's own channels, the form a hub plays.
+const PLAIN_OPUS_CHANNELS = 2
 
 // A session's key and its key ID: 32 random octets, and 48 random bits above 0x8000 in the low sixteen, the form of every key ID a hub plays.
 const SESSION_KEY_LENGTH = 32
@@ -121,9 +127,9 @@ interface SessionBuild {
 
 /* The configuration of one connection: the fixed options, the sensor's codecs, and the MID and RID header extensions. The extensions are one fresh array of
  * fresh objects passed for both kinds, since werift writes each extension's identifier into the objects it is handed. Every section carries the same
- * identifiers, as an offer a hub plays does.
+ * identifiers, as an offer a hub plays does. The Opus codec's channels follow the session's form, and nothing else of the configuration does.
  */
-function configuration(werift: Werift, table: TierTable): RTCPeerConnectionConfig {
+function configuration(werift: Werift, table: TierTable, form: EngineSessionForm): RTCPeerConnectionConfig {
   const { audioStreamTiers, videoStreamTiers } = table.streamTiers
   const { numberOfChannels, packetTime } = table.audioTier.advertised
   const extensions = [
@@ -136,7 +142,9 @@ function configuration(werift: Werift, table: TierTable): RTCPeerConnectionConfi
     codecs: {
       audio: [
         new werift.RTCRtpCodecParameters({
-          channels: numberOfChannels,
+          channels: (form === 'plain')
+            ? PLAIN_OPUS_CHANNELS
+            : numberOfChannels,
           clockRate: 48000,
           mimeType: 'audio/opus',
           parameters: `minptime=${packetTime};useinbandfec=0`,
@@ -171,12 +179,12 @@ function lowBitsDiffer(transceivers: readonly TierTransceiver[]): boolean {
 /* Builds a session's connection: a send-only video transceiver for each tier in the advertised order, the tier's rid its place from 1 and its one simulcast
  * layer with no send encoding, which means werift writes the section's rid and simulcast lines and puts no stream ID on a packet. After the video transceivers comes a
  * send-only audio transceiver for the sound of the sensor's sound tier, under the audio tier's payload type. While a sender's SSRC shares its low sixteen bits with
- * another's, the connection is closed and the transceivers built again on a fresh one. werift draws each SSRC as it makes the sender and binds no socket before the
- * gather: a connection discarded here opened nothing, and the engine never writes an SSRC itself.
+ * another's, the connection is closed and the transceivers built again on a fresh one, configured for the session's form as the first was. werift draws each
+ * SSRC as it makes the sender and binds no socket before the gather: a connection discarded here opened nothing, and the engine never writes an SSRC itself.
  */
-function build(werift: Werift, table: TierTable, sessionIdentifier: string, reporter: CameraReporter): SessionBuild {
+function build(werift: Werift, table: TierTable, form: EngineSessionForm, sessionIdentifier: string, reporter: CameraReporter): SessionBuild {
   for (let built = 1; built <= SSRC_BUILDS; built++) {
-    const peerConnection = new werift.RTCPeerConnection(configuration(werift, table))
+    const peerConnection = new werift.RTCPeerConnection(configuration(werift, table, form))
     const layers = new Map<string, VideoStreamTier>()
     const transceivers: TierTransceiver[] = Array.from(table.videoTiers.values(), (tier, index) => {
       const rid = String(index + 1)
@@ -296,13 +304,18 @@ interface ViewEndReport {
 
 /**
  * The library's WebRTC engine, built on werift: one for a camera, serving the WebRTC service of every video sensor the camera has, its sessions keyed by
- * session identifier. A session's offer names a video section for each tier the sensor advertises and then its audio, and carries a fresh SFrame key.
- * The receive keys a hub writes for a session are held in the session's one store, by key ID, and zeroed at their removal, their replacement, past the
- * store's bound and at the session's teardown. For a sensor whose delegate takes talkback, the session's reader opens each viewer's voice under those keys
- * and writes it to a talkback sink of that viewer's own while the camera's Speaker is unmuted. Once its connection connects, the session joins every video
- * tier it offered for its picture and the sensor's sound tier for its sound, which the tier table holds back while the camera's Microphone is muted, and
- * each frame is sealed whole and sent through its stream's own sender, while each picture stream's keyframe requests go to its own join's hold, whose
- * demand answers that stream alone.
+ * session identifier. A session's offer names a video section for each tier the sensor advertises and then its audio. A session is sealed or plain, read
+ * once from the HAP connection that asked for it as the session is made: a session asked for on a connection that has completed Pair Verify is sealed, its
+ * offer carrying a fresh SFrame key, and one asked for on a connection that has not, which only an accessory published in insecure mode lets through, is
+ * plain, its offer carrying no key and writing its Opus line as `opus/48000/2`.
+ *
+ * The receive keys a hub writes for a sealed session are held in the session's one store, by key ID, and zeroed at their removal, their replacement, past
+ * the store's bound and at the session's teardown. For a sensor whose delegate takes talkback, a sealed session's reader opens each viewer's voice under
+ * those keys and writes it to a talkback sink of that viewer's own while the camera's Speaker is unmuted. A plain session holds no store and no reader, and
+ * each key handed to it is zeroed at once. Once its connection connects, the session joins every video tier it offered for its picture and the sensor's
+ * sound tier for its sound, which the tier table holds back while the camera's Microphone is muted. A sealed session seals each frame whole and a plain one
+ * cuts each into RTP packets of RFC 7798 and RFC 7587, and each sends through its stream's own sender, while each picture stream's keyframe requests go to
+ * its own join's hold, whose demand answers that stream alone.
  *
  * Every session holds its resources on its one stack, released in the reverse of the order acquired at its teardown, which is {@link endSession} and
  * nothing beside it. Every method reads whether its session's end has begun after each of its awaits and registers nothing once it has, and every wait
@@ -344,7 +357,8 @@ export class WebRTCEngine implements WebRTCStreamEngine {
    * offer settles within its budget and the request's signal, and a failed or cut offer rejects and leaves its session to {@link endSession}, which the
    * signaling class calls at every exit.
    * @param request - The session's offer request.
-   * @returns The offer, every candidate in its text, and the session's SFrame key, returned whatever the solicit says.
+   * @returns The offer, every candidate in its text, and a sealed session's SFrame key, which the solicit's options never decide. A plain session's offer
+   * carries no key.
    */
   async createOffer(request: WebRTCOfferRequest): Promise<WebRTCOffer> {
     const { connection, options, reporter, sensorUUID, sessionIdentifier, signal } = request
@@ -374,49 +388,57 @@ export class WebRTCEngine implements WebRTCStreamEngine {
     }
 
     const werift = await callStep(call, loadWerift(), 'the werift load')
-    const { layers, peerConnection, transceivers } = build(werift, table, sessionIdentifier, reporter)
+    const { layers, peerConnection, transceivers } = build(werift, table, session.form, sessionIdentifier, reporter)
 
     session.holdPeerConnection(peerConnection)
 
-    const { key, keyId } = this.makeKey(session)
+    // A sealed session's key, its store and its reader stand on the stack before its streams, and a plain session makes none of them.
+    const sframeConfiguration = (session.form === 'sealed')
+      ? this.prepareSealing(session, table, werift)
+      : undefined
 
-    // The store of the keys a hub writes stands above the connection and the session's own key, which is why the teardown zeroes every key it holds before it zeroes
-    // the session's own key and closes the connection.
-    const receiveKeys = session.receiveKeys = session.use(new ReceiveKeys())
-
-    this.hearViewer(session, receiveKeys, table, werift)
+    // Each stream of a sealed session is sealed under the session's key for its section's SSRC, and each of a plain session cuts its frames in a buffer of its
+    // own as long as the engine's packets.
     session.streams = transceivers.map(({ medium, payloadType, tier, transceiver: { sender } }) => new EngineStream({
+      ...(sframeConfiguration
+        ? {
+            sealer: session.use(new SFrameSealer(deriveStreamKeys({
+              keyId: sframeConfiguration.kid,
+              sessionKey: sframeConfiguration.key,
+              ssrc: sender.ssrc,
+              suite: medium === 'video'
+                ? SFRAME_VIDEO_SUITE
+                : SFRAME_AUDIO_SUITE,
+            }))),
+          }
+        : {
+            cutter: new FrameCutter(medium, Buffer.alloc(ENGINE_PACKET_SIZE)),
+          }),
       medium,
       payloadType,
       route: guarded(session, 'a failed tier', () => this.endForFailedTier(session, tier)),
-      sealer: session.use(new SFrameSealer(deriveStreamKeys({
-        keyId,
-        sessionKey: key,
-        ssrc: sender.ssrc,
-        suite: medium === 'video'
-          ? SFRAME_VIDEO_SUITE
-          : SFRAME_AUDIO_SUITE,
-      }))),
       sender,
       table,
       tier,
       werift,
     }))
 
-    // The counts are stated as the session's joins have released, which the stack runs before this: no frame is sealed after them.
+    // The counts are stated as the session's joins have released, which the stack runs before this: no frame is sent after them.
     session.defer(() => reporter.debug(ENGINE_DEBUG, 'session-sent', () => {
       const sent = session.streams.map(({ counts }) => counts)
       const total = (count: keyof EngineStream['counts']): number => sent.reduce((sum, counts) => sum + counts[count], 0)
       const failedSends = total('failedSends')
       const frames = total('frames')
       const packets = total('packets')
+      const handed = `handed werift ${counted(packets, 'packet')}, ${failedSends} of whose sends werift rejected.`
 
       return {
         failedSends,
         frames,
         packets,
-        sentence: `WebRTC session ${sessionIdentifier} sealed ${counted(frames, 'frame')} and handed werift ${counted(packets, 'packet')}, ${failedSends} of whose `
-          + 'sends werift rejected.',
+        sentence: (session.form === 'sealed')
+          ? `WebRTC session ${sessionIdentifier} sealed ${counted(frames, 'frame')} and ${handed}`
+          : `WebRTC session ${sessionIdentifier} took ${counted(frames, 'frame')} to send plain and ${handed}`,
         sessionIdentifier,
       }
     }))
@@ -433,22 +455,25 @@ export class WebRTCEngine implements WebRTCStreamEngine {
 
     reporter.debug(ENGINE_DEBUG, 'offer-made', () => {
       const { audioSections, candidates, videoSections } = describeShape(sdp)
+      const sections = `${videoSections} video and ${counted(audioSections, 'audio section')} with the candidates ${inspectInline(candidates)}`
 
       return {
         audioSections,
         candidates,
-        sentence: `WebRTC session ${sessionIdentifier} offers ${videoSections} video and ${counted(audioSections, 'audio section')} with the candidates `
-          + `${inspectInline(candidates)}.`,
+        form: session.form,
+        sentence: (session.form === 'sealed')
+          ? `WebRTC session ${sessionIdentifier} offers ${sections}.`
+          : `WebRTC session ${sessionIdentifier} offers a plain view of ${sections}.`,
         sessionIdentifier,
         videoSections,
       }
     })
 
-    return {
-      sdpOffer: writeTierRestrictions(sdp, layers),
-      additionalCandidates: [],
-      sframeConfiguration: { key, kid: keyId },
-    }
+    const sdpOffer = writeTierRestrictions(sdp, layers)
+
+    return sframeConfiguration
+      ? { sdpOffer, additionalCandidates: [], sframeConfiguration }
+      : { sdpOffer, additionalCandidates: [] }
   }
 
   /**
@@ -503,12 +528,12 @@ export class WebRTCEngine implements WebRTCStreamEngine {
   /**
    * Answers the controller's renegotiation of an active session, all or nothing. Every candidate on an mDNS host is left out of the offer before werift
    * sees it, the offer is applied, and an answer made and applied within the call budget and the session's signal. A Reoffer that rejects leaves the
-   * session as it was, its key and its sealing untouched: werift's own recovery leaves an offer it refuses stable, and a failure after the offer applied,
-   * or a cut before the answer's apply begins, rolls the offer back. A cut by the session's end rolls nothing back, since the teardown closes the
-   * connection.
+   * session as it was, its form and a sealed session's key untouched: werift's own recovery leaves an offer it refuses stable, and a failure after the
+   * offer applied, or a cut before the answer's apply begins, rolls the offer back. A cut by the session's end rolls nothing back, since the teardown
+   * closes the connection.
    * @param sessionIdentifier - The session's identifier.
    * @param offer - The controller's offer.
-   * @returns The answer's text, every candidate in it, and no key, since a Reoffer changes neither the key nor the sealing.
+   * @returns The answer's text, every candidate in it, and no key, since a Reoffer changes neither the session's form nor a sealed session's key.
    */
   async reoffer(sessionIdentifier: string, offer: WebRTCReoffer): Promise<WebRTCReofferAnswer> {
     const session = this.sessions.get(sessionIdentifier)
@@ -582,9 +607,9 @@ export class WebRTCEngine implements WebRTCStreamEngine {
    * replacement, past the store's bound and at the session's teardown, and the session's reader zeroes what it derived from each key the store zeroed. A
    * removal that leaves a key ID unheld after the call, or a key's drop past the store's bound, ends its viewer's talkback inside the call, releasing what
    * its talker registered, while a key replaced under its ID, one removed and written again in the same call among them, leaves its viewer's talker as it
-   * is, and a key written again in a later call starts a new talker. For a session the engine does not hold, one whose end has begun or one whose offer
-   * has not built its store, each key handed is zeroed at once and nothing is held. The debug event counts keys and never states a key's bytes, and goes
-   * through the reporter of the session the call finds, or the caller's where it finds none.
+   * is, and a key written again in a later call starts a new talker. For a session the engine does not hold, one whose end has begun, one whose offer
+   * has not built its store, and a plain session, which never holds one, each key handed is zeroed at once and nothing is held. The debug event counts
+   * keys and never states a key's bytes, and goes through the reporter of the session the call finds, or the caller's where it finds none.
    * @param sessionIdentifier - The session's identifier.
    * @param update - The keys to add and the key IDs to remove.
    * @param reporter - The caller's reporter, for a call that finds no session.
@@ -649,12 +674,26 @@ export class WebRTCEngine implements WebRTCStreamEngine {
     await session.end()
   }
 
-  /* Makes the reader of its viewers' voices for a session of a sensor whose delegate takes talkback, on the stack above the store it reads, with the way it
-   * makes each viewer's talkback, whose talker carries the sensor's UUID, and the engine's reader of the Speaker's mute. The reader keeps no copy of the
-   * camera's value. A talkback's end, which releases what its talker registered, is registered as its sink starts: it stands above the reader, whose
+  /* Prepares a sealed session's sealing on its stack, after its connection and before its streams: the session's key, then the store of the keys a hub
+   * writes, which stands above the connection and the session's own key, which is why the teardown zeroes every key it holds before it zeroes the session's
+   * own key and closes the connection, and then the reader of its viewers' voices. Answers the key and key ID its offer returns.
+   */
+  private prepareSealing(session: EngineSession, table: TierTable, werift: Werift): SFrameKeyData {
+    const { key, keyId } = this.makeKey(session)
+    const receiveKeys = session.receiveKeys = session.use(new ReceiveKeys())
+
+    this.hearViewer(session, receiveKeys, table, werift)
+
+    return { key, kid: keyId }
+  }
+
+  /* Makes the reader of its viewers' voices for a sealed session of a sensor whose delegate takes talkback, on the stack above the store it reads, with the
+   * way it makes each viewer's talkback, whose talker carries the sensor's UUID, and the engine's reader of the Speaker's mute. The reader keeps no copy of
+   * the camera's value. A talkback's end, which releases what its talker registered, is registered as its sink starts: it stands above the reader, whose
    * disposal raises the failed-writes problem of each viewer it still holds once every talker's registrations have been released. A talkback names its
    * viewer by the key ID, as the opened-packet event writes it, and its session: its reports tell viewers apart and stay true when a viewer leaves
-   * before its session ends. A sensor whose delegate has no talkbackStarted gets none of them, and no transport of its session is subscribed for RTP.
+   * before its session ends. A plain session, and a session of a sensor whose delegate has no talkbackStarted, gets none of them, and no transport of
+   * its session is subscribed for RTP.
    */
   private hearViewer(session: EngineSession, keys: ReceiveKeys, table: TierTable, werift: Werift): void {
     const { context: { delegate, sensorUUID }, payloadType } = table.audioTier

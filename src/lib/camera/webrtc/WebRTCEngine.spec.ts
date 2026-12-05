@@ -33,16 +33,18 @@ import { deferred, fakeTimeoutSignals, settle, until } from '../../../test-utils
 import { openSFrameReference } from '../../../test-utils/sframeVectors.js'
 import { keepingSink } from '../../../test-utils/talkbackSink.js'
 import { LATER_BEST_TIERS, picture, SENSOR_UUID, ssrcsOf, STREAM_TIERS } from '../../../test-utils/webRTCEngineFixtures.js'
+import { HAPConnectionEvent } from '../../util/eventedhttp.js'
 import { TierBuffer } from '../buffer/CameraBuffer.js'
 import { CameraSensorIntent } from '../capabilities/cameraSensors.js'
 import { CameraReporter } from '../diagnostics/CameraReporter.js'
 import { cameraProblemsChannel } from '../diagnostics/problems.js'
+import { FrameCutter } from '../rtp/FrameCutter.js'
 import { firstSequence, SEQUENCE_RANGE } from '../rtp/packetRules.js'
 import { SessionTalkback } from '../session/SessionTalkback.js'
 import { DELEGATE_CALL_TIMEOUT } from '../session/settleWithin.js'
 import { validateVideoSensors } from '../StreamingOptions.js'
 import { TierHold, TierTable } from '../TierTable.js'
-import { CALL_TIMEOUT, CONNECT_TIMEOUT, EngineSession, EngineStream } from './EngineSession.js'
+import { CALL_TIMEOUT, CONNECT_TIMEOUT, ENGINE_PACKET_SIZE, EngineSession, EngineStream } from './EngineSession.js'
 import { deriveStreamKeys, SFrameSealer } from './sframe.js'
 import { ReceiveKeys } from './voice/ReceiveKeys.js'
 import { BETTER_VOICE, DEPENDABLE_VOICE, Viewer, ViewerVoice, VoiceStream } from './voice/ViewerVoice.js'
@@ -90,6 +92,9 @@ const OFFER_TIMEOUT = 5 * 1000
 // The accessory of the camera whose reporter a row's caller hands the engine.
 const CALLER_ACCESSORY_UUID = 'a1b2c3d4-0000-4000-8000-0000000000ca'
 
+// The username a controller's connection names as it completes Pair Verify, made up.
+const CONTROLLER_USERNAME = '5e1f2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b'
+
 /* A reporter of the caller's camera and every problem published on that camera's channel while the row runs, in the order published. The suite's module
  * reset leaves the definitions unloaded in this file. The reporter's context carries its accessory's UUID alone, as the caller's reporter of the rows
  * below does, which is all a published problem reads of it, and a subscription on the bare channel keeps each problem as it is published.
@@ -136,16 +141,18 @@ interface Signaling {
   readonly talkback: KeepingSink
   // The sink each talkbackStarted call answers, a sink of its own with a release of its own registered on its talker, in the order called.
   readonly talkbacks: KeepingSink[]
-  // Makes a session's offer request, its signal one the double aborts as it ends the session.
-  request: (sframeEnabled?: boolean) => WebRTCOfferRequest
+  // Makes a session's offer request, its signal one the double aborts as it ends the session, on a connection paired as the double's options say unless
+  // the call says otherwise.
+  request: (sframeEnabled?: boolean, paired?: boolean) => WebRTCOfferRequest
   // Ends a session as the signaling class does at any of its exits.
   end: (request: WebRTCOfferRequest) => Promise<void>
 }
 
-// What a row asks of its double: the reporter its sessions and its table report through, one of no camera by default, the reader of the Speaker's mute
-// the engine is handed, unmuted by default, a delegate without talkbackStarted, the sensor's tiers when they are not the fixture's, and the voice setting
-// the engine is handed.
+// What a row asks of its double: whether its requests' connections are paired, paired by default, the reporter its sessions and its table report through,
+// one of no camera by default, the reader of the Speaker's mute the engine is handed, unmuted by default, a delegate without talkbackStarted, the sensor's
+// tiers when they are not the fixture's, and the voice setting the engine is handed.
 interface SignalingOptions {
+  readonly paired?: boolean
   readonly reporter?: CameraReporter
   readonly speakerMuted?: () => boolean
   readonly talkback?: boolean
@@ -205,14 +212,14 @@ function signaling(options: SignalingOptions = {}): Signaling {
     table,
     talkback: talkbacks[0],
     talkbacks,
-    request: (sframeEnabled = false) => {
+    request: (sframeEnabled = false, paired = options.paired ?? true) => {
       const controller = new AbortController()
       const sessionIdentifier = randomUUID()
 
       controllers.set(sessionIdentifier, controller)
 
       return {
-        connection: buildEmitterConnection(),
+        connection: buildEmitterConnection('IPv6', { paired }),
         options: { sframeEnabled },
         reporter,
         sensorUUID: SENSOR_UUID,
@@ -276,6 +283,50 @@ async function answered(engine: WebRTCEngine, offerRequest: WebRTCOfferRequest, 
   vi.spyOn(prototype, 'setRemoteDescription').mockResolvedValue(undefined)
   vi.spyOn(prototype, 'addIceCandidate').mockResolvedValue(undefined)
   await engine.acceptAnswer(offerRequest.sessionIdentifier, { sdpAnswer: ANSWER_SDP, additionalCandidates })
+}
+
+// Sets each transceiver's current direction as werift's apply of an answer that takes every section leaves it, for a session whose answer's apply is held
+// on a spy.
+function accepted(peer: RTCPeerConnection): void {
+  for (const transceiver of peer.getTransceivers()) {
+    transceiver.setCurrentDirection('sendonly')
+  }
+}
+
+// The RTP payloads a cutter of the engine's packet size cuts a picture into, each as hex.
+function cutPicture(frame: Buffer): string[] {
+  const cutter = new FrameCutter('video', Buffer.alloc(ENGINE_PACKET_SIZE))
+  const payloads: string[] = []
+
+  cutter.cut(frame, 0, false)
+
+  for (let packet = cutter.next(); packet !== undefined; packet = cutter.next()) {
+    payloads.push(packet.subarray(12).toString('hex'))
+  }
+
+  return payloads
+}
+
+// An offer's lines, each whose value differs from one offer to the next cut to its attribute's name: the origin, each SSRC and stream, the ICE credentials,
+// the fingerprint and each candidate.
+function maskedLines(sdp: string): string[] {
+  const masked = [
+    'o=',
+    'a=ssrc:',
+    'a=msid:',
+    'a=ice-ufrag:',
+    'a=ice-pwd:',
+    'a=fingerprint:',
+    'a=candidate:',
+  ]
+
+  return sdp.split('\r\n').map(line => masked.find(name => line.startsWith(name)) ?? line)
+}
+
+// The session the engine holds under an identifier.
+function heldSession(engine: WebRTCEngine, sessionIdentifier: string): EngineSession | undefined {
+  // @ts-expect-error: private access
+  return (engine.sessions as Map<string, EngineSession>).get(sessionIdentifier)
 }
 
 // A Reoffer the rows hand the engine, a viewer's audio section added to what the hub answered, with a routable candidate and one on an mDNS host, and the
@@ -872,6 +923,10 @@ describe('webRTCEngine', () => {
       ]
 
       expect(events.length).toBeGreaterThan(0)
+      expect(events.find(({ kind }) => kind === 'offer-made')).toMatchObject({
+        form: 'sealed',
+        sentence: expect.stringMatching(new RegExp(`^WebRTC session ${offerRequest.sessionIdentifier} offers 3 video and 1 audio section with the candidates `)),
+      })
       expect(credentials).toHaveLength(3)
 
       for (const line of written) {
@@ -3519,6 +3574,277 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
 
       expect(made.flat().map(unSubscribe => unSubscribe.mock.calls.length)).toEqual(made.flat().map(() => 1))
+    })
+  })
+
+  // A view asked for on an unpaired connection, which a server in insecure mode lets through: alive, and never authenticated.
+  describe('a plain view', () => {
+    it('offers a view asked for on an unpaired connection with no key, no receive store, no reader and no RTP subscriber, its text a paired offer\'s but '
+      + 'for its Opus line', async () => {
+      const { end, engine, request } = signaling()
+      const unpaired = request(false, false)
+      const plain = await engine.createOffer(unpaired)
+      const made = peers[0].dtlsTransports.map(transport => subscriptionsOf([transport.onRtp]))
+
+      expect(deriveStreamKeys).not.toHaveBeenCalled()
+
+      await answered(engine, unpaired)
+
+      const paired = request()
+      const sealed = await engine.createOffer(paired)
+      const plainLines = maskedLines(plain.sdpOffer)
+      const sealedLines = maskedLines(sealed.sdpOffer)
+      const session = heldSession(engine, unpaired.sessionIdentifier)
+
+      expect(Object.hasOwn(plain, 'sframeConfiguration')).toBe(false)
+      expect(sealed.sframeConfiguration?.key).toHaveLength(32)
+      expect(made.flat()).toEqual([])
+      expect([session?.form, session?.receiveKeys, session?.voice]).toEqual(['plain', undefined, undefined])
+      expect(plainLines).toHaveLength(sealedLines.length)
+      expect(sealedLines.map((line, index) => [line, plainLines[index]]).filter(([sealedLine, plainLine]) => sealedLine !== plainLine)).toEqual([
+        ['a=rtpmap:110 opus/48000', 'a=rtpmap:110 opus/48000/2'],
+      ])
+      expect([plainLines, sealedLines].map(lines => lines.filter(line => line.startsWith('a=fmtp:110')))).toEqual([
+        ['a=fmtp:110 minptime=20;useinbandfec=0'],
+        ['a=fmtp:110 minptime=20;useinbandfec=0'],
+      ])
+
+      await end(unpaired)
+      await end(paired)
+    })
+
+    it('joins every tier of a plain view at connected and sends each frame unsealed, a picture in the packets a cutter of the engine\'s size cuts and a '
+      + 'sound in one', async () => {
+      const { delegate, end, offerRequest, peer, sent, ssrcs, table } = await sending({ paired: false })
+
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const placed: number[] = []
+      const watching = table.joinFrames(table.videoTiers.get(1)!, 'video', rowHolder(), {
+        take: (_frame, timestamp) => placed.push(timestamp),
+      })
+
+      await settle()
+      accepted(peer)
+      peer.connectionStateChange.execute('connected')
+      await settle()
+
+      expect(delegate.tierDemandStarted.mock.calls.map(([stream]) => stream.tier.id)).toEqual([1, 2, 3])
+
+      const stream = streamOf(delegate, 1)
+      const frames = [
+        withParameterSets(picture(3000, 2)),
+        picture(40, 3),
+      ]
+      const sound = Buffer.alloc(60, 9)
+
+      writeTierFrame(stream, 'video', { data: frames[0], keyframe: true, time: 33333 })
+      writeTierFrame(stream, 'audio', { data: sound, time: 33333 })
+      writeTierFrame(stream, 'video', { data: frames[1], time: 66667 })
+      await vi.advanceTimersByTimeAsync(67)
+
+      const cuts = frames.map(cutPicture)
+      const packets = sent.filter(({ ssrc }) => ssrc === ssrcs[0])
+      const sounds = sent.filter(({ ssrc }) => ssrc === ssrcs[3])
+      const first = packets[0].packet.header.sequenceNumber
+
+      expect(sent).toHaveLength(packets.length + sounds.length)
+      expect(packets.map(({ sentPayload }) => sentPayload.toString('hex'))).toEqual(cuts.flat())
+      expect(packets.map(({ packet }) => packet.header.marker)).toEqual(cuts.flatMap(cut => cut.map((_payload, index) => index === cut.length - 1)))
+      expect(packets.map(({ packet }) => packet.header.sequenceNumber)).toEqual(packets.map((_packet, step) => (first + step) % 0x10000))
+      expect(packets.map(({ packet }) => packet.header.timestamp)).toEqual(cuts.flatMap((cut, index) => cut.map(() => placed[index] >>> 0)))
+      expect(packets.every(({ packet }) => packet.header.payloadType === 99 && packet.payload.length <= 1088)).toBe(true)
+      expect(sounds.map(({ packet, sentPayload }) => [packet.header.payloadType, sentPayload])).toEqual([
+        [110, sound],
+      ])
+
+      watching.release()
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
+
+    it('hands each packet of a plain view a payload buffer of its own, shared with no other packet and unchanged after its send', async () => {
+      const { delegate, end, offerRequest, peer, sent } = await sending({ paired: false })
+
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      accepted(peer)
+      peer.connectionStateChange.execute('connected')
+      await settle()
+
+      for (const [tierId, length] of [
+        [1, 3000],
+        [2, 2500],
+        [3, 900],
+      ]) {
+        writeTierFrame(streamOf(delegate, tierId), 'video', {
+          data: withParameterSets(picture(length, tierId)),
+          keyframe: true,
+          time: 0,
+        })
+      }
+
+      writeTierFrame(streamOf(delegate, 1), 'audio', {
+        data: Buffer.alloc(60, 9),
+        time: 0,
+      })
+      await vi.advanceTimersByTimeAsync(0)
+
+      const payloads = sent.map(({ packet }) => packet.payload)
+      const overlapping = payloads.some((payload, index) => payloads.slice(index + 1).some(other => (other.buffer === payload.buffer)
+        && (other.byteOffset < payload.byteOffset + payload.length) && (payload.byteOffset < other.byteOffset + other.length)))
+
+      expect(payloads.length).toBeGreaterThan(4)
+      expect(overlapping).toBe(false)
+      expect(sent.every(({ packet, sentPayload }) => packet.payload.equals(sentPayload))).toBe(true)
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
+
+    it('keeps a plain view plain when its connection completes Pair Verify before it connects, holding no listener on that connection', async () => {
+      const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending({ paired: false })
+      const { connection } = offerRequest
+
+      vi.spyOn(connection, 'isAuthenticated').mockReturnValue(true)
+      connection.emit(HAPConnectionEvent.AUTHENTICATED, CONTROLLER_USERNAME)
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      accepted(peer)
+      peer.connectionStateChange.execute('connected')
+      await settle()
+
+      const frame = withParameterSets(picture(3000, 4))
+
+      writeTierFrame(streamOf(delegate, 1), 'video', { data: frame, keyframe: true, time: 0 })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(sent.filter(({ ssrc }) => ssrc === ssrcs[0]).map(({ sentPayload }) => sentPayload.toString('hex'))).toEqual(cutPicture(frame))
+      expect(deriveStreamKeys).not.toHaveBeenCalled()
+      expect(getEventListeners(connection, HAPConnectionEvent.AUTHENTICATED)).toEqual([])
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
+
+    it('zeroes inside the call every receive key an update hands a plain view, holding none, and writes the keys-zeroed event', async () => {
+      const events = captureDebugEvents()
+      const { end, engine, offerRequest } = await sending({ paired: false })
+      const { sessionIdentifier } = offerRequest
+      const keys = [
+        Buffer.alloc(32, 0x41),
+        Buffer.alloc(32, 0x42),
+      ]
+      const update = engine.updateReceiveKeys(sessionIdentifier, {
+        receiveKeysToAdd: keys.map((key, index) => ({
+          key,
+          kid: BigInt(0x8001 + index),
+        })),
+        receiveKIDsToRemove: [],
+      }, detachedReporter())
+
+      expect(keys.map(zeroed)).toEqual([true, true])
+
+      await update
+
+      expect(reaches(engine, keys)).toBe(false)
+      expect(events.filter(({ kind }) => kind === 'keys-zeroed')).toEqual([
+        expect.objectContaining({
+          keys: 2,
+          sentence: `WebRTC session ${sessionIdentifier} is handed 2 receive keys while the engine holds no live store for it, and zeroes each.`,
+          sessionIdentifier,
+        }),
+      ])
+
+      await end(offerRequest)
+    })
+
+    it('answers a plain view\'s Reoffer with its text and no key, and goes on sending each picture cut after it', async () => {
+      const { delegate, end, engine, offerRequest, peer, sent, ssrcs } = await sending({ paired: false })
+
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      accepted(peer)
+      peer.connectionStateChange.execute('connected')
+      await settle()
+
+      const stream = streamOf(delegate, 1)
+      const frames = [
+        withParameterSets(picture(100, 1)),
+        picture(100, 2),
+      ]
+
+      writeTierFrame(stream, 'video', { data: frames[0], keyframe: true, time: 0 })
+      await vi.advanceTimersByTimeAsync(0)
+      await reofferSteps(peer)
+      await expect(engine.reoffer(offerRequest.sessionIdentifier, {
+        sdpOffer: REOFFER_SDP,
+        options: { sframeEnabled: true },
+      })).resolves.toStrictEqual({
+        sdpAnswer: REOFFER_ANSWER_SDP,
+      })
+      writeTierFrame(stream, 'video', { data: frames[1], time: 33333 })
+      await vi.advanceTimersByTimeAsync(34)
+
+      expect(sent.filter(({ ssrc }) => ssrc === ssrcs[0]).map(({ sentPayload }) => sentPayload.toString('hex'))).toEqual(frames.flatMap(cutPicture))
+      expect(deriveStreamKeys).not.toHaveBeenCalled()
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
+
+    it('writes a plain view\'s form in its offer event and its frames taken in its sent event, and no SDP text, address or candidate in any event', async () => {
+      const events = captureDebugEvents()
+      const { delegate, end, offer, offerRequest, peer } = await sending({ paired: false })
+      const { sessionIdentifier } = offerRequest
+      const credentials = sectionsOf(offer.sdpOffer)[0].filter(line => /^a=(?:ice-ufrag|ice-pwd|fingerprint):/.test(line))
+        .map(line => line.slice(line.indexOf(':') + 1))
+      const frame = withParameterSets(picture(3000, 6))
+
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      accepted(peer)
+      peer.connectionStateChange.execute('connected')
+      await settle()
+      writeTierFrame(streamOf(delegate, 1), 'video', { data: frame, keyframe: true, time: 0 })
+      await vi.advanceTimersByTimeAsync(0)
+      vi.useRealTimers()
+      await end(offerRequest)
+
+      const packets = cutPicture(frame).length
+
+      expect(events.find(({ kind }) => kind === 'offer-made')).toMatchObject({
+        form: 'plain',
+        sentence: expect.stringMatching(new RegExp(`^WebRTC session ${sessionIdentifier} offers a plain view of 3 video and 1 audio section with the candidates `)),
+      })
+      expect(events.find(({ kind }) => kind === 'session-sent')).toMatchObject({
+        failedSends: 0,
+        frames: 1,
+        packets,
+        sentence: `WebRTC session ${sessionIdentifier} took 1 frame to send plain and handed werift ${packets} packets, 0 of whose sends werift rejected.`,
+      })
+      expect(credentials).toHaveLength(3)
+
+      for (const line of events.map(event => JSON.stringify(event))) {
+        for (const needle of [
+          '127.0.0.1',
+          'candidate:',
+          'a=',
+          'v=0',
+          'IN IP4',
+          '192.0.2.20',
+          '.local',
+          ...credentials,
+        ]) {
+          expect(line).not.toContain(needle)
+        }
+      }
     })
   })
 })

@@ -1,7 +1,9 @@
 import type * as werift from 'werift'
 import type { RTCPeerConnection } from 'werift'
 
+import type { StreamTierMedium } from '../StreamingOptions.js'
 import type { Tier, TierTable } from '../TierTable.js'
+import type { EngineStreamOptions } from './EngineSession.js'
 
 import { Buffer } from 'node:buffer'
 
@@ -9,9 +11,53 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
+import { RTP_VECTORS, vectorFrameData } from '../../../test-utils/rtpVectors.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../../test-utils/settle.js'
-import { CALL_TIMEOUT, EngineSession, EngineStream, settleWerift } from './EngineSession.js'
+import { FrameCutter } from '../rtp/FrameCutter.js'
+import { CALL_TIMEOUT, ENGINE_PACKET_SIZE, EngineSession, EngineStream, settleWerift } from './EngineSession.js'
 import { deriveStreamKeys, SFRAME_VIDEO_SUITE, SFrameSealer } from './sframe.js'
+
+// A packet a stream handed its sender, as it was handed, with a copy of its payload's octets taken at the send.
+interface HandedPacket {
+  readonly packet: werift.RtpPacket
+  readonly sentPayload: Buffer
+}
+
+// A plain stream of a medium over a cutter, its sender recording every packet it is handed, and the packets handed so far.
+async function plainStream(medium: StreamTierMedium, cutter: FrameCutter): Promise<{ handed: HandedPacket[], stream: EngineStream }> {
+  const actual = await vi.importActual<typeof werift>('werift')
+  const handed: HandedPacket[] = []
+  const sender = {
+    sendRtp: vi.fn(async (packet: werift.RtpPacket) => {
+      handed.push({
+        packet,
+        sentPayload: Buffer.from(packet.payload),
+      })
+    }),
+    ssrc: 0x2B3C4D5E,
+  }
+
+  return {
+    handed,
+    stream: new EngineStream({
+      cutter,
+      medium,
+      payloadType: medium === 'video'
+        ? 99
+        : 110,
+      route: vi.fn(),
+      sender: sender as unknown as werift.RTCRtpSender,
+      table: {} as TierTable,
+      tier: {} as Tier,
+      werift: actual,
+    }),
+  }
+}
+
+// Whether two buffers share an octet of one memory.
+function overlapping(left: Buffer, right: Buffer): boolean {
+  return (left.buffer === right.buffer) && (left.byteOffset < right.byteOffset + right.length) && (right.byteOffset < left.byteOffset + left.length)
+}
 
 function engineSession(): EngineSession {
   return new EngineSession({
@@ -165,5 +211,98 @@ describe('engineSession', () => {
     expect(sent.map(({ header }) => header.timestamp)).toEqual([7, 7])
     expect(sent.map(({ header }) => header.sequenceNumber)).toEqual([first, (first + 1) % 0x10000])
     expect(stream.counts).toEqual({ failedSends: 0, frames: 1, packets: 2 })
+  })
+
+  it('cuts a plain picture stream\'s every vector frame into the payloads ffmpeg cut at each packet size, numbered, stamped and marked as RTP has them, '
+    + 'each payload a buffer of its own', async () => {
+    const { frames } = RTP_VECTORS.stream
+
+    for (const size of [1228, 200]) {
+      const buffer = Buffer.alloc(size)
+      const { handed, stream } = await plainStream('video', new FrameCutter('video', buffer))
+      // Each frame's packets, as the stream handed them for that frame.
+      const byFrame: HandedPacket[][] = []
+
+      for (const [index, frame] of frames.entries()) {
+        const before = handed.length
+
+        stream.take({
+          data: vectorFrameData(frame),
+          time: 0,
+        }, 2 ** 32 + index * 3000, false)
+        byFrame.push(handed.slice(before))
+      }
+
+      const payloads = handed.map(({ packet }) => packet.payload)
+      const first = handed[0].packet.header.sequenceNumber
+      const read = <T>(field: (packet: werift.RtpPacket) => T): T[][] => byFrame.map(packets => packets.map(({ packet }) => field(packet)))
+
+      expect({
+        size,
+        payloads: read(packet => packet.payload.toString('hex')),
+      }).toEqual({
+        size,
+        payloads: frames.map(frame => frame.cuts[size]),
+      })
+      expect(read(packet => packet.header.marker)).toEqual(byFrame.map(packets => packets.map((_packet, index) => index === packets.length - 1)))
+      expect(handed.map(({ packet }) => packet.header.sequenceNumber)).toEqual(handed.map((_packet, step) => (first + step) % 0x10000))
+      expect(read(packet => packet.header.timestamp)).toEqual(byFrame.map((packets, index) => packets.map(() => index * 3000)))
+      expect(handed.every(({ packet }) => packet.header.payloadType === 99)).toBe(true)
+      expect(payloads.some(payload => overlapping(payload, buffer))).toBe(false)
+      expect(payloads.some((payload, index) => payloads.slice(index + 1).some(other => overlapping(payload, other)))).toBe(false)
+      expect(handed.every(({ packet, sentPayload }) => packet.payload.equals(sentPayload))).toBe(true)
+      expect(stream.counts).toEqual({ failedSends: 0, frames: frames.length, packets: handed.length })
+    }
+  })
+
+  it('sends a plain sound stream\'s frame as one packet of its bytes, marked when it opens a run, and drops one longer than a payload, throwing nothing '
+    + 'and counting its frame', async () => {
+    const { handed, stream } = await plainStream('audio', new FrameCutter('audio', Buffer.alloc(ENGINE_PACKET_SIZE)))
+    const sounds = [
+      Buffer.alloc(60, 1),
+      Buffer.alloc(80, 2),
+    ]
+
+    stream.take({ data: sounds[0], time: 0 }, 960, true)
+    stream.take({ data: sounds[1], time: 20000 }, 1920, false)
+
+    expect(() => stream.take({
+      data: Buffer.alloc(ENGINE_PACKET_SIZE - 12 + 1, 3),
+      time: 40000,
+    }, 2880, false)).not.toThrow()
+    expect(handed.map(({ packet }) => packet.payload)).toEqual(sounds)
+    expect(handed.map(({ packet }) => [packet.header.marker, packet.header.timestamp, packet.header.payloadType])).toEqual([
+      [true, 960, 110],
+      [false, 1920, 110],
+    ])
+    expect(handed[1].packet.header.sequenceNumber).toBe((handed[0].packet.header.sequenceNumber + 1) % 0x10000)
+    expect(stream.counts).toEqual({ failedSends: 0, frames: 3, packets: 2 })
+  })
+
+  it('takes a sealer or a cutter as its framing, the types refusing a stream given both or neither', () => {
+    const cutter = new FrameCutter('video', Buffer.alloc(ENGINE_PACKET_SIZE))
+    const sealer = {} as SFrameSealer
+    const parts = {
+      medium: 'video',
+      payloadType: 99,
+      route: vi.fn(),
+      sender: {} as werift.RTCRtpSender,
+      table: {} as TierTable,
+      tier: {} as Tier,
+      werift: {} as Pick<typeof werift, 'RtpHeader' | 'RtpPacket'>,
+    } as const
+    const sealed: EngineStreamOptions = { ...parts, sealer }
+    const plain: EngineStreamOptions = { ...parts, cutter }
+    // @ts-expect-error The types refuse a stream given both a sealer and a cutter.
+    const both: EngineStreamOptions = { ...parts, cutter, sealer }
+    // @ts-expect-error The types refuse a stream given neither a sealer nor a cutter.
+    const neither: EngineStreamOptions = { ...parts }
+
+    expect([sealed, plain, both, neither].map(options => [options.sealer === sealer, options.cutter === cutter])).toEqual([
+      [true, false],
+      [false, true],
+      [true, true],
+      [false, false],
+    ])
   })
 })

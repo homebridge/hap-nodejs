@@ -358,10 +358,11 @@ export interface MultiTierStreamingDelegate {
    *
    * A started stream is held to its silence bounds, whoever joined the tier: its first picture within 30 seconds of the start's settling, a picture written
    * inside the call counting, and each later picture within 10 seconds of the one before. Sound counts for neither. A stream that misses a bound fails
-   * the tier as {@link TierStream.fail} does: every join ends, a view from away among them, which joins every video tier of its sensor, and the first
-   * join after the last release raises a fresh demand and calls this method again. The tier's silence is told by one `stream-failed` problem, and by none
-   * more until the tier hands over a picture again. A source stated reconnecting through {@link CameraController.updateSourceState} holds a running
-   * stream for 30 seconds from the statement, once, until its next picture.
+   * the tier as {@link TierStream.fail} does: every join ends, a view from away among them, which joins every video tier of its sensor, or, sent without
+   * SFrame to a connection that has not completed Pair Verify, each video tier its viewer's answer accepts, and the first join after the last release
+   * raises a fresh demand and calls this method again. The tier's silence is told by one `stream-failed` problem, and by none more until the tier hands
+   * over a picture again. A source stated reconnecting through {@link CameraController.updateSourceState} holds a running stream for 30 seconds from the
+   * statement, once, until its next picture.
    *
    * The start registers on its stream what it makes, as it makes it, through {@link ResourceScope.use} and {@link ResourceScope.defer}, and the library
    * releases every registration once, where the demand ends, whichever way it ends: as the tier loses its last joiner, at a refused start and at a
