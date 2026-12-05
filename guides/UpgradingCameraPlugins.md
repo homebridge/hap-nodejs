@@ -255,6 +255,8 @@ if (device.hasSpeaker) {
 }
 ```
 
+- **A browser talks through the same call.** A web page that shows a view from away on an accessory published in insecure mode can send its user's voice, which reaches `talkbackStarted` as one talker for the whole view: the call comes at the view's first packet that says voice, and the talker lasts until the view ends.
+
 - **Mute is the library's job.** A muted Microphone sends no live sound and a muted Speaker gets no talkback, without any code of yours.
 
 ### Snapshots
