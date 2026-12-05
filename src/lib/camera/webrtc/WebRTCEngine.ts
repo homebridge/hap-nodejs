@@ -290,6 +290,15 @@ function guarded<Args extends unknown[]>(session: EngineSession, event: string, 
   }
 }
 
+/* Whether a plain session's viewer takes a stream: the transceiver whose sender is the stream's reads a direction that sends, as werift's apply of an answer
+ * leaves a section its far end receives. A section the answer refused or left out reads stopped, and one it answered inactive reads inactive.
+ */
+function takes(session: EngineSession, stream: EngineStream): boolean {
+  const direction = session.peerConnection?.getTransceivers().find(({ sender }) => sender === stream.sender)?.currentDirection
+
+  return (direction === 'sendonly') || (direction === 'sendrecv')
+}
+
 // Reports a failure of the engine's own on a session as the library's, through the reporter the session was made under, naming its sensor and the session.
 function engineFailed({ reporter, sensorUUID, sessionIdentifier }: EngineSession, failure: string, error: unknown): void {
   reporter.failure('library-failure', failure, error, { sensorUUID, sessionIdentifier })
@@ -312,10 +321,10 @@ interface ViewEndReport {
  * The receive keys a hub writes for a sealed session are held in the session's one store, by key ID, and zeroed at their removal, their replacement, past
  * the store's bound and at the session's teardown. For a sensor whose delegate takes talkback, a sealed session's reader opens each viewer's voice under
  * those keys and writes it to a talkback sink of that viewer's own while the camera's Speaker is unmuted. A plain session holds no store and no reader, and
- * each key handed to it is zeroed at once. Once its connection connects, the session joins every video tier it offered for its picture and the sensor's
- * sound tier for its sound, which the tier table holds back while the camera's Microphone is muted. A sealed session seals each frame whole and a plain one
- * cuts each into RTP packets of RFC 7798 and RFC 7587, and each sends through its stream's own sender, while each picture stream's keyframe requests go to
- * its own join's hold, whose demand answers that stream alone.
+ * each key handed to it is zeroed at once. Once its connection connects, a sealed session joins every video tier it offered for its picture and the
+ * sensor's sound tier for its sound, which the tier table holds back while the camera's Microphone is muted, and a plain session joins only those whose
+ * section its viewer's answer takes. A sealed session seals each frame whole and a plain one cuts each into RTP packets of RFC 7798 and RFC 7587, and each
+ * sends through its stream's own sender, while each picture stream's keyframe requests go to its own join's hold, whose demand answers that stream alone.
  *
  * Every session holds its resources on its one stack, released in the reverse of the order acquired at its teardown, which is {@link endSession} and
  * nothing beside it. Every method reads whether its session's end has begun after each of its awaits and registers nothing once it has, and every wait
@@ -862,20 +871,33 @@ export class WebRTCEngine implements WebRTCStreamEngine {
     })
   }
 
-  /* Joins every stream a session offered, at its connection's first report of connected, in one synchronous pass, each video tier's picture and then the
-   * sound tier's sound, which is why the sound's stream joins the live releases in the turn the pictures open. Each stream joins its tier as the frame consumer of
-   * its own medium and the join's holder. A picture stream opens from the latest keyframe its tier's pacer has released, handed across the pacer's turns
-   * as the live edge reaches each picture, as a session's at home is, and starts at the stream's next keyframe where its tier's buffer keeps no such
-   * keyframe; the sound stream joins the live releases. A join that raises a demand runs plugin code, the delegate's tierDemandStarted, which can end the
-   * session. The pass reads the session's ending after each join, joins nothing once that end has begun and releases at once a join made after it
-   * began. Each kept join's release is registered on the session's stack, and after it each picture stream's subscription of its keyframe requests to its
-   * own join's hold, which is why the subscription is undone before the hold's release and no request reaches a released hold, each request writing one debug event
-   * with what it came to.
+  /* Joins a session's streams at its connection's first report of connected, in one synchronous pass, each video tier's picture and then the sound tier's
+   * sound, which is why the sound's stream joins the live releases in the turn the pictures open. A sealed session joins every stream it offered, whatever
+   * its answer took. A plain session joins only the streams whose section its viewer's answer takes, read from each stream's transceiver as that answer's
+   * apply left it: werift drops every send on a section that does not send, and the demand of a tier whose section was refused is never raised. A plain
+   * session whose viewer takes none of its video sections joins nothing and ends with one view-failed problem. Each stream joins its tier as the frame
+   * consumer of its own medium and the join's holder. A picture stream opens from the latest keyframe its tier's pacer has released, handed across the
+   * pacer's turns as the live edge reaches each picture, as a session's at home is, and starts at the stream's next keyframe where its tier's buffer keeps
+   * no such keyframe; the sound stream joins the live releases. A join that raises a demand runs plugin code, the delegate's tierDemandStarted, which can
+   * end the session. The pass reads the session's ending after each join, joins nothing once that end has begun and releases at once a join made after
+   * it began. Each kept join's release is registered on the session's stack, and after it each picture stream's subscription of its keyframe requests to
+   * its own join's hold, which is why the subscription is undone before the hold's release and no request reaches a released hold, each request writing
+   * one debug event with what it came to.
    */
   private join(session: EngineSession): void {
+    const streams = (session.form === 'sealed')
+      ? session.streams
+      : session.streams.filter(stream => takes(session, stream))
+
+    if ((session.form === 'plain') && !streams.some(({ medium }) => medium === 'video')) {
+      this.routeEnd(session, { sentence: `The viewer of WebRTC session ${session.sessionIdentifier} accepted none of its video sections. The session ends.` })
+
+      return
+    }
+
     const joins: StreamJoin[] = []
 
-    for (const stream of session.streams) {
+    for (const stream of streams) {
       const { medium, table, tier } = stream
       const hold = table.joinFrames(tier, medium, stream, stream)
 
