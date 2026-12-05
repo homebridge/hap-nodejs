@@ -52,6 +52,7 @@ import { Service } from '../Service.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as tlv from '../util/tlv.js'
+import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import {
   DefaultControllerType,
 } from './Controller.js'
@@ -673,14 +674,22 @@ export class RemoteController<O = unknown> extends EventEmitter
       return
     }
 
-    const data = Buffer.from(value, 'base64')
-    const objects = tlv.decode(data)
-
-    const operation = objects[TargetControlList.OPERATION][0] as Operation
-
+    // The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could
+    // not read, answered as an invalid value with nothing changed.
+    let operation: Operation
     let targetConfiguration: TargetConfiguration | undefined
-    if (objects[TargetControlList.TARGET_CONFIGURATION]) { // if target configuration was sent, parse it
-      targetConfiguration = this.parseTargetConfigurationTLV(objects[TargetControlList.TARGET_CONFIGURATION])
+    try {
+      const objects = tlv.decode(Buffer.from(value, 'base64'))
+      const configuration = objects[TargetControlList.TARGET_CONFIGURATION]
+
+      operation = objects[TargetControlList.OPERATION].readUInt8(0)
+      targetConfiguration = configuration === undefined
+        ? undefined
+        : this.parseTargetConfigurationTLV(configuration)
+    } catch (error) {
+      debug('Received a TargetControl write that cannot be read: %s', errorMessage(error))
+      callback(new UnreadableWriteError())
+      return
     }
 
     debug('Received TargetControl write operation %s', Operation[operation])
@@ -981,7 +990,7 @@ export class RemoteController<O = unknown> extends EventEmitter
     if (configTLV[TargetConfigurationTypes.BUTTON_CONFIGURATION]) {
       const buttonConfigurationTLV = tlv.decodeList(configTLV[TargetConfigurationTypes.BUTTON_CONFIGURATION], ButtonConfigurationTypes.BUTTON_ID)
       buttonConfigurationTLV.forEach((entry) => {
-        const buttonId = entry[ButtonConfigurationTypes.BUTTON_ID][0]
+        const buttonId = entry[ButtonConfigurationTypes.BUTTON_ID].readUInt8(0)
         const buttonType = tlv.readUInt16(entry[ButtonConfigurationTypes.BUTTON_TYPE])
         let buttonName
         if (entry[ButtonConfigurationTypes.BUTTON_NAME]) {
@@ -1260,19 +1269,28 @@ export class RemoteController<O = unknown> extends EventEmitter
       return
     }
 
-    const data = Buffer.from(value, 'base64')
-    const objects = tlv.decode(data)
+    // The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could
+    // not read, answered as an invalid value with the selected configuration left as it stands.
+    let codec: number
+    let channels: number
+    let bitrate: number
+    let samplerate: number
+    try {
+      const objects = tlv.decode(Buffer.from(value, 'base64'))
+      const selectedAudioStreamConfiguration = tlv.decode(
+        objects[SelectedAudioInputStreamConfigurationTypes.SELECTED_AUDIO_INPUT_STREAM_CONFIGURATION],
+      )
+      const parameters = tlv.decode(selectedAudioStreamConfiguration[AudioCodecConfigurationTypes.CODEC_PARAMETERS])
 
-    const selectedAudioStreamConfiguration = tlv.decode(
-      objects[SelectedAudioInputStreamConfigurationTypes.SELECTED_AUDIO_INPUT_STREAM_CONFIGURATION],
-    )
-
-    const codec = selectedAudioStreamConfiguration[AudioCodecConfigurationTypes.CODEC_TYPE][0]
-    const parameters = tlv.decode(selectedAudioStreamConfiguration[AudioCodecConfigurationTypes.CODEC_PARAMETERS])
-
-    const channels = parameters[AudioCodecParametersTypes.CHANNEL][0]
-    const bitrate = parameters[AudioCodecParametersTypes.BIT_RATE][0]
-    const samplerate = parameters[AudioCodecParametersTypes.SAMPLE_RATE][0]
+      codec = selectedAudioStreamConfiguration[AudioCodecConfigurationTypes.CODEC_TYPE].readUInt8(0)
+      channels = parameters[AudioCodecParametersTypes.CHANNEL].readUInt8(0)
+      bitrate = parameters[AudioCodecParametersTypes.BIT_RATE].readUInt8(0)
+      samplerate = parameters[AudioCodecParametersTypes.SAMPLE_RATE].readUInt8(0)
+    } catch (error) {
+      debug('Received a SelectedAudioStreamConfiguration write that cannot be read: %s', errorMessage(error))
+      callback(new UnreadableWriteError())
+      return
+    }
 
     this.selectedAudioConfiguration = {
       codecType: codec,

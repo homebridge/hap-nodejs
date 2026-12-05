@@ -36,6 +36,7 @@ import { errorMessage } from '../../util/errors.js'
 import { HapStatusError } from '../../util/hapStatusError.js'
 import { libraryVersion } from '../../util/libraryVersion.js'
 import { distance, ntpSpan, wallClockOf } from '../../util/ntp.js'
+import { RepeatedWarning } from '../../util/repeatedWarning.js'
 import {
   BufferActivity,
   BufferEventCommandType,
@@ -94,10 +95,6 @@ const PROVISIONING_DEBUG = debugChannel('HAP-NodeJS:RecordingProvisioning')
 // A certificate counts as needing an update from this long before its end, and the status is checked again this often while the camera runs.
 const RENEWAL_WINDOW = 7 * 24 * 60 * 60 * 1000
 const DAILY = 24 * 60 * 60 * 1000
-
-// A camera that cannot upload a clip, holding no upload credential, no publishing point or no Camera Key it can encrypt with, raises an upload-refused
-// problem at its first refused clip and again only once this long has passed since its last.
-const REFUSAL_WARNING_INTERVAL = 60 * 60 * 1000
 
 // A restored sequence mark at or past this reads as absent, and a queue built from it cannot wrap past 2^64.
 const MARK_LIMIT = 2n ** 64n - 2n * SKIP_AHEAD
@@ -1923,11 +1920,9 @@ export class CMAFRecordingManagement {
   // Whether the held entry lets the camera upload, read once as the entry is set.
   private readiness: UploadReadiness = { kind: 'unprovisioned' }
 
-  // When the camera last warned of a clip it refused for want of an upload credential, a publishing point or a usable Camera Key, and how many such
-  // clips it has refused since, each cleared when the reason it cannot upload turns.
-  private refusalWarnedAt?: number
-
-  private refusalsSinceWarning = 0
+  // The warning of the clips the camera refuses for want of an upload credential, a publishing point or a usable Camera Key, reset when the reason it
+  // cannot upload turns.
+  private readonly refusals = new RepeatedWarning()
 
   // The last Camera Key ID and status the characteristics carry, which means each is updated, and notified, only when it changes.
   private servedKeyID?: string
@@ -2472,27 +2467,22 @@ export class CMAFRecordingManagement {
   }
 
   /* Raises an upload-refused problem for a clip refused for want of an upload credential, a publishing point or a Camera Key the camera can encrypt a clip
-   * with: at the first such refusal since the reason it cannot upload last turned, and after it only once the interval has passed on the clock since the
-   * last such problem, then naming how many clips the camera has refused since that problem, this one among them. A hub that repeats a refused Start cannot
-   * flood the camera's channel or the console, and a camera that goes on refusing is never quiet for longer than the interval, a clock set back reading as
-   * the interval passed. Each refusal reads the clock itself, and no timer is armed.
+   * with, by the rule of a repeated warning: at the first such refusal since the reason it cannot upload last turned, and after it only once the interval
+   * has passed since the last such problem, then naming how many clips the camera has refused since that problem, this one among them. A hub that repeats a
+   * refused Start cannot flood the camera's channel or the console.
    */
   private refusalWarning(readiness: Extract<UploadReadiness, { kind: 'keyless' | 'unprovisioned' | 'unusable' }>): void {
-    const now = Date.now()
+    const due = this.refusals.occur()
 
-    this.refusalsSinceWarning++
-
-    if (this.refusalWarnedAt !== undefined && now >= this.refusalWarnedAt && now - this.refusalWarnedAt < REFUSAL_WARNING_INTERVAL) {
+    if (due === undefined) {
       return
     }
 
-    const since = this.refusalWarnedAt === undefined
+    const since = due.since === undefined
       ? ''
-      : ` The camera has refused ${counted(this.refusalsSinceWarning, 'request')} for a clip since the last warning.`
+      : ` The camera has refused ${counted(due.since, 'request')} for a clip since the last warning.`
 
     this.reporter.problem({ kind: 'upload-refused', level: 'warning', sentence: `No clip is uploaded, because ${refusalReason(readiness)}${since}` })
-    this.refusalWarnedAt = now
-    this.refusalsSinceWarning = 0
   }
 
   /* Resumes a paused clip at the fragment a Start names, refusing while that fragment's bytes are gone, the clip staying paused with its stop. Where that
@@ -2859,8 +2849,7 @@ export class CMAFRecordingManagement {
     this.readiness = readinessOf(entry)
 
     if (previous.kind !== this.readiness.kind || (previous.kind === 'unusable' && this.readiness.kind === 'unusable' && previous.reason !== this.readiness.reason)) {
-      this.refusalWarnedAt = undefined
-      this.refusalsSinceWarning = 0
+      this.refusals.reset()
     }
 
     this.feed.holding = this.readiness.kind === 'ready'

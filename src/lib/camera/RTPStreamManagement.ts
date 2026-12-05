@@ -25,6 +25,7 @@ import { once } from '../util/once.js'
 import { callDelegate, logDelegateFailure } from '../util/promise-utils.js'
 import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../util/request-util.js'
 import * as tlv from '../util/tlv.js'
+import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import * as uuid from '../util/uuid.js'
 import {
   decodeSetupEndpointsRequest,
@@ -805,10 +806,10 @@ export class RTPStreamManagement {
 
       const sessionControl = tlv.decode(objects[SelectedRTPStreamConfigurationTypes.SESSION_CONTROL])
       sessionIdentifier = uuid.unparse(sessionControl[SessionControlTypes.SESSION_IDENTIFIER])
-      requestType = sessionControl[SessionControlTypes.COMMAND][0]
+      requestType = sessionControl[SessionControlTypes.COMMAND].readUInt8(0)
     } catch (error) {
       debug('Failed to parse the selected stream configuration: %s', errorMessage(error))
-      callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      callback(new UnreadableWriteError())
       return
     }
 
@@ -865,7 +866,7 @@ export class RTPStreamManagement {
       request = this._handleStartStreamInner(tlv.decode(videoParameters), tlv.decode(audioParameters))
     } catch (error) {
       debug('Failed to parse stream start request: %s', errorMessage(error))
-      callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      callback(new UnreadableWriteError())
       return
     }
 
@@ -882,9 +883,9 @@ export class RTPStreamManagement {
 
     // video parameters
     const videoParameters = tlv.decode(videoParametersTLV)
-    const h264Profile: H264Profile = videoParameters[VideoCodecParametersTypes.PROFILE_ID][0]
-    const h264Level: H264Level = videoParameters[VideoCodecParametersTypes.LEVEL][0]
-    const packetizationMode: VideoCodecPacketizationMode = videoParameters[VideoCodecParametersTypes.PACKETIZATION_MODE][0]
+    const h264Profile: H264Profile = videoParameters[VideoCodecParametersTypes.PROFILE_ID].readUInt8(0)
+    const h264Level: H264Level = videoParameters[VideoCodecParametersTypes.LEVEL].readUInt8(0)
+    const packetizationMode: VideoCodecPacketizationMode = videoParameters[VideoCodecParametersTypes.PACKETIZATION_MODE].readUInt8(0)
     const cvoEnabled = videoParameters[VideoCodecParametersTypes.CVO_ENABLED]
     let cvoId: number | undefined
     if (cvoEnabled && cvoEnabled[0] === VideoCodecCVO.SUPPORTED) {
@@ -911,16 +912,16 @@ export class RTPStreamManagement {
     }
 
     // selected audio configuration
-    const audioCodec: AudioCodecTypes = audioConfiguration[SelectedAudioParametersTypes.CODEC_TYPE][0]
+    const audioCodec: AudioCodecTypes = audioConfiguration[SelectedAudioParametersTypes.CODEC_TYPE].readUInt8(0)
     const audioParametersTLV = audioConfiguration[SelectedAudioParametersTypes.CODEC_PARAMETERS]
     const audioRTPParametersTLV = audioConfiguration[SelectedAudioParametersTypes.RTP_PARAMETERS]
     const comfortNoise = !!audioConfiguration[SelectedAudioParametersTypes.COMFORT_NOISE].readUInt8(0)
 
     // audio parameters
     const audioParameters = tlv.decode(audioParametersTLV)
-    const channels = audioParameters[AudioCodecParametersTypes.CHANNEL][0]
-    const audioBitrate: AudioBitrate = audioParameters[AudioCodecParametersTypes.BIT_RATE][0]
-    const samplerate: AudioSamplerate = audioParameters[AudioCodecParametersTypes.SAMPLE_RATE][0]
+    const channels = audioParameters[AudioCodecParametersTypes.CHANNEL].readUInt8(0)
+    const audioBitrate: AudioBitrate = audioParameters[AudioCodecParametersTypes.BIT_RATE].readUInt8(0)
+    const samplerate: AudioSamplerate = audioParameters[AudioCodecParametersTypes.SAMPLE_RATE].readUInt8(0)
     const rtpPacketTime = audioParameters[AudioCodecParametersTypes.PACKET_TIME].readUInt8(0)
 
     // audio rtp parameters
@@ -1031,7 +1032,7 @@ export class RTPStreamManagement {
       request = this.parseReconfigureStream(tlv.decode(videoParameters))
     } catch (error) {
       debug('Failed to parse stream reconfigure request: %s', errorMessage(error))
-      callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      callback(new UnreadableWriteError())
       return
     }
 
@@ -1120,7 +1121,7 @@ export class RTPStreamManagement {
       request = decodeSetupEndpointsRequest(value as string)
     } catch (error) {
       debug('Failed to parse SetupEndpoints request: %s', errorMessage(error))
-      callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      callback(new UnreadableWriteError())
       return
     }
 

@@ -84,11 +84,13 @@ import { RecordingProvisioning } from './model/RecordingProvisioning.js'
 import { Service, ServiceEventTypes } from './Service.js'
 import { checkName } from './util/checkName.js'
 import { clone } from './util/clone.js'
+import { counted } from './util/counted.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { once } from './util/once.js'
 import { callDelegate, callFactoryReset } from './util/promise-utils.js'
+import { RepeatedWarning } from './util/repeatedWarning.js'
 import {
   CHARACTERISTIC_TIMEOUT_AFTER_WARNING,
   CHARACTERISTIC_TIMEOUT_WARNING,
@@ -432,6 +434,36 @@ function loggableValue(characteristic: Characteristic, value: unknown): unknown 
     return `<TLV8 value of ${Buffer.from(value, 'base64').length} bytes>`
   }
   return value
+}
+
+// The warning of a hub's write the library could not read, in the library's words and blaming no plugin. It quotes no part of the value, since a password
+// setting's value is a secret, and from the second warning on names how many such writes were refused since the last.
+function unreadableWriteWarning(accessory: string, characteristic: string, since: number | undefined): string {
+  const count = since === undefined
+    ? ''
+    : ` HAP-NodeJS has refused ${counted(since, 'such write')} since the last warning.`
+
+  return `HomeKit sent a value HAP-NodeJS could not read for the characteristic '${characteristic}' on the accessory '${accessory}', and the write was refused.${count}`
+}
+
+// The limit of each characteristic's warning of the writes the library could not read, held weakly so a characteristic that is let go takes its limit with
+// it, and forgotten at a restart.
+const unreadableWrites = new WeakMap<Characteristic, RepeatedWarning>()
+
+// Counts a write the library could not read against its characteristic's limit, and prints the warning when it is due.
+function warnUnreadableWrite(accessory: string, characteristic: Characteristic): void {
+  let warning = unreadableWrites.get(characteristic)
+
+  if (warning === undefined) {
+    warning = new RepeatedWarning()
+    unreadableWrites.set(characteristic, warning)
+  }
+
+  const due = warning.occur()
+
+  if (due !== undefined) {
+    console.warn(unreadableWriteWarning(accessory, characteristic.displayName, due.since))
+  }
 }
 
 /**
@@ -2303,7 +2335,10 @@ export class Accessory extends EventEmitter {
       const loggedValue = characteristic.props.sensitive
         ? REDACTED_VALUE
         : loggableValue(characteristic, data.value)
-      return characteristic.handleSetRequest(data.value, connection).then(async (value) => {
+      // A value a handler of the library could not read is told of here, where the accessory the write names and its characteristic are known, and in no
+      // handler.
+      const unreadable = (): void => warnUnreadableWrite((accessory ?? this).displayName, characteristic)
+      return characteristic.handleSetRequest(data.value, connection, undefined, unreadable).then(async (value) => {
         if (data.value && accessory?.isIdentifyCharacteristic(characteristic)) {
           await accessory.handlePairedIdentify(characteristic)
         }
