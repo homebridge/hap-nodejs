@@ -45,6 +45,7 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - fix(definitions): keep the answers of the access code control point from other controllers and the cache (#1163) (@ZeliardM)
 - fix(accessory): keep a cached service on the accessory which a controller hands over to the plugin (#1161) (@ZeliardM)
 - fix(definitions): keep the reader key and the answers of the nfc access control point from other controllers and the cache (#1164) (@ZeliardM)
+- fix(camera): unlink a manually supplied sensor which was replaced or dropped from the recording management of a saved camera (#1162) (@ZeliardM)
 
 ### Homebridge Dependencies
 
