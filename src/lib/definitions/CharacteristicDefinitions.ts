@@ -2567,6 +2567,8 @@ export class NFCAccessControlPoint extends Characteristic {
     super('NFC Access Control Point', NFCAccessControlPoint.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+      sensitive: true,
     })
     this.value = this.getDefaultValue()
   }

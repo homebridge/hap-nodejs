@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
 import * as tlv from '../util/tlv.js'
@@ -85,6 +86,25 @@ describe('NFCAccessManagement', () => {
 
       await management.getService().getCharacteristic(Characteristic.NFCAccessControlPoint).handleSetRequest(addReaderKey())
       expect(management.getState().readerKey).toBeUndefined()
+    })
+
+    it('should keep the reader key from the value and the cache, after destroy too', async () => {
+      const management = new NFCAccessManagement()
+      const controlPoint = management.getService().getCharacteristic(Characteristic.NFCAccessControlPoint)
+      const writer = buildEmitterConnection()
+      const other = buildEmitterConnection()
+      const holdsKey = (value: unknown) => typeof value === 'string' && Buffer.from(value, 'base64').includes(privateKey)
+
+      const answer = await controlPoint.handleSetRequest(addReaderKey(), writer)
+      expect(await controlPoint.handleGetRequest(writer)).toBe(answer)
+      expect(await controlPoint.handleGetRequest(other)).toBe('')
+
+      // without a handler nothing answers the write, which carries the private key
+      management.destroy()
+      await controlPoint.handleSetRequest(addReaderKey(), writer)
+      expect(holdsKey(controlPoint.value)).toBe(false)
+      expect(holdsKey(Characteristic.serialize(controlPoint).value)).toBe(false)
+      expect(controlPoint.props).toMatchObject({ transient: true, sensitive: true })
     })
   })
 

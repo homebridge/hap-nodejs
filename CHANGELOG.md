@@ -44,6 +44,7 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - feat(lock): let a delegate make the access code changes on a lock which holds its codes itself (#1165) (@ZeliardM)
 - fix(definitions): keep the answers of the access code control point from other controllers and the cache (#1163) (@ZeliardM)
 - fix(accessory): keep a cached service on the accessory which a controller hands over to the plugin (#1161) (@ZeliardM)
+- fix(definitions): keep the reader key and the answers of the nfc access control point from other controllers and the cache (#1164) (@ZeliardM)
 
 ### Homebridge Dependencies
 

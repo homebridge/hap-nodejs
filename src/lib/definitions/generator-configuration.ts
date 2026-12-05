@@ -393,6 +393,10 @@ export const CharacteristicOverriding: Map<string, (generated: GeneratedCharacte
     'nfc-access-control-point',
     (generated) => {
       generated.properties |= PropertyId.WRITE_RESPONSE
+      // A write that adds the reader key carries its private key, and a write nothing answers would stay behind as the value, which is why no request or answer
+      // may stay behind for every controller to read and for the accessory cache to save.
+      generated.transient = true
+      generated.sensitive = true
     },
   ],
   [
