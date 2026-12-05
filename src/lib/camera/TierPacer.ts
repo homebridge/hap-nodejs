@@ -45,6 +45,11 @@ export interface PacedDemand {
    * @param now - The moment of the turn, in milliseconds of the steady clock.
    */
   open(now: number): void
+  /**
+   * Fails the demand as a failed stream fails it, every hold's route called, with no problem of its own: the pacer releases nothing more once its place
+   * is taken off the tier's buffer, and a demand left serving would hold each of its views on its last picture.
+   */
+  failed(): void
 }
 
 // An arrival and its lateness, the arrival less the video time its fragment's first picture falls at, each in milliseconds: an arrival in the floor's
@@ -125,7 +130,9 @@ function joinFloor(window: Arrival[], at: number, lateness: number): number {
  * takes it in that turn, and the next live picture's release reaches its keyframe. While the buffer keeps the keyframe of an opening whose session's room holds it
  * back, a turn runs a millisecond after the one before: the event loop runs the send completions that free the room between. An opening that has its start and waits for
  * the live edge, or that waits for the next keyframe's release, arms no turn of its own: the turns run at the samples' due moments, and the one whose release it waits
- * for hands it on. From its demand's failure on it releases nothing and keeps nothing more, and it gives its place up as its demand leaves its tier.
+ * for hands it on. From its demand's failure on it releases nothing and keeps nothing more, and it gives its place up as its demand leaves its tier. A
+ * pacer whose place the buffer takes off, at a throw from one of its own calls, stops and fails its demand, every view on the tier ending through its
+ * route.
  */
 export class TierPacer implements BufferPlace {
   private readonly buffer: TierBuffer
@@ -161,7 +168,8 @@ export class TierPacer implements BufferPlace {
   }
 
   /**
-   * Whether the pacer has stopped, at its demand's failure, as its demand left its tier or as its place was taken off, from which on it releases nothing.
+   * Whether the pacer has stopped, at its demand's failure, as its demand left its tier or as its place was taken off, which fails its demand, from which
+   * on it releases nothing.
    */
   get stopped(): boolean {
     return this.halted
@@ -223,9 +231,11 @@ export class TierPacer implements BufferPlace {
     }
   }
 
-  // A place that holds no keyframe is never trimmed, and one whose own call threw hears nothing more. The pacer stops as at its demand's failure.
+  // A place that holds no keyframe is never trimmed, and one whose own call threw hears nothing more, which is why the pacer stops and then fails its
+  // demand: a demand whose pacer releases nothing would hold its views frozen, so each one ends through its route, and the next join raises a fresh demand.
   displaced(): void {
     this.halt()
+    this.demand.failed()
   }
 
   /**
