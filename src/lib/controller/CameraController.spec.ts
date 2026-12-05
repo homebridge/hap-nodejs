@@ -939,7 +939,7 @@ describe('CameraController', () => {
 
       await expect(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined),
-      ).rejects.toEqual(HAPStatus.INSUFFICIENT_PRIVILEGES)
+      ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       await expect(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC),
@@ -955,7 +955,7 @@ describe('CameraController', () => {
 
       await expect(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined),
-      ).rejects.toEqual(HAPStatus.INSUFFICIENT_PRIVILEGES)
+      ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       await expect(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.PERIODIC),
@@ -964,6 +964,20 @@ describe('CameraController', () => {
       await expect(
         controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT),
       ).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+    })
+
+    it.each([
+      ['PeriodicSnapshotsActive', Characteristic.PeriodicSnapshotsActive],
+      ['EventSnapshotsActive', Characteristic.EventSnapshotsActive],
+    ] as const)('should serve a snapshot whose reason names neither kind while both kinds are on, and refuse it as not allowed once %s is off', async (_name, kind) => {
+      // A reason outside the kinds a hub names reads as no reason at all.
+      const unknown = 2 as ResourceRequestReason
+
+      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', unknown)).resolves.toEqual(MOCK_IMAGE)
+
+      controller.recordingManagement?.operatingModeService.setCharacteristic(kind, false)
+
+      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', unknown)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
     })
 
     it('handleSnapshot considering HomeKitCameraActive state', async () => {
@@ -993,7 +1007,7 @@ describe('CameraController', () => {
       controller.on(CameraControllerEvents.SNAPSHOT_REFUSED, listener)
       controller.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.EventSnapshotsActive, false)
 
-      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined)).rejects.toEqual(HAPStatus.INSUFFICIENT_PRIVILEGES)
+      await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', undefined)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       await expect(controller.handleSnapshotRequest(100, 100, 'SomeAccessory', ResourceRequestReason.EVENT)).rejects.toEqual(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       controller.recordingManagement!.operatingModeService.setCharacteristic(Characteristic.HomeKitCameraActive, false)
@@ -4768,6 +4782,109 @@ describe('CameraController', () => {
           },
         ])
         expect(heard).toEqual([change])
+      })
+
+      it.each([
+        {
+          own: false,
+          place: (made: CameraController): Characteristic => made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active),
+          setting: 'recording\'s Active',
+        },
+        {
+          own: true,
+          place: (made: CameraController): Characteristic => made.recordingManagement!.recordingManagementService.getCharacteristic(
+            Characteristic.RecordingAudioActive,
+          ),
+          setting: 'Recording Audio Active',
+        },
+        {
+          own: true,
+          place: (made: CameraController): Characteristic => made.recordingManagement!.operatingModeService.getCharacteristic(
+            Characteristic.EventSnapshotsActive,
+          ),
+          setting: 'Event Snapshots Active',
+        },
+        {
+          own: true,
+          place: (made: CameraController): Characteristic => made.recordingManagement!.operatingModeService.getCharacteristic(
+            Characteristic.PeriodicSnapshotsActive,
+          ),
+          setting: 'Periodic Snapshots Active',
+        },
+        {
+          own: true,
+          place: (_made: CameraController, accessory: Accessory): Characteristic => accessory.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(
+            Characteristic.HomeKitCameraActive,
+          ),
+          setting: 'HomeKit Camera Active',
+        },
+        {
+          own: true,
+          place: (_made: CameraController, accessory: Accessory): Characteristic => accessory.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(
+            Characteristic.StreamingEnabled,
+          ),
+          setting: 'the camera\'s Streaming Enabled',
+        },
+        {
+          own: true,
+          place: (_made: CameraController, accessory: Accessory): Characteristic => accessory.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(
+            Characteristic.NightVision,
+          ),
+          setting: 'night vision',
+        },
+        {
+          own: true,
+          place: (_made: CameraController, accessory: Accessory): Characteristic => multiTierOf(accessory)[0].getCharacteristic(Characteristic.StreamingEnabled),
+          setting: 'a multi-tier stream service\'s Streaming Enabled',
+        },
+      ])('publishes no debug event, calls no listener and saves nothing at a hub\'s write that leaves $setting as it stands', async ({ own, place }) => {
+        const made = camera(bufferCamera().options)
+        const accessory = new Accessory('Camera', ACCESSORY_UUID)
+        const heard: unknown[] = []
+        const saves = vi.fn()
+        const handler = vi.fn()
+
+        accessory.configureController(made)
+        made.setupStateChangeDelegate(saves)
+
+        const setting = place(made, accessory)
+        const held = setting.value!
+
+        // A plugin's own set handler on a setting the library sets none on runs at every write, the one that leaves the setting as it stands among them.
+        if (own) {
+          setting.onSet(handler)
+        }
+
+        const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
+
+        made.on(CameraControllerEvents.OPERATING_MODE_CHANGED, change => heard.push(change))
+        made.on(CameraControllerEvents.STREAMING_ENABLED_CHANGED, change => heard.push(change))
+        await setting.handleSetRequest(held, HUB)
+
+        expect(events.filter(({ kind }) => ['operating-mode-change', 'streaming-enabled-change'].includes(kind))).toEqual([])
+        expect(heard).toEqual([])
+        expect(saves).not.toHaveBeenCalled()
+        expect(handler.mock.calls.map(([value]) => value)).toEqual(own
+          ? [held]
+          : [])
+      })
+
+      it('emits a multi-tier stream service\'s unchanged Streaming Enabled at a factory reset, its reason reset', () => {
+        const made = camera(bufferCamera().options)
+        const accessory = new Accessory('Camera', ACCESSORY_UUID)
+        const heard: StreamingEnabledChange[] = []
+
+        accessory.configureController(made)
+        made.on(CameraControllerEvents.STREAMING_ENABLED_CHANGED, change => heard.push(change))
+        made.handleFactoryReset()
+
+        expect(multiTierOf(accessory)[0].getCharacteristic(Characteristic.StreamingEnabled).value).toBe(true)
+        expect(heard).toContainEqual({
+          reason: 'reset',
+          sensorUUID: SENSOR_UUID,
+          value: true,
+          where: 'home',
+        })
       })
     })
 

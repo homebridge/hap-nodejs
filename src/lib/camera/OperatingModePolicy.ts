@@ -98,7 +98,7 @@ export interface OperatingModeChange {
    */
   readonly field: OperatingModeField
   /**
-   * The field's value, which a write that leaves it unchanged reports again.
+   * The field's value. A write or an update that leaves it as it stands reports nothing, and a restore and a factory reset report every value they write.
    */
   readonly value: boolean
   /**
@@ -123,7 +123,8 @@ export interface StreamingEnabledChange {
    */
   readonly where: 'home' | 'away'
   /**
-   * The value of Streaming Enabled, which a write that leaves it unchanged reports again.
+   * The value of Streaming Enabled. A write or an update that leaves it as it stands reports nothing, and a restore and a factory reset report the value
+   * they write.
    */
   readonly value: boolean
   /**
@@ -330,10 +331,15 @@ function projectedValue(characteristic: Characteristic, value: boolean): boolean
  * instead, for `serialize` and for the field's first projection, which the bind seeds with it, and a reset drops it. With one, the policy reads the field
  * through it, and every write that reaches the characteristic, a direct assignment of its value included, reaches the gates that query the policy. With two
  * or more, the policy stores the field, seeded from the first projection when the second binds, and a write through any projection sets the stored value and
- * refreshes every other one; a direct assignment to one projection then reaches no gate, because no change event carries it to the others.
+ * refreshes every other one; a direct assignment to one projection then reaches no gate, because no change event carries it to the others. The filter
+ * below reads the value the write found, the stored one: after such an assignment, a write of the value the subscribers last heard tells no one, and a
+ * write that leaves the stored value as it stands does not put a diverged projection back.
  *
  * A write stores the field in its projections and then tells of it, in one order: the field's subscribers, the derivations, the field-change hook, then the
- * state-change delegate. A change event's write tells as soon as it stores. A restore and a reset store every field they write before they tell of any.
+ * state-change delegate. A change event that leaves the field's value as it stands writes nothing and tells no one, the value before it read from the
+ * event for a field of one projection, whose characteristic reads the new value already, and from the stored value for a field of two or more. A
+ * change event's write tells as soon as it stores. A restore and a reset store every field they write before they tell of any, and tell every value they
+ * write, unchanged ones among them.
  * Each change they tell is read against the camera's whole restored or reset state, never one where a field they write still holds its earlier value,
  * and a field a listener writes to another value while they tell stands, told by that write's own change and not again by them. A characteristic's own
  * change event arrives as its field is stored, which means a write a listener of one makes while a restore or a reset still stores is a change event's write like
@@ -698,7 +704,8 @@ export class OperatingModePolicy implements Disposable {
   }
 
   /**
-   * Registers a side effect of a field, run once for each change of the field, before the state-change delegate.
+   * Registers a side effect of a field, run once for each write that moves the field and for every value a restore and a factory reset write, before the
+   * state-change delegate. A write that leaves the field as it stands runs none.
    * @param field - The field.
    * @param subscriber - The side effect, given the field's new value.
    */
@@ -964,9 +971,17 @@ export class OperatingModePolicy implements Disposable {
 
     projections.push({ characteristic, service })
 
+    // A change that leaves the field as it stands writes nothing. The value before it is the event's own for a field of one projection, whose
+    // characteristic reads the new value already, and the stored value for a field of two or more, since a direct assignment to one projection leaves its
+    // old value reading what the field does not hold.
     const listener = (change: CharacteristicChange): void => {
-      if (this.refreshing !== field) {
-        this.write(field, !!change.newValue, changeReason(change.reason), characteristic)
+      const value = !!change.newValue
+      const before = (projections.length > 1)
+        ? this.read(field)
+        : !!change.oldValue
+
+      if ((this.refreshing !== field) && (before !== value)) {
+        this.write(field, value, changeReason(change.reason), characteristic)
       }
     }
     characteristic.on(CharacteristicEventTypes.CHANGE, listener)

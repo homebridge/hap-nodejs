@@ -1265,7 +1265,12 @@ export class RecordingManagement {
     }
 
     this.operatingMode.restore(state)
-    writeSensorStatusActive(this.sensorServices, this.operatingMode.homeKitCameraActive)
+
+    // The policy tells its subscriber of a restored HomeKit Camera Active, which writes the sensors' Status Active, and a layout without one leaves the
+    // sensors to be written here.
+    if (state.homeKitCameraActive === undefined) {
+      writeSensorStatusActive(this.sensorServices, this.operatingMode.homeKitCameraActive)
+    }
 
     if (this.selectedConfiguration) {
       hksvDebug('deserialize: replaying updateRecordingConfiguration to delegate')
@@ -1319,8 +1324,9 @@ export class RecordingManagement {
     hksvDebug('handleFactoryReset: clearing selectedConfiguration and resetting recording state')
     this.selectedConfiguration = undefined
     this.reportedRecordingActive = false
+
+    // The policy tells its subscriber of the reset's HomeKit Camera Active, which writes the sensors' Status Active.
     this.operatingMode.reset()
-    writeSensorStatusActive(this.sensorServices, true)
 
     // Each call is guarded on its own: a delegate that fails at the first still hears the second. A management without the options never selects a
     // configuration, and its delegate hears no configuration call, the reset's included.
