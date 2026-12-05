@@ -1085,6 +1085,35 @@ describe('tierPacer', () => {
       expect(releases.map(({ time }) => time)).toEqual([0])
       expect(tier.buffer.samples.map(({ time }) => Math.round(time / 1000))).toEqual([33])
     })
+
+    it('fails its demand once the tier\'s buffer takes its place off at a throw, ending each view through its route with no stream-failed problem, and '
+      + 'a later view raises a fresh demand', async () => {
+      const { problems, reporter } = problemsOf()
+      const { at, delegate, stream, tier, view } = rig(scriptedTierDelegate(), TIERS, reporter)
+      const first = view()
+      const second = view()
+      const fragmentEnd = vi.spyOn(tier.demand!.pacer, 'fragmentEnd').mockImplementationOnce(() => {
+        throw new Error('The pacer failed to take the buffer\'s step.')
+      })
+
+      stream().write(tierStreamInitialization())
+      stream().write(fragment({
+        keyframe: true,
+        pictures: [100 / 3],
+      }))
+      await at(100)
+
+      expect(fragmentEnd).toHaveBeenCalledOnce()
+      expect([first.holder.tierFailed.mock.calls.length, second.holder.tierFailed.mock.calls.length]).toEqual([1, 1])
+      expect(tier.demand?.serving).toBe(false)
+      expect(problems.map(({ kind }) => kind)).toEqual(['library-failure'])
+
+      first.hold.release()
+      second.hold.release()
+      view()
+
+      expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
+    })
   })
 
   describe('a viewer\'s first picture', () => {

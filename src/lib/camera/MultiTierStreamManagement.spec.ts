@@ -946,14 +946,19 @@ describe('multiTierStreamManagement', () => {
 
     it('sends the session whose Start raises a demand the stream written inside its tierDemandStarted, timed and counted, throwing nothing from the write',
       async () => {
-        // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone.
+        // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone. The clock's origin is held at a whole
+        // millisecond as the table is made, and each moment the row compares stands whole milliseconds after it, which puts no timestamp on a half tick,
+        // where the timestamps the row compares could round apart and miss their distance by one.
         vi.useFakeTimers({
           toFake: ['setTimeout', 'clearTimeout'],
         })
         fakeTimeoutSignals()
+        const origin = Math.ceil(performance.now())
+        const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
         const { delegate, service } = harness()
+        made.mockRestore()
         const from = await endpoint()
-        const moment = performance.now()
+        const moment = origin + 1000
         const thrown: unknown[] = []
         // A fragment of one picture sample of a 300-octet slice at a decode time, each run's first a keyframe carrying its parameter sets.
         const picture = (decodeTime: bigint, keyframe = false): Buffer => tierStreamFragment({
@@ -1918,16 +1923,21 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('opens a new run of times for both media at the stream\'s discontinuity, each at its own rate', async () => {
-      // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds.
+      // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. The
+      // clock's origin is held at a whole millisecond as the table is made, and each moment the row compares stands whole milliseconds after it, which
+      // puts no timestamp of the picture or the sound on a half tick, where the timestamps the row compares could round apart and miss their distance by one.
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout'],
       })
       fakeTimeoutSignals()
+      const origin = Math.ceil(performance.now())
+      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
       const { delegate, service } = harness()
+      made.mockRestore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
-      const moment = performance.now()
+      const moment = origin + 1000
       // A fragment of one picture sample and one sound sample at the decode times given, its picture a keyframe where it opens a run.
       const fragment = (pictureTime: bigint, soundTime: bigint, keyframe = false): Buffer => tierStreamFragment({
         picture: [
@@ -4667,16 +4677,21 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('places a frame written after a malformed one at its own moment, which the malformed frame never moved', async () => {
-      // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds.
+      // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. The
+      // clock's origin is held at a whole millisecond as the table is made, and each moment the row compares stands whole milliseconds after it, which
+      // puts no timestamp on a half tick, where the timestamps the row compares could round apart and miss their distance by one.
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout'],
       })
       fakeTimeoutSignals()
+      const origin = Math.ceil(performance.now())
+      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
       const { delegate, service } = harness()
+      made.mockRestore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
-      const moment = performance.now()
+      const moment = origin + 1000
 
       // A frame placed at its own moment, three seconds in, stands seventeen seconds of ticks before a discontinuity placed at twenty seconds in. Had the
       // malformed frame at time zero opened the run, the frame timed ten seconds would stand ten seconds in, and the two only ten seconds of ticks apart.
@@ -4701,16 +4716,21 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('keeps a frame in its run when the time of day steps back an hour before it, and opens a later discontinuity at its steady moment\'s timestamp', async () => {
-      // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds.
+      // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. The
+      // clock's origin is held at a whole millisecond as the table is made, and each moment the row compares stands whole milliseconds after it, which
+      // puts no timestamp on a half tick, where the timestamps the row compares could round apart and miss their distance by one.
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout'],
       })
       fakeTimeoutSignals()
+      const origin = Math.ceil(performance.now())
+      const made = vi.spyOn(performance, 'now').mockReturnValue(origin)
       const { delegate, service } = harness()
+      made.mockRestore()
       const from = await endpoint()
       const answer = await streaming(service, buildEmitterConnection(), from)
       const stream = streamOf(delegate)
-      const steady = performance.now()
+      const steady = origin + 1000
       const day = Date.now()
 
       // The clocks answer each write's moments only while it runs, because the test runner reads each clock: the time of day steps back an hour between the first

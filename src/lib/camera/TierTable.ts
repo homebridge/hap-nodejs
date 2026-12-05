@@ -919,6 +919,7 @@ export class TierDemand implements TierStream {
       behind: () => this.halves.video.behind || this.halves.audio.behind,
       consumed: () => (this.halves.video.joined + this.halves.audio.joined) > 0,
       endRun: () => this.run.end(),
+      failed: () => this.failHolds(undefined),
       open: (now) => {
         this.halves.video.open(now)
         this.halves.audio.open(now)
@@ -1407,7 +1408,9 @@ export class TierDemand implements TierStream {
 
   /* A failed tier calls the route of every join's holder, one waiting on the tier's start among them, which ends it, and the demand ends as the last of
    * them releases. A hold's answer reads a failed demand as refused, which means a join waiting on it, and one made later, is answered as refused. A failed
-   * demand releases nothing and counts no silence: its pacer and its silence clock stop before any route is called.
+   * demand releases nothing and counts no silence: its pacer and its silence clock stop before any route is called. A failure handed none raises no
+   * stream-failed problem: a silence its tier has told of already, and a pacer whose place the tier's buffer took off, whose throw the buffer reported
+   * as the library's own, each keeper of the tier raising its tier-failed problem as its hold fails.
    */
   private failHolds(failure: { readonly cause: StreamFailedCause, readonly sentence: string } | undefined): void {
     if (this.failed || this.state === 'ended') {
