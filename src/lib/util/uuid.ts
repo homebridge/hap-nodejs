@@ -87,7 +87,8 @@ export function toShortForm(uuid: string, base: string = BASE_UUID): string {
   if (base && !isValid(`00000000${base}`)) {
     throw new TypeError('base was not a valid base UUID')
   }
-  if (base && !uuid.endsWith(base)) {
+  // Hexadecimal digits mean the same whatever their case, and the UUID and the base are each read in uppercase before the one is matched against the other.
+  if (base && !uuid.toUpperCase().endsWith(base.toUpperCase())) {
     return uuid.toUpperCase()
   }
 

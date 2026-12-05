@@ -2102,6 +2102,40 @@ describe('Characteristic', () => {
       expect(mock).toHaveBeenCalledTimes(1)
     })
 
+    it('should handle null inputs for an Apple characteristic built with its UUID in lowercase as it does in capitals', () => {
+      const characteristic = new Characteristic('CurrentTemperature', Characteristic.CurrentTemperature.UUID.toLowerCase(), {
+        perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+        format: Formats.FLOAT,
+        minValue: 0,
+        maxValue: 100,
+      })
+
+      characteristic.setValue(50)
+
+      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+
+      characteristic.setValue(null as unknown as boolean)
+      expect(characteristic.value).toEqual(50)
+      expect(mock).toHaveBeenCalledTimes(1)
+    })
+
+    it('should take null for Programmable Switch Event built with its UUID in lowercase as it does in capitals', () => {
+      const characteristic = new Characteristic('ProgrammableSwitchEvent', Characteristic.ProgrammableSwitchEvent.UUID.toLowerCase(), {
+        perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+        format: Formats.UINT8,
+        minValue: 0,
+        maxValue: 2,
+      })
+
+      characteristic.setValue(1)
+
+      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+
+      characteristic.setValue(null as unknown as boolean)
+      expect(characteristic.value).toBeNull()
+      expect(mock).toHaveBeenCalledTimes(0)
+    })
+
     it('should handle null inputs correctly for scalar non-scalar Apple characteristics', () => {
       const characteristicTLV = new SelectedRTPStreamConfiguration()
       const characteristicData = new Characteristic('Data characteristic', Characteristic.SupportedRTPConfiguration.UUID, {
