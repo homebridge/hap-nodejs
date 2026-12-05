@@ -9,10 +9,11 @@ import type { Werift } from '../werift.js'
 import type { ReceiveKeys } from './ReceiveKeys.js'
 
 import { counted, nounFor } from '../../../util/counted.js'
-import { marksPacket, nextSequence, SEQUENCE_RANGE, wireTimestamp } from '../../rtp/packetRules.js'
+import { wireTimestamp } from '../../rtp/packetRules.js'
 import { ENGINE_DEBUG } from '../EngineSession.js'
 import { deriveStreamKeys, FIRST_PAYLOAD, LAST_PAYLOAD, openSFrame, readSFrameHeader, SFRAME_AUDIO_SUITE, zeroStreamKeys } from '../sframe.js'
 import { OPUS_TICKS_PER_MILLISECOND, readOpusVoice } from './opusVoice.js'
+import { SinkHeader } from './SinkHeader.js'
 
 /**
  * Which of a viewer's voice streams a session plays, as the WebRTC streaming's `voice` names its values: `'automatic'` the better stream whenever it
@@ -244,18 +245,10 @@ export class VoiceStream {
   }
 }
 
-// The header a viewer's sink is written: the SSRC of the viewer's first played packet for the sink's whole life, and the sequence number and the stream of
-// the last packet written. The timestamp is each packet's own.
-interface WrittenHeader {
-  sequenceNumber: number
-  readonly ssrc: number
-  stream: VoiceStream
-}
-
 /**
  * One viewer of a session, the key ID its packets are sealed under, beside the session's reader: its streams by their place, its talkback, the place of
  * the stream that plays once its sink starts, the mark the better stream takes the talk from, the hold the better stream is held down from, and the
- * header its sink has been written.
+ * header its sink is written under.
  */
 export class Viewer {
   /**
@@ -271,6 +264,10 @@ export class Viewer {
    */
   readonly talkback: SessionTalkback
   /**
+   * The header the viewer's sink is written under, from its first packet.
+   */
+  readonly header: SinkHeader
+  /**
    * The place of the stream that plays, from the packet that starts the viewer's sink.
    */
   playing?: VoicePlace
@@ -282,19 +279,17 @@ export class Viewer {
    * The timestamp the better stream is held down from, once a dependable packet has read it as behind and until it takes the talk back.
    */
   hold?: number
-  /**
-   * The header the viewer's sink has been written, from its first packet.
-   */
-  written?: WrittenHeader
 
   /**
    * Follows a viewer from its first packet that opens.
    * @param keyId - The key ID the viewer's packets are sealed under.
    * @param talkback - The viewer's talkback.
+   * @param header - The header the viewer's sink is written under, which has written nothing.
    */
-  constructor(keyId: bigint, talkback: SessionTalkback) {
+  constructor(keyId: bigint, talkback: SessionTalkback, header: SinkHeader) {
     this.keyId = keyId
     this.talkback = talkback
+    this.header = header
   }
 
   /**
@@ -594,7 +589,7 @@ export class ViewerVoice implements Disposable {
 
   // Follows a viewer from its first packet that opens, with a talkback of its own.
   private follow(keyId: bigint): Viewer {
-    const viewer = new Viewer(keyId, this.talkback(keyId))
+    const viewer = new Viewer(keyId, this.talkback(keyId), new SinkHeader(this.payloadType, this.werift))
 
     this.viewers.set(keyId, viewer)
     this.counts.viewers++
@@ -738,37 +733,13 @@ export class ViewerVoice implements Disposable {
     }
   }
 
-  /* Writes one opened packet of the stream that plays to its viewer's talkback, under the header the reader writes: the first played packet's own values,
-   * then the playing stream's own steps from its last opened packet, the sequence's taken within SEQUENCE_RANGE, and one sequence number at a change of
-   * stream, a replaced stream's first packet among them. The timestamp is the viewer's own packet's, since both of a viewer's streams count one clock:
-   * it runs on by the media time between packets and a moment not written stays a gap of its true length. The marker is set on the sink's first packet and
-   * wherever the viewer's own packet carried it. A packet is counted written once the sink was handed it, and a talkback the write leaves closed has its
-   * viewer's keys zeroed.
+  /* Writes one opened packet of the stream that plays to its viewer's talkback, under the header the viewer's SinkHeader writes, where a replaced stream's
+   * first packet is a change of stream. The timestamp is the viewer's own packet's, since both of a viewer's streams count one clock: it runs on by the
+   * media time between packets and a moment not written stays a gap of its true length. A packet is counted written once the sink was handed it, and a
+   * talkback the write leaves closed has its viewer's keys zeroed.
    */
   private write(viewer: Viewer, stream: VoiceStream, header: RtpHeader, frame: Buffer): void {
-    const first = !viewer.written
-    const written = viewer.written ??= {
-      sequenceNumber: header.sequenceNumber,
-      ssrc: header.ssrc,
-      stream,
-    }
-
-    if (written.stream !== stream) {
-      written.sequenceNumber = nextSequence(written.sequenceNumber)
-      written.stream = stream
-    } else if (!first) {
-      written.sequenceNumber = (written.sequenceNumber + (header.sequenceNumber - stream.sequenceNumber + SEQUENCE_RANGE) % SEQUENCE_RANGE) % SEQUENCE_RANGE
-    }
-
-    const rtpHeader = new this.werift.RtpHeader({
-      marker: marksPacket(false, true, first || header.marker),
-      payloadType: this.payloadType,
-      sequenceNumber: written.sequenceNumber,
-      ssrc: written.ssrc,
-      timestamp: header.timestamp,
-    })
-
-    if (viewer.talkback.write(new this.werift.RtpPacket(rtpHeader, frame).serialize())) {
+    if (viewer.talkback.write(viewer.header.packet(stream, header, frame))) {
       this.counts.written++
     }
 

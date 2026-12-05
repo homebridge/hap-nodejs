@@ -270,11 +270,12 @@ export interface TierStream extends ResourceScope {
 
 /**
  * One talker's handle, which `talkbackStarted` is handed: the sensor's UUID, and what the plugin registers on it for the talker, such as its decoder, as
- * {@link ResourceScope} sets out. The library releases every registration once where the talker's talkback ends: from away where the session stops holding
- * its viewer's key, removed by the hub or dropped past the store's bound; at its session's teardown, at home and from away; at home inside a sink's own
- * `write` that ends its session, by failing its tier's stream for one, before that `write` returns, and from away a turn later, at the session's teardown;
- * and at every decline, after which no packet is written. A viewer whose key the hub removes in one update and writes again in a later one is a new
- * talker, handed a handle of its own, and a key removed and written again within one update keeps its talker.
+ * {@link ResourceScope} sets out. The library releases every registration once where the talker's talkback ends: from away, where the session stops holding
+ * the key of a viewer that seals its voice, removed by the hub or dropped past the store's bound; at its session's teardown, at home and from away, where a
+ * browser's talker on a view sent without SFrame ends unless it was declined; at home inside a sink's own `write` that ends its session, by failing its
+ * tier's stream for one, before that `write` returns, and from away a turn later, at the session's teardown; and at every decline, after which no packet
+ * is written. A viewer whose key the hub removes in one update and writes again in a later one is a new talker, handed a handle of its own, and a key
+ * removed and written again within one update keeps its talker.
  *
  * @group Camera
  */
@@ -311,10 +312,11 @@ export interface TalkbackSink {
   /**
    * Takes one talkback packet: a plain RTP packet, header included, carrying {@link TALKBACK_PAYLOAD_TYPE}, the payload type of the sensor's audio, whose
    * format it carries. At home it is the packet exactly as the controller sent it once unprotected, with the controller's SSRC, sequence numbers and
-   * timestamps. From away the library writes each packet's RTP header itself, with that payload type, one SSRC for the sink and sequence numbers and
-   * timestamps that run on, the timestamps the viewer's own clock, which is why time not written stays a gap. The payload is the viewer's own Opus packet, whose
-   * bandwidth and length may change from one packet to the next, a packet holding 40 milliseconds where one at home holds 20, which a decoder reads from
-   * each packet. Packets are written as they arrive, which from away can be in clumps well behind their timestamps: a sink that plays live paces by the
+   * timestamps. From away the library writes each packet's RTP header itself, with that payload type, one SSRC for the sink, sequence numbers that run on
+   * and the timestamp of the viewer's own packet: a HomeKit viewer's streams count one clock, which is why time not written stays a gap, and a browser's
+   * stream counts its own, which a stream it sends on a new SSRC starts afresh. The payload is the viewer's own Opus packet, whose bandwidth and length may
+   * change from one packet to the next, a HomeKit viewer's packet holding 40 milliseconds where one at home holds 20, which a decoder reads from each
+   * packet. Packets are written as they arrive, which from away can be in clumps well behind their timestamps: a sink that plays live paces by the
    * timestamps. Each packet arrives in a buffer of its own, which the sink may keep, and the library holds no reference to it after the call. The call is
    * synchronous and the library waits for nothing. A sink whose decoder is still starting buffers or drops inside the sink. A throw, or the rejection
    * of a promise it returns, is a `plugin-failure` problem on the camera's channel, printed where nothing subscribes, and the session goes on.
@@ -418,13 +420,14 @@ export interface MultiTierStreamingDelegate {
   tierDemandStarted(stream: TierStream, signal: AbortSignal): void | Promise<void>
   /**
    * Called once for each talker, at home at a session's first talkback packet and from away at the first packet that says voice of each viewer the library
-   * follows, with the talker's {@link Talker}, and answers the sink that packet and every later one of that talker is written to, until the talker's
-   * talkback ends. At home that packet is the first that authenticates under the controller's audio key, and from away it is the first whose own Opus voice
-   * flag says voice, which a device sends as its talk goes on and before the first word. The silence a viewer sends as a view opens starts nothing. A
-   * viewer whose key the hub removes in one update and writes again in a later one is a new talker. While the camera's Speaker is muted the library writes
-   * no talkback packet to a sink and starts none, at home and from away: no packet starts a talker, and a sink already started stays started and is
-   * written again once the Speaker is unmuted. The call returns at once and takes no signal, since the library waits on nothing it answers. A plugin
-   * whose decoder takes time to start buffers or drops inside its sink.
+   * follows, a browser's on a view sent without SFrame among them, with the talker's {@link Talker}, and answers the sink that packet and every later one
+   * of that talker is written to, until the talker's talkback ends. At home that packet is the first that authenticates under the controller's audio key,
+   * and from away it is the first whose own Opus says voice, by the speech layer's voice flag or the transform layer's silence flag, which a device sends
+   * as its talk goes on and before the first word. The silence a viewer sends as a view opens starts nothing. A viewer whose key the hub removes in one
+   * update and writes again in a later one is a new talker. While the camera's Speaker is muted the library writes no talkback packet to a sink and starts
+   * none, at home and from away: no packet starts a talker, and a sink already started stays started and is written again once the Speaker is unmuted. The
+   * call returns at once and takes no signal, since the library waits on nothing it answers. A plugin whose decoder takes time to start buffers or drops
+   * inside its sink.
    *
    * The call registers on its talker what it makes for the talker, as it makes it, through {@link ResourceScope.use} and {@link ResourceScope.defer}, and
    * the library releases every registration once where the talker's talkback ends, as {@link Talker} sets out. It answers the sink itself, and every other
@@ -432,10 +435,10 @@ export interface MultiTierStreamingDelegate {
    * `plugin-failure` problem on the camera's channel as the call's failure; a promise, reported as such a problem once, which the library never awaits and
    * whose sink it never writes; and an answer with no `write` function, reported as such a problem once. Each decline releases what the call registered,
    * and what a promise's function registers after it is released as it is registered. A declined talker's later talkback packets are dropped, and a
-   * decline lasts the talker's whole time in the view, at home its session and from away for as long as the session holds the viewer's key, a key replaced
-   * under its ID included, and the library asks no second time. A delegate without this method takes no talkback at all. A camera publishes its Speaker
-   * exactly when its delegate has this method: a controller at home offers talkback to that camera, and a plugin builds each camera's delegate with the
-   * method where the camera has a speaker and without it elsewhere.
+   * decline lasts the talker's whole time in the view, at home its session and from away for as long as the session holds a sealing viewer's key, a key
+   * replaced under its ID included, or a browser's whole view, and the library asks no second time. A delegate without this method takes no talkback at
+   * all. A camera publishes its Speaker exactly when its delegate has this method: a controller at home offers talkback to that camera, and a plugin builds
+   * each camera's delegate with the method where the camera has a speaker and without it elsewhere.
    *
    * @example
    * A delegate given the method only for a camera that has a speaker, which means a camera without one publishes no Speaker:
