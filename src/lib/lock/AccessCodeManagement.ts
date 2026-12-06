@@ -392,7 +392,7 @@ export class AccessCodeManagement extends EventEmitter {
   // it until a restart.
   private callUnanswered = false
 
-  // Set as destroy begins, after which a late answer records nothing.
+  // Set as destroy begins, after which a late answer records nothing and setAccessCodes does nothing.
   private destroyed = false
 
   // The warning of the code lists read with an identifier skipped or repeated, by the rule of a repeated warning.
@@ -454,11 +454,15 @@ export class AccessCodeManagement extends EventEmitter {
    * Replaces the codes held with the codes on the lock, for codes which changed outside the Home app.
    * Configuration State goes up when they differ. {@link AccessCodeManagementEvent.ACCESS_CODES_UPDATED} is not emitted: it tells of the changes
    * the Home app makes. An entry whose identifier is not a whole number of 0 or more is skipped, and of entries that share an identifier the last is
-   * kept, each with a warning.
+   * kept, each with a warning. After {@link destroy} it does nothing, since the service may belong to another AccessCodeManagement by then.
    *
    * @param accessCodes - every code on the lock
    */
   public setAccessCodes(accessCodes: StoredAccessCode[]): void {
+    if (this.destroyed) {
+      return
+    }
+
     const next = this.readCodeList(accessCodes)
 
     if (next.size === this.accessCodes.size && [...next].every(([identifier, accessCode]) => this.accessCodes.get(identifier) === accessCode)) {
