@@ -211,6 +211,20 @@ export class DoorbellController extends CameraController {
     }
   }
 
+  /**
+   * The camera's plugin-supplied services and the doorbell service the plugin supplies as its own.
+   * @private
+   */
+  override pluginSuppliedServices(): Service[] {
+    const services = super.pluginSuppliedServices()
+
+    if (this.doorbellServiceExternallySupplied && this.doorbellService) {
+      services.push(this.doorbellService)
+    }
+
+    return services
+  }
+
   // eslint-disable-next-line unused-imports/no-unused-vars
   protected override migrateFromDoorbell(_serviceMap: ControllerServiceMap): boolean {
     return false

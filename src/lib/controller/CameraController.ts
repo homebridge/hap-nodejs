@@ -1916,6 +1916,25 @@ export class CameraController extends EventEmitter implements SerializableContro
     }
   }
 
+  /**
+   * The services the plugin supplies as its own, which a restored map leaves out even where one is a saved service the plugin handed back: each
+   * sensor the plugin supplied. The accessory keeps these at a restore, and removes every other service the map drops.
+   * @private
+   */
+  pluginSuppliedServices(): Service[] {
+    const services: Service[] = []
+
+    if (this.motionServiceExternallySupplied && this.motionService) {
+      services.push(this.motionService)
+    }
+
+    if (this.occupancyServiceExternallySupplied && this.occupancyService) {
+      services.push(this.occupancyService)
+    }
+
+    return services
+  }
+
   protected _initWithServices(serviceMap: CameraControllerServiceMap): { serviceMap: CameraControllerServiceMap, updated: boolean } {
     // Each capability reconciles its own keys, in this order: the sensor reconcilers link their services to the recording service the recording reconciler
     // adopts or creates, the recording service then drops the links to sensors that are no longer the camera's, and the capability key sweep follows every
