@@ -1,6 +1,8 @@
 import type { AccessCodeManagementDelegate, StoredAccessCode } from './AccessCodeManagement.js'
 
 import { Buffer } from 'node:buffer'
+import process from 'node:process'
+import { inspect } from 'node:util'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -94,6 +96,51 @@ function deferred<T = void>(): { promise: Promise<T>, resolve: (value: T) => voi
 /** The status of the first result in a response. */
 function status(response: string): number {
   return Number.parseInt(response.slice(-2), 16)
+}
+
+const HOUR = 60 * 60 * 1000
+
+/** A code list with a repeated identifier and identifiers which are not whole numbers of 0 or more, the codes it leaves held, and the one warning it raises. */
+const UNEVEN_LIST: StoredAccessCode[] = [
+  { identifier: 1, accessCode: '1111' },
+  { identifier: 1, accessCode: '2222' },
+  { identifier: -1, accessCode: '3333' },
+  { identifier: 1.5, accessCode: '4444' },
+  { identifier: 3, accessCode: '5555' },
+]
+const UNEVEN_LIST_TAKEN: StoredAccessCode[] = [
+  { identifier: 1, accessCode: '2222' },
+  { identifier: 3, accessCode: '5555' },
+]
+const UNEVEN_LIST_WARNING = '[Access Code] HAP-NodeJS skips the codes under the identifiers -1 and 1.5 in the access code list, because an identifier must be '
+  + 'a whole number of 0 or more. The access code list repeats the identifier 1, and HAP-NodeJS keeps the last code under a repeated identifier.'
+
+/**
+ * Reads a code list holding the given identifier beside `3:'5555'` through the constructor and through setAccessCodes, each throwing nothing and holding
+ * `3:'5555'` alone, and answers the warnings they print.
+ */
+function skippedListWarnings(identifier: unknown): unknown[] {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  const accessCodes: StoredAccessCode[] = [
+    { identifier: identifier as number, accessCode: '3333' },
+    { identifier: 3, accessCode: '5555' },
+  ]
+  const held = [
+    { identifier: 3, accessCode: '5555' },
+  ]
+  const management = seeded()
+  let built: AccessCodeManagement | undefined
+
+  expect(() => {
+    built = new AccessCodeManagement({ accessCodes })
+  }).not.toThrow()
+  expect(() => management.setAccessCodes(accessCodes)).not.toThrow()
+  expect(built?.getAccessCodes()).toEqual(held)
+  expect(management.getAccessCodes()).toEqual(held)
+
+  const warnings = warn.mock.calls.map(([line]) => line)
+  warn.mockRestore()
+  return warnings
 }
 
 describe('AccessCodeManagement', () => {
@@ -439,7 +486,31 @@ describe('AccessCodeManagement', () => {
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
       ])
-      expect(warn).toHaveBeenCalledOnce()
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[Access Code] The access code delegate answered an add with the identifier 7, but another code holds that '
+        + 'identifier. The code is answered as failed.')
+      warn.mockRestore()
+    })
+
+    it('should open each warning with the name of its service, or Access Code on the service it builds', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const delegate: AccessCodeManagementDelegate = {
+        handleAddRequest: async () => ({ status: AccessCodeResponseStatus.SUCCESS }),
+        handleUpdateRequest: async () => undefined,
+        handleRemoveRequest: async () => undefined,
+      }
+
+      const built = new AccessCodeManagement({ delegate })
+      const named = new AccessCodeManagement({
+        delegate,
+        service: new Service.AccessCode('Keypad'),
+      })
+
+      expect(status(await write(built, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.UNKNOWN)
+      expect(status(await write(named, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.UNKNOWN)
+      expect(warn.mock.calls).toEqual([
+        ['[Access Code] The access code delegate answered an add with success but no identifier. The code is answered as failed.'],
+        ['[Keypad] The access code delegate answered an add with success but no identifier. The code is answered as failed.'],
+      ])
       warn.mockRestore()
     })
 
@@ -541,20 +612,111 @@ describe('AccessCodeManagement', () => {
       expect(listener).not.toHaveBeenCalled()
     })
 
-    it('should refuse two codes with one identifier, or an identifier which is not a whole number of 0 or more', () => {
+    it('should skip an identifier which is not a whole number of 0 or more and keep the last code of a repeated one, warning once and throwing nothing', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const management = seeded()
+      const configurationState = () => management.getService().getCharacteristic(Characteristic.ConfigurationState).value
+
+      expect(() => management.setAccessCodes(UNEVEN_LIST)).not.toThrow()
+      expect(management.getAccessCodes()).toEqual(UNEVEN_LIST_TAKEN)
+      expect(warn).toHaveBeenCalledExactlyOnceWith(UNEVEN_LIST_WARNING)
+      expect(configurationState()).toBe(1)
+
+      vi.advanceTimersByTime(HOUR)
+      management.setAccessCodes([
+        { identifier: 4, accessCode: '6666' },
+      ])
+      expect(warn).toHaveBeenCalledOnce()
+      warn.mockRestore()
+    })
+
+    it('should read the code list given to the constructor as it reads one given here, a clean list warning nothing', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const management = new AccessCodeManagement({ accessCodes: UNEVEN_LIST })
+
+      expect(management.getAccessCodes()).toEqual(UNEVEN_LIST_TAKEN)
+      expect(warn).toHaveBeenCalledExactlyOnceWith(UNEVEN_LIST_WARNING)
+
+      expect(seeded().getAccessCodes()).toHaveLength(3)
+      expect(warn).toHaveBeenCalledOnce()
+      warn.mockRestore()
+    })
+
+    it('should warn of a code list with a skipped identifier only once in the hour, and then with the count of such lists since the last warning', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const management = seeded()
+      const skipped = '[Access Code] HAP-NodeJS skips the code under the identifier -1 in the access code list, because an identifier must be a whole number '
+        + 'of 0 or more.'
+
+      management.setAccessCodes([
+        { identifier: -1, accessCode: '3333' },
+      ])
+      vi.advanceTimersByTime(HOUR - 1)
+      management.setAccessCodes([
+        { identifier: -1, accessCode: '3333' },
+        { identifier: 2, accessCode: '4444' },
+      ])
+      expect(warn).toHaveBeenCalledOnce()
+
+      vi.advanceTimersByTime(1)
+      management.setAccessCodes([
+        { identifier: -1, accessCode: '3333' },
+      ])
+      expect(warn.mock.calls).toEqual([
+        [skipped],
+        [`${skipped} HAP-NodeJS has read 2 such lists since the last warning.`],
+      ])
+      warn.mockRestore()
+    })
+
+    it('should skip an identifier which is not a number, its warning showing it with its type', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const management = seeded()
 
-      expect(() => management.setAccessCodes([
-        { identifier: 1, accessCode: '1111' },
-        { identifier: 1, accessCode: '2222' },
-      ])).toThrow()
-      expect(() => management.setAccessCodes([
-        { identifier: -1, accessCode: '1111' },
-      ])).toThrow()
-      expect(() => management.setAccessCodes([
-        { identifier: 1.5, accessCode: '1111' },
-      ])).toThrow()
-      expect(management.getAccessCodes()).toHaveLength(3)
+      management.setAccessCodes([
+        { identifier: '3' as unknown as number, accessCode: '5555' },
+      ])
+      expect(management.getAccessCodes()).toEqual([])
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[Access Code] HAP-NodeJS skips the code under the identifier \'3\' in the access code list, because an '
+        + 'identifier must be a whole number of 0 or more.')
+      warn.mockRestore()
+    })
+
+    it('should skip an identifier whose inspect hook throws without running the hook, and throw nothing', () => {
+      const warnings = skippedListWarnings({
+        [inspect.custom]: () => {
+          throw new Error('The inspect hook ran.')
+        },
+      })
+
+      expect(warnings).toEqual(Array.from({ length: 2 }, () => expect.stringMatching(/^\[Access Code\] HAP-NodeJS skips the code under the identifier \{/)))
+    })
+
+    it('should name once an identifier several skipped entries share, counting the codes by entry', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      seeded().setAccessCodes([
+        { identifier: -1, accessCode: '3333' },
+        { identifier: -1, accessCode: '4444' },
+      ])
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[Access Code] HAP-NodeJS skips the codes under the identifier -1 in the access code list, because an '
+        + 'identifier must be a whole number of 0 or more.')
+      warn.mockRestore()
+    })
+
+    it('should skip an identifier whose tag cannot be read, naming it as inspect renders it or by a constant text, and throw nothing', () => {
+      const warnings = skippedListWarnings({
+        get [Symbol.toStringTag](): string {
+          throw new Error('The tag cannot be read.')
+        },
+      })
+
+      // inspect cannot render this identifier on Node 22, the one engine on which the constant text prints
+      const named = process.versions.node.startsWith('22.')
+        ? /^\[Access Code\] HAP-NodeJS skips the code under the identifier a value that could not be rendered in the access code list, /
+        : /^\[Access Code\] HAP-NodeJS skips the code under the identifier \S/
+
+      expect(warnings).toEqual(Array.from({ length: 2 }, () => expect.stringMatching(named)))
     })
   })
 })
