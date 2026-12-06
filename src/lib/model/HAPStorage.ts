@@ -4,15 +4,56 @@ import { accessSync, constants } from 'node:fs'
 import { HAPFileStorage } from './HAPFileStorage.js'
 
 /**
+ * What HAP-NodeJS needs from the store that keeps its records: the pairing record, the identifier cache, controller data and recording provisioning.
+ * {@link HAPFileStorage} is the library's own. An application that keeps these records in a store of its own hands it over with
+ * {@link HAPStorage.setStorage}.
+ *
+ * Values are plain JSON-serializable objects. Keys are plain file names, such as `AccessoryInfo.AABBCCDDEEFF.json`.
+ *
+ * @group Model
+ */
+export interface HAPStore {
+  /** The value stored under the key, or `undefined` where there is none. Read at once, from memory. */
+  getItem: (key: string) => any
+  /** Stores the value. The promise settles once the value is saved, and rejects where the save failed. */
+  setItem: (key: string, value: any) => Promise<void>
+  /** Removes the value. The promise settles once the removal is saved, and rejects where it failed. */
+  removeItem: (key: string) => Promise<void>
+  /**
+   * Settles once the key's present state is saved, at once where nothing is pending. A store that saves at its return answers with a settled promise.
+   * The library asks it for a record that did not change, and answers a hub only once it settles.
+   */
+  settled: (key: string) => Promise<void>
+  /** Settles once every save pending at this call is done or has failed. It never rejects. The library awaits it in an unpublish and a destroy. */
+  idle: () => Promise<void>
+  /**
+   * Marks a key whose value is not a record of its kind: the key reads as missing from then on. Keep the old value somewhere apart (the library's
+   * own store renames its file) rather than delete it, as it can hold a pairing.
+   */
+  markUnreadable: (key: string) => void
+}
+
+// The methods setStorage() checks, in the order a refusal names them.
+const STORE_METHODS = [
+  'getItem',
+  'setItem',
+  'removeItem',
+  'settled',
+  'idle',
+  'markUnreadable',
+] as const
+
+/**
  * @group Model
  */
 export class HAPStorage {
   private static readonly INSTANCE = new HAPStorage()
 
   private localStore?: HAPFileStorage
+  private customStore?: HAPStore
   private customStoragePath?: string
 
-  public static storage(): HAPFileStorage {
+  public static storage(): HAPStore {
     return this.INSTANCE.storage()
   }
 
@@ -20,7 +61,22 @@ export class HAPStorage {
     this.INSTANCE.setCustomStoragePath(path)
   }
 
-  public storage(): HAPFileStorage {
+  /**
+   * Hands HAP-NodeJS a store of the application's own, which keeps every record the library saves in place of the files in `persist/`. Call it once,
+   * before anything is published or loaded.
+   *
+   * @throws TypeError where the store lacks a method of {@link HAPStore}, naming each one it lacks.
+   * @throws Error where the library's store is already in use, or a store or a custom storage path was set before.
+   */
+  public static setStorage(store: HAPStore): void {
+    this.INSTANCE.setStorage(store)
+  }
+
+  public storage(): HAPStore {
+    if (this.customStore) {
+      return this.customStore
+    }
+
     if (!this.localStore) {
       const localStore = new HAPFileStorage()
 
@@ -87,7 +143,26 @@ export class HAPStorage {
     if (this.localStore) {
       throw new Error('Cannot change storage path after it has already been initialized!')
     }
+    if (this.customStore) {
+      throw new Error('Cannot set a storage path: HAPStorage.setStorage() handed over a store of its own.')
+    }
 
     this.customStoragePath = path
+  }
+
+  public setStorage(store: HAPStore): void {
+    const missing = STORE_METHODS.filter(name => typeof (store as unknown as Record<string, unknown> | undefined)?.[name] !== 'function')
+    if (missing.length > 0) {
+      throw new TypeError(`The store handed to HAPStorage.setStorage() has no ${missing.join(', ')}. `
+        + 'See HAPStore for what each one does.')
+    }
+    if (this.localStore || this.customStore) {
+      throw new Error('Cannot change storage after it has already been initialized!')
+    }
+    if (this.customStoragePath) {
+      throw new Error('Cannot hand over a store after HAPStorage.setCustomStoragePath() set a storage path.')
+    }
+
+    this.customStore = store
   }
 }

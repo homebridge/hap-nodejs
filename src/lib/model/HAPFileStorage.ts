@@ -1,3 +1,5 @@
+import type { HAPStore } from './HAPStorage.js'
+
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -128,7 +130,7 @@ const UNSUPPORTED_METHODS = [
  *
  * @group Model
  */
-export class HAPFileStorage {
+export class HAPFileStorage implements HAPStore {
   // node-persist 0.0.12 default: the relative directory "persist", resolved against the current working directory
   private dir = 'persist'
 
