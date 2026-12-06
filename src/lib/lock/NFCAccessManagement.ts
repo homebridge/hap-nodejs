@@ -311,8 +311,9 @@ export class NFCAccessManagement extends EventEmitter {
   public destroy(): void {
     this.removeAllListeners()
 
-    this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint).removeOnSet()
-    this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint).releaseTransientAnswers()
+    this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint)
+      .removeOnSet()
+      .releaseTransientAnswers()
   }
 
   private handleControlPointWrite(value: string): string {

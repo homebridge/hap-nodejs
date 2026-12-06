@@ -496,8 +496,9 @@ export class AccessCodeManagement extends EventEmitter {
     }
     this.pendingWrites.clear()
 
-    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint).removeOnSet()
-    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint).releaseTransientAnswers()
+    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint)
+      .removeOnSet()
+      .releaseTransientAnswers()
   }
 
   /**
