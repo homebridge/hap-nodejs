@@ -2,11 +2,14 @@ import type { AccessCode as AccessCodeService } from '../definitions/index.js'
 
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
+import { inspect } from 'node:util'
 
 import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { counted, nounFor } from '../util/counted.js'
 import { HapStatusError } from '../util/hapStatusError.js'
+import { RepeatedWarning } from '../util/repeatedWarning.js'
 import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../util/request-util.js'
 import * as tlv from '../util/tlv.js'
 
@@ -37,6 +40,22 @@ enum AccessCodeControlResponseTypes {
 
 /** The only character set HomeKit defines: the digits 0 to 9. */
 const CHARACTER_SET_ARABIC_NUMERALS = 0x01
+
+/** Joins the identifiers a warning names into one phrase, as "-1, 1.5, and '3'". */
+const IDENTIFIER_LIST = new Intl.ListFormat('en', { type: 'conjunction' })
+
+/**
+ * Renders an identifier a code list's warning names as `inspect` renders it with the value's own inspect hook off, since that hook is code a plugin's
+ * value carries. A value `inspect` still cannot render reads as the constant text `renderThrown` gives one, which keeps the warning from throwing.
+ * `renderThrown` is not this render, because it prints a string bare and the warning shows an identifier's type.
+ */
+function renderIdentifier(identifier: unknown): string {
+  try {
+    return inspect(identifier, { customInspect: false })
+  } catch {
+    return 'a value that could not be rendered'
+  }
+}
 
 /**
  * What the Home app asks of the lock in one write to the Access Code Control Point.
@@ -107,7 +126,10 @@ export interface AccessCodeManagementOptions {
   maximumLength?: number
   /** How many codes the lock can hold. Default 16. */
   maximumAccessCodes?: number
-  /** The codes already on the lock, for example the ones saved before a restart. */
+  /**
+   * The codes already on the lock, for example the ones saved before a restart. An entry whose identifier is not a whole number of 0 or more is skipped,
+   * and of entries that share an identifier the last is kept, each with a warning.
+   */
   accessCodes?: StoredAccessCode[]
   /** Supply your own instance to sideload the AccessCode service. */
   service?: AccessCodeService
@@ -265,12 +287,15 @@ export class AccessCodeManagement extends EventEmitter {
   private readonly maximumLength: number
   private readonly maximumAccessCodes: number
 
-  private readonly accessCodes = new Map<number, string>()
+  private readonly accessCodes: Map<number, string>
 
   private readonly delegate?: AccessCodeManagementDelegate
   // The delegate's writes, one at a time, and the aborts of those not yet answered
   private writeQueue: Promise<unknown> = Promise.resolve()
   private readonly pendingWrites = new Set<AbortController>()
+
+  // The warning of the code lists read with an identifier skipped or repeated, by the rule of a repeated warning.
+  private readonly codeListWarnings = new RepeatedWarning()
 
   /**
    * A counter which goes up by one whenever the codes change.
@@ -289,12 +314,11 @@ export class AccessCodeManagement extends EventEmitter {
     this.minimumLength = options.minimumLength ?? 4
     this.maximumLength = options.maximumLength ?? 8
     this.maximumAccessCodes = options.maximumAccessCodes ?? 16
-    for (const { identifier, accessCode } of options.accessCodes ?? []) {
-      this.accessCodes.set(identifier, accessCode)
-    }
     this.delegate = options.delegate
 
+    // The service comes first, so a warning of the code list carries its name.
     this.accessCodeService = options.service || new Service.AccessCode()
+    this.accessCodes = this.readCodeList(options.accessCodes ?? [])
     this.setupServiceHandlers()
   }
 
@@ -328,22 +352,13 @@ export class AccessCodeManagement extends EventEmitter {
   /**
    * Replaces the codes held with the codes on the lock, for codes which changed outside the Home app.
    * Configuration State goes up when they differ. {@link AccessCodeManagementEvent.ACCESS_CODES_UPDATED} is not emitted: it tells of the changes
-   * the Home app makes.
+   * the Home app makes. An entry whose identifier is not a whole number of 0 or more is skipped, and of entries that share an identifier the last is
+   * kept, each with a warning.
    *
    * @param accessCodes - every code on the lock
-   * @throws Error when an identifier is not a whole number of 0 or more, or two codes share one
    */
   public setAccessCodes(accessCodes: StoredAccessCode[]): void {
-    const next = new Map<number, string>()
-    for (const { identifier, accessCode } of accessCodes) {
-      if (!Number.isSafeInteger(identifier) || identifier < 0) {
-        throw new Error(`An access code identifier must be a whole number of 0 or more, not ${identifier}`)
-      }
-      if (next.has(identifier)) {
-        throw new Error(`Two access codes share the identifier ${identifier}`)
-      }
-      next.set(identifier, accessCode)
-    }
+    const next = this.readCodeList(accessCodes)
 
     if (next.size === this.accessCodes.size && [...next].every(([identifier, accessCode]) => this.accessCodes.get(identifier) === accessCode)) {
       return
@@ -371,6 +386,66 @@ export class AccessCodeManagement extends EventEmitter {
     this.pendingWrites.clear()
 
     this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint).removeOnSet()
+  }
+
+  /**
+   * Reads a code list, the constructor's and {@link setAccessCodes}' alike, in order: an entry whose identifier is not a whole number of 0 or more is
+   * skipped, an entry whose identifier an earlier entry holds replaces it, and every other entry is taken. A list with a skipped or a repeated identifier
+   * counts once toward the warning of code lists.
+   */
+  private readCodeList(accessCodes: StoredAccessCode[]): Map<number, string> {
+    const codes = new Map<number, string>()
+    const skipped: unknown[] = []
+    const repeated = new Set<number>()
+
+    for (const { identifier, accessCode } of accessCodes) {
+      if (!Number.isSafeInteger(identifier) || identifier < 0) {
+        skipped.push(identifier)
+        continue
+      }
+      if (codes.has(identifier)) {
+        repeated.add(identifier)
+      }
+      codes.set(identifier, accessCode)
+    }
+
+    if (skipped.length > 0 || repeated.size > 0) {
+      this.codeListWarning(skipped, [...repeated])
+    }
+
+    return codes
+  }
+
+  /**
+   * Warns of a code list read with skipped or repeated identifiers, by the rule of a repeated warning: at the first such list, and after it only once the
+   * interval has passed since the last warning, then naming how many such lists were read since it, this one among them. Each identifier is named once,
+   * as {@link renderIdentifier} renders it, so one that is not a number shows its type, and no code is named; the skipped codes are counted by entry.
+   */
+  private codeListWarning(skipped: unknown[], repeated: number[]): void {
+    const due = this.codeListWarnings.occur()
+
+    if (due === undefined) {
+      return
+    }
+
+    const sentences = [`[${this.warningName()}]`]
+
+    if (skipped.length > 0) {
+      const names = [
+        ...new Set(skipped.map(renderIdentifier)),
+      ]
+      sentences.push(`HAP-NodeJS skips the ${nounFor(skipped.length, 'code')} under the ${nounFor(names.length, 'identifier')} ${IDENTIFIER_LIST.format(names)} `
+        + 'in the access code list, because an identifier must be a whole number of 0 or more.')
+    }
+    if (repeated.length > 0) {
+      sentences.push(`The access code list repeats the ${nounFor(repeated.length, 'identifier')} ${IDENTIFIER_LIST.format(repeated.map(renderIdentifier))}, `
+        + 'and HAP-NodeJS keeps the last code under a repeated identifier.')
+    }
+    if (due.since !== undefined) {
+      sentences.push(`HAP-NodeJS has read ${counted(due.since, 'such list')} since the last warning.`)
+    }
+
+    console.warn(sentences.join(' '))
   }
 
   /**
@@ -542,9 +617,14 @@ export class AccessCodeManagement extends EventEmitter {
             status: this.failureStatus(answer.status),
           }
         }
-        if (!Number.isSafeInteger(answer.identifier) || answer.identifier < 0 || this.accessCodes.has(answer.identifier)) {
-          console.warn(`[${this.accessCodeService.displayName}] The access code delegate answered an add with the identifier ${answer.identifier}, `
-            + 'which is not a whole number of 0 or more, or belongs to another code. The code is answered as failed.')
+        if (!Number.isSafeInteger(answer.identifier) || answer.identifier < 0) {
+          console.warn(`[${this.warningName()}] The access code delegate answered an add with the identifier ${answer.identifier}, but that identifier is not a `
+            + 'whole number of 0 or more. The code is answered as failed.')
+          return { accessCode, status: AccessCodeResponseStatus.UNKNOWN }
+        }
+        if (this.accessCodes.has(answer.identifier)) {
+          console.warn(`[${this.warningName()}] The access code delegate answered an add with the identifier ${answer.identifier}, but another code holds `
+            + 'that identifier. The code is answered as failed.')
           return { accessCode, status: AccessCodeResponseStatus.UNKNOWN }
         }
 
@@ -589,11 +669,18 @@ export class AccessCodeManagement extends EventEmitter {
    */
   private failureStatus(status: AccessCodeResponseStatus): AccessCodeResponseStatus {
     if (status === AccessCodeResponseStatus.SUCCESS) {
-      console.warn(`[${this.accessCodeService.displayName}] The access code delegate answered an add with success but no identifier. `
+      console.warn(`[${this.warningName()}] The access code delegate answered an add with success but no identifier. `
         + 'The code is answered as failed.')
       return AccessCodeResponseStatus.UNKNOWN
     }
     return status
+  }
+
+  /**
+   * The name each warning opens with: the service's display name, or `Access Code` for a service with none, as the service the management builds is.
+   */
+  private warningName(): string {
+    return this.accessCodeService.displayName || 'Access Code'
   }
 
   private raiseConfigurationState(): void {
