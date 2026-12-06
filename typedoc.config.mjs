@@ -25,14 +25,6 @@ const config = {
     invalidLink: true,
     notExported: true,
   },
-  blockTags: [
-    '@deprecated',
-    '@example',
-    '@group',
-    '@param',
-    '@returns',
-    '@since',
-  ],
 }
 
 export default config
