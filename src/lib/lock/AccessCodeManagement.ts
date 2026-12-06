@@ -477,6 +477,7 @@ export class AccessCodeManagement extends EventEmitter {
    * It unregisters the SET handler it has associated with the given AccessCode service.
    * It removes all event handlers which were registered to this object.
    * It aborts the signal of every write the delegate has not answered.
+   * It releases the answers the control point holds for its writers.
    */
   public destroy(): void {
     this.destroyed = true
@@ -488,6 +489,7 @@ export class AccessCodeManagement extends EventEmitter {
     this.pendingWrites.clear()
 
     this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint).removeOnSet()
+    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint).releaseTransientAnswers()
   }
 
   /**

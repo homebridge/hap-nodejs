@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
+import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as tlv from '../util/tlv.js'
 import { encodeHardwareFinish, HomeKeyFinish, NFCAccessManagement, NFCAccessManagementEvent } from './NFCAccessManagement.js'
 
@@ -105,6 +106,21 @@ describe('NFCAccessManagement', () => {
       expect(holdsKey(controlPoint.value)).toBe(false)
       expect(holdsKey(Characteristic.serialize(controlPoint).value)).toBe(false)
       expect(controlPoint.props).toMatchObject({ transient: true, sensitive: true })
+    })
+
+    it('should release the answer it holds for the controller which wrote when destroyed', async () => {
+      const management = new NFCAccessManagement()
+      const controlPoint = management.getService().getCharacteristic(Characteristic.NFCAccessControlPoint)
+      const writer = buildEmitterConnection()
+
+      const answer = await controlPoint.handleSetRequest(addReaderKey(), writer)
+      expect(answer).not.toBe('')
+      expect(await controlPoint.handleGetRequest(writer)).toBe(answer)
+      expect(writer.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
+
+      management.destroy()
+      expect(await controlPoint.handleGetRequest(writer)).toBe('')
+      expect(writer.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
     })
   })
 
