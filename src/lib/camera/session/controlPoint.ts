@@ -1,8 +1,8 @@
 import type { Characteristic } from '../../Characteristic.js'
 import type { Service } from '../../Service.js'
+import type { CommandQueue } from '../../util/commandQueue.js'
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { DebugWriter } from '../diagnostics/CameraReporter.js'
-import type { CommandQueue } from './CommandQueue.js'
 
 import { HAPStatus } from '../../HAPServer.js'
 import { errorMessage } from '../../util/errors.js'

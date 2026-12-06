@@ -15,6 +15,7 @@ import ciao, { ServiceEvent, ServiceType } from '@homebridge/ciao'
 import dbus, { variantValue } from 'dbus-native'
 import createDebug from 'debug'
 
+import { CommandQueue } from './util/commandQueue.js'
 import { errorStack } from './util/errors.js'
 import { PromiseTimeout } from './util/promise-utils.js'
 
@@ -691,7 +692,11 @@ export class ResolvedAdvertiser extends EventEmitter implements Advertiser {
 
   private bus?: MessageBus
   private path?: string
-  private queue: Promise<void> = Promise.resolve()
+  /**
+   * systemd-resolved can't change a record, so an update is "unregister, then register again".
+   * Every operation waits for the one before it, otherwise two updates at once would both register the service.
+   */
+  private readonly queue = new CommandQueue()
 
   constructor(accessoryInfo: AccessoryInfo) {
     super()
@@ -716,16 +721,6 @@ export class ResolvedAdvertiser extends EventEmitter implements Advertiser {
     this.port = port
   }
 
-  /**
-   * systemd-resolved can't change a record, so an update is "unregister, then register again".
-   * Every operation waits for the one before it, otherwise two updates at once would both register the service.
-   */
-  private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(task)
-    this.queue = result.then(() => undefined, () => undefined)
-    return result
-  }
-
   public async startAdvertising(): Promise<void> {
     if (this.port == null) {
       throw new Error('Tried starting systemd-resolved advertisement without initializing port!')
@@ -736,7 +731,7 @@ export class ResolvedAdvertiser extends EventEmitter implements Advertiser {
 
     debug(`Starting to advertise '${this.accessoryInfo.displayName}' using systemd-resolved backend!`)
 
-    await this.enqueue(() => this.registerService())
+    await this.queue.run(() => this.registerService())
   }
 
   private async registerService(): Promise<void> {
@@ -780,7 +775,7 @@ export class ResolvedAdvertiser extends EventEmitter implements Advertiser {
 
     // Currently, systemd-resolved has no way to update an existing record.
     try {
-      await this.enqueue(async () => {
+      await this.queue.run(async () => {
         await this.unregisterService()
         await this.registerService()
       })
@@ -811,7 +806,7 @@ export class ResolvedAdvertiser extends EventEmitter implements Advertiser {
       throw new Error('Tried to destroy systemd-resolved advertisement on a destroyed advertiser!')
     }
 
-    await this.enqueue(async () => {
+    await this.queue.run(async () => {
       await this.unregisterService()
 
       this.bus?.connection.stream.destroy()

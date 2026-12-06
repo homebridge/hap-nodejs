@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { deferred, settle } from '../../../test-utils/settle.js'
-import { CommandQueue } from './CommandQueue.js'
+import { deferred, settle } from '../../test-utils/settle.js'
+import { CommandQueue } from './commandQueue.js'
 
 // A command that records its start and settles only when its test releases it.
 function heldCommand<T>(log: string[], name: string): { command: () => Promise<T>, resolve: (value: T) => void, reject: (reason: Error) => void } {
