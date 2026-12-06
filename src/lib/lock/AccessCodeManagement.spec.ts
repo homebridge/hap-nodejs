@@ -51,6 +51,11 @@ function answers(response: string): { identifier?: number, status: number }[] {
   })
 }
 
+/** The name an operation has in the set. */
+function operationName(operation: AccessCodeOperation): string | undefined {
+  return Object.entries(AccessCodeOperation).find(([, value]) => value === operation)?.[0]
+}
+
 /** A lock which holds its codes itself, and records what its delegate is asked. Each added code gets the next identifier from 20 on. */
 function cloudLock(delegate: Partial<AccessCodeManagementDelegate> = {}, accessCodes: StoredAccessCode[] = [
   { identifier: 7, accessCode: '1234' },
@@ -59,7 +64,7 @@ function cloudLock(delegate: Partial<AccessCodeManagementDelegate> = {}, accessC
   let next = 20
   const full: AccessCodeManagementDelegate = {
     prepareRequest: (operation) => {
-      calls.push(`prepare ${AccessCodeOperation[operation]}`)
+      calls.push(`prepare ${operationName(operation)}`)
     },
     handleAddRequest: async (accessCode) => {
       calls.push(`add ${accessCode}`)
@@ -207,6 +212,16 @@ describe('AccessCodeManagement', () => {
       expect(status(await add('5555'))).toBe(AccessCodeResponseStatus.SUCCESS)
       expect(status(await add('6666'))).toBe(AccessCodeResponseStatus.EXCEEDED_MAXIMUM_ALLOWED_ACCESS_CODES)
       expect(management.getAccessCodes().map(code => code.accessCode)).toEqual(['1234', '5555'])
+    })
+
+    it('should name each operation of a write once, with no name read back from its number', () => {
+      expect(AccessCodeOperation).toStrictEqual({
+        LIST: 1,
+        READ: 2,
+        ADD: 3,
+        UPDATE: 4,
+        REMOVE: 5,
+      })
     })
 
     it('should answer "invalid request" for an unknown operation or a broken value, and still echo the operation', async () => {

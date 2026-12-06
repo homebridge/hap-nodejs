@@ -41,14 +41,23 @@ const CHARACTER_SET_ARABIC_NUMERALS = 0x01
 /**
  * What the Home app asks of the lock in one write to the Access Code Control Point.
  *
+ * @enum
  * @group Lock
  */
-export enum AccessCodeOperation {
-  LIST = 1,
-  READ = 2,
-  ADD = 3,
-  UPDATE = 4,
-  REMOVE = 5,
+export const AccessCodeOperation = {
+  LIST: 1,
+  READ: 2,
+  ADD: 3,
+  UPDATE: 4,
+  REMOVE: 5,
+} as const
+
+export type AccessCodeOperation = (typeof AccessCodeOperation)[keyof typeof AccessCodeOperation]
+
+const ACCESS_CODE_OPERATION_VALUES: ReadonlySet<number> = new Set<number>(Object.values(AccessCodeOperation))
+
+function isAccessCodeOperation(operation: number): operation is AccessCodeOperation {
+  return ACCESS_CODE_OPERATION_VALUES.has(operation)
 }
 
 /**
@@ -451,7 +460,7 @@ export class AccessCodeManagement extends EventEmitter {
    */
   private async handleDelegatedWrite(delegate: AccessCodeManagementDelegate, value: string): Promise<string> {
     const { operation, requests } = this.decodeWrite(value)
-    if (requests === undefined || operation === undefined || !(operation in AccessCodeOperation)) {
+    if (requests === undefined || operation === undefined || !isAccessCodeOperation(operation)) {
       return this.encodeResponse(operation, [
         { status: AccessCodeResponseStatus.INVALID_REQUEST },
       ]).toString('base64')
