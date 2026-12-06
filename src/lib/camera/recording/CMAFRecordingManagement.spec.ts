@@ -325,9 +325,10 @@ interface ClipCamera extends AsyncDisposable {
   writer: ProducerReferenceTimeWriter
 }
 
-// What a clip camera is made with beside its mock's options: whether it holds a Camera Key, the tiers it records, the reporter its management reports
-// through, and whether its recording carries sound.
+// What a clip camera is made with beside its mock's options: the UUID of its accessory, which names its record, whether it holds a Camera Key, the tiers
+// it records, the reporter its management reports through, and whether its recording carries sound.
 interface ClipCameraOptions {
+  accessoryUUID?: string
   key?: boolean
   recorded?: CMAFRecordingManagementOptions['recorded']
   reporter?: CameraReporter
@@ -342,11 +343,17 @@ function tracksOf(sound: boolean, video = VIDEO): TrackFixture[] {
     : [video]
 }
 
-// A clip camera, recording one High tier unless it is given its tiers, its management reporting through the reporter given, by default one of no camera,
-// which means each problem prints its bare sentence, and its recording stating the video alone unless it has sound.
-async function clipCamera(
-  { key = true, recorded = RECORDED_HIGH, reporter = detachedReporter(), sound = false, ...mockOptions }: MockIngestServerOptions & ClipCameraOptions = {},
-): Promise<ClipCamera> {
+// A clip camera, its accessory CAMERA unless it is given its own, recording one High tier unless it is given its tiers, its management reporting through
+// the reporter given, by default one of no camera, which means each problem prints its bare sentence, and its recording stating the video alone unless it
+// has sound.
+async function clipCamera({
+  accessoryUUID = CAMERA,
+  key = true,
+  recorded = RECORDED_HIGH,
+  reporter = detachedReporter(),
+  sound = false,
+  ...mockOptions
+}: MockIngestServerOptions & ClipCameraOptions = {}): Promise<ClipCamera> {
   const connection = buildEmitterConnection()
   const feed = new ServedRecordings(QUIET_FEED)
   const policy = new OperatingModePolicy()
@@ -373,7 +380,7 @@ async function clipCamera(
 
   management.handleAccessoryContext({
     accessoryInformation: information,
-    accessoryUUID: CAMERA,
+    accessoryUUID,
     published: true,
     username: USERNAME,
   })
@@ -2513,6 +2520,26 @@ describe('cMAFRecordingManagement', () => {
       expect(camera.mock.requests).toEqual([])
     })
 
+    it('refuses a Start, uploading nothing, while the camera holds a publishing point and no upload credential, warning why', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      await using camera = await clipCamera({
+        reporter: namedReporter('Front Door'),
+      })
+
+      serve(camera)
+      await judge(camera, 0)
+      await write(camera.management, Characteristic.CameraClientCertificate, '', camera.connection)
+
+      const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
+
+      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[Front Door] No clip is uploaded, because the camera holds no upload credential or no publishing point from a '
+        + 'home hub.')
+      expect(lines).toEqual(['Buffer Upload Command refuses a Start while the camera holds no upload credential or no publishing point from a home hub.'])
+      expect(camera.mock.requests).toEqual([])
+    })
+
     it('refuses a Start with no warning while recording is disallowed on a camera holding no publishing point', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
@@ -3620,7 +3647,9 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('keeps the record cleared at an unpairing\'s reset when a clip\'s cancel takes the counter across the half step', async () => {
-      await using camera = await clipCamera()
+      const accessoryUUID = uuid.generate('clip camera whose cancel at a reset crosses the half step')
+
+      await using camera = await clipCamera({ accessoryUUID })
       const sequenceNumber = camera.management.services.buffer.getCharacteristic(Characteristic.BufferEventSequenceNumber)
 
       serve(camera)
@@ -3634,19 +3663,21 @@ describe('cMAFRecordingManagement', () => {
 
       await startAt(camera, placeOf(camera, 0))
 
-      const { clipMark } = RecordingProvisioning.load(USERNAME, CAMERA)!
+      const { clipMark } = RecordingProvisioning.load(USERNAME, accessoryUUID)!
 
       // The accessory clears the record to its marks before it resets its controllers, which is why the reset meets a record changed behind the management.
       RecordingProvisioning.clearProvisioning(USERNAME)
       camera.management.handleFactoryReset()
 
       // The cancel's save moved the sequence mark: the record was written during the reset, and it holds the marks alone.
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)).toStrictEqual({ clipMark, sequenceMark: SKIP_AHEAD / 2n })
+      expect(RecordingProvisioning.load(USERNAME, accessoryUUID)).toStrictEqual({ clipMark, sequenceMark: SKIP_AHEAD / 2n })
       expect(await needsUpdate(camera.management, camera.connection)).toBe(true)
     })
 
     it('writes the marks alone into a record cleared behind the management when a motion edge takes the counter across the half step', async () => {
-      await using camera = await clipCamera()
+      const accessoryUUID = uuid.generate('clip camera whose motion edge crosses the half step')
+
+      await using camera = await clipCamera({ accessoryUUID })
       const sequenceNumber = camera.management.services.buffer.getCharacteristic(Characteristic.BufferEventSequenceNumber)
 
       // The counter also numbers the error event an overflow queues, which is why the loop drives edges until the counter is one short of the half step.
@@ -3657,18 +3688,20 @@ describe('cMAFRecordingManagement', () => {
       RecordingProvisioning.clearProvisioning(USERNAME)
       camera.management.motionChanged(true)
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)).toStrictEqual({ sequenceMark: SKIP_AHEAD / 2n })
+      expect(RecordingProvisioning.load(USERNAME, accessoryUUID)).toStrictEqual({ sequenceMark: SKIP_AHEAD / 2n })
     })
 
     it('writes the marks alone into a record cleared behind the management before a Start, its Clip ID the held mark plus one', async () => {
-      await using camera = await clipCamera()
+      const accessoryUUID = uuid.generate('clip camera whose Start meets a cleared record')
+
+      await using camera = await clipCamera({ accessoryUUID })
 
       serve(camera)
       await judge(camera, 0)
       RecordingProvisioning.clearProvisioning(USERNAME)
 
       expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)).toStrictEqual({ clipMark: 1n, sequenceMark: 0n })
+      expect(RecordingProvisioning.load(USERNAME, accessoryUUID)).toStrictEqual({ clipMark: 1n, sequenceMark: 0n })
     })
 
     it('sends the next fragment on a new session after a GOAWAY between live fragments, its repeats unspent', async () => {
@@ -4920,6 +4953,7 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, index)
         }
 
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
         await lastAnswered(put)
 
         expect(held(camera.recording)).toEqual([true, true, true, true])
@@ -9361,9 +9395,12 @@ describe('cMAFRecordingManagement', () => {
       ])
     })
 
+    // This row sends five minutes of video through the camera's own stream path a picture at a time, on each tier it records, which is the work the
+    // five-minute cut needs. A small shared runner under coverage takes longer over it than the suite's limit allows, which is why the row states a limit
+    // of its own.
     it('ends a level that shares the served tier\'s keyframes from a later keyframe a served segment opens on with the served tier in a clip the camera cuts '
       + 'at five minutes, its keyframes standing off whole milliseconds, and a level whose keyframes the served tier does not share a segment early, as the '
-      + 'five-minute rule stands', async () => {
+      + 'five-minute rule stands', { timeout: 60000 }, async () => {
       await using clip = await wiredTiers([1, 2, 3])
 
       const { recording, tier } = clip
