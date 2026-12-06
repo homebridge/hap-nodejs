@@ -1998,5 +1998,24 @@ describe('AccessCodeManagement', () => {
 
       expect(warnings).toEqual(Array.from({ length: 2 }, () => expect.stringMatching(named)))
     })
+
+    it('should do nothing after destroy, leaving the service to the management which took it over', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const management = seeded()
+      const service = management.getService()
+      const configurationState = () => service.getCharacteristic(Characteristic.ConfigurationState).value
+      management.destroy()
+      const next = new AccessCodeManagement({ service })
+
+      management.setAccessCodes([
+        { identifier: 5, accessCode: '0000' },
+      ])
+      management.setAccessCodes(UNEVEN_LIST)
+      expect(management.getAccessCodes()).toHaveLength(3)
+      expect(next.getAccessCodes()).toEqual([])
+      expect(configurationState()).toBe(0)
+      expect(warn).not.toHaveBeenCalled()
+      warn.mockRestore()
+    })
   })
 })
