@@ -11,6 +11,7 @@ import { deferred } from '../../test-utils/settle.js'
 import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import * as tlv from '../util/tlv.js'
 import { AccessCodeManagement, AccessCodeManagementEvent, AccessCodeOperation, AccessCodeResponseStatus } from './AccessCodeManagement.js'
@@ -387,6 +388,21 @@ describe('AccessCodeManagement', () => {
       expect(controlPoint.value).toBe('')
       expect(Characteristic.serialize(controlPoint).value).toBeNull()
       expect(controlPoint.props).toMatchObject({ transient: true, sensitive: true })
+    })
+
+    it('should release the answer it holds for the controller which wrote when destroyed', async () => {
+      const management = seeded()
+      const controlPoint = management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint)
+      const writer = buildEmitterConnection()
+
+      const answer = await controlPoint.handleSetRequest(Buffer.from(hex('010101'), 'hex').toString('base64'), writer) as string
+      expect(answer).not.toBe('')
+      expect(await controlPoint.handleGetRequest(writer)).toBe(answer)
+      expect(writer.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
+
+      management.destroy()
+      expect(await controlPoint.handleGetRequest(writer)).toBe('')
+      expect(writer.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
     })
   })
 
@@ -1981,6 +1997,25 @@ describe('AccessCodeManagement', () => {
         : /^\[Access Code\] HAP-NodeJS skips the code under the identifier \S/
 
       expect(warnings).toEqual(Array.from({ length: 2 }, () => expect.stringMatching(named)))
+    })
+
+    it('should do nothing after destroy, leaving the service to the management which took it over', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const management = seeded()
+      const service = management.getService()
+      const configurationState = () => service.getCharacteristic(Characteristic.ConfigurationState).value
+      management.destroy()
+      const next = new AccessCodeManagement({ service })
+
+      management.setAccessCodes([
+        { identifier: 5, accessCode: '0000' },
+      ])
+      management.setAccessCodes(UNEVEN_LIST)
+      expect(management.getAccessCodes()).toHaveLength(3)
+      expect(next.getAccessCodes()).toEqual([])
+      expect(configurationState()).toBe(0)
+      expect(warn).not.toHaveBeenCalled()
+      warn.mockRestore()
     })
   })
 })

@@ -347,9 +347,10 @@ export declare interface AccessCodeManagement {
  * A lock which holds its codes itself: each change is made on the lock before the Home app is answered.
  *
  * ```ts
+ * const cachedService = accessory.getService(Service.AccessCode);
  * const accessCodes = new AccessCodeManagement({
  *   accessCodes: await lock.listCodes(),
- *   service: accessory.getService(Service.AccessCode),
+ *   service: cachedService,
  *   delegate: {
  *     prepareRequest: () => {
  *       if (!lock.reachable) {
@@ -361,6 +362,9 @@ export declare interface AccessCodeManagement {
  *     handleRemoveRequest: (identifier, signal) => lock.removeCode(identifier, { signal }),
  *   },
  * });
+ * if (!cachedService) {
+ *   accessory.addService(accessCodes.getService());
+ * }
  *
  * // codes changed outside the Home app
  * lock.on('codes', (codes) => accessCodes.setAccessCodes(codes));
@@ -392,7 +396,7 @@ export class AccessCodeManagement extends EventEmitter {
   // it until a restart.
   private callUnanswered = false
 
-  // Set as destroy begins, after which a late answer records nothing.
+  // Set as destroy begins, after which a late answer records nothing and setAccessCodes does nothing.
   private destroyed = false
 
   // The warning of the code lists read with an identifier skipped or repeated, by the rule of a repeated warning.
@@ -454,11 +458,15 @@ export class AccessCodeManagement extends EventEmitter {
    * Replaces the codes held with the codes on the lock, for codes which changed outside the Home app.
    * Configuration State goes up when they differ. {@link AccessCodeManagementEvent.ACCESS_CODES_UPDATED} is not emitted: it tells of the changes
    * the Home app makes. An entry whose identifier is not a whole number of 0 or more is skipped, and of entries that share an identifier the last is
-   * kept, each with a warning.
+   * kept, each with a warning. After {@link destroy} it does nothing, since the service may belong to another AccessCodeManagement by then.
    *
    * @param accessCodes - every code on the lock
    */
   public setAccessCodes(accessCodes: StoredAccessCode[]): void {
+    if (this.destroyed) {
+      return
+    }
+
     const next = this.readCodeList(accessCodes)
 
     if (next.size === this.accessCodes.size && [...next].every(([identifier, accessCode]) => this.accessCodes.get(identifier) === accessCode)) {
@@ -477,6 +485,7 @@ export class AccessCodeManagement extends EventEmitter {
    * It unregisters the SET handler it has associated with the given AccessCode service.
    * It removes all event handlers which were registered to this object.
    * It aborts the signal of every write the delegate has not answered.
+   * It releases the answers the control point holds for its writers.
    */
   public destroy(): void {
     this.destroyed = true
@@ -487,7 +496,9 @@ export class AccessCodeManagement extends EventEmitter {
     }
     this.pendingWrites.clear()
 
-    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint).removeOnSet()
+    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint)
+      .removeOnSet()
+      .releaseTransientAnswers()
   }
 
   /**
