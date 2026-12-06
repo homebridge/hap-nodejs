@@ -2827,15 +2827,21 @@ export class Characteristic extends EventEmitter {
         this.characteristicWarning('Ignoring on(\'set\') handler as onSet handler was defined instead')
       }
 
+      // A transient write's answer is held only while the handler that made it is still installed. A handler taken off or replaced while its write ran
+      // belongs to an owner that has released its answers since, at its destroy among them, and an answer held then would outlive that release. The
+      // write itself is answered either way.
+      const handler = this.setHandler
+
       try {
         const writeResponse = await this.setHandler(value, context, connection)
+        const held = this.setHandler === handler
         this.statusCode = HAPStatus.SUCCESS
 
         if (writeResponse != null && this.props.perms.includes(Perms.WRITE_RESPONSE)) {
           const response = this.validateUserInput(writeResponse)
 
           if (this.props.transient) {
-            this.answerTransientWrite(connection, response)
+            this.answerTransientWrite(connection, held ? response : undefined)
           } else {
             this.value = response
           }
@@ -2843,7 +2849,7 @@ export class Characteristic extends EventEmitter {
           return response!
         } else {
           if (this.props.transient) {
-            this.answerWithoutWriteResponse(connection, writeResponse)
+            this.answerWithoutWriteResponse(connection, held ? writeResponse : undefined)
             return
           }
 

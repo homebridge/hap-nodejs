@@ -3360,6 +3360,52 @@ describe('transient characteristics', () => {
     expect(second.getMaxListeners()).toBe(limit)
     await expect(characteristic.handleGetRequest(second)).resolves.toBe('')
   })
+
+  it.each([
+    [
+      'taken off',
+      (characteristic: Characteristic): void => {
+        characteristic.removeOnSet().releaseTransientAnswers()
+      },
+    ],
+    [
+      'replaced',
+      (characteristic: Characteristic): void => {
+        characteristic.onSet(() => 'AQED').releaseTransientAnswers()
+      },
+    ],
+  ] as const)('holds no answer for a write whose handler was %s while it ran, and still answers the write', async (_name, boundary) => {
+    const characteristic = createTransientCharacteristic()
+    const limit = connection.getMaxListeners()
+    characteristic.onSet(() => {
+      boundary(characteristic)
+
+      return 'AQEB'
+    })
+
+    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+    expect(connection.getMaxListeners()).toBe(limit)
+  })
+
+  it('holds no answer without the Write Response permission for a write whose handler was taken off while it ran', async () => {
+    const characteristic = createCharacteristicWithProps({
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+      transient: true,
+    })
+    characteristic.onSet(() => {
+      characteristic.removeOnSet().releaseTransientAnswers()
+
+      return 'AQEB'
+    })
+
+    await characteristic.handleSetRequest('AQEC', connection)
+
+    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+  })
 })
 
 describe('sensitive characteristics', () => {
