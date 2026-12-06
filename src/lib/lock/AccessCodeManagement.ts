@@ -347,9 +347,10 @@ export declare interface AccessCodeManagement {
  * A lock which holds its codes itself: each change is made on the lock before the Home app is answered.
  *
  * ```ts
+ * const cachedService = accessory.getService(Service.AccessCode);
  * const accessCodes = new AccessCodeManagement({
  *   accessCodes: await lock.listCodes(),
- *   service: accessory.getService(Service.AccessCode),
+ *   service: cachedService,
  *   delegate: {
  *     prepareRequest: () => {
  *       if (!lock.reachable) {
@@ -361,6 +362,9 @@ export declare interface AccessCodeManagement {
  *     handleRemoveRequest: (identifier, signal) => lock.removeCode(identifier, { signal }),
  *   },
  * });
+ * if (!cachedService) {
+ *   accessory.addService(accessCodes.getService());
+ * }
  *
  * // codes changed outside the Home app
  * lock.on('codes', (codes) => accessCodes.setAccessCodes(codes));
