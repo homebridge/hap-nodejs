@@ -4,11 +4,14 @@ import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 import { inspect } from 'node:util'
 
+import { settleWithin } from '../camera/session/settleWithin.js'
 import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { CommandQueue } from '../util/commandQueue.js'
 import { counted, nounFor } from '../util/counted.js'
 import { HapStatusError } from '../util/hapStatusError.js'
+import { logDelegateFailure } from '../util/promise-utils.js'
 import { RepeatedWarning } from '../util/repeatedWarning.js'
 import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../util/request-util.js'
 import * as tlv from '../util/tlv.js'
@@ -77,6 +80,20 @@ const ACCESS_CODE_OPERATION_VALUES: ReadonlySet<number> = new Set<number>(Object
 
 function isAccessCodeOperation(operation: number): operation is AccessCodeOperation {
   return ACCESS_CODE_OPERATION_VALUES.has(operation)
+}
+
+/** Whether an operation changes the codes: an add, an update or a remove. */
+function isChange(operation: AccessCodeOperation): boolean {
+  return operation !== AccessCodeOperation.LIST && operation !== AccessCodeOperation.READ
+}
+
+/** Each operation's write as a warning names it. */
+const WRITE_NAMES: Record<AccessCodeOperation, string> = {
+  [AccessCodeOperation.LIST]: 'a list',
+  [AccessCodeOperation.READ]: 'a read',
+  [AccessCodeOperation.ADD]: 'an add',
+  [AccessCodeOperation.UPDATE]: 'an update',
+  [AccessCodeOperation.REMOVE]: 'a remove',
 }
 
 /**
@@ -153,21 +170,33 @@ export type AccessCodeAddResult = { identifier: number } | { status: AccessCodeR
  * {@link AccessCodeManagement} still reads each write, checks every code against its limits and the codes it holds, and answers the Home app: the
  * delegate is called only for a change it has checked, and the codes it holds change only once the delegate has made the change.
  *
- * Writes are handled one at a time. In a write which carries several codes, a status the delegate answers for one code is that code's answer, and the
- * next code is handled. A throw, or a rejection, ends the write as it ends any write a set handler throws from: a {@link HapStatusError} answers the
- * Home app with its status, and any other error as a communication failure. A change the delegate finished before that stays, and counts as a change.
+ * An AccessCodeManagement never calls its delegate while another call it made is unfinished. Writes take turns: each write waits for the write ahead
+ * of it, a list or a read as a change does, and its `prepareRequest` is called when its turn comes. Changes are made one at a time: while a change is
+ * waiting or unfinished, a later add, update or remove is answered as busy and calls nothing. In a write which carries several codes, a status the
+ * delegate answers for one code is that code's answer, and the next code is handled. A throw, or a rejection, ends the write as it ends any write a set
+ * handler throws from: a {@link HapStatusError} answers the Home app with its status, and any other error as a communication failure. A change the
+ * delegate finished before that stays, and counts as a change.
  *
- * Each call is given a signal, which is aborted once HAP-NodeJS stops waiting for the write, when the Home app has been told it timed out, and when
- * the AccessCodeManagement is destroyed. A change not yet sent to the lock should not be sent once it is aborted. A change the delegate has not begun
- * by then is not asked for at all.
+ * The delegate's answer is checked against the codes as they stand when it arrives. Where {@link AccessCodeManagement.setAccessCodes} changed them
+ * during the call and a success no longer fits them, the code is answered as failed with a warning.
+ *
+ * Each call is given a signal, which is aborted once HAP-NodeJS stops waiting for the write, when the Home app has been told it timed out, and when the
+ * AccessCodeManagement is destroyed. A change not yet sent to the lock should not be sent once it is aborted. A call the delegate has not begun by then
+ * is not made at all.
+ *
+ * HAP-NodeJS stops waiting for a call once its signal aborts, and answers the write at once. Until that call settles the delegate is not called again:
+ * every later add, update or remove is answered as busy, and a list or a read is answered from the codes HAP-NodeJS holds, with no `prepareRequest`. A
+ * call that never settles holds this until a restart. An add, update or remove that succeeds later is recorded by the checks a timely one meets, against
+ * the codes as they then stand, and one that no longer fits them is skipped with a warning; a failure that arrives later changes nothing. Nothing is
+ * recorded once the AccessCodeManagement is destroyed.
  *
  * @group Lock
  */
 export interface AccessCodeManagementDelegate {
   /**
-   * Called before each write is handled, a list and a read among them, once the write has been read. Throw a {@link HapStatusError} to answer the
-   * write with its status, for example while the lock cannot be reached. Call {@link AccessCodeManagement.setAccessCodes} in it where the codes on the
-   * lock may have changed.
+   * Called at each write's turn, a list and a read among them, before the write is handled. A change answered as busy is not handled, and no write
+   * calls it while a call that timed out is unanswered. Throw a {@link HapStatusError} to answer the write with its status, for example while the lock
+   * cannot be reached. Call {@link AccessCodeManagement.setAccessCodes} in it where the codes on the lock may have changed.
    *
    * @param operation - what the write asks for
    * @param signal - aborted once HAP-NodeJS stops waiting for the write
@@ -214,6 +243,65 @@ interface AccessCodeResult {
   identifier?: number
   accessCode?: string
   status: AccessCodeResponseStatus
+}
+
+/** A delegate call's settlement as a value: its answer, or what it threw or rejected with. */
+type CallOutcome<T> = { value: T } | { error: unknown }
+
+/**
+ * Why the codes as they stand when the delegate's answer arrives refuse a change it answered as made: the cause its warning names, and the status a
+ * timely answer gives the code.
+ */
+interface Refusal {
+  cause: string
+  status: AccessCodeResponseStatus
+}
+
+/**
+ * A success that arrived after its write was cut: the change as its warning names it, why the codes as they now stand refuse it, where they do, and how
+ * it is recorded, as its timely answer would be.
+ */
+interface LateSuccess {
+  change: string
+  refusal?: string
+  record: () => void
+}
+
+/** Whether the delegate answered an update or a remove with a status other than success. */
+function isFailure(status: AccessCodeResponseStatus | void): status is AccessCodeResponseStatus {
+  return status !== undefined && status !== AccessCodeResponseStatus.SUCCESS
+}
+
+/** An add as a warning names it, by the identifier the delegate answered. */
+function addChange(identifier: number): string {
+  return `an add with the identifier ${identifier}`
+}
+
+/** The refusal a check's answer carries, or undefined where the check lets the change through. */
+function refusalOf(refused: AccessCodeResult | undefined): Refusal | undefined {
+  return refused === undefined
+    ? undefined
+    : {
+        cause: refusalCause(refused.status),
+        status: refused.status,
+      }
+}
+
+/**
+ * The cause a warning gives for the status a check answers when the codes refuse a change the delegate answered as made. A code's own form was checked
+ * before its call and cannot change since, which leaves the codes held, and how many there are, as what can refuse it then.
+ */
+function refusalCause(status: AccessCodeResponseStatus): string {
+  switch (status) {
+    case AccessCodeResponseStatus.DUPLICATE:
+      return 'another identifier holds the same code'
+    case AccessCodeResponseStatus.EXCEEDED_MAXIMUM_ALLOWED_ACCESS_CODES:
+      return 'the codes held are at the lock\'s maximum'
+    case AccessCodeResponseStatus.DOES_NOT_EXIST:
+      return 'no code is held under that identifier'
+    default:
+      return `the codes held refuse it as ${AccessCodeResponseStatus[status]}`
+  }
 }
 
 export declare interface AccessCodeManagement {
@@ -290,9 +378,22 @@ export class AccessCodeManagement extends EventEmitter {
   private readonly accessCodes: Map<number, string>
 
   private readonly delegate?: AccessCodeManagementDelegate
-  // The delegate's writes, one at a time, and the aborts of those not yet answered
-  private writeQueue: Promise<unknown> = Promise.resolve()
+  // The delegated writes in the order they were read, each taking its turn once every write ahead of it has ended.
+  private readonly queue = new CommandQueue()
+  // The aborts of the delegated writes not yet answered, a write waiting for its turn among them.
   private readonly pendingWrites = new Set<AbortController>()
+
+  // Whether a change write has been read and has not yet ended, waiting for its turn or running. A change read meanwhile is answered as busy, and the
+  // write's own end clears it.
+  private changePending = false
+
+  // Whether a delegate call its write was cut from has not yet settled. While it stands no delegate call is made: a change is answered as busy, at its
+  // read or at its turn, and a list or a read is answered from the codes held. Only that call's settlement clears it, so a call that never settles holds
+  // it until a restart.
+  private callUnanswered = false
+
+  // Set as destroy begins, after which a late answer records nothing.
+  private destroyed = false
 
   // The warning of the code lists read with an identifier skipped or repeated, by the rule of a repeated warning.
   private readonly codeListWarnings = new RepeatedWarning()
@@ -378,6 +479,7 @@ export class AccessCodeManagement extends EventEmitter {
    * It aborts the signal of every write the delegate has not answered.
    */
   public destroy(): void {
+    this.destroyed = true
     this.removeAllListeners()
 
     for (const pending of this.pendingWrites) {
@@ -530,8 +632,10 @@ export class AccessCodeManagement extends EventEmitter {
   }
 
   /**
-   * A write on a lock with a delegate: read and checked here, each change made by the delegate, one write at a time. The signal's time starts as the
-   * write arrives, so a write that waits for the one before it has less of it left.
+   * A write on a lock with a delegate: read and checked here, each change made by the delegate. A change, an add, an update or a remove, read while
+   * another change is pending or a call is unanswered is answered as busy at once, with no timer armed and nothing marked. Every other readable write
+   * arms its timer at its read, a change marks itself pending, and the write takes its turn on the queue. Its end, whatever it is, clears its timer, its
+   * abort and its pending mark, and leaves an unanswered call to that call's settlement.
    */
   private async handleDelegatedWrite(delegate: AccessCodeManagementDelegate, value: string): Promise<string> {
     const { operation, requests } = this.decodeWrite(value)
@@ -541,23 +645,37 @@ export class AccessCodeManagement extends EventEmitter {
       ]).toString('base64')
     }
 
+    const change = isChange(operation)
+    if (change && (this.changePending || this.callUnanswered)) {
+      throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
+    }
+
     const abort = new AbortController()
-    // HAP-NodeJS answers the Home app that the write timed out once its handler has run this long, and stops waiting for it
+    // HAP-NodeJS answers the Home app that the write timed out once its handler has run this long, and stops waiting for it. The time is counted from the
+    // read, its wait for its turn among it, as the HAP layer counts it.
     const timer = setTimeout(() => abort.abort(new HapStatusError(HAPStatus.OPERATION_TIMED_OUT)),
       CHARACTERISTIC_TIMEOUT_WARNING + CHARACTERISTIC_TIMEOUT_AFTER_WARNING)
     timer.unref()
     this.pendingWrites.add(abort)
+    if (change) {
+      this.changePending = true
+    }
 
-    const turn = this.writeQueue.then(() => this.runDelegatedWrite(delegate, operation, requests, abort.signal))
-    this.writeQueue = turn.catch(() => undefined)
     try {
-      return await turn
+      return await this.queue.run(async () => this.runDelegatedWrite(delegate, operation, requests, abort.signal))
     } finally {
       clearTimeout(timer)
       this.pendingWrites.delete(abort)
+      if (change) {
+        this.changePending = false
+      }
     }
   }
 
+  /**
+   * A write's turn on the queue. A write aborted while it waited ends here with no call. While a call is unanswered, a change is answered as busy and a
+   * list or a read is answered from the codes held, with no `prepareRequest`; otherwise `prepareRequest` is called first.
+   */
   private async runDelegatedWrite(
     delegate: AccessCodeManagementDelegate,
     operation: AccessCodeOperation,
@@ -565,7 +683,15 @@ export class AccessCodeManagement extends EventEmitter {
     signal: AbortSignal,
   ): Promise<string> {
     signal.throwIfAborted()
-    await delegate.prepareRequest?.(operation, signal)
+
+    if (this.callUnanswered) {
+      if (isChange(operation)) {
+        throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
+      }
+    } else {
+      await this.boundedCall(() => delegate.prepareRequest?.(operation, signal), signal,
+        late => this.followLate(late, `the prepareRequest of ${WRITE_NAMES[operation]}`))
+    }
 
     const results: AccessCodeResult[] = []
     let changed = false
@@ -609,27 +735,9 @@ export class AccessCodeManagement extends EventEmitter {
           return refused ?? { accessCode, status: AccessCodeResponseStatus.INVALID_REQUEST }
         }
 
-        signal.throwIfAborted()
-        const answer = await delegate.handleAddRequest(accessCode, signal)
-        if (!('identifier' in answer)) {
-          return {
-            accessCode,
-            status: this.failureStatus(answer.status),
-          }
-        }
-        if (!Number.isSafeInteger(answer.identifier) || answer.identifier < 0) {
-          console.warn(`[${this.warningName()}] The access code delegate answered an add with the identifier ${answer.identifier}, but that identifier is not a `
-            + 'whole number of 0 or more. The code is answered as failed.')
-          return { accessCode, status: AccessCodeResponseStatus.UNKNOWN }
-        }
-        if (this.accessCodes.has(answer.identifier)) {
-          console.warn(`[${this.warningName()}] The access code delegate answered an add with the identifier ${answer.identifier}, but another code holds `
-            + 'that identifier. The code is answered as failed.')
-          return { accessCode, status: AccessCodeResponseStatus.UNKNOWN }
-        }
-
-        this.accessCodes.set(answer.identifier, accessCode)
-        return { identifier: answer.identifier, accessCode, status: AccessCodeResponseStatus.SUCCESS }
+        const answer = await this.boundedCall(() => delegate.handleAddRequest(accessCode, signal), signal,
+          late => this.followLate(late, 'an add', answer => this.lateAdd(accessCode, answer)))
+        return this.recordAdd(accessCode, answer)
       }
       case AccessCodeOperation.UPDATE: {
         const refused = this.refuseUpdate(identifier, accessCode)
@@ -637,10 +745,19 @@ export class AccessCodeManagement extends EventEmitter {
           return refused ?? { identifier, status: AccessCodeResponseStatus.INVALID_REQUEST }
         }
 
-        signal.throwIfAborted()
-        const status = await delegate.handleUpdateRequest(identifier, accessCode, signal)
-        if (status !== undefined && status !== AccessCodeResponseStatus.SUCCESS) {
+        const change = `an update of the identifier ${identifier}`
+        const status = await this.boundedCall(() => delegate.handleUpdateRequest(identifier, accessCode, signal), signal,
+          late => this.followLate(late, change, status => this.lateUpdate(change, identifier, accessCode, status)))
+        if (isFailure(status)) {
           return { identifier, status }
+        }
+
+        const refusal = this.updateRefusal(identifier, accessCode)
+        if (refusal !== undefined) {
+          return {
+            identifier,
+            status: this.refusedSuccess(change, refusal),
+          }
         }
 
         this.accessCodes.set(identifier, accessCode)
@@ -652,9 +769,10 @@ export class AccessCodeManagement extends EventEmitter {
           return held
         }
 
-        signal.throwIfAborted()
-        const status = await delegate.handleRemoveRequest(identifier, signal)
-        if (status !== undefined && status !== AccessCodeResponseStatus.SUCCESS) {
+        const change = `a remove of the identifier ${identifier}`
+        const status = await this.boundedCall(() => delegate.handleRemoveRequest(identifier, signal), signal,
+          late => this.followLate(late, change, status => this.lateRemove(change, identifier, status)))
+        if (isFailure(status)) {
           return { identifier, status }
         }
 
@@ -662,6 +780,188 @@ export class AccessCodeManagement extends EventEmitter {
         return held
       }
     }
+  }
+
+  /**
+   * Makes one delegate call of a write and waits for it until it settles or the write's signal aborts, which only the write's timer and `destroy` do. No
+   * call is made on a signal already aborted. A write's awaits are its turn and these waits, and each wait reads its signal before its call, so a write
+   * whose signal aborted, during a wait or between two, ends at that wait or at its next one, with no further call. A synchronous throw rejects as any
+   * other failure does, and a settled call answers its value or throws its own error, which keeps a {@link HapStatusError}'s status. At a cut the wait
+   * throws the signal's reason, and the call's outcome, which never rejects, goes to the follower.
+   */
+  private async boundedCall<T>(call: () => T | Promise<T>, signal: AbortSignal, follow: (late: Promise<CallOutcome<T>>) => void): Promise<T> {
+    signal.throwIfAborted()
+
+    const pending = (async (): Promise<T> => call())()
+    const mapped = pending.then(value => ({ value }), (error: unknown) => ({ error }))
+    const outcome = await settleWithin(mapped, signal)
+
+    if (outcome === undefined) {
+      follow(mapped)
+      throw signal.reason
+    }
+
+    if ('error' in outcome.value) {
+      throw outcome.value.error
+    }
+
+    return outcome.value.value
+  }
+
+  /**
+   * Follows a delegate call its write was cut from until the call settles: the call stands unanswered until then, which holds every later call off,
+   * and a call still unanswered when that turn of the event loop ends is warned of once, unless the management is destroyed. A change's success that
+   * arrives late meets its change's checks against the codes as they then stand: one that fits is recorded as its timely answer would be, and one the
+   * codes refuse by then is skipped with a warning. A `prepareRequest`'s answer, a failure status, a throw and a rejection record nothing, and once the
+   * management is destroyed nothing is recorded. A throw while the answer is recorded is logged. The call stands answered at the settlement, whatever
+   * it is.
+   */
+  private followLate<T>(late: Promise<CallOutcome<T>>, call: string, success?: (value: T) => LateSuccess | undefined): void {
+    this.callUnanswered = true
+    let settled = false
+
+    // A delegate that honors its signal answers as the signal aborts, within this turn of the event loop. The warning waits for the turn's end, so it
+    // names only a call left unanswered.
+    setTimeout(() => {
+      if (!settled && !this.destroyed) {
+        console.warn(`[${this.warningName()}] The access code delegate has not answered ${call}, and the Home app was told its write timed out. Every later `
+          + 'add, update or remove is answered as busy until the delegate answers or HAP-NodeJS restarts. A list or a read is answered meanwhile from the '
+          + 'codes HAP-NodeJS holds, with no prepareRequest.')
+      }
+    }, 0).unref()
+
+    void late.then((outcome) => {
+      settled = true
+      try {
+        const answered = this.destroyed || 'error' in outcome
+          ? undefined
+          : success?.(outcome.value)
+
+        if (answered?.refusal !== undefined) {
+          console.warn(`[${this.warningName()}] The access code delegate answered ${answered.change} after its write timed out, but ${answered.refusal}. `
+            + 'The change is not recorded.')
+        } else if (answered !== undefined) {
+          answered.record()
+          this.codesChanged()
+        }
+      } catch (error) {
+        logDelegateFailure(`[${this.warningName()}] HAP-NodeJS could not record a late answer of the access code delegate`, error)
+      } finally {
+        this.callUnanswered = false
+      }
+    })
+  }
+
+  /**
+   * An add's success that arrived after its write was cut, or undefined for an answer that is no success, refused by the check a timely one meets.
+   */
+  private lateAdd(accessCode: string, answer: AccessCodeAddResult): LateSuccess | undefined {
+    if (!('identifier' in answer)) {
+      return undefined
+    }
+
+    const { identifier } = answer
+    return {
+      change: addChange(identifier),
+      refusal: this.addRefusal(identifier, accessCode)?.cause,
+      record: () => this.accessCodes.set(identifier, accessCode),
+    }
+  }
+
+  /**
+   * An update's success that arrived after its write was cut, or undefined for an answer that is no success, refused by the check a timely one meets.
+   */
+  private lateUpdate(change: string, identifier: number, accessCode: string, status: AccessCodeResponseStatus | void): LateSuccess | undefined {
+    if (isFailure(status)) {
+      return undefined
+    }
+
+    return {
+      change,
+      refusal: this.updateRefusal(identifier, accessCode)?.cause,
+      record: () => this.accessCodes.set(identifier, accessCode),
+    }
+  }
+
+  /**
+   * A remove's success that arrived after its write was cut, or undefined for an answer that is no success. Nothing refuses it: an identifier the codes
+   * do not hold when it arrives, the lock having reported the removal through {@link setAccessCodes} first, is already as the remove meant, its delete
+   * does nothing, and the remove counts as a change, as a timely one does.
+   */
+  private lateRemove(change: string, identifier: number, status: AccessCodeResponseStatus | void): LateSuccess | undefined {
+    if (isFailure(status)) {
+      return undefined
+    }
+
+    return {
+      change,
+      record: () => this.accessCodes.delete(identifier),
+    }
+  }
+
+  /**
+   * Records the delegate's answer to an add: a status answers a code the lock did not store, and an identifier the add's check takes holds the code from
+   * then on, a code the lock already holds under it staying as it is. A success the check refuses answers the code with the refusal's status.
+   */
+  private recordAdd(accessCode: string, answer: AccessCodeAddResult): AccessCodeResult {
+    if (!('identifier' in answer)) {
+      return {
+        accessCode,
+        status: this.failureStatus(answer.status),
+      }
+    }
+
+    const refusal = this.addRefusal(answer.identifier, accessCode)
+    if (refusal !== undefined) {
+      return {
+        accessCode,
+        status: this.refusedSuccess(addChange(answer.identifier), refusal),
+      }
+    }
+
+    this.accessCodes.set(answer.identifier, accessCode)
+    return { identifier: answer.identifier, accessCode, status: AccessCodeResponseStatus.SUCCESS }
+  }
+
+  /**
+   * Why the codes as they stand when the answer arrives refuse an add the delegate answered with an identifier, timely or late, or `undefined` where they
+   * take it. Codes that already hold this code under that identifier, as the lock reported through {@link setAccessCodes} during the call, take it. Any
+   * other is refused by the add's own checks first, and then by the identifier: one that is not a whole number of 0 or more, or one another code holds,
+   * is refused as unknown.
+   */
+  private addRefusal(identifier: number, accessCode: string): Refusal | undefined {
+    if (this.accessCodes.get(identifier) === accessCode) {
+      return undefined
+    }
+
+    const refused = refusalOf(this.refuseAdd(accessCode))
+    if (refused !== undefined) {
+      return refused
+    }
+    if (!Number.isSafeInteger(identifier) || identifier < 0) {
+      return { cause: 'that identifier is not a whole number of 0 or more', status: AccessCodeResponseStatus.UNKNOWN }
+    }
+    if (this.accessCodes.has(identifier)) {
+      return { cause: 'another code holds that identifier', status: AccessCodeResponseStatus.UNKNOWN }
+    }
+    return undefined
+  }
+
+  /**
+   * Why the codes as they stand when the answer arrives refuse an update the delegate answered as made, timely or late, by the update's own checks, or
+   * `undefined` where they take it. Codes that already hold the new code under its identifier take it.
+   */
+  private updateRefusal(identifier: number, accessCode: string): Refusal | undefined {
+    return refusalOf(this.refuseUpdate(identifier, accessCode))
+  }
+
+  /**
+   * Answers as failed a timely success the codes refuse, which holds nothing: one warning names the change and the refusal's cause, and the refusal's
+   * status answers the code.
+   */
+  private refusedSuccess(change: string, refusal: Refusal): AccessCodeResponseStatus {
+    console.warn(`[${this.warningName()}] The access code delegate answered ${change}, but ${refusal.cause}. The code is answered as failed.`)
+    return refusal.status
   }
 
   /**
