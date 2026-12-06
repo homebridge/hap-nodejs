@@ -88,6 +88,17 @@ describe('NFCAccessManagement', () => {
       expect(management.getState().readerKey).toBeUndefined()
     })
 
+    it('should release the answers held for the controllers which wrote when destroyed', async () => {
+      const management = new NFCAccessManagement()
+      const controlPoint = management.getService().getCharacteristic(Characteristic.NFCAccessControlPoint)
+      const writer = buildEmitterConnection()
+
+      await controlPoint.handleSetRequest(addReaderKey(), writer)
+      expect(await controlPoint.handleGetRequest(writer)).not.toBe('')
+      management.destroy()
+      expect(await controlPoint.handleGetRequest(writer)).toBe('')
+    })
+
     it('should keep the reader key from the value and the cache, after destroy too', async () => {
       const management = new NFCAccessManagement()
       const controlPoint = management.getService().getCharacteristic(Characteristic.NFCAccessControlPoint)

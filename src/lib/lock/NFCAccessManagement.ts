@@ -306,11 +306,14 @@ export class NFCAccessManagement extends EventEmitter {
    * This destroys the NFCAccessManagement.
    * It unregisters the SET handler it has associated with the given NFCAccess service.
    * It removes all event handlers which were registered to this object.
+   * It releases the answers held for the controllers which wrote, as the camera's stream management does for Setup Endpoints.
    */
   public destroy(): void {
     this.removeAllListeners()
 
-    this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint).removeOnSet()
+    const controlPoint = this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint)
+    controlPoint.removeOnSet()
+    controlPoint.releaseTransientAnswers()
   }
 
   private handleControlPointWrite(value: string): string {

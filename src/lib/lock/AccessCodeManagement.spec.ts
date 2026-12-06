@@ -391,9 +391,10 @@ describe('AccessCodeManagement', () => {
       expect(management.getAccessCodes()).toHaveLength(1)
     })
 
-    it('should fail a write the delegate throws in, and keep the codes it changed before', async () => {
-      const { management, configurationState } = cloudLock({
+    it('should fail a write the delegate throws in, and keep the codes it added before, for a retry to claim', async () => {
+      const { management, calls, configurationState } = cloudLock({
         handleAddRequest: async (accessCode) => {
+          calls.push(`add ${accessCode}`)
           if (accessCode === '9999') {
             throw new Error('the lock went away')
           }
@@ -412,19 +413,77 @@ describe('AccessCodeManagement', () => {
         { identifier: 7, accessCode: '1234' },
         { identifier: 20, accessCode: '5678' },
       ])
+
+      // the Home app was told the write failed: its retry of the same add claims the code, without asking the lock again
+      expect(answers(await write(management, '010103 0206 020435363738'))).toEqual([
+        { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(calls).toEqual([
+        'prepare ADD',
+        'add 5678',
+        'add 9999',
+        'prepare ADD',
+      ])
+
+      // a code is claimed once: another add of it is a duplicate
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.DUPLICATE)
     })
 
-    it('should answer as failed a code the delegate gives an identifier another code has', async () => {
+    it('should take the identifier the lock gives an added code, replacing a code the codes held showed under it', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const { management } = cloudLock({
         handleAddRequest: async () => ({ identifier: 7 }),
       })
 
-      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.UNKNOWN)
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.SUCCESS)
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '5678' },
+      ])
+      expect(warn).toHaveBeenCalledOnce()
+      warn.mockRestore()
+    })
+
+    it('should answer success for an added code which setAccessCodes already lists under the identifier the lock gives', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const lock = cloudLock({
+        handleAddRequest: async () => {
+          lock.management.setAccessCodes([
+            { identifier: 7, accessCode: '1234' },
+            { identifier: 20, accessCode: '5678' },
+          ])
+          return { identifier: 20 }
+        },
+      })
+
+      expect(status(await write(lock.management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.SUCCESS)
+      expect(lock.management.getAccessCodes().map(code => code.identifier)).toEqual([7, 20])
+      expect(warn).not.toHaveBeenCalled()
+      // setAccessCodes counted the change, and the add finds nothing left to change
+      expect(lock.management.getService().getCharacteristic(Characteristic.ConfigurationState).value).toBe(1)
+      warn.mockRestore()
+    })
+
+    it('should answer as failed, with a warning, a delegate answer of a form the types do not allow', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { management } = cloudLock({
+        handleAddRequest: (async (accessCode: string) => accessCode === '5678'
+          ? 20
+          : { identifier: undefined, status: AccessCodeResponseStatus.DUPLICATE }) as never,
+        handleUpdateRequest: (async () => ({ changed: true })) as never,
+        handleRemoveRequest: (async () => HAPStatus.SERVICE_COMMUNICATION_FAILURE) as never,
+      })
+
+      // a bare identifier is a mistake, and a status beside an identifier left undefined is the status
+      expect(answers(await write(management, '010103 0206 020435363738  0000 0206 020439393939'))).toEqual([
+        { status: AccessCodeResponseStatus.UNKNOWN },
+        { status: AccessCodeResponseStatus.DUPLICATE },
+      ])
+      expect(status(await write(management, '010104 0209 010107 020434333231'))).toBe(AccessCodeResponseStatus.UNKNOWN)
+      expect(status(await write(management, '010105 0203 010107'))).toBe(AccessCodeResponseStatus.UNKNOWN)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
       ])
-      expect(warn).toHaveBeenCalledOnce()
+      expect(warn).toHaveBeenCalledTimes(3)
       warn.mockRestore()
     })
 
@@ -454,46 +513,380 @@ describe('AccessCodeManagement', () => {
       ])
     })
 
-    it('should abort the signal once HAP-NodeJS stops waiting, and ask for no change after that', async () => {
-      const first = deferred<{ identifier: number }>()
+    it('should leave a write to Accessory at its signal, ask for no change after that, and keep the changes which finish late', async () => {
+      const second = deferred<{ identifier: number }>()
       let signal: AbortSignal | undefined
-      const { management, calls } = cloudLock({
+      const { management, calls, configurationState } = cloudLock({
         handleAddRequest: async (accessCode, given) => {
           calls.push(`add ${accessCode}`)
           signal = given
-          return first.promise
+          return accessCode === '5678'
+            ? { identifier: 20 }
+            : second.promise
         },
       })
+      const listener = vi.fn()
+      management.on(AccessCodeManagementEvent.ACCESS_CODES_UPDATED, listener)
 
-      const pending = write(management, '010103 0206 020435363738  0000 0206 020439393939')
+      let settled: unknown = 'pending'
+      write(management, '010103 0206 020435363738  0000 0206 020439393939  0000 0206 020434333231')
+        .then(() => {
+          settled = 'answered'
+        }, (status: unknown) => {
+          settled = status
+        })
       await vi.advanceTimersByTimeAsync(8999)
       expect(signal?.aborted).toBe(false)
       await vi.advanceTimersByTimeAsync(1)
       expect(signal?.aborted).toBe(true)
+      // Accessory's own timer answers the Home app: the write is left pending for it
+      expect(settled).toBe('pending')
 
-      // the change already asked for finishes, and the next code is not asked for
-      first.resolve({ identifier: 20 })
-      await expect(pending).rejects.toBe(HAPStatus.OPERATION_TIMED_OUT)
-      expect(calls).toEqual(['prepare ADD', 'add 5678'])
-      expect(management.getAccessCodes().map(code => code.accessCode)).toEqual(['1234', '5678'])
+      // the change in progress finishes late and counts, and the third code is never asked for
+      second.resolve({ identifier: 21 })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(settled).toBe(HAPStatus.OPERATION_TIMED_OUT)
+      expect(calls).toEqual(['prepare ADD', 'add 5678', 'add 9999'])
+      expect(management.getAccessCodes().map(code => code.identifier)).toEqual([7, 20, 21])
+      expect(configurationState()).toBe(1)
+      expect(listener).toHaveBeenCalledOnce()
+
+      // a retry of a code the write added claims it
+      expect(answers(await write(management, '010103 0206 020439393939'))).toEqual([
+        { identifier: 21, status: AccessCodeResponseStatus.SUCCESS },
+      ])
     })
 
-    it('should abort the signal of a write the delegate has not answered when destroyed', async () => {
+    it('should let the next write go once a call which never finishes outlasts its signal', async () => {
+      const { management } = cloudLock({
+        handleAddRequest: () => new Promise(() => {}),
+      })
+
+      let settled = false
+      write(management, '010103 0206 020435363738').then(() => {
+        settled = true
+      }, () => {
+        settled = true
+      })
+      const list = write(management, '010101')
+      await vi.advanceTimersByTimeAsync(9000)
+
+      expect(answers(await list)).toEqual([
+        { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      // the add is Accessory's to answer as timed out
+      expect(settled).toBe(false)
+    })
+
+    it('should keep a change which finishes after its write ended', async () => {
+      const late = deferred()
+      const { management, calls, configurationState } = cloudLock({
+        handleUpdateRequest: async (identifier, accessCode) => {
+          calls.push(`update ${identifier} ${accessCode}`)
+          await late.promise
+        },
+      })
+
+      const pending = write(management, '010104 0209 010107 020434333231').catch(() => undefined)
+      await vi.advanceTimersByTimeAsync(9000)
+      late.resolve()
+      await pending
+
+      expect(calls).toEqual(['prepare UPDATE', 'update 7 4321'])
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '4321' },
+      ])
+      expect(configurationState()).toBe(1)
+    })
+
+    it('should keep removed a code whose remove finishes after its write ended, and count it', async () => {
+      const late = deferred()
+      const { management, calls, configurationState } = cloudLock({
+        handleRemoveRequest: async (identifier) => {
+          calls.push(`remove ${identifier}`)
+          await late.promise
+        },
+      })
+
+      const pending = write(management, '010105 0203 010107').catch(() => undefined)
+      await vi.advanceTimersByTimeAsync(9000)
+      late.resolve()
+      await pending
+
+      expect(calls).toEqual(['prepare REMOVE', 'remove 7'])
+      expect(management.getAccessCodes()).toEqual([])
+      expect(configurationState()).toBe(1)
+    })
+
+    it('should not let an add claim a code which a write the Home app was answered added', async () => {
+      const { management } = cloudLock()
+
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.SUCCESS)
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.DUPLICATE)
+    })
+
+    it('should let no add claim a code which setAccessCodes shows the lock no longer holds', async () => {
+      const late = deferred<{ identifier: number }>()
+      const { management, calls } = cloudLock({
+        handleAddRequest: async (accessCode) => {
+          calls.push(`add ${accessCode}`)
+          return late.promise
+        },
+      })
+
+      const pending = write(management, '010103 0206 020435363738').catch(() => undefined)
+      await vi.advanceTimersByTimeAsync(9000)
+      late.resolve({ identifier: 20 })
+      await pending
+
+      // removed in the lock's own app before the retry: the retry is a new add, sent to the lock
+      management.setAccessCodes([
+        { identifier: 7, accessCode: '1234' },
+      ])
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.SUCCESS)
+      expect(calls).toEqual([
+        'prepare ADD',
+        'add 5678',
+        'prepare ADD',
+        'add 5678',
+      ])
+    })
+
+    it('should let no claim hand out a code which the Home app was answered with', async () => {
+      const first = deferred<{ identifier: number }>()
+      let lockHolds = false
+      const { management, calls } = cloudLock({
+        handleAddRequest: async (accessCode) => {
+          calls.push(`add ${accessCode}`)
+          if (lockHolds) {
+            // the lock answers the retry with the code it already holds
+            return { identifier: 20 }
+          }
+          lockHolds = true
+          return first.promise
+        },
+      })
+
+      const pending = write(management, '010103 0206 020435363738').catch(() => undefined)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(answers(await write(management, '010103 0206 020435363738'))).toEqual([
+        { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+
+      // the first add lands after its retry was answered: nobody else may claim the code
+      first.resolve({ identifier: 20 })
+      await pending
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.DUPLICATE)
+    })
+
+    it('should give a claim back when the write which made it fails', async () => {
+      const { management, calls } = cloudLock({
+        handleAddRequest: async (accessCode) => {
+          calls.push(`add ${accessCode}`)
+          if (accessCode === '9999') {
+            throw new Error('the lock went away')
+          }
+          return { identifier: 20 }
+        },
+      })
+      management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint).on('characteristic-warning', () => {})
+      const both = '010103 0206 020435363738  0000 0206 020439393939'
+
+      await expect(write(management, both)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      // the retry claims 5678, and fails on 9999 again: the claim goes back
+      await expect(write(management, both)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      expect(answers(await write(management, '010103 0206 020435363738'))).toEqual([
+        { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(calls.filter(call => call === 'add 5678')).toHaveLength(1)
+    })
+
+    it('should claim nothing in a write which ended before its turn to claim', async () => {
+      const prepare = deferred()
+      let slow = false
+      const lock = cloudLock({
+        prepareRequest: async () => {
+          if (slow) {
+            await prepare.promise
+          }
+        },
+        handleAddRequest: async () => {
+          throw new Error('the lock went away')
+        },
+      })
+      lock.management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint).on('characteristic-warning', () => {})
+
+      // an add whose call threw, which the lock holds since
+      await expect(write(lock.management, '010103 0206 020435363738')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      lock.management.setAccessCodes([
+        { identifier: 7, accessCode: '1234' },
+        { identifier: 30, accessCode: '5678' },
+      ])
+
+      // a retry whose prepare outlasts its signal claims nothing
+      slow = true
+      const late = write(lock.management, '010103 0206 020435363738').catch((status: unknown) => status)
+      await vi.advanceTimersByTimeAsync(9000)
+      prepare.resolve()
+      expect(await late).toBe(HAPStatus.OPERATION_TIMED_OUT)
+
+      slow = false
+      expect(answers(await write(lock.management, '010103 0206 020435363738'))).toEqual([
+        { identifier: 30, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+    })
+
+    it('should answer as timed out a write whose call returns after its signal aborted, and keep its code for the retry', async () => {
+      const first = deferred<{ identifier: number }>()
+      let calls = 0
+      const { management } = cloudLock({
+        handleAddRequest: async (_accessCode, signal) => {
+          calls++
+          // a delegate which answers what it has once its signal aborts
+          signal.addEventListener('abort', () => first.resolve({ identifier: 20 }))
+          return first.promise
+        },
+      })
+
+      const outcome = write(management, '010103 0206 020435363738').catch((status: unknown) => status)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(await outcome).toBe(HAPStatus.OPERATION_TIMED_OUT)
+
+      expect(answers(await write(management, '010103 0206 020435363738'))).toEqual([
+        { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.DUPLICATE)
+      expect(calls).toBe(1)
+    })
+
+    it('should answer as failed a list whose prepareRequest is still running when destroyed, and hold no answer for it', async () => {
+      const prepare = deferred()
+      const { management } = cloudLock({
+        prepareRequest: async () => prepare.promise,
+      })
+      const controlPoint = management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint)
+      const writer = buildEmitterConnection()
+
+      const outcome = controlPoint.handleSetRequest(Buffer.from(hex('010101'), 'hex').toString('base64'), writer).catch((status: unknown) => status)
+      await vi.advanceTimersByTimeAsync(0)
+      management.destroy()
+      prepare.resolve()
+
+      expect(await outcome).toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      expect(await controlPoint.handleGetRequest(writer)).toBe('')
+    })
+
+    it('should drop the code of an add whose call threw at the next list which does not show it', async () => {
+      let calls = 0
+      const { management } = cloudLock({
+        handleAddRequest: async () => {
+          calls++
+          throw new Error('the gateway is offline')
+        },
+      })
+      management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint).on('characteristic-warning', () => {})
+
+      await expect(write(management, '010103 0206 020435363738')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      management.setAccessCodes([
+        { identifier: 7, accessCode: '1234' },
+      ])
+
+      // days later someone adds the same digits in the lock's own app: the Home app's add of them is a duplicate, not a claim
+      management.setAccessCodes([
+        { identifier: 7, accessCode: '1234' },
+        { identifier: 30, accessCode: '5678' },
+      ])
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.DUPLICATE)
+      expect(calls).toBe(1)
+    })
+
+    it('should let a retry claim a code the codes held show while the first add is still running', async () => {
+      const first = deferred<{ identifier: number }>()
+      let calls = 0
+      const { management } = cloudLock({
+        handleAddRequest: async () => {
+          calls++
+          return first.promise
+        },
+      })
+
+      const pending = write(management, '010103 0206 020435363738').catch(() => undefined)
+      await vi.advanceTimersByTimeAsync(9000)
+      // a poll shows the code the running add stored
+      management.setAccessCodes([
+        { identifier: 7, accessCode: '1234' },
+        { identifier: 30, accessCode: '5678' },
+      ])
+      expect(answers(await write(management, '010103 0206 020435363738'))).toEqual([
+        { identifier: 30, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+
+      // the first add lands: the code was given out, so no one else claims it
+      first.resolve({ identifier: 30 })
+      await pending
+      expect(status(await write(management, '010103 0206 020435363738'))).toBe(AccessCodeResponseStatus.DUPLICATE)
+      expect(calls).toBe(1)
+    })
+
+    it('should read an add answered with both an identifier and a status by its identifier, with a warning', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { management } = cloudLock({
+        handleAddRequest: async () => ({ identifier: 20, status: AccessCodeResponseStatus.DUPLICATE }) as never,
+      })
+
+      expect(answers(await write(management, '010103 0206 020435363738'))).toEqual([
+        { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(warn).toHaveBeenCalledOnce()
+      warn.mockRestore()
+    })
+
+    it('should abort the signal of a write the delegate has not answered when destroyed, and leave the codes and the service alone after', async () => {
       const first = deferred<{ identifier: number }>()
       let signal: AbortSignal | undefined
-      const { management } = cloudLock({
+      const { management, calls } = cloudLock({
         handleAddRequest: async (_accessCode, given) => {
           signal = given
           return first.promise
         },
       })
 
-      const pending = write(management, '010103 0206 020435363738')
+      const outcome = write(management, '010103 0206 020435363738').catch((status: unknown) => status)
       await vi.advanceTimersByTimeAsync(0)
       management.destroy()
       expect(signal?.aborted).toBe(true)
+
+      // a new management takes the service over: the old one's late change and setAccessCodes do not touch it
+      const successor = new AccessCodeManagement({
+        service: management.getService(),
+      })
       first.resolve({ identifier: 20 })
-      await pending
+      expect(await outcome).toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      management.setAccessCodes([
+        { identifier: 1, accessCode: '1111' },
+      ])
+
+      expect(calls).toEqual(['prepare ADD'])
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '1234' },
+      ])
+      expect(successor.getService().getCharacteristic(Characteristic.ConfigurationState).value).toBe(0)
+    })
+
+    it('should release the answers held for the controllers which wrote at destroy, and not at setAccessCodes', async () => {
+      const { management } = cloudLock()
+      const controlPoint = management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint)
+      const writer = buildEmitterConnection()
+      const list = Buffer.from(hex('010101'), 'hex').toString('base64')
+
+      await controlPoint.handleSetRequest(list, writer)
+      management.setAccessCodes([
+        { identifier: 9, accessCode: '2468' },
+      ])
+      expect(await controlPoint.handleGetRequest(writer)).not.toBe('')
+
+      management.destroy()
+      expect(await controlPoint.handleGetRequest(writer)).toBe('')
     })
 
     it('should answer a write it cannot read without asking the delegate', async () => {

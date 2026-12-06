@@ -3,12 +3,16 @@ import type { AccessCode as AccessCodeService } from '../definitions/index.js'
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 
+import createDebug from 'debug'
+
 import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../util/request-util.js'
 import * as tlv from '../util/tlv.js'
+
+const debug = createDebug('HAP-NodeJS:Lock:AccessCodeManagement')
 
 enum AccessCodeSupportedConfigurationTypes {
   CHARACTER_SET = 0x01,
@@ -115,7 +119,7 @@ export interface AccessCodeManagementOptions {
  *
  * @group Lock
  */
-export type AccessCodeAddResult = { identifier: number } | { status: AccessCodeResponseStatus }
+export type AccessCodeAddResult = { identifier: number, status?: never } | { identifier?: never, status: AccessCodeResponseStatus }
 
 /**
  * Carries out the changes the Home app asks for on a lock which holds its codes itself, for example one reached through its maker's cloud.
@@ -126,9 +130,21 @@ export type AccessCodeAddResult = { identifier: number } | { status: AccessCodeR
  * next code is handled. A throw, or a rejection, ends the write as it ends any write a set handler throws from: a {@link HapStatusError} answers the
  * Home app with its status, and any other error as a communication failure. A change the delegate finished before that stays, and counts as a change.
  *
- * Each call is given a signal, which is aborted once HAP-NodeJS stops waiting for the write, when the Home app has been told it timed out, and when
- * the AccessCodeManagement is destroyed. A change not yet sent to the lock should not be sent once it is aborted. A change the delegate has not begun
- * by then is not asked for at all.
+ * Each call is given a signal, which is aborted as Accessory times the write out, the same 9 seconds after the write arrives, and when the
+ * AccessCodeManagement is destroyed. A change not yet sent to the lock should not be sent once it is aborted, and a change the delegate has not begun
+ * by then is not asked for at all. The write is left for Accessory to answer with its timeout warning, as the camera's stream management leaves a
+ * prepare it cuts off, while the next write starts: a call which never finishes holds up no write after it, and a call which outlasts its signal may
+ * overlap the next write.
+ *
+ * A change the delegate finishes after its write ended still counts, as a write a set handler finishes after Accessory answered it as timed out still
+ * sets the value: the codes held change, Configuration State goes up, and {@link AccessCodeManagementEvent.ACCESS_CODES_UPDATED} is emitted, which is
+ * how the Home app learns of it when it next lists the codes. A code added by a write the Home app was told failed, a throw or the timeout, is held
+ * for the Home app's retry, and so is the code of an add whose call never answered, where the codes held show it while the call still runs or at the
+ * next {@link AccessCodeManagement.setAccessCodes} after it threw: the next add of that same code is answered with its identifier without asking the
+ * delegate to add it, once a write which claims it is answered. This goes beyond the other parts of HAP-NodeJS, which know no retry: it is how locks
+ * reached through a cloud answer an add of a code they already hold.
+ *
+ * A lock which takes one request at a time keeps a queue of its own, since a call which outlasts its signal may overlap the next write.
  *
  * @group Lock
  */
@@ -148,7 +164,9 @@ export interface AccessCodeManagementDelegate {
    *
    * @param accessCode - the code to add, which is within the lock's limits and not one of the codes held
    * @param signal - aborted once HAP-NodeJS stops waiting for the write
-   * @returns the identifier the lock gave the code, which no other code may have, or the status of a code the lock did not store
+   * @returns the identifier the lock gave the code, or the status of a code the lock did not store. The lock's identifier stands: a code the codes held
+   * show under it is one the lock no longer holds, and is replaced. After a write timed out, the Home app may send the same add again while the first
+   * call is still running: answer it from that call, or with the code's identifier once the lock holds it, rather than sending it to the lock again.
    */
   handleAddRequest(accessCode: string, signal: AbortSignal): AccessCodeAddResult | Promise<AccessCodeAddResult>
 
@@ -177,6 +195,27 @@ export interface AccessCodeManagementDelegate {
 interface AccessCodeRequest {
   identifier?: number
   accessCode?: string
+}
+
+/**
+ * A change the delegate made in one write.
+ */
+interface AccessCodeChange {
+  operation: AccessCodeOperation
+  identifier: number
+  accessCode: string
+}
+
+/**
+ * What one write changed, and the codes it answers as added, a claim among them.
+ */
+interface WriteOutcome {
+  changes: AccessCodeChange[]
+  added: { identifier: number, accessCode: string }[]
+}
+
+function isResponseStatus(value: unknown): value is AccessCodeResponseStatus {
+  return typeof value === 'number' && typeof AccessCodeResponseStatus[value] === 'string'
 }
 
 interface AccessCodeResult {
@@ -228,9 +267,10 @@ export declare interface AccessCodeManagement {
  * A lock which holds its codes itself: each change is made on the lock before the Home app is answered.
  *
  * ```ts
+ * const cachedService = accessory.getService(Service.AccessCode);
  * const accessCodes = new AccessCodeManagement({
  *   accessCodes: await lock.listCodes(),
- *   service: accessory.getService(Service.AccessCode),
+ *   service: cachedService,
  *   delegate: {
  *     prepareRequest: () => {
  *       if (!lock.reachable) {
@@ -238,10 +278,17 @@ export declare interface AccessCodeManagement {
  *       }
  *     },
  *     handleAddRequest: async (accessCode, signal) => ({ identifier: await lock.addCode(accessCode, { signal }) }),
- *     handleUpdateRequest: (identifier, accessCode, signal) => lock.changeCode(identifier, accessCode, { signal }),
- *     handleRemoveRequest: (identifier, signal) => lock.removeCode(identifier, { signal }),
+ *     handleUpdateRequest: async (identifier, accessCode, signal) => {
+ *       await lock.changeCode(identifier, accessCode, { signal });
+ *     },
+ *     handleRemoveRequest: async (identifier, signal) => {
+ *       await lock.removeCode(identifier, { signal });
+ *     },
  *   },
  * });
+ * if (!cachedService) {
+ *   accessory.addService(accessCodes.getService());
+ * }
  *
  * // codes changed outside the Home app
  * lock.on('codes', (codes) => accessCodes.setAccessCodes(codes));
@@ -262,6 +309,16 @@ export class AccessCodeManagement extends EventEmitter {
   // The delegate's writes, one at a time, and the aborts of those not yet answered
   private writeQueue: Promise<unknown> = Promise.resolve()
   private readonly pendingWrites = new Set<AbortController>()
+  // After destroy, a change the delegate finishes touches neither the codes held nor the service
+  private destroyed = false
+  // The codes added by writes the Home app was told failed, by identifier, which the Home app's retry of the same add claims
+  private readonly unclaimed = new Map<number, string>()
+  // The identifiers an add has been answered with, which no claim hands out again
+  private readonly given = new Set<number>()
+  // The codes of adds whose call threw, which the next setAccessCodes settles: a code it shows waits for a retry, and any other is dropped
+  private readonly unconfirmed = new Set<string>()
+  // The adds whose call still runs, by code, which a retry claims where the codes held show the code
+  private readonly addsRunning = new Map<string, number>()
 
   /**
    * A counter which goes up by one whenever the codes change.
@@ -318,13 +375,17 @@ export class AccessCodeManagement extends EventEmitter {
 
   /**
    * Replaces the codes held with the codes on the lock, for codes which changed outside the Home app.
-   * Configuration State goes up when they differ. {@link AccessCodeManagementEvent.ACCESS_CODES_UPDATED} is not emitted: it tells of the changes
-   * the Home app makes.
+   * Configuration State goes up when they differ. {@link AccessCodeManagementEvent.ACCESS_CODES_UPDATED} is not emitted: it tells of the changes the
+   * Home app makes. It throws an `Error` for an identifier which is not a whole number of 0 or more, and for two codes which share one. After
+   * {@link destroy} it does nothing.
    *
    * @param accessCodes - every code on the lock
-   * @throws Error when an identifier is not a whole number of 0 or more, or two codes share one
    */
   public setAccessCodes(accessCodes: StoredAccessCode[]): void {
+    if (this.destroyed) {
+      return
+    }
+
     const next = new Map<number, string>()
     for (const { identifier, accessCode } of accessCodes) {
       if (!Number.isSafeInteger(identifier) || identifier < 0) {
@@ -336,6 +397,16 @@ export class AccessCodeManagement extends EventEmitter {
       next.set(identifier, accessCode)
     }
 
+    // An add whose call threw is settled by the first list after it: a code the lock shows waits for the Home app's retry, and any other is dropped
+    for (const accessCode of this.unconfirmed) {
+      for (const [identifier, held] of next) {
+        if (held === accessCode && !this.given.has(identifier)) {
+          this.unclaimed.set(identifier, accessCode)
+        }
+      }
+    }
+    this.unconfirmed.clear()
+
     if (next.size === this.accessCodes.size && [...next].every(([identifier, accessCode]) => this.accessCodes.get(identifier) === accessCode)) {
       return
     }
@@ -344,6 +415,16 @@ export class AccessCodeManagement extends EventEmitter {
     for (const [identifier, accessCode] of next) {
       this.accessCodes.set(identifier, accessCode)
     }
+    for (const [identifier, accessCode] of this.unclaimed) {
+      if (next.get(identifier) !== accessCode) {
+        this.unclaimed.delete(identifier)
+      }
+    }
+    for (const identifier of this.given) {
+      if (!next.has(identifier)) {
+        this.given.delete(identifier)
+      }
+    }
     this.raiseConfigurationState()
   }
 
@@ -351,9 +432,13 @@ export class AccessCodeManagement extends EventEmitter {
    * This destroys the AccessCodeManagement.
    * It unregisters the SET handler it has associated with the given AccessCode service.
    * It removes all event handlers which were registered to this object.
-   * It aborts the signal of every write the delegate has not answered.
+   * It aborts the signal of every write the delegate has not answered: a queued write is answered as a communication failure, as is a running one
+   * once its call returns, unless Accessory has timed it out by then. It releases the answers held for the controllers which wrote, as the camera's
+   * stream management does at its destroy. A change the delegate finishes after this touches neither the codes held nor the service, which a new
+   * AccessCodeManagement may own by then: hand it the codes on the lock with {@link setAccessCodes}.
    */
   public destroy(): void {
+    this.destroyed = true
     this.removeAllListeners()
 
     for (const pending of this.pendingWrites) {
@@ -361,7 +446,9 @@ export class AccessCodeManagement extends EventEmitter {
     }
     this.pendingWrites.clear()
 
-    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint).removeOnSet()
+    const controlPoint = this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint)
+    controlPoint.removeOnSet()
+    controlPoint.releaseTransientAnswers()
   }
 
   /**
@@ -446,8 +533,7 @@ export class AccessCodeManagement extends EventEmitter {
   }
 
   /**
-   * A write on a lock with a delegate: read and checked here, each change made by the delegate, one write at a time. The signal's time starts as the
-   * write arrives, so a write that waits for the one before it has less of it left.
+   * A write on a lock with a delegate: read and checked here, each change made by the delegate, one write at a time.
    */
   private async handleDelegatedWrite(delegate: AccessCodeManagementDelegate, value: string): Promise<string> {
     const { operation, requests } = this.decodeWrite(value)
@@ -457,15 +543,30 @@ export class AccessCodeManagement extends EventEmitter {
       ]).toString('base64')
     }
 
+    return this.inTurn(signal => this.runDelegatedWrite(delegate, operation, requests, signal))
+  }
+
+  /**
+   * Runs one write of the queue with a signal of its own, which aborts at the time Accessory times a write out, the time the camera's stream management
+   * gives a prepare, and at destroy. Its time starts as the write is queued, so a write which waits for the one before it has less of it left. The next
+   * write starts as this one settles or its signal aborts, whichever comes first, while this one is left for Accessory's own timer to answer.
+   */
+  private async inTurn<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const abort = new AbortController()
-    // HAP-NodeJS answers the Home app that the write timed out once its handler has run this long, and stops waiting for it
     const timer = setTimeout(() => abort.abort(new HapStatusError(HAPStatus.OPERATION_TIMED_OUT)),
       CHARACTERISTIC_TIMEOUT_WARNING + CHARACTERISTIC_TIMEOUT_AFTER_WARNING)
     timer.unref()
     this.pendingWrites.add(abort)
 
-    const turn = this.writeQueue.then(() => this.runDelegatedWrite(delegate, operation, requests, abort.signal))
-    this.writeQueue = turn.catch(() => undefined)
+    const aborted = new Promise<void>((resolve) => {
+      abort.signal.addEventListener('abort', () => {
+        this.pendingWrites.delete(abort)
+        resolve()
+      }, { once: true })
+    })
+
+    const turn = this.writeQueue.then(() => work(abort.signal))
+    this.writeQueue = Promise.race([turn, aborted]).catch(() => undefined)
     try {
       return await turn
     } finally {
@@ -484,7 +585,8 @@ export class AccessCodeManagement extends EventEmitter {
     await delegate.prepareRequest?.(operation, signal)
 
     const results: AccessCodeResult[] = []
-    let changed = false
+    const outcome: WriteOutcome = { changes: [], added: [] }
+    let failure: { error: unknown } | undefined
     try {
       switch (operation) {
         case AccessCodeOperation.LIST:
@@ -495,51 +597,86 @@ export class AccessCodeManagement extends EventEmitter {
           break
         default:
           for (const request of requests) {
-            const result = await this.delegatedChange(delegate, operation, request, signal)
-            results.push(result)
-            if (result.status === AccessCodeResponseStatus.SUCCESS) {
-              changed = true
-            }
+            results.push(await this.delegatedChange(delegate, operation, request, signal, outcome))
           }
       }
-    } finally {
-      // also when the delegate threw for a later code: what it changed before stays changed
-      if (changed) {
-        this.codesChanged()
-      }
+    } catch (error) {
+      failure = { error }
     }
 
+    // A write whose signal aborted was timed out, or failed at destroy, before it was finished
+    this.settleWrite(outcome, failure !== undefined || signal.aborted)
+
+    if (failure) {
+      throw failure.error
+    }
+    // A write answered only after its signal aborted was timed out or failed at destroy, as it is settled above
+    signal.throwIfAborted()
     return this.encodeResponse(operation, results).toString('base64')
   }
 
+  /**
+   * Asks the delegate for one code's change, and notes what it changed in the write's outcome. A write which already ended asks for nothing more, and a
+   * call which returns after destroy changes nothing and fails its write, as the camera's stream management answers a prepare of an ended session.
+   */
   private async delegatedChange(
     delegate: AccessCodeManagementDelegate,
     operation: AccessCodeOperation,
     { identifier, accessCode }: AccessCodeRequest,
     signal: AbortSignal,
+    outcome: WriteOutcome,
   ): Promise<AccessCodeResult> {
+    signal.throwIfAborted()
+
     switch (operation) {
       case AccessCodeOperation.ADD: {
+        const claimed = accessCode === undefined
+          ? undefined
+          : this.claim(accessCode)
+        if (claimed !== undefined && accessCode !== undefined) {
+          debug('[%s] An add claims access code %d, which a write the Home app was told failed left on the lock', this.accessCodeService.displayName, claimed)
+          outcome.added.push({ identifier: claimed, accessCode })
+          return { identifier: claimed, accessCode, status: AccessCodeResponseStatus.SUCCESS }
+        }
+
         const refused = this.refuseAdd(accessCode)
         if (refused || accessCode === undefined) {
           return refused ?? { accessCode, status: AccessCodeResponseStatus.INVALID_REQUEST }
         }
 
-        signal.throwIfAborted()
-        const answer = await delegate.handleAddRequest(accessCode, signal)
-        if (!('identifier' in answer)) {
-          return {
-            accessCode,
-            status: this.failureStatus(answer.status),
+        // the add is unconfirmed until its call returns an answer
+        let answer: { identifier: number } | { status: AccessCodeResponseStatus }
+        this.addsRunning.set(accessCode, (this.addsRunning.get(accessCode) ?? 0) + 1)
+        try {
+          answer = this.readAddAnswer(await delegate.handleAddRequest(accessCode, signal))
+        } catch (error) {
+          this.unconfirmed.add(accessCode)
+          throw error
+        } finally {
+          const running = (this.addsRunning.get(accessCode) ?? 1) - 1
+          if (running > 0) {
+            this.addsRunning.set(accessCode, running)
+          } else {
+            this.addsRunning.delete(accessCode)
           }
         }
-        if (!Number.isSafeInteger(answer.identifier) || answer.identifier < 0 || this.accessCodes.has(answer.identifier)) {
-          console.warn(`[${this.accessCodeService.displayName}] The access code delegate answered an add with the identifier ${answer.identifier}, `
-            + 'which is not a whole number of 0 or more, or belongs to another code. The code is answered as failed.')
-          return { accessCode, status: AccessCodeResponseStatus.UNKNOWN }
+        this.unconfirmed.delete(accessCode)
+        this.throwIfDestroyed()
+        if (!('identifier' in answer)) {
+          return { accessCode, status: answer.status }
         }
 
-        this.accessCodes.set(answer.identifier, accessCode)
+        // The lock's identifier stands: a code the codes held show under it is one the lock no longer holds
+        const held = this.accessCodes.get(answer.identifier)
+        if (held !== undefined && held !== accessCode) {
+          console.warn(`[${this.accessCodeService.displayName}] The access code delegate gave an added code the identifier ${answer.identifier}, which the `
+            + 'codes held showed for another code. That code is no longer on the lock, and the added code replaces it.')
+        }
+        if (held !== accessCode) {
+          this.accessCodes.set(answer.identifier, accessCode)
+          outcome.changes.push({ operation, identifier: answer.identifier, accessCode })
+        }
+        outcome.added.push({ identifier: answer.identifier, accessCode })
         return { identifier: answer.identifier, accessCode, status: AccessCodeResponseStatus.SUCCESS }
       }
       case AccessCodeOperation.UPDATE: {
@@ -548,43 +685,140 @@ export class AccessCodeManagement extends EventEmitter {
           return refused ?? { identifier, status: AccessCodeResponseStatus.INVALID_REQUEST }
         }
 
-        signal.throwIfAborted()
-        const status = await delegate.handleUpdateRequest(identifier, accessCode, signal)
-        if (status !== undefined && status !== AccessCodeResponseStatus.SUCCESS) {
+        const status = this.readChangeAnswer(await delegate.handleUpdateRequest(identifier, accessCode, signal), 'change')
+        this.throwIfDestroyed()
+        if (status !== AccessCodeResponseStatus.SUCCESS) {
           return { identifier, status }
         }
 
-        this.accessCodes.set(identifier, accessCode)
+        if (this.accessCodes.get(identifier) !== accessCode) {
+          this.accessCodes.set(identifier, accessCode)
+          outcome.changes.push({ operation, identifier, accessCode })
+        }
+        this.unclaimed.delete(identifier)
         return { identifier, accessCode, status: AccessCodeResponseStatus.SUCCESS }
       }
       default: {
         const held = this.read(identifier)
-        if (held.status !== AccessCodeResponseStatus.SUCCESS || identifier === undefined) {
+        if (held.status !== AccessCodeResponseStatus.SUCCESS || identifier === undefined || held.accessCode === undefined) {
           return held
         }
 
-        signal.throwIfAborted()
-        const status = await delegate.handleRemoveRequest(identifier, signal)
-        if (status !== undefined && status !== AccessCodeResponseStatus.SUCCESS) {
+        const status = this.readChangeAnswer(await delegate.handleRemoveRequest(identifier, signal), 'remove')
+        this.throwIfDestroyed()
+        if (status !== AccessCodeResponseStatus.SUCCESS) {
           return { identifier, status }
         }
 
-        this.accessCodes.delete(identifier)
+        if (this.accessCodes.delete(identifier)) {
+          outcome.changes.push({ operation: AccessCodeOperation.REMOVE, identifier, accessCode: held.accessCode })
+        }
+        this.unclaimed.delete(identifier)
+        this.given.delete(identifier)
         return held
       }
     }
   }
 
-  /**
-   * A status answering a code the delegate did not store. A success without an identifier is answered as unknown.
-   */
-  private failureStatus(status: AccessCodeResponseStatus): AccessCodeResponseStatus {
-    if (status === AccessCodeResponseStatus.SUCCESS) {
-      console.warn(`[${this.accessCodeService.displayName}] The access code delegate answered an add with success but no identifier. `
-        + 'The code is answered as failed.')
-      return AccessCodeResponseStatus.UNKNOWN
+  private throwIfDestroyed(): void {
+    if (this.destroyed) {
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
     }
-    return status
+  }
+
+  /**
+   * Reads the delegate's answer to an add. An answer with both an identifier and a status is read by its identifier, since the lock holds the code, with a
+   * warning, as Characteristic warns of a write response it cannot use. An answer of another form, which the types do not allow, is answered as a failed
+   * code with a warning, as a success without an identifier is.
+   */
+  private readAddAnswer(answer: unknown): { identifier: number } | { status: AccessCodeResponseStatus } {
+    if (typeof answer === 'object' && answer !== null) {
+      const { identifier, status } = answer as { identifier?: unknown, status?: unknown }
+      if (typeof identifier === 'number' && Number.isSafeInteger(identifier) && identifier >= 0) {
+        if (status !== undefined) {
+          console.warn(`[${this.accessCodeService.displayName}] The access code delegate answered an add with both an identifier and a status. The lock `
+            + 'holds the code, which is answered with its identifier, and the status is ignored.')
+        }
+        return { identifier }
+      }
+      if (identifier === undefined && isResponseStatus(status) && status !== AccessCodeResponseStatus.SUCCESS) {
+        return { status }
+      }
+    }
+
+    console.warn(`[${this.accessCodeService.displayName}] The access code delegate answered an add with neither { identifier }, a whole number of 0 or `
+      + 'more, nor { status }, a status other than success. The code is answered as failed.')
+    return { status: AccessCodeResponseStatus.UNKNOWN }
+  }
+
+  /**
+   * Reads the delegate's answer to a change or a remove: nothing for a success, or an {@link AccessCodeResponseStatus}. An answer of another form is
+   * answered as a failed code with a warning.
+   */
+  private readChangeAnswer(answer: unknown, request: 'change' | 'remove'): AccessCodeResponseStatus {
+    if (answer === undefined) {
+      return AccessCodeResponseStatus.SUCCESS
+    }
+    if (isResponseStatus(answer)) {
+      return answer
+    }
+
+    console.warn(`[${this.accessCodeService.displayName}] The access code delegate answered a ${request} with neither nothing nor an `
+      + 'AccessCodeResponseStatus. The code is answered as failed.')
+    return AccessCodeResponseStatus.UNKNOWN
+  }
+
+  /**
+   * Settles a write. Every change counts however late it finished, as a write a set handler finishes after its timeout still sets the value, and the
+   * lock keeps it. The codes a write answered to the Home app are given, and no claim hands them out again. The codes a write added or claimed which the
+   * Home app was told failed wait for the Home app's retry, unless an answered write gave them out already.
+   */
+  private settleWrite(outcome: WriteOutcome, failed: boolean): void {
+    if (this.destroyed) {
+      return
+    }
+
+    for (const { identifier, accessCode } of outcome.added) {
+      if (!failed) {
+        this.given.add(identifier)
+        this.unclaimed.delete(identifier)
+        this.unconfirmed.delete(accessCode)
+      } else if (!this.given.has(identifier)) {
+        debug('[%s] Access code %d was added by a write the Home app was told failed, and waits for a retry to claim it',
+          this.accessCodeService.displayName, identifier)
+        this.unclaimed.set(identifier, accessCode)
+      }
+    }
+
+    if (outcome.changes.length > 0) {
+      this.codesChanged()
+    }
+  }
+
+  /**
+   * Claims a code which a write the Home app was told failed left on the lock: one a failed write added, or one whose add never returned an answer and
+   * which the codes held show while its call still runs. A code given to the Home app is never claimed.
+   *
+   * @returns the code's identifier, or `undefined` where no such code waits
+   */
+  private claim(accessCode: string): number | undefined {
+    for (const [identifier, waiting] of this.unclaimed) {
+      if (waiting === accessCode) {
+        this.unclaimed.delete(identifier)
+        if (this.accessCodes.get(identifier) === accessCode && !this.given.has(identifier)) {
+          return identifier
+        }
+      }
+    }
+
+    if (this.addsRunning.has(accessCode)) {
+      for (const [identifier, held] of this.accessCodes) {
+        if (held === accessCode && !this.given.has(identifier)) {
+          return identifier
+        }
+      }
+    }
+    return undefined
   }
 
   private raiseConfigurationState(): void {
