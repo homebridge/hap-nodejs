@@ -84,6 +84,11 @@ export interface DoorbellOptions {
    * to a `DoorbellController` and wants to avoid losing the user's automations by removing and deleting the service.
    *
    * NOTE: You are responsible for managing the service yourself (e.g. creation, restoring, adding to accessory, ...)
+   *
+   * The very Doorbell service the controller saved on the accessory, handed back, stays the controller's own, as when no service is supplied: it stays
+   * on the accessory, and the controller keeps maintaining it, which is why it is removed with the controller's other services, at
+   * {@link Accessory.removeController} and at a later start which supplies another Doorbell service in its place. A plugin which wants to own the
+   * service creates one of its own rather than handing back the controller's.
    */
   externalDoorbellService?: Service
 }
@@ -184,7 +189,8 @@ export class DoorbellController extends CameraController {
   override initWithServices(serviceMap: CameraControllerServiceMap): void | CameraControllerServiceMap {
     const result = super._initWithServices(serviceMap)
 
-    if (this.doorbellOptions.externalDoorbellService) {
+    // The very doorbell service the controller saved, handed back, stays the controller's own
+    if (this.doorbellOptions.externalDoorbellService && this.doorbellOptions.externalDoorbellService !== result.serviceMap.doorbell) {
       this.doorbellService = this.doorbellOptions.externalDoorbellService
       this.doorbellServiceExternallySupplied = true
 

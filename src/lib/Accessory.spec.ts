@@ -64,7 +64,7 @@ import {
   Perms,
   Units,
 } from './Characteristic.js'
-import { CameraController } from './controller/index.js'
+import { CameraController, DoorbellController } from './controller/index.js'
 import { HAPHTTPCode, HAPServer, HAPStatus, TLVErrorCode } from './HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from './model/AccessoryInfo.js'
 import { ControllerStorage } from './model/ControllerStorage.js'
@@ -545,19 +545,17 @@ describe('Accessory', () => {
       expect(restoredAccessory.getService(Service.Switch)).toBeUndefined()
     })
 
-    it('should keep a deleted service on the accessory which the controller still links to', () => {
-      accessory.configureController(new HandOverController())
+    it('should restore a controller which moves a linked service to a new key, and remove the services it deletes', () => {
+      accessory.configureController(new MovingController())
 
       const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
-      restoredAccessory.configureController(new HandOverController())
+      expect(() => restoredAccessory.configureController(new MovingController())).not.toThrow()
 
-      const sensor = restoredAccessory.getService(Service.LightSensor)
-      expect(sensor).toBeDefined()
-      expect(restoredAccessory.getService(Service.Lightbulb)!.linkedServices).toContain(sensor)
+      expect(restoredAccessory.getService(Service.LightSensor)).toBeDefined()
       expect(restoredAccessory.getService(Service.Switch)).toBeUndefined()
     })
 
-    it('should keep a cached camera sensor which the plugin supplies as its own, linked to the recording management', () => {
+    it('should keep a cached camera sensor which the plugin hands back, as a sensor of the camera, linked to the recording management', () => {
       accessory.configureController(new CameraController(createCameraControllerOptions()))
 
       const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
@@ -569,6 +567,87 @@ describe('Accessory', () => {
 
       expect(restoredAccessory.services).toContain(cached)
       expect(controller.recordingManagement!.recordingManagementService.linkedServices).toContain(cached)
+    })
+
+    it('should keep the place of a handed back sensor among the links of the recording management', () => {
+      accessory.configureController(new CameraController(createCameraControllerOptions()))
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      const before = restoredAccessory.getService(Service.CameraRecordingManagement)!.linkedServices.map(service => service.UUID)
+
+      const options = createCameraControllerOptions()
+      options.sensors = {
+        motion: restoredAccessory.getService(Service.MotionSensor)!,
+        occupancy: true,
+      }
+      const controller = new CameraController(options)
+      restoredAccessory.configureController(controller)
+
+      expect(controller.recordingManagement!.recordingManagementService.linkedServices.map(service => service.UUID)).toEqual(before)
+    })
+
+    it('should keep a cached sensor which the plugin hands back to a camera which does not record, and remove it with the camera', () => {
+      const savedOptions = createCameraControllerOptions()
+      delete (savedOptions as { recording?: unknown }).recording
+      accessory.configureController(new CameraController(savedOptions))
+
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      const cached = restoredAccessory.getService(Service.MotionSensor)!
+      const options = createCameraControllerOptions()
+      delete (options as { recording?: unknown }).recording
+      options.sensors = { motion: cached }
+      const controller = new CameraController(options)
+      restoredAccessory.configureController(controller)
+
+      expect(restoredAccessory.services).toContain(cached)
+      expect(controller.motionService).toBe(cached)
+
+      // it is the camera's own again, which is why it goes with the camera
+      restoredAccessory.removeController(controller)
+      expect(restoredAccessory.services).not.toContain(cached)
+    })
+
+    it('should keep a cached doorbell service which the plugin hands back as its external doorbell service', () => {
+      accessory.configureController(new DoorbellController(createCameraControllerOptions()))
+
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      const cached = restoredAccessory.getService(Service.Doorbell)!
+      restoredAccessory.configureController(new DoorbellController({
+        ...createCameraControllerOptions(),
+        externalDoorbellService: cached,
+      }))
+
+      expect(restoredAccessory.services).toContain(cached)
+    })
+
+    it('should remove a camera sensor the camera drops, which the plugin linked to another of its sensors', () => {
+      accessory.configureController(new CameraController(createCameraControllerOptions()))
+      accessory.getService(Service.MotionSensor)!.addLinkedService(accessory.getService(Service.OccupancySensor)!)
+
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      const options = createCameraControllerOptions()
+      options.sensors = { motion: true }
+      restoredAccessory.configureController(new CameraController(options))
+
+      expect(restoredAccessory.getService(Service.OccupancySensor)).toBeUndefined()
+    })
+
+    it('should leave linked a sensor a doorbell plugin links to the recording management itself', () => {
+      const savedOptions = createCameraControllerOptions()
+      savedOptions.sensors = undefined
+      const saved = new DoorbellController(savedOptions)
+      accessory.configureController(saved)
+      const own = accessory.addService(Service.MotionSensor, 'Own Motion', 'own')
+      saved.recordingManagement!.recordingManagementService.addLinkedService(own)
+
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      const options = createCameraControllerOptions()
+      options.sensors = undefined
+      const controller = new DoorbellController(options)
+      restoredAccessory.configureController(controller)
+      controller.deserialize(saved.serialize()!)
+
+      expect(controller.recordingManagement!.recordingManagementService.linkedServices)
+        .toContain(restoredAccessory.getServiceById(Service.MotionSensor, 'own'))
     })
 
     it('resets each controller and then purges its data, controller by controller, at an unpairing whose first reset throws, logging that once', () => {
@@ -5520,11 +5599,11 @@ class TestController implements Controller {
 }
 
 /**
- * Hands its light sensor over to the plugin on restore, still linked from its light.
+ * Moves its light sensor, linked from its light, to a new key on restore, and deletes its switch.
  */
-class HandOverController implements Controller {
+class MovingController implements Controller {
   controllerId(): ControllerIdentifier {
-    return 'hand-over-id'
+    return 'moving-id'
   }
 
   constructServices(): ControllerServiceMap {
@@ -5540,6 +5619,7 @@ class HandOverController implements Controller {
   }
 
   initWithServices(serviceMap: ControllerServiceMap): void | ControllerServiceMap {
+    serviceMap.renamed = serviceMap.sensor
     delete serviceMap.sensor
     delete serviceMap.switch
 

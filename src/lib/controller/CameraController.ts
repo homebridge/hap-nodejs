@@ -359,6 +359,19 @@ export type CameraSourceState = 'available' | 'recovering' | 'away'
  * Otherwise, when you supply an already created instance of the {@link Service}, you are responsible yourself to manage the service
  * (e.g. creating, restoring, adding to the accessory, ...).
  *
+ * The controller links each sensor to its recording service, and remembers a sensor you supply in its saved state. At a later start that no longer
+ * supplies it, the controller unlinks that sensor from its recording service as it restores its saved state, which happens as the accessory is
+ * published. A link you make to that sensor yourself, after you configure the controller and before the accessory is published, is undone for that
+ * start, and holds from the next one. The controller leaves every other link it did not make alone, a sensor you link to the recording service
+ * yourself among them. A link made before the controller remembered the sensors it was given stays until you remove it, and so does the link of a
+ * sensor supplied before an unpairing and replaced after it, since an unpairing clears the controller's saved state, the remembered sensors with it.
+ *
+ * A sensor of the controller's own which you hand back, the very service the controller saved on the accessory, stays the controller's own, as with
+ * `true`: it stays on the accessory, linked as before, and the controller keeps maintaining it, which is why it is removed with the controller's other
+ * services, at {@link Accessory.removeController} and at a later start which supplies another sensor in its place or none. A plugin which rebuilds its
+ * controller with {@link Accessory.removeController} and keeps its sensor that way, or which wants to own the sensor, creates a sensor of its own
+ * rather than handing back the controller's.
+ *
  * The services can be accessed through the documented property after the call to {@link Accessory.configureController} has returned.
  *
  * @group Camera
@@ -923,6 +936,10 @@ export interface CameraControllerServiceMap extends ControllerServiceMap {
  */
 export interface CameraControllerState {
   streamManagements: RTPStreamManagementState[]
+  /**
+   * The UUID and subtype of each sensor the plugin supplied. Present while the plugin supplies one.
+   */
+  suppliedSensors?: { motion?: string, occupancy?: string }
   recordingManagement?: RecordingManagementState
   /**
    * The operating mode, present while a characteristic projects a field of it or while the camera carries a restored slice that holds a field none of its
@@ -1392,6 +1409,8 @@ export class CameraController extends EventEmitter implements SerializableContro
    * recording state once per configuration.
    */
   private restoreCompleted = false
+  // The supplied sensors the restore of the saved state read, or none where it read no state
+  private rememberedSensors?: { motion?: string, occupancy?: string }
 
   /**
    * Builds a camera's controller in the form its options take, which the camera capabilities block decides, and throws a `TypeError` naming the member
@@ -1918,9 +1937,9 @@ export class CameraController extends EventEmitter implements SerializableContro
 
   protected _initWithServices(serviceMap: CameraControllerServiceMap): { serviceMap: CameraControllerServiceMap, updated: boolean } {
     // Each capability reconciles its own keys, in this order: the sensor reconcilers link their services to the recording service the recording reconciler
-    // adopts or creates, the recording service then drops the links to sensors that are no longer the camera's, and the capability key sweep follows every
-    // reconciler that claims a prefixed key, the multi-tier and WebRTC stream services' among them. The class that owns a capability's keys walks them, and the
-    // controller hands it the factory that wires what it builds. Every reconciler runs, whatever an earlier one answered.
+    // adopts or creates, and the capability key sweep follows every reconciler that claims a prefixed key, the multi-tier and WebRTC stream services' among
+    // them. The class that owns a capability's keys walks them, and the controller hands it the factory that wires what it builds. Every reconciler runs,
+    // whatever an earlier one answered.
     const reconcilers: ServiceMapReconciler[] = [
       map => RTPStreamManagement.reconcile(map, this.legacy?.streamCount ?? 0, (index, service) => this.createStreamManagement(index, service)),
       map => this.reconcileMicrophone(map),
@@ -1928,7 +1947,6 @@ export class CameraController extends EventEmitter implements SerializableContro
       map => this.reconcileRecordingServices(map),
       map => this.reconcileMotionSensor(map),
       map => this.reconcileOccupancySensor(map),
-      () => this.unlinkReplacedSensors(),
       ...this.capabilityReconcilers(),
       map => this.reconcileCapabilityKeys(map),
       map => this.migrateFromDoorbell(map),
@@ -2062,7 +2080,10 @@ export class CameraController extends EventEmitter implements SerializableContro
   }
 
   private reconcileMotionSensor(serviceMap: CameraControllerServiceMap): boolean {
-    const option = this.sensorOptions?.motion
+    // The very sensor the camera saved, handed back, stays the camera's own, as with true
+    const option = this.sensorOptions?.motion && this.sensorOptions.motion === serviceMap.motionService
+      ? true
+      : this.sensorOptions?.motion
     const savedWithBlock = Object.keys(serviceMap).some(key => key.startsWith(CAPABILITY_KEY_PREFIX))
     const { service, modified } = this.reconcileSensor(serviceMap, 'motionService', option, () => new Service.MotionSensor('', ''))
 
@@ -2092,7 +2113,10 @@ export class CameraController extends EventEmitter implements SerializableContro
   }
 
   private reconcileOccupancySensor(serviceMap: CameraControllerServiceMap): boolean {
-    const option = this.sensorOptions?.occupancy
+    // The very sensor the camera saved, handed back, stays the camera's own, as with true
+    const option = this.sensorOptions?.occupancy && this.sensorOptions.occupancy === serviceMap.occupancyService
+      ? true
+      : this.sensorOptions?.occupancy
     const { service, modified } = this.reconcileSensor(serviceMap, 'occupancyService', option, () => new Service.OccupancySensor('', ''))
 
     if (service) {
@@ -2109,8 +2133,8 @@ export class CameraController extends EventEmitter implements SerializableContro
   /* The rule the motion and the occupancy sensor share. A sensor its option leaves out is deleted from the map. A boolean option adopts the saved sensor or
    * creates one and inserts it under its key, which is why the accessory adds it through the map as it adds any service a restore inserts. A service option is the
    * plugin's own sensor, which the plugin restores itself, and a saved sensor it replaces is deleted from the map. A deleted sensor is unlinked from the
-   * recording service first, and the wanted sensor is marked active and linked to it. An external sensor an earlier run linked is not in the map, which is
-   * why unlinkReplacedSensors unlinks it once both sensors are reconciled.
+   * recording service first, and the wanted sensor is marked active and linked to it. An external sensor an earlier run linked is not in the map: the
+   * camera remembers it in its saved state, and unlinks it as that state is restored once the plugin no longer supplies it.
    */
   private reconcileSensor(
     serviceMap: CameraControllerServiceMap,
@@ -2156,25 +2180,62 @@ export class CameraController extends EventEmitter implements SerializableContro
     return { service, modified }
   }
 
-  /* A restored recording service keeps the links it was saved with. A sensor the plugin supplied in an earlier run is not in the map, so when the plugin has
-   * replaced or dropped it since, it is still linked and still triggers recordings beside the camera's current sensors. The controller owns the recording
-   * service's sensor links, which is why every motion or occupancy sensor linked to it that is not the camera's own sensor of that type is unlinked, one the
-   * plugin linked there itself among them. The service stays on the accessory, and the map is unchanged.
+  /**
+   * The UUID and subtype of each sensor the plugin supplies.
    */
-  private unlinkReplacedSensors(): boolean {
+  private suppliedSensors(): { motion?: string, occupancy?: string } {
+    const identity = (service: Service) => `${service.UUID}/${service.subtype ?? ''}`
+
+    return {
+      motion: this.motionServiceExternallySupplied && this.motionService
+        ? identity(this.motionService)
+        : undefined,
+      occupancy: this.occupancyServiceExternallySupplied && this.occupancyService
+        ? identity(this.occupancyService)
+        : undefined,
+    }
+  }
+
+  /* A restored recording service keeps the links it was saved with, which is why a sensor the plugin supplied before, and has since replaced or dropped
+   * while keeping it on the accessory, would still trigger recordings beside the camera's current sensors. The camera unlinks a sensor it remembers being
+   * given once the plugin no longer supplies it, and leaves every link it did not make alone, a sensor the plugin links to the recording service itself
+   * among them. A change of state is ignored while the controller storage restores it, which is why the remembered sensors are saved once the restore
+   * has returned.
+   */
+  private unlinkSensorsNoLongerSupplied(remembered: { motion?: string, occupancy?: string } | undefined): void {
+    this.rememberedSensors = remembered
+    const current = this.suppliedSensors()
     const recordingService = this.recordingManagement?.recordingManagementService
     if (!recordingService) {
-      return false
+      return
     }
 
-    for (const linked of [...recordingService.linkedServices]) {
-      if ((linked.UUID === Service.MotionSensor.UUID && linked !== this.motionService)
-        || (linked.UUID === Service.OccupancySensor.UUID && linked !== this.occupancyService)) {
-        recordingService.removeLinkedService(linked)
+    for (const kind of ['motion', 'occupancy'] as const) {
+      const before = remembered?.[kind]
+      if (!before || before === current[kind]) {
+        continue
+      }
+
+      // the camera's own sensors stay linked: one it makes has an empty subtype, which a supplied sensor without one shares
+      for (const linked of [...recordingService.linkedServices]) {
+        if (linked !== this.motionService && linked !== this.occupancyService && `${linked.UUID}/${linked.subtype ?? ''}` === before) {
+          recordingService.removeLinkedService(linked)
+        }
       }
     }
+  }
 
-    return false
+  /**
+   * Saves the sensors the plugin supplies where they differ from the ones the restore read, a camera which supplies one and read no stored state among
+   * them. A change of state is ignored while the controller storage restores, which is why this waits for the restore to complete.
+   */
+  private saveSuppliedSensors(): void {
+    const remembered = this.rememberedSensors
+    const current = this.suppliedSensors()
+
+    if (remembered?.motion !== current.motion || remembered?.occupancy !== current.occupancy) {
+      this.stateChangeDelegate?.()
+    }
   }
 
   // Every key under the capability prefix that the configured block does not claim is deleted, and a camera restored without the block keeps no orphaned
@@ -2858,6 +2919,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     this.occupancyServiceExternallySupplied = false
     this.accessoryContext = undefined
     this.restoreCompleted = false
+    this.rememberedSensors = undefined
 
     this.removeAllListeners()
   }
@@ -2897,6 +2959,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     if (context.username !== undefined && !this.restoreCompleted) {
       this.restoreCompleted = true
       this.recordingManagement?.handleRestoreComplete()
+      this.saveSuppliedSensors()
 
       /* A camera that starts publishing no HKSV3 recording services, one without the capabilities block or one whose block's recording option is false,
        * clears its own entry of the recording provisioning record to its marks. The credentials and the Camera Key a run that recorded with the block left
@@ -3013,6 +3076,11 @@ export class CameraController extends EventEmitter implements SerializableContro
       operatingMode: this.operatingMode.serialize(),
     }
 
+    const suppliedSensors = this.suppliedSensors()
+    if (suppliedSensors.motion || suppliedSensors.occupancy) {
+      state.suppliedSensors = suppliedSensors
+    }
+
     const multiTierStreamManagements = serializeSlices(this.multiTierStreamManagements, this.restoredMultiTierStreamManagements)
     const webRTCStreamManagements = serializeSlices(this.webRTCStreamManagements, this.restoredWebRTCStreamManagements)
     const motionZonesManagements = serializeSlices(this.motionZonesManagements, this.restoredMotionZonesManagements)
@@ -3050,6 +3118,8 @@ export class CameraController extends EventEmitter implements SerializableContro
     if (this.accessoryContext === undefined) {
       this.reporter?.holdProblems()
     }
+
+    this.unlinkSensorsNoLongerSupplied(serialized.suppliedSensors)
 
     for (const streamManagementState of serialized.streamManagements) {
       const streamManagement = this.streamManagements[streamManagementState.id]

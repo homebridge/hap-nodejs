@@ -1,3 +1,5 @@
+import type { Mock } from 'vitest'
+
 import type { ScriptedTierDelegate } from '../../test-utils/cameraFixtures.js'
 import type { CharacteristicValue, Nullable, WithUUID } from '../../types.js'
 import type { SerializedAccessory } from '../Accessory.js'
@@ -8,6 +10,7 @@ import type { BufferRecorder, RecordingAdmission } from '../camera/recording/Buf
 import type { ServedRecording, ServedRecordings } from '../camera/recording/ServedRecording.js'
 import type { MultiTierStreamingDelegate, TalkbackSink, TierStream } from '../camera/StreamingOptions.js'
 import type { CharacteristicChange, CharacteristicProps } from '../Characteristic.js'
+import type { AccessoryInformation } from '../definitions/index.js'
 import type { RecordingProvisioningEntry } from '../model/RecordingProvisioning.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type {
@@ -148,36 +151,144 @@ describe('CameraController', () => {
       expect(new CameraController(createCameraControllerOptions()).initWithServices(savedServices)).toBeUndefined()
     })
 
-    it('should unlink a manually supplied sensor which was replaced or dropped from the recording management', () => {
+    it('should unlink, as its saved state is restored, a supplied sensor which was replaced or dropped', () => {
       const suppliedMotion = new Service.MotionSensor('Supplied Motion', 'supplied-motion')
       const suppliedOccupancy = new Service.OccupancySensor('Supplied Occupancy', 'supplied-occupancy')
       const savedOptions = createCameraControllerOptions()
       savedOptions.sensors = { motion: suppliedMotion, occupancy: suppliedOccupancy }
-      const savedServices = new CameraController(savedOptions).constructServices()
+      const saved = new CameraController(savedOptions)
+      const savedServices = saved.constructServices()
+      const savedState = saved.serialize()!
+      expect(savedState.suppliedSensors).toEqual({
+        motion: `${Service.MotionSensor.UUID}/supplied-motion`,
+        occupancy: `${Service.OccupancySensor.UUID}/supplied-occupancy`,
+      })
       const recordingManagement = savedServices.cameraEventRecordingManagement!
-      expect(recordingManagement.linkedServices).toEqual(expect.arrayContaining([suppliedMotion, suppliedOccupancy]))
 
       const replacement = new Service.MotionSensor('Replacement Motion', 'replacement-motion')
       const options = createCameraControllerOptions()
       options.sensors = { motion: replacement }
-      new CameraController(options).initWithServices(savedServices)
+      const restored = new CameraController(options)
+      restored.initWithServices(savedServices)
+      restored.deserialize(savedState)
 
       expect(recordingManagement.linkedServices).toContain(replacement)
       expect(recordingManagement.linkedServices).not.toContain(suppliedMotion)
       expect(recordingManagement.linkedServices).not.toContain(suppliedOccupancy)
     })
 
+    it('should leave linked a sensor the plugin links to the recording management itself', () => {
+      const saved = new CameraController(createCameraControllerOptions())
+      const savedServices = saved.constructServices()
+      const person = new Service.MotionSensor('Person', 'person')
+      savedServices.cameraEventRecordingManagement!.addLinkedService(person)
+      const savedState = saved.serialize()!
+
+      const restored = new CameraController(createCameraControllerOptions())
+      restored.initWithServices(savedServices)
+      restored.deserialize(savedState)
+
+      expect(savedServices.cameraEventRecordingManagement!.linkedServices).toContain(person)
+    })
+
+    it('should leave the links of a saved state which remembers no supplied sensors, as one saved before it remembered them', () => {
+      const supplied = new Service.MotionSensor('Supplied Motion', 'supplied-motion')
+      const savedOptions = createCameraControllerOptions()
+      savedOptions.sensors = { motion: supplied }
+      const saved = new CameraController(savedOptions)
+      const savedServices = saved.constructServices()
+      const savedState = saved.serialize()!
+      delete savedState.suppliedSensors
+
+      const restored = new CameraController(createCameraControllerOptions())
+      restored.initWithServices(savedServices)
+      restored.deserialize(savedState)
+
+      expect(savedServices.cameraEventRecordingManagement!.linkedServices).toContain(supplied)
+    })
+
+    it('should save the sensors it remembers once the restore completed, only where they changed, and where it read no state', () => {
+      const context = (username?: string) => ({
+        accessoryInformation: new Service.AccessoryInformation() as AccessoryInformation,
+        accessoryUUID: 'b1b2c3d4-0000-4000-8000-0000000000a1',
+        published: username !== undefined,
+        username,
+      })
+      const restoreOf = (state: CameraControllerState | undefined): Mock => {
+        const options = createCameraControllerOptions()
+        options.sensors = {
+          motion: new Service.MotionSensor('Supplied Motion', 'supplied-motion'),
+        }
+        const camera = new CameraController(options)
+        camera.constructServices()
+        const saves = vi.fn()
+        camera.setupStateChangeDelegate(saves)
+        if (state) {
+          camera.deserialize(state)
+        }
+        saves.mockClear()
+        // the accessory hands a context with a username once its storage restored the camera
+        camera.handleAccessoryContext(context('AA:BB:CC:DD:EE:01'))
+        return saves
+      }
+
+      const remembering = new CameraController((() => {
+        const options = createCameraControllerOptions()
+        options.sensors = {
+          motion: new Service.MotionSensor('Supplied Motion', 'supplied-motion'),
+        }
+        return options
+      })())
+      remembering.constructServices()
+      const state = remembering.serialize()!
+      const older = { ...state }
+      delete older.suppliedSensors
+
+      expect(restoreOf(state)).not.toHaveBeenCalled()
+      expect(restoreOf(older)).toHaveBeenCalledOnce()
+      expect(restoreOf(undefined)).toHaveBeenCalledOnce()
+    })
+
+    it('should keep its own sensor linked where it remembers a supplied sensor without a subtype', () => {
+      // a plugin supplies a sensor without a subtype, then removes it and asks for the camera's own
+      const own = new Service.MotionSensor('Own Motion')
+      const savedOptions = createCameraControllerOptions()
+      savedOptions.sensors = { motion: own, occupancy: true }
+      const saved = new CameraController(savedOptions)
+      const savedServices = saved.constructServices()
+      const savedState = saved.serialize()!
+      savedServices.cameraEventRecordingManagement!.removeLinkedService(own)
+
+      const restored = new CameraController(createCameraControllerOptions())
+      restored.initWithServices(savedServices)
+      restored.deserialize(savedState)
+
+      expect(savedServices.cameraEventRecordingManagement!.linkedServices).toContain(restored.motionService)
+    })
+
+    it('should write no supplied sensors to the saved state of a camera which makes its own', () => {
+      const camera = new CameraController(createCameraControllerOptions())
+      camera.constructServices()
+
+      expect(camera.serialize()!.suppliedSensors).toBeUndefined()
+    })
+
     it('should keep the links of the sensors the plugin supplies again and of the sensors the controller made', () => {
       const suppliedMotion = new Service.MotionSensor('Supplied Motion', 'supplied-motion')
       const savedOptions = createCameraControllerOptions()
       savedOptions.sensors = { motion: suppliedMotion, occupancy: true }
-      const savedServices = new CameraController(savedOptions).constructServices()
+      const saved = new CameraController(savedOptions)
+      const savedServices = saved.constructServices()
       const recordingManagement = savedServices.cameraEventRecordingManagement!
       const madeOccupancy = savedServices.occupancyService!
+      const savedState = saved.serialize()!
+      expect(savedState.suppliedSensors?.motion).toBe(`${Service.MotionSensor.UUID}/supplied-motion`)
 
       const options = createCameraControllerOptions()
       options.sensors = { motion: suppliedMotion, occupancy: true }
-      new CameraController(options).initWithServices(savedServices)
+      const restored = new CameraController(options)
+      restored.initWithServices(savedServices)
+      restored.deserialize(savedState)
 
       expect(recordingManagement.linkedServices).toEqual(expect.arrayContaining([suppliedMotion, madeOccupancy]))
     })
