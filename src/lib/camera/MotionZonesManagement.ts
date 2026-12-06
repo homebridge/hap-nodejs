@@ -10,12 +10,12 @@ import type { CameraVideoSensor } from './StreamingOptions.js'
 import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { CommandQueue } from '../util/commandQueue.js'
 import { counted } from '../util/counted.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { CAMERA_SPECIFICATION_VERSION } from './capabilities/cameraSensors.js'
 import { decodeCameraZones, encodeCameraZones, ZONE_DATA_VERSION } from './capabilities/zones.js'
 import { reconcileSensorServices, sensorServiceKey } from './capabilityKeys.js'
-import { CommandQueue } from './session/CommandQueue.js'
 import { DELEGATE_CALL_TIMEOUT, settleWithinBound } from './session/settleWithin.js'
 
 /**
