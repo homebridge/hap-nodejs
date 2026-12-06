@@ -971,8 +971,14 @@ export class Accessory extends EventEmitter {
       serviceMap = updatedServiceMap || savedServiceMap // initWithServices could return an updated serviceMap, otherwise just use the existing one
 
       if (updatedServiceMap) { // controller returned a ServiceMap and thus signaled an updated set of services
+        // A camera's plugin can hand a saved service back as its own, which the camera then leaves out of its map, and which stays on the accessory. Every
+        // other service a restored map drops leaves the accessory.
+        const kept = controller instanceof CameraController
+          ? controller.pluginSuppliedServices()
+          : []
+
         // clonedServiceMap is altered by this method, should not be touched again after this call (for the future people)
-        this.handleUpdatedControllerServiceMap(clonedServiceMap, updatedServiceMap)
+        this.handleUpdatedControllerServiceMap(clonedServiceMap, updatedServiceMap, kept)
       }
 
       controller.configureServices() // let the controller setup all its handlers
@@ -1111,8 +1117,7 @@ export class Accessory extends EventEmitter {
     }
   }
 
-  private handleUpdatedControllerServiceMap(originalServiceMap: ControllerServiceMap, updatedServiceMap: ControllerServiceMap) {
-    const controllerServices = Object.values(updatedServiceMap)
+  private handleUpdatedControllerServiceMap(originalServiceMap: ControllerServiceMap, updatedServiceMap: ControllerServiceMap, kept: Service[]) {
     updatedServiceMap = clone(updatedServiceMap) // clone it so we can alter it
 
     Object.keys(originalServiceMap).forEach((name) => { // this loop removed any services contained in both ServiceMaps
@@ -1133,9 +1138,7 @@ export class Accessory extends EventEmitter {
     // now originalServiceMap contains only deleted services and updateServiceMap only added services
 
     Object.values(originalServiceMap).forEach((service) => {
-      // a deleted service which the controller still links to was handed over to the plugin,
-      // like a cached sensor a camera is now given as its own, so it stays on the accessory
-      if (service && !controllerServices.some(controllerService => controllerService?.linkedServices.includes(service))) {
+      if (service && !kept.includes(service)) {
         this.removeService(service)
       }
     })
