@@ -12,8 +12,8 @@ import { Accessory } from '../../Accessory.js'
 import { Characteristic, Formats, Perms } from '../../Characteristic.js'
 import { HAPStatus } from '../../HAPServer.js'
 import { Service } from '../../Service.js'
+import { CommandQueue } from '../../util/commandQueue.js'
 import * as uuid from '../../util/uuid.js'
-import { CommandQueue } from './CommandQueue.js'
 import { wireControlPoint } from './controlPoint.js'
 
 // A decoded request and the response the handler answers it with, the status the helper logs.

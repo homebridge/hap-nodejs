@@ -54,6 +54,7 @@ import { CameraController, CameraControllerEvents, DoorbellController } from '..
 import { HAPStatus } from '../HAPServer.js'
 import { IdentifierCache } from '../model/IdentifierCache.js'
 import { Service } from '../Service.js'
+import { CommandQueue } from '../util/commandQueue.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
@@ -81,7 +82,6 @@ import {
   WebRTCStreamingStatus,
 } from './capabilities/webrtc.js'
 import * as webrtc from './capabilities/webrtc.js'
-import { CommandQueue } from './session/CommandQueue.js'
 import { ConnectionSessions } from './session/ConnectionSessions.js'
 import { StreamingEnabledSwitch } from './session/StreamingEnabledSwitch.js'
 import { TierTable } from './TierTable.js'
