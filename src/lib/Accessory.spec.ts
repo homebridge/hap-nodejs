@@ -5090,6 +5090,11 @@ describe('Accessory', () => {
     }
 
     it('closes the data stream server a prepared session started once an unpublish closes the session\'s HAP connection', async () => {
+      // The servers, sockets and referenced timers the process holds before the row pairs: once the row's handles are gone, nothing it opened holds the
+      // process. The worker holds handles of its own and of earlier rows, which is why each count is read against its reading here.
+      const kinds = ['TCPServerWrap', 'TCPSocketWrap', 'Timeout']
+      const handles = (): number[] => kinds.map(kind => process.getActiveResourcesInfo().filter(resource => resource === kind).length)
+      const before = handles()
       const camera = new CameraController(createCameraControllerOptions())
       const client = await pairedCameraClient(camera, clientUsername)
       const management = camera.recordingManagement!.dataStreamManagement
@@ -5121,6 +5126,7 @@ describe('Accessory', () => {
       expect(server.preparedSessions).toEqual([])
       expect(server.connections).toEqual([])
       expect(server.tcpServer).toBeUndefined()
+      await until(() => handles().every((count, index) => count <= before[index]))
     })
   })
 
