@@ -4,6 +4,11 @@
   "version": "2.3.1",
   "description": "HAP-NodeJS is a Node.js implementation of HomeKit Accessory Server.",
   "author": "Khaos Tian <khaos.tian@gmail.com> (https://tz.is/)",
+  "contributors": [
+    { "name": "bwp91", "url": "https://github.com/bwp91" },
+    { "name": "HJD", "url": "https://github.com/hjdhjd" },
+    { "name": "NorthernMan54", "url": "https://github.com/NorthernMan54" }
+  ],
   "license": "Apache-2.0",
   "homepage": "https://github.com/homebridge/HAP-NodeJS",
   "repository": {
