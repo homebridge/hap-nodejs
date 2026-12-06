@@ -1580,6 +1580,118 @@ describe('DataStreamServer', () => {
       expect(error).toHaveBeenCalledTimes(2)
     })
 
+    it('should answer a request once with an unexpected failure when the promise its global handler returns rejects before any answer', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+
+      session.server.onRequestMessage('test', 'fail', async () => {
+        await Promise.resolve()
+        throw new Error('The handler rejected.')
+      })
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'fail', id: 7 })))
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(session.socket.write).toHaveBeenCalledTimes(2) // the hello response and the answer
+      expect(sentFrame(session, 1)).toEqual({
+        header: {
+          protocol: 'test',
+          response: 'fail',
+          id: 7,
+          status: HDSStatus.PROTOCOL_SPECIFIC_ERROR,
+        },
+        message: { status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE },
+      })
+      expect(error).toHaveBeenCalledOnce()
+    })
+
+    it('should answer a request once with an unexpected failure when the promise its connection-level handler returns rejects before any answer', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+
+      session.connection.addProtocolHandler('test', {
+        requestHandler: {
+          fail: async () => {
+            await Promise.resolve()
+            throw new Error('The handler rejected.')
+          },
+        },
+      })
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'fail', id: 7 })))
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(session.socket.write).toHaveBeenCalledTimes(2) // the hello response and the answer
+      expect(sentFrame(session, 1)).toEqual({
+        header: {
+          protocol: 'test',
+          response: 'fail',
+          id: 7,
+          status: HDSStatus.PROTOCOL_SPECIFIC_ERROR,
+        },
+        message: { status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE },
+      })
+      expect(error).toHaveBeenCalledOnce()
+    })
+
+    it('should answer a request once, with its handler\'s own answer, when a global or a connection-level handler\'s promise rejects after it answered', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+
+      session.server.onRequestMessage('test', 'global', async (connection, id) => {
+        connection.sendResponse('test', 'global', id)
+        await Promise.resolve()
+        throw new Error('The handler rejected after it answered.')
+      })
+      session.connection.addProtocolHandler('local', {
+        requestHandler: {
+          own: async (id) => {
+            session.connection.sendResponse('local', 'own', id)
+            await Promise.resolve()
+            throw new Error('The handler rejected after it answered.')
+          },
+        },
+      })
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'global', id: 7 })))
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'local', request: 'own', id: 8 })))
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(session.socket.write).toHaveBeenCalledTimes(3) // the hello response and each handler's own answer
+      expect(sentFrame(session, 1).header).toEqual({
+        protocol: 'test',
+        response: 'global',
+        id: 7,
+        status: HDSStatus.SUCCESS,
+      })
+      expect(sentFrame(session, 2).header).toEqual({
+        protocol: 'local',
+        response: 'own',
+        id: 8,
+        status: HDSStatus.SUCCESS,
+      })
+      expect(error).toHaveBeenCalledTimes(2)
+    })
+
+    it('should answer a request with the answer of a later global handler alone when an earlier one throws before it', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const session = identifiedSession()
+
+      session.server.onRequestMessage('test', 'pair', () => {
+        throw new Error('The first handler failed.')
+      })
+      session.server.onRequestMessage('test', 'pair', (connection, id) => {
+        connection.sendResponse('test', 'pair', id)
+      })
+      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'pair', id: 7 })))
+
+      expect(session.socket.write).toHaveBeenCalledTimes(2) // the hello response and the second handler's answer
+      expect(sentFrame(session, 1).header).toEqual({
+        protocol: 'test',
+        response: 'pair',
+        id: 7,
+        status: HDSStatus.SUCCESS,
+      })
+      expect(error).toHaveBeenCalledOnce()
+    })
+
     it('should keep the first protocol handler when a second is added for its protocol', () => {
       const session = identifiedSession()
       const first = {

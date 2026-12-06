@@ -1,6 +1,7 @@
 import type { Socket } from 'node:net'
 
 import type { HAPConnection } from '../util/eventedhttp.js'
+import type { DelegateFailureReport } from '../util/promise-utils.js'
 
 /* global NodeJS */
 import assert from 'node:assert'
@@ -15,7 +16,7 @@ import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as hapCrypto from '../util/hapCrypto.js'
-import { callDelegate, callListeners } from '../util/promise-utils.js'
+import { callDelegate, callListeners, logDelegateFailure } from '../util/promise-utils.js'
 import { DataStreamParser, DataStreamReader, DataStreamWriter, Int64 } from './DataStreamParser.js'
 
 const debug = createDebug('HAP-NodeJS:DataStream:Server')
@@ -306,6 +307,20 @@ function globalHandlerKey(kind: 'event' | 'request', protocol: string, topic: st
 // The sentence the failure of a handler of a controller's event or request is logged under, a global handler's and a connection's own alike.
 function handlerFailure(kind: 'event' | 'request', message: DataStreamMessage): string {
   return `A handler of the data stream's ${message.protocol} ${message.topic} ${kind} failed`
+}
+
+// The sentence the failure of a listener of one of a connection's own events is logged under.
+function connectionListenerFailure(event: DataStreamConnectionEvent): string {
+  return `A listener of the data stream connection's ${event} event failed`
+}
+
+// The report of a handler's failure for one message, a synchronous throw and a returned promise's rejection alike: logged as every delegate failure is,
+// and handed to the message's connection, which answers a request no response has answered with a failure and an event with nothing.
+function handlerFailureReport(connection: DataStreamConnection, message: DataStreamMessage): DelegateFailureReport {
+  return (failure, error) => {
+    logDelegateFailure(failure, error)
+    connection.respondToFailedRequest(message)
+  }
 }
 
 /**
@@ -669,15 +684,13 @@ export class DataStreamServer extends EventEmitter {
       return
     }
 
-    // A handler's throw stops no later handler of its topic, and the rejection of a promise it returns is reported rather than left unhandled.
+    // A handler's throw stops no later handler of its topic. Each failure, a throw or the rejection of a promise a handler returns, goes to the connection,
+    // which answers a request no handler has answered with a failure, after the request's synchronous dispatch for a throw and as it comes for a rejection.
     const args = kind === 'request'
       ? [connection, message.id, message.message]
       : [connection, message.message]
 
-    // A request whose handler threw before any handler answered it is answered with a failure, which the connection sends only while it stands unanswered.
-    if (callListeners(this.internalEventEmitter, key, args, handlerFailure(kind, message))) {
-      connection.respondToFailedRequest(message)
-    }
+    callListeners(this.internalEventEmitter, key, args, handlerFailure(kind, message), handlerFailureReport(connection, message))
   }
 
   private connectionClosed(connection: DataStreamConnection) {
@@ -876,9 +889,15 @@ export class DataStreamConnection extends EventEmitter {
   private responseHandlers: Record<number, ResponseHandler> = {} // used to store responseHandlers indexed by their respective requestId
   private responseTimers: Record<number, NodeJS.Timeout> = {} // used to store response timeouts indexed by their respective requestId
 
-  // The ids of the controller's requests whose dispatch is running and which no response has answered yet: a handler that throws leaves its request
-  // answered with a failure only while its id stands here, so a handler that answered and then threw is answered once.
+  // The ids of the controller's requests no response has answered yet, each marked as its dispatch begins and kept until a response answers it; a closed
+  // connection answers nothing, and its marks stay. A handler that fails, by a throw or by its promise's rejection, leaves its request answered with a failure
+  // only while its id stands here, so a handler that answered and then failed is answered once. A request whose handlers return without answering keeps its
+  // mark while the connection lives.
   private readonly unansweredRequests = new Set<number>()
+
+  // The request whose synchronous dispatch is running, and whether a handler failed during it: that failure is answered once the dispatch returns, which
+  // lets a later handler of the same request answer it first.
+  private dispatching?: { readonly id: number, failed: boolean }
 
   private helloTimer?: NodeJS.Timeout
 
@@ -1198,7 +1217,8 @@ export class DataStreamConnection extends EventEmitter {
         const handler = this.protocolHandlers.get(message.protocol)
         if (handler === undefined) {
           // send message to the server to check if there are some global handlers for it
-          this.dispatchMessage(message, () => this.emitGuarded(DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY, message))
+          this.dispatchMessage(message, report => callListeners(this, DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY, [message],
+            connectionListenerFailure(DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY), report))
           return
         }
 
@@ -1220,7 +1240,7 @@ export class DataStreamConnection extends EventEmitter {
             return
           }
 
-          this.dispatchMessage(message, () => callDelegate(() => requestHandler(message.id!, message.message), handlerFailure('request', message)))
+          this.dispatchMessage(message, report => callDelegate(() => requestHandler(message.id!, message.message), handlerFailure('request', message), report))
         } else {
           debug('[%s] Encountered unknown message type with id %d', this.remoteAddress, message.type)
         }
@@ -1316,17 +1336,25 @@ export class DataStreamConnection extends EventEmitter {
   }
 
   /**
-   * Answers a request whose handler threw before it answered with the protocol-specific status of an unexpected failure, which keeps the controller from
-   * waiting for a response that never comes. A request its handler answered is answered nothing more.
+   * Answers a request whose handler failed before any response answered it, by a throw or by the rejection of a promise it returned, with the
+   * protocol-specific status of an unexpected failure, which keeps the controller from waiting for a response that never comes. A request a response
+   * answered is answered nothing more. A failure during the request's synchronous dispatch is answered once that dispatch returns, and one after it at once.
    *
    * @private
    */
   respondToFailedRequest(message: DataStreamMessage): void {
-    if (message.type === MessageType.REQUEST && typeof message.id === 'number' && this.unansweredRequests.has(message.id)) {
-      this.respondWithStatus(message.protocol, message.topic, message.id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
-        status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
-      })
+    if (message.type !== MessageType.REQUEST || typeof message.id !== 'number' || !this.unansweredRequests.has(message.id)) {
+      return
     }
+
+    if (this.dispatching?.id === message.id) {
+      this.dispatching.failed = true
+      return
+    }
+
+    this.respondWithStatus(message.protocol, message.topic, message.id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+      status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+    })
   }
 
   /* Answers a request with a status of the connection's own while the connection is open, and a send that fails is logged rather than thrown into the
@@ -1345,24 +1373,31 @@ export class DataStreamConnection extends EventEmitter {
     }
   }
 
-  /* Runs the dispatch of a controller's message to a handler, marking a request's id unanswered while it runs, and answers a request whose handler threw
-   * synchronously before it answered. The mark goes once the dispatch returns, whatever it does.
+  /* Runs the dispatch of a controller's message to its handlers, handing it the report of a handler's failure for this message. A request's id is marked
+   * unanswered as its dispatch begins, and the mark stands until a response answers it. A failure reported during the synchronous dispatch is answered
+   * once the dispatch returns, while the request stands unanswered, and one reported later, the rejection of a promise a handler returned, as it comes.
    */
-  private dispatchMessage(message: DataStreamMessage, dispatch: () => boolean): void {
-    const request = message.type === MessageType.REQUEST && typeof message.id === 'number'
+  private dispatchMessage(message: DataStreamMessage, dispatch: (report: DelegateFailureReport) => void): void {
+    const report = handlerFailureReport(this, message)
 
-    if (request) {
-      this.unansweredRequests.add(message.id!)
+    if (message.type !== MessageType.REQUEST || typeof message.id !== 'number') {
+      dispatch(report)
+      return
     }
 
+    const dispatching = { failed: false, id: message.id }
+
+    this.unansweredRequests.add(message.id)
+    this.dispatching = dispatching
+
     try {
-      if (dispatch()) {
-        this.respondToFailedRequest(message)
-      }
+      dispatch(report)
     } finally {
-      if (request) {
-        this.unansweredRequests.delete(message.id!)
-      }
+      this.dispatching = undefined
+    }
+
+    if (dispatching.failed) {
+      this.respondToFailedRequest(message)
     }
   }
 
@@ -1596,9 +1631,8 @@ export class DataStreamConnection extends EventEmitter {
     }
   }
 
-  // Calls each listener of one of the connection's own events through the delegate guard, which reports a listener's throw or rejection and stops nothing,
-  // and answers whether one threw synchronously.
-  private emitGuarded(event: DataStreamConnectionEvent, ...args: unknown[]): boolean {
-    return callListeners(this, event, args, `A listener of the data stream connection's ${event} event failed`)
+  // Calls each listener of one of the connection's own events through the delegate guard, which logs a listener's throw or rejection and stops nothing.
+  private emitGuarded(event: DataStreamConnectionEvent, ...args: unknown[]): void {
+    callListeners(this, event, args, connectionListenerFailure(event))
   }
 }
