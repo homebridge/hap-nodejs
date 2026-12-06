@@ -73,7 +73,6 @@
     "@types/node": "^26.6.11",
     "@vitest/coverage-v8": "^5.1.2",
     "eslint-plugin-format": "^2.0.1",
-    "http-parser-js": "^0.5.10",
     "tsx": "^4.23.15",
     "tweetnacl": "^1.0.3",
     "typedoc": "^0.28.20",

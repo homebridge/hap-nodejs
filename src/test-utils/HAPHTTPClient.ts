@@ -1,4 +1,3 @@
-import type { HeaderObject } from 'http-parser-js'
 import type { Socket } from 'node:net'
 
 import type { PairingInformation, PermissionTypes } from '../lib/model/AccessoryInfo.js'
@@ -12,6 +11,7 @@ import type {
   PrepareWriteRequest,
   ResourceRequest,
 } from '../types.js'
+import type { HTTPResponse } from './httpResponse.js'
 
 /* global NodeJS */
 import assert from 'node:assert'
@@ -19,7 +19,6 @@ import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createConnection } from 'node:net'
 
-import { HTTPParser } from 'http-parser-js'
 import { expect } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
@@ -27,19 +26,11 @@ import { HAPHTTPCode, HAPPairingHTTPCode } from '../lib/HAPServer.js'
 import * as hapCrypto from '../lib/util/hapCrypto.js'
 import * as tlv from '../lib/util/tlv.js'
 import { HAPHTTPError } from './HAPHTTPError.js'
+import { parseHTTPResponse } from './httpResponse.js'
 import { TLVError } from './tlvError.js'
 
-export interface HTTPResponse<T = Buffer> {
-  shouldKeepAlive: boolean
-  upgrade: boolean
-  statusCode: number
-  statusMessage: string
-  versionMajor: number
-  versionMinor: number
-  headers: Record<string, string>
-  body: T
-  trailers: string[]
-}
+// The response type lives beside its parser, and the client's module exports it too, because a caller of the client reads the responses it returns.
+export type { HTTPResponse } from './httpResponse.js'
 
 export interface HTTPRequestOptions {
   /**
@@ -335,99 +326,35 @@ export class HAPHTTPClient {
   }
 
   /**
-   * Reads exactly one complete HTTP response off the connection, feeding the parser segment by segment until the message
-   * completes (rejecting once {@link timeoutMs} has elapsed overall or the connection closes). Parsing incrementally
-   * removes any assumption about how the runtime segments the response across TCP packets - segmentation is exactly the
-   * kind of behavior that shifts between Node major versions. Bytes trailing the parsed message (e.g. a coalesced EVENT
-   * notification) are retained for the next read rather than lost.
+   * Reads exactly one complete HTTP response off the connection, appending each segment to the bytes held so far and
+   * parsing them after every append until they hold a whole response (rejecting once {@link timeoutMs} has elapsed overall
+   * or the connection closes). Parsing after every append removes any assumption about how the runtime segments the
+   * response across TCP packets - segmentation is exactly the kind of behavior that shifts between Node major versions.
+   * Bytes trailing the parsed message (e.g. a coalesced EVENT notification) are retained for the next read rather than lost.
    */
   async readHTTPResponse(timeoutMs = HAPHTTPClient.RECEIVE_TIMEOUT): Promise<HTTPResponse> {
     const deadline = Date.now() + timeoutMs
-    const parser = new HTTPParser(HTTPParser.RESPONSE)
+    let received = Buffer.alloc(0)
 
-    let complete = false
-    // The chunk-relative position at which the message completed. The parser does not stop at message end - it
-    // reinitializes and keeps consuming trailing bytes as the start of a next message within the same execute() call -
-    // so the boundary must be captured the moment kOnMessageComplete fires, and the callbacks below must go quiet once
-    // the message of interest is complete so trailing bytes cannot corrupt the parsed result.
-    let completedAt = 0
-    let shouldKeepAlive = false
-    let upgrade = false
-    let statusCode = 0
-    let statusMessage = ''
-    let versionMajor = 0
-    let versionMinor = 0
-    let headers: HeaderObject = []
-    let trailers: string[] = []
-    const bodyChunks: Buffer[] = []
-
-    parser[HTTPParser.kOnHeadersComplete] = (info) => {
-      if (complete) {
-        return
-      }
-      shouldKeepAlive = info.shouldKeepAlive
-      upgrade = info.upgrade
-      statusCode = info.statusCode
-      statusMessage = info.statusMessage
-      versionMajor = info.versionMajor
-      versionMinor = info.versionMinor
-      headers = info.headers
-    }
-
-    parser[HTTPParser.kOnBody] = (chunk, offset, length) => {
-      if (complete) {
-        return
-      }
-      bodyChunks.push(chunk.subarray(offset, offset + length))
-    }
-
-    // that's the event for trailers!
-    parser[HTTPParser.kOnHeaders] = (t) => {
-      if (complete) {
-        return
-      }
-      trailers = t
-    }
-
-    parser[HTTPParser.kOnMessageComplete] = () => {
-      complete = true
-      // The parser's chunk-relative read position at completion time is the exact message boundary. The property is
-      // runtime state the type declarations do not surface, hence the narrow structural cast.
-      completedAt = (parser as unknown as { offset: number }).offset
-    }
-
-    // eslint-disable-next-line no-unmodified-loop-condition -- set by the parser callback above
-    while (!complete) {
+    for (;;) {
       if (this.receiveBufferCount === 0) {
         await this.awaitIncomingData(deadline)
       }
 
-      const chunk = this.popReceiveBuffer()
-      const result = parser.execute(chunk)
+      const segment = this.popReceiveBuffer()
 
-      if (complete) {
-        // Bytes beyond the completed message belong to the next message (e.g. a coalesced EVENT notification): retain
-        // them for the next read. A parse error the parser hit on those trailing bytes is not this response's concern.
-        if (completedAt < chunk.length) {
-          this.leftoverPlaintext = chunk.subarray(completedAt)
+      received = Buffer.concat([received, segment])
+      const parsed = parseHTTPResponse(received)
+
+      if (parsed) {
+        // Bytes beyond the response belong to the next message (e.g. a coalesced EVENT notification): retain them for the
+        // next read.
+        if (parsed.length < received.length) {
+          this.leftoverPlaintext = received.subarray(parsed.length)
         }
-      } else if (typeof result !== 'number') {
-        throw new TypeError(`Failed to parse HTTP response chunk: ${result.message}`)
+
+        return parsed.response
       }
-    }
-
-    const body = Buffer.concat(bodyChunks)
-
-    return {
-      shouldKeepAlive,
-      upgrade,
-      statusCode,
-      statusMessage,
-      versionMajor,
-      versionMinor,
-      headers: this.headersArrayToObject(headers),
-      body,
-      trailers,
     }
   }
 
@@ -588,17 +515,5 @@ export class HAPHTTPClient {
 
     expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.IMAGE_JPEG)
     return httpResponse.body
-  }
-
-  private headersArrayToObject(headers: HeaderObject): Record<string, string> {
-    expect(headers.length % 2).toBe(0)
-
-    const result: Record<string, string> = {}
-
-    for (let i = 0; i < headers.length; i += 2) {
-      result[headers[i]] = headers[i + 1]
-    }
-
-    return result
   }
 }
