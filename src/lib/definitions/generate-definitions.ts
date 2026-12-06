@@ -1,10 +1,9 @@
 import assert from 'node:assert'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
-
-import { Command } from 'commander'
-import * as plist from 'simple-plist'
+import { parseArgs } from 'node:util'
 
 import { Access, Formats, Units } from '../Characteristic.js'
 import { errorMessage } from '../util/errors.js'
@@ -30,15 +29,50 @@ import { generatorSpans } from './generator-spans.js'
 
 import './CharacteristicDefinitions.js'
 
-const command = new Command('generate-definitions')
-  .version('1.0.0')
-  .option('-f, --force')
-  .option('-m, --metadata <path>', 'Define a custom location for the plain-metadata.config file',
-    '/System/Library/PrivateFrameworks/HomeKitDaemon.framework/Resources/plain-metadata.config')
-  .requiredOption('-s, --simulator <path>', 'Define the path to the accessory simulator.')
+const USAGE = `Usage: npm run generate-definitions -- -s <path> [-m <path>] [-f]
 
-command.parse(process.argv)
-const options = command.opts()
+  -s, --simulator <path>  The path to the HomeKit Accessory Simulator app. Required.
+  -m, --metadata <path>   The path to the plain-metadata.config file. Defaults to the one macOS installs.
+  -f, --force             Generate even when the metadata is older than the generated definitions.
+  -h, --help              Print this help.`
+
+function exitWithUsage(reason: string): never {
+  console.warn(`${reason}\n\n${USAGE}`)
+  process.exit(1)
+}
+
+interface CommandLineOptions {
+  force?: boolean
+  help?: boolean
+  metadata: string
+  simulator?: string
+}
+
+function parseCommandLine(): CommandLineOptions {
+  try {
+    return parseArgs({
+      options: {
+        force: { short: 'f', type: 'boolean' },
+        help: { short: 'h', type: 'boolean' },
+        metadata: { default: '/System/Library/PrivateFrameworks/HomeKitDaemon.framework/Resources/plain-metadata.config', short: 'm', type: 'string' },
+        simulator: { short: 's', type: 'string' },
+      },
+      strict: true,
+    }).values
+  } catch (error) {
+    exitWithUsage(errorMessage(error))
+  }
+}
+
+const options = parseCommandLine()
+
+if (options.help) {
+  console.log(USAGE)
+  process.exit(0)
+}
+if (options.simulator === undefined) {
+  exitWithUsage('The -s, --simulator option is required.')
+}
 
 const metadataFile: string = options.metadata
 const simulator: string = options.simulator
@@ -203,10 +237,18 @@ const SERVICES: Namespace = {
   overlapsName: 'ServiceManualOverlaps',
 }
 
-const plistData = plist.readFileSync(metadataFile) as PlistMetadata
-const simulatorPlistData = plist.readFileSync(defaultPlist) as SimulatorMetadata
-const simulatorMfiPlistData = fs.existsSync(defaultMfiPlist)
-  ? plist.readFileSync(defaultMfiPlist) as SimulatorMetadata
+const plistData: PlistMetadata = {
+  SchemaVersion: plistNumber(metadataFile, 'SchemaVersion'),
+  Version: plistNumber(metadataFile, 'Version'),
+  PlistDictionary: plistValue(metadataFile, 'PlistDictionary') as PlistMetadata['PlistDictionary'],
+}
+const simulatorPlistData: SimulatorMetadata = {
+  Characteristics: plistValue(defaultPlist, 'Characteristics') as SimulatorCharacteristicDefinition[],
+}
+const simulatorMfiPlistData: SimulatorMetadata | undefined = fs.existsSync(defaultMfiPlist)
+  ? {
+      Characteristics: plistValue(defaultMfiPlist, 'Characteristics') as SimulatorCharacteristicDefinition[],
+    }
   : undefined
 
 if (plistData.SchemaVersion !== 1) {
@@ -732,6 +774,27 @@ function checkWrittenVersion(filePath: string, parsingVersion: number): boolean 
 
   const version = parseInt(v.replace('// V=', ''), 10)
   return parsingVersion >= version
+}
+
+// macOS's plutil reads every plist format and writes what it reads as JSON. The system metadata file also holds data values JSON cannot carry, so the
+// generator extracts each value it reads by its key...a dictionary or an array as JSON, a number as its plain text.
+function plutilExtract(file: string, key: string, format: 'json' | 'raw'): string {
+  return execFileSync('plutil', [
+    '-extract',
+    key,
+    format,
+    '-o',
+    '-',
+    file,
+  ], { encoding: 'utf8' })
+}
+
+function plistValue(file: string, key: string): unknown {
+  return JSON.parse(plutilExtract(file, key, 'json'))
+}
+
+function plistNumber(file: string, key: string): number {
+  return Number(plutilExtract(file, key, 'raw'))
 }
 
 function plistIndex(records: Record<string, GeneratedCharacteristic | GeneratedService>): PlistIndex {

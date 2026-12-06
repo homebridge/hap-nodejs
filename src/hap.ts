@@ -5,7 +5,6 @@ import * as Characteristics from './lib/definitions/CharacteristicDefinitions.js
 import * as Services from './lib/definitions/ServiceDefinitions.js'
 import { libraryVersion } from './lib/util/libraryVersion.js'
 
-import 'source-map-support/register.js' // registering node-source-map-support for typescript stack traces
 import './lib/definitions/index.js'
 
 /**
