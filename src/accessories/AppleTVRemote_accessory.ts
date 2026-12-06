@@ -2,8 +2,6 @@ import type { GStreamerOptions } from './gstreamer-audioProducer.js'
 
 import * as http from 'node:http'
 
-import escapeHTML from 'escape-html'
-
 import { Accessory, ButtonState, ButtonType, Categories, RemoteController, uuid } from '../index.js'
 import { GStreamerAudioProducer } from './gstreamer-audioProducer.js'
 
@@ -41,7 +39,7 @@ accessory.configureController(controller)
 
 http.createServer((request, response) => {
   if (request.method !== 'GET') {
-    response.writeHead(405, { 'Content-Type': 'text/html' })
+    response.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end('Method Not Allowed')
     return
   }
@@ -52,43 +50,43 @@ http.createServer((request, response) => {
 
   if (pathname === 'setActiveTarget') {
     if (query === undefined || query.identifier === undefined) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
       response.end('Bad request. Must include \'identifier\' in query string!')
       return
     }
 
     const targetIdentifier = parseInt(query.identifier as string, 10)
     if (!controller.isConfigured(targetIdentifier)) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
       response.end(`Bad request. No target found for given identifier ${targetIdentifier}`)
       return
     }
 
     controller.setActiveIdentifier(targetIdentifier)
-    response.writeHead(200, { 'Content-Type': 'text/html' })
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end('OK')
   } else if (pathname === 'getActiveTarget') {
-    response.writeHead(200, { 'Content-Type': 'text/html' })
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end(`${controller.activeIdentifier}`)
   } else if (pathname === 'getTargetId') {
     if (query === undefined || query.name === undefined) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
       response.end('Bad request. Must include \'name\' in query string!')
       return
     }
 
     const targetIdentifier = controller.getTargetIdentifierByName(query.name as string)
     if (targetIdentifier === undefined) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
-      response.end(`Bad request. No target found for given name ${escapeHTML(`${query.name}`)}`)
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end(`Bad request. No target found for given name ${query.name}`)
       return
     }
 
-    response.writeHead(200, { 'Content-Type': 'text/html' })
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end(`${targetIdentifier}`)
   } else if (pathname === 'button') {
     if (query === undefined || query.state === undefined || query.button === undefined) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
       response.end('Bad request. Must include \'state\' and \'button\' in query string!')
       return
     }
@@ -96,13 +94,13 @@ http.createServer((request, response) => {
     const buttonState = parseInt(query.state as string, 10)
     const button = parseInt(query.button as string, 10)
     if (ButtonState[buttonState] === undefined) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
-      response.end(`Bad request. Unknown button state ${escapeHTML(`${query.state}`)}`)
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end(`Bad request. Unknown button state ${query.state}`)
       return
     }
     if (ButtonType[button] === undefined) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
-      response.end(`Bad request. Unknown button ${escapeHTML(`${query.button}`)}`)
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end(`Bad request. Unknown button ${query.button}`)
       return
     }
 
@@ -112,11 +110,11 @@ http.createServer((request, response) => {
       controller.pushButton(button)
     }
 
-    response.writeHead(200, { 'Content-Type': 'text/html' })
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end('OK')
   } else if (pathname === 'press') {
     if (query === undefined || query.button === undefined) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
       response.end('Bad request. Must include \'button\' in query string!')
       return
     }
@@ -131,14 +129,14 @@ http.createServer((request, response) => {
 
     const button = parseInt(query.button as string, 10)
     if (ButtonType[button] === undefined) {
-      response.writeHead(400, { 'Content-Type': 'text/html' })
-      response.end(`Bad request. Unknown button ${escapeHTML(`${query.button}`)}`)
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end(`Bad request. Unknown button ${query.button}`)
       return
     }
 
     controller.pushAndReleaseButton(button, time)
 
-    response.writeHead(200, { 'Content-Type': 'text/html' })
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end('OK')
   } else if (pathname === 'listTargets') {
     const targets = Object.fromEntries(controller.targetConfigurations) // JSON.stringify prints a Map as {}
@@ -146,12 +144,12 @@ http.createServer((request, response) => {
     response.writeHead(200, { 'Content-Type': 'application/json' })
     response.end(JSON.stringify(targets, undefined, 4))
   } else if (pathname === 'getActive') {
-    response.writeHead(200, { 'Content-Type': 'text/html' })
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end(controller.isActive()
       ? 'true'
       : 'false')
   } else {
-    response.writeHead(404, { 'Content-Type': 'text/html' })
-    response.end(`Not Found. No path found for ${escapeHTML(pathname)}`)
+    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+    response.end(`Not Found. No path found for ${pathname}`)
   }
 }).listen(8080)
