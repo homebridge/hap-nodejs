@@ -354,6 +354,7 @@ In the modern form you build no recording and no clip. The library holds each ti
 - **Report motion with `camera.updateMotionDetected(detected, sensorUUIDs)`.** The second argument says which sensors saw it, and may be left out.
 - **The user's Motion Enabled setting is honored for you.** While it's off, motion you report is held back: it's never stored and never sent to a hub. Clearing motion always goes through, and the library clears any standing motion itself when the setting turns off.
 - **Motion zones are opt-in.** Give a sensor a `motionZones(zones, reason, signal)` function and the library publishes that sensor's zones service. You're handed the zones a user draws, and handed them again when the camera restores its saved state and when it's reset.
+- **The camera owns the sensor links on its recording service.** At every start the library links the motion and occupancy sensors you state in `sensors` and unlinks any other motion or occupancy sensor from the recording service, one you linked by hand among them. A sensor of your own stays on your accessory once unlinked. If a motion sensor should start recordings, state it in `sensors`.
 
 ### Tell The Library When The Camera Goes Away
 
