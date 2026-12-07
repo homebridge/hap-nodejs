@@ -331,7 +331,7 @@ export class ControllerStorage {
     this.username = username
 
     const key = ControllerStorage.persistKey(username)
-    const stored: StorageLayout | undefined = HAPStorage.storage().getItem(key)
+    const stored = HAPStorage.records().getItem(key) as StorageLayout | undefined
     // Entries are removed below as they are handed to their accessories, from a map of the load's own: the removals stay off what the storage
     // answered, whatever the storage hands out, and the next load in this process finds every entry.
     const saved: StorageLayout | undefined = stored && {
@@ -432,7 +432,7 @@ export class ControllerStorage {
       }
     })
 
-    const store = HAPStorage.storage()
+    const store = HAPStorage.records()
     const key = ControllerStorage.persistKey(username)
     if (Object.keys(accessoryData).length > 0) {
       const saved: StorageLayout = {
@@ -488,6 +488,6 @@ export class ControllerStorage {
    * @returns The store's promise for the removal.
    */
   static remove(username: MacAddress): Promise<void> {
-    return HAPStorage.storage().removeItem(ControllerStorage.persistKey(username))
+    return HAPStorage.records().removeItem(ControllerStorage.persistKey(username))
   }
 }
