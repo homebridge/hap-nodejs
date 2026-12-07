@@ -322,6 +322,18 @@ import { lendGuardInstall } from './util/valueGuard.js'
 
 const debug = createDebug('HAP-NodeJS:Characteristic')
 
+/* The whole steps a range holds. A range that divides into a whole number of steps, every whole range over a step of one among them, is that number as it
+ * stands. Any other has its floating point error rounded away before it is rounded down, because (0.3 - 0) / 0.1 comes out as 2.9999999999999996, which is
+ * three whole steps and not two...that rounding takes a string round trip, the slow part of validating a value, and the common case never needs it.
+ */
+function wholeSteps(range: number, step: number): number {
+  const steps = range / step
+
+  return Number.isInteger(steps)
+    ? steps
+    : Math.floor(Number.parseFloat(steps.toFixed(9)))
+}
+
 /**
  * @group Characteristic
  */
@@ -755,7 +767,7 @@ class ValidValuesIterable implements Iterable<number> {
 
       // Counted in whole steps, and rounded: adding 0.1 again and again drifts (0.30000000000000004, ...)
       // and ends at 0.9999999999999999, one step short of a maximum of 1.
-      const steps = Math.floor(Number.parseFloat(((max - min) / stepValue).toFixed(9)))
+      const steps = wholeSteps(max - min, stepValue)
       for (let i = 0; i <= steps; i++) {
         yield Number.parseFloat((min + i * stepValue).toFixed(9))
       }
@@ -3361,9 +3373,7 @@ export class Characteristic extends EventEmitter {
         if (stepValue != null && stepValue > 0) {
           const minValue = this.props.minValue ?? 0
           if (numericMax != null) {
-            // (0.3 - 0) / 0.1 comes out as 2.9999999999999996. That is three whole steps, not two,
-            // so the floating point error is rounded away before the number of steps is rounded down.
-            const steps = Math.floor(Number.parseFloat(((numericMax - minValue) / stepValue).toFixed(9)))
+            const steps = wholeSteps(numericMax - minValue, stepValue)
             numericMax = Math.min(numericMax, stepValue * steps + minValue)
           }
           value = stepValue * Math.round((value - minValue) / stepValue) + minValue
