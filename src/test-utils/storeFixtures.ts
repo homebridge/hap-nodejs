@@ -1,6 +1,9 @@
-// The store's helpers every spec shares, in a module of their own: a row reads a record's file on disk through them, never the store's memory alone, and
-// holds or fails a record's background writes through the stand-ins here, each restored by the row in a finally.
-import type { MockInstance } from 'vitest'
+// The store's helpers every spec shares, in a module of their own: a row reads a record's file on disk through them, never the store's memory alone,
+// holds or fails a record's background writes through the stand-ins here, each restored by the row in a finally, and keeps the records of a store given
+// through HAPStorage.setStore in an application's store held in memory, whose every call it reads.
+import type { Mock, MockInstance } from 'vitest'
+
+import type { HAPStore } from '../lib/model/HAPStorage.js'
 
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
@@ -15,6 +18,30 @@ import { deferred } from './settle.js'
 // The directory the test file's store reads and writes, the one the setup made for it.
 export function storeDirectory(): string {
   return (HAPStorage.storage() as unknown as { dir: string }).dir
+}
+
+/**
+ * An application's store held in memory, for the rows of a store given through `HAPStorage.setStore`: each value kept as the library hands it, and
+ * each method a spy a row reads, or replaces to hold or fail a call, its saves settling at once.
+ */
+export interface MemoryStore extends HAPStore {
+  readonly values: Map<string, unknown>
+  readonly getItem: Mock<(key: string) => unknown>
+  readonly setItem: Mock<(key: string, value: unknown) => Promise<void>>
+  readonly removeItem: Mock<(key: string) => Promise<void>>
+}
+
+export function memoryStore(values = new Map<string, unknown>()): MemoryStore {
+  return {
+    getItem: vi.fn((key: string): unknown => values.get(key)),
+    removeItem: vi.fn(async (key: string): Promise<void> => {
+      values.delete(key)
+    }),
+    setItem: vi.fn(async (key: string, value: unknown): Promise<void> => {
+      values.set(key, value)
+    }),
+    values,
+  }
 }
 
 // The text of a record's file on disk, or undefined where the file does not stand.

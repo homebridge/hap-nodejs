@@ -544,14 +544,14 @@ function parseTransitionUpdate(buffer: Buffer): TransitionUpdate {
  *  then get executed ON the lightbulb itself reducing unnecessary network traffic.
  *  Here is a quick overview of what you have to consider to successfully implement AdaptiveLighting support.
  *  The AdaptiveLightingController will also in manual mode do all the setup procedure.
- *  It will also save the transition schedule to disk to keep AdaptiveLighting enabled across reboots.
+ *  It will also save the transition schedule to keep AdaptiveLighting enabled across reboots.
  *  The "only" thing you have to do yourself is handling the actual transitions, check that event notifications
  *  are only sent in the defined interval threshold, adjust the color temperature when brightness is changed
  *  and signal that Adaptive Lighting should be disabled if ColorTemperature, Hue or Saturation is changed manually.
  *
  *  First step is to set up an event handler for the {@link AdaptiveLightingControllerEvents.UPDATE}, which is called
  *  when AdaptiveLighting is enabled, the HomeHub updates the schedule for the next 24 hours or AdaptiveLighting
- *  is restored from disk on startup.
+ *  is restored on startup.
  *  In the event handler you can get the current schedule via {@link AdaptiveLightingController.getAdaptiveLightingTransitionCurve},
  *  retrieve current intervals like {@link AdaptiveLightingController.getAdaptiveLightingUpdateInterval} or
  *  {@link AdaptiveLightingController.getAdaptiveLightingNotifyIntervalThreshold} and get the date in epoch millis

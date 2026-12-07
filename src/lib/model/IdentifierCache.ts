@@ -113,13 +113,13 @@ export class IdentifierCache {
     if (!this.dirty) {
       // called on every pass over the accessories, which rarely changes an id. The store's comparison with the disk is the one skip, which leaves the
       // answer to the record's last save
-      return HAPStorage.storage().settled(key)
+      return HAPStorage.records().settled(key)
     }
 
     const saved = {
       cache: this._cache,
     }
-    const promise = HAPStorage.storage().setItem(key, saved)
+    const promise = HAPStorage.records().setItem(key, saved)
     this.dirty = false
 
     return promise
@@ -135,11 +135,11 @@ export class IdentifierCache {
 
   static load(username: MacAddress): IdentifierCache | null {
     const key = IdentifierCache.persistKey(username)
-    const saved = HAPStorage.storage().getItem(key)
+    const saved = HAPStorage.records().getItem(key) as { cache: Record<string, number> } | undefined
 
     // a value that parses and holds no cache object is set aside, as a file that does not parse is, and the ids start anew
     if (saved && !(isPlainObject(saved) && isPlainObject(saved.cache))) {
-      HAPStorage.storage().markUnreadable(key)
+      HAPStorage.records().markUnreadable(key)
 
       return null
     }
@@ -161,6 +161,6 @@ export class IdentifierCache {
    */
   static remove(username: MacAddress): Promise<void> {
     const key = this.persistKey(username)
-    return HAPStorage.storage().removeItem(key)
+    return HAPStorage.records().removeItem(key)
   }
 }

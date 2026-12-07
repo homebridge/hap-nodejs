@@ -1,8 +1,11 @@
+import type { Flight, Waiter } from './RecordStore.js'
+
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 
 import { errorMessage } from '../util/errors.js'
+import { RecordStore } from './RecordStore.js'
 
 /**
  * Init options supported by {@link HAPFileStorage.initSync}.
@@ -26,41 +29,11 @@ const SUPPORTED_METHODS = 'initSync, getItem, setItem, removeItem, idle, settled
 // public keys of the controllers paired with it.
 const FILE_MODE = 0o600
 
-// What the store says of a file it could not use, in the warning that it was ignored and in the one that names the copy it was kept as.
+// What the store says of a file that does not parse, in the warning that it was ignored and in the one that names the copy it was kept as.
 const NOT_JSON = 'does not hold valid JSON'
-const NO_RECORD = 'holds no record HAP-NodeJS can use'
 
 // The count of this process's writes, which names each temporary file apart from every other one the process makes.
 let temporaryCount = 0
-
-// One save's wait for the write that covers it.
-interface Waiter {
-  readonly reject: (error: unknown) => void
-  readonly resolve: () => void
-}
-
-// The write the background writer has in flight: its record, the text it writes or undefined for a removal, its temporary file once named, the
-// signal a released method aborts it by, and the waiters it settles.
-interface Flight {
-  readonly abort: AbortController
-  readonly key: string
-  temporary?: string
-  readonly text: string | undefined
-  readonly waiters: Waiter[]
-}
-
-/* Each store while one of its records is not on disk as wanted, a record whose write failed among them, as the function that writes them synchronously.
- * The process's exit runs each one: a write in flight would otherwise be cut short, and a record waiting for the writer would never be written. The
- * listener writes nothing where nothing waits and never throws, since a throw there would stop every exit listener after it. The library installs no
- * signal handler, which would change how a consumer's process ends.
- */
-const unsettled = new Set<() => void>()
-
-process.on('exit', () => {
-  for (const flush of unsettled) {
-    flush()
-  }
-})
 
 /**
  * Every method of node-persist 0.0.12's `LocalStorage` prototype which {@link HAPFileStorage} does not implement.
@@ -126,44 +99,23 @@ const UNSUPPORTED_METHODS = [
  *
  * Writes are atomic, which node-persist's were not: see {@link setItemSync}.
  *
+ * The library keeps its records in one of these, which {@link HAPStorage.storage} answers, unless the application gave it a store of its own through
+ * {@link HAPStorage.setStore}.
+ *
  * @group Model
  */
-export class HAPFileStorage {
+export class HAPFileStorage extends RecordStore {
   // node-persist 0.0.12 default: the relative directory "persist", resolved against the current working directory
   private dir = 'persist'
-
-  // each record's wanted state as its text, which a read parses afresh: the store hands out nothing it keeps and keeps nothing a caller holds
-  private readonly data = new Map<string, string>()
-
-  // the text each record's file holds as far as this store knows, from the start's reads and its own writes: a wanted state equal to it writes nothing.
-  // No entry is no file. Null, which no wanted state equals, is a file whose state the store does not know, because a step of an abandoned background
-  // write may have changed it
-  private readonly disk = new Map<string, string | null>()
-
-  // keys whose file was not valid JSON at initSync, or held no record of its kind when a record loaded it, each with what the store says of the file.
-  // The folder is shared with plugins (one keeps a binary certificate there), so such a file is only warned about when HAP-NodeJS reads its key, and
-  // only set aside when it saves or removes that key: a file HAP-NodeJS never uses stays where it is, untouched and unmentioned
-  private readonly unreadable = new Map<string, string>()
-  private readonly warned = new Set<string>()
-
-  // the records waiting for the writer, each with the waiters its next write settles, in the order their wanted states first arose
-  private readonly queued = new Map<string, Waiter[]>()
-
-  // the records whose last write failed, kept in memory as wanted and written again at their next save or at the exit
-  private readonly failed = new Set<string>()
-  private readonly failureWarned = new Set<string>()
 
   // the records this store has written in this process: the first write of each removes the temporary files earlier processes left for it
   private readonly written = new Set<string>()
 
-  private flight?: Flight
-  private draining = false
-
-  private readonly flushAtExit = (): void => {
-    this.flushNow()
-  }
+  protected readonly retried: string = 'the record\'s next save, or at the process\'s exit'
 
   constructor() {
+    super()
+
     for (const method of UNSUPPORTED_METHODS) {
       // runtime-only stubs, deliberately absent from the class type: TypeScript consumers get a compile error,
       // JavaScript consumers get this error instead of "storage.keys is not a function"
@@ -194,7 +146,7 @@ export class HAPFileStorage {
     }
 
     // what the disk holds is read again from the directory this start reads
-    this.disk.clear()
+    this.saved.clear()
 
     if (fs.existsSync(this.dir)) {
       for (const entry of fs.readdirSync(this.dir, { withFileTypes: true })) {
@@ -220,9 +172,10 @@ export class HAPFileStorage {
         try {
           JSON.parse(json)
           this.data.set(entry.name, json)
-          this.disk.set(entry.name, json)
+          this.saved.set(entry.name, json)
         } catch {
-          // node-persist 0.0.12 swallowed unparseable files, leaving the value undefined. That stays (see `unreadable`)
+          // node-persist 0.0.12 swallowed unparseable files, leaving the value undefined. That stays (see `unreadable`): the folder is shared with plugins,
+          // one of which keeps a binary certificate there, and a file HAP-NodeJS never reads is never warned about
           this.unreadable.set(entry.name, NOT_JSON)
         }
       }
@@ -239,23 +192,12 @@ export class HAPFileStorage {
    * and check it before relying on it; without `T` the value is typed as `any`, like node-persist did, so code
    * like `const info: MyInfo = storage.getItem(key)` keeps building.
    */
-  getItem(key: string, ...legacyCallback: never[]): any
-  getItem<T>(key: string, ...legacyCallback: never[]): T | undefined
-  getItem(key: string, ...legacyCallback: never[]): unknown {
+  override getItem(key: string, ...legacyCallback: never[]): any
+  override getItem<T>(key: string, ...legacyCallback: never[]): T | undefined
+  override getItem(key: string, ...legacyCallback: never[]): unknown {
     HAPFileStorage.refuseCallback('getItem', legacyCallback)
 
-    const unusable = this.unreadable.get(key)
-    if (unusable !== undefined && !this.warned.has(key)) {
-      this.warned.add(key)
-      // an accessory whose file reads as nothing starts as a new, unpaired one. Only the path is printed: the file can hold keys
-      HAPFileStorage.warnIgnored(path.join(this.dir, key), unusable)
-    }
-
-    const text = this.data.get(key)
-
-    return text === undefined
-      ? undefined
-      : JSON.parse(text)
+    return super.getItem(key)
   }
 
   /**
@@ -267,15 +209,11 @@ export class HAPFileStorage {
    * covered it failed. It is marked handled: a save nobody waits on never ends the process.
    */
   // eslint-disable-next-line ts/explicit-module-boundary-types
-  setItem(key: string, value: any, ...legacyCallback: never[]): Promise<void> {
+  override setItem(key: string, value: any, ...legacyCallback: never[]): Promise<void> {
     HAPFileStorage.refuseCallback('setItem', legacyCallback)
     HAPFileStorage.assertPlainKey(key)
 
-    const text = HAPFileStorage.serialize(key, value)
-
-    this.data.set(key, text)
-
-    return this.want(key)
+    return super.setItem(key, value)
   }
 
   /**
@@ -285,52 +223,11 @@ export class HAPFileStorage {
    * @returns A promise which settles once the disk holds no file for the key, or a later state of the same record, and rejects where the write that
    * would have covered it failed. It is marked handled: a removal nobody waits on never ends the process.
    */
-  removeItem(key: string, ...legacyCallback: never[]): Promise<void> {
+  override removeItem(key: string, ...legacyCallback: never[]): Promise<void> {
     HAPFileStorage.refuseCallback('removeItem', legacyCallback)
     HAPFileStorage.assertPlainKey(key)
 
-    this.data.delete(key)
-
-    return this.want(key)
-  }
-
-  /**
-   * Settles once each record's state that is waiting for the disk at this call is on disk, or its write has failed. It retries nothing and never
-   * rejects. It serves the library's unpublish and destroy, and the suites, which await it before they remove a storage directory.
-   */
-  idle(): Promise<void> {
-    const keys = new Set(this.queued.keys())
-
-    if (this.flight) {
-      keys.add(this.flight.key)
-    }
-
-    return Promise.all([...keys].map(key => this.join(key)?.catch(() => undefined))).then(() => undefined)
-  }
-
-  /**
-   * The record's pending settlement: settled at once with nothing pending, and otherwise the write that covers the record's present state. Asked of a
-   * record whose last write failed, it wakes the writer for that record again and answers that write, which is how a caller's unchanged save tries a
-   * failed write again. It is marked handled, as every promise the store hands out is.
-   */
-  settled(key: string): Promise<void> {
-    return this.join(key) ?? (this.failed.has(key)
-      ? this.enqueue(key)
-      : Promise.resolve())
-  }
-
-  /**
-   * Treats the file of a key whose value parses but holds no record of its kind as one which does not parse: what it holds is dropped from memory,
-   * which reads the key as missing, and the key takes the same mark, which sets the file aside under a new name before anything is saved in its place.
-   * Its warning, printed here and naming the file alone, stands for the file at every later read of the key.
-   *
-   * @private
-   */
-  markUnreadable(key: string): void {
-    this.data.delete(key)
-    this.unreadable.set(key, NO_RECORD)
-    this.warned.add(key)
-    HAPFileStorage.warnIgnored(path.join(this.dir, key), NO_RECORD)
+    return super.removeItem(key)
   }
 
   /**
@@ -400,15 +297,9 @@ export class HAPFileStorage {
     this.covered(key, taken)
   }
 
-  // A value's text as the store keeps and writes it: its compact JSON. A value with no JSON form is refused at the call, before anything is stored, the
-  // refusal naming the value's type and never its text, which for a function is its whole source.
-  private static serialize(key: string, value: unknown): string {
-    const text = JSON.stringify(value) as string | undefined
-    if (text === undefined) {
-      throw new TypeError(`HAP-NodeJS's storage cannot save a value of type ${typeof value} under ${JSON.stringify(key)}, as it has no JSON form.`)
-    }
-
-    return text
+  // A warning names a record by its file.
+  protected describe(key: string): string {
+    return `storage file '${path.join(this.dir, key)}'`
   }
 
   // Refuses node-persist's legacy callback argument, which would otherwise never be called.
@@ -474,135 +365,12 @@ export class HAPFileStorage {
     }
   }
 
-  // Whether the disk holds the record's wanted state, as far as this store knows: a file left unread at the start never does.
-  private matchesDisk(key: string): boolean {
-    return !this.unreadable.has(key) && this.disk.get(key) === this.data.get(key)
-  }
-
-  // The answer to a save whose state is in memory: settled at once where the disk already holds it and no write of the record is waiting or in flight,
-  // and otherwise the write that covers it.
-  private want(key: string): Promise<void> {
-    if (!this.queued.has(key) && this.flight?.key !== key && this.matchesDisk(key)) {
-      this.failed.delete(key)
-      this.track()
-
-      return Promise.resolve()
-    }
-
-    return this.enqueue(key)
-  }
-
-  // Puts the record in the writer's queue, keeping its place where it waits already, and answers the write that covers its present state.
-  private enqueue(key: string): Promise<void> {
-    let waiters = this.queued.get(key)
-    if (!waiters) {
-      waiters = []
-      this.queued.set(key, waiters)
-    }
-
-    const promise = HAPFileStorage.wait(waiters)
-    this.wake()
-
-    return promise
-  }
-
-  // The write a waiter joins: the record's next write where it waits for the writer, the write in flight where that is the record's, or none.
-  private join(key: string): Promise<void> | undefined {
-    const waiters = this.queued.get(key)
-    if (waiters) {
-      return HAPFileStorage.wait(waiters)
-    }
-
-    if (this.flight?.key === key) {
-      return HAPFileStorage.wait(this.flight.waiters)
-    }
-
-    return undefined
-  }
-
-  // A promise settled by the write the waiter list belongs to, marked handled at once on that same promise.
-  private static wait(waiters: Waiter[]): Promise<void> {
-    const promise = new Promise<void>((resolve, reject) => {
-      waiters.push({ reject, resolve })
-    })
-
-    promise.catch(() => undefined)
-
-    return promise
-  }
-
-  /* Starts the writer's pass where none runs. The pass starts in a microtask, after the caller's stack and before the turn ends, which takes no file
-   * call into the save's own call, and holds a burst of saves made in one turn to one write a record. One pass runs at a time and takes every record
-   * that waits, those that arrive while it runs among them.
-   */
-  private wake(): void {
-    this.track()
-
-    if (this.draining) {
-      return
-    }
-
-    this.draining = true
-    queueMicrotask(() => {
-      void this.drain()
-    })
-  }
-
-  private async drain(): Promise<void> {
-    for (let next = this.queued.entries().next(); !next.done; next = this.queued.entries().next()) {
-      const [key, waiters] = next.value
-      this.queued.delete(key)
-      await this.writeRecord(key, waiters)
-    }
-
-    this.draining = false
-    this.track()
-  }
-
-  // One record's write in the background, its waiters settled by its outcome. It never throws: a failure is warned of and rejects the waiters.
-  private async writeRecord(key: string, waiters: Waiter[]): Promise<void> {
-    // the store's comparison with the disk is the one skip: a state the disk holds is not written again
-    if (this.matchesDisk(key)) {
-      this.failed.delete(key)
-      HAPFileStorage.resolve(waiters)
-
-      return
-    }
-
-    const flight: Flight = {
-      abort: new AbortController(),
-      key,
-      text: this.data.get(key),
-      waiters,
-    }
-    this.flight = flight
-
-    try {
-      await this.write(flight)
-
-      // a released method that took the record over during the write settles its waiters itself, and what the disk holds is its own
-      if (!flight.abort.signal.aborted) {
-        this.wrote(key, flight.text)
-        HAPFileStorage.resolve(flight.waiters)
-      }
-    } catch (error) {
-      if (!flight.abort.signal.aborted) {
-        this.failed.add(key)
-        this.warnFailure(key, flight.text, error)
-        HAPFileStorage.reject(flight.waiters, error)
-      }
-    } finally {
-      this.flight = undefined
-      this.track()
-    }
-  }
-
   /* The steps of a background write, each on Node's file threads: the directory made where it is missing, a file of the record that did not parse
    * set aside, the temporary files earlier processes left for the record removed at its first write in this process, then the removal of the record's
    * file, or a new temporary file created exclusively at the store's mode, its bytes written and synced and the file closed before the rename over the
    * record's file, and the directory synced last. The write's signal is checked between the steps: an aborted write removes its temporary file and stops.
    */
-  private async write(flight: Flight): Promise<void> {
+  protected async write(flight: Flight): Promise<void> {
     const { abort: { signal }, key, text } = flight
     const file = path.join(this.dir, key)
 
@@ -671,7 +439,7 @@ export class HAPFileStorage {
     }
 
     this.unreadable.delete(key)
-    HAPFileStorage.warnKeptAside(file, unusable, aside)
+    this.warnKeptAside(key, unusable, aside)
   }
 
   /* Removes every temporary file an earlier process left for the key: its whole name matched, the dot, the key, a process id, a write count where the
@@ -788,13 +556,13 @@ export class HAPFileStorage {
     }
 
     this.unreadable.delete(key)
-    HAPFileStorage.warnKeptAside(file, unusable, aside)
+    this.warnKeptAside(key, unusable, aside)
   }
 
   /* Writes, at the process's exit, every record whose state is not on disk: the write in flight first, its temporary file removed, then each record
    * waiting for the writer and each whose write failed. Each record's failure is warned of and the next is still written; nothing here throws.
    */
-  private flushNow(): void {
+  protected flushNow(): void {
     const flight = this.flight
     const keys = new Set<string>()
 
@@ -813,7 +581,7 @@ export class HAPFileStorage {
     }
 
     for (const key of keys) {
-      if (this.matchesDisk(key)) {
+      if (this.matchesSaved(key)) {
         continue
       }
 
@@ -886,60 +654,13 @@ export class HAPFileStorage {
       return
     }
 
-    this.disk.set(key, null)
+    this.saved.set(key, null)
 
     if (!this.queued.has(key)) {
       this.queued.set(key, [])
     }
 
     this.wake()
-  }
-
-  // The disk holds the record's state: its text, or no file where the text is undefined.
-  private wrote(key: string, text: string | undefined): void {
-    if (text === undefined) {
-      this.disk.delete(key)
-    } else {
-      this.disk.set(key, text)
-    }
-
-    this.failed.delete(key)
-    this.failureWarned.delete(key)
-  }
-
-  // A failed write is warned of once for its record until a write of it succeeds, naming the file and the failure and never the value.
-  private warnFailure(key: string, text: string | undefined, error: unknown): void {
-    if (this.failureWarned.has(key)) {
-      return
-    }
-
-    this.failureWarned.add(key)
-    const act = text === undefined
-      ? 'removed'
-      : 'written'
-
-    console.warn(`HAP-NodeJS WARNING: The storage file '${path.join(this.dir, key)}' could not be ${act} (${errorMessage(error)}). `
-      + 'It is written again at the record\'s next save, or at the process\'s exit.')
-  }
-
-  // Holds this store in the exit's set while one of its records is not on disk as wanted, and takes it out once none is.
-  private track(): void {
-    if (this.queued.size > 0 || this.flight !== undefined || this.failed.size > 0) {
-      unsettled.add(this.flushAtExit)
-    } else {
-      unsettled.delete(this.flushAtExit)
-    }
-  }
-
-  // A file the store cannot use is warned of once, naming the file alone: it can hold keys.
-  private static warnIgnored(file: string, unusable: string): void {
-    console.warn(`HAP-NodeJS WARNING: The storage file '${file}' ${unusable} and was ignored. `
-      + 'What it stored is treated as missing. It is kept under a new name before anything is saved in its place.')
-  }
-
-  // Every set-aside, the released methods', the writer's and the exit's, names the file, what the store found in it and its new name in this one sentence.
-  private static warnKeptAside(file: string, unusable: string, aside: string): void {
-    console.warn(`HAP-NodeJS WARNING: The storage file '${file}', which ${unusable}, was kept as '${aside}'.`)
   }
 
   private static removeQuietly(file: string | undefined): void {
@@ -951,18 +672,6 @@ export class HAPFileStorage {
       fs.rmSync(file, { force: true })
     } catch {
       // a temporary file that cannot be removed is removed by the record's first write in a later process
-    }
-  }
-
-  private static resolve(waiters: Waiter[]): void {
-    for (const waiter of waiters.splice(0)) {
-      waiter.resolve()
-    }
-  }
-
-  private static reject(waiters: Waiter[], error: unknown): void {
-    for (const waiter of waiters.splice(0)) {
-      waiter.reject(error)
     }
   }
 }

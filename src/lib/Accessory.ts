@@ -1450,6 +1450,11 @@ export class Accessory extends EventEmitter {
     }
     service.setCharacteristic(Characteristic.Version, CiaoAdvertiser.protocolVersionService)
 
+    // The username's recording provisioning record is read before anything is removed or saved, as its other records are read by their loads below: a
+    // store that cannot read it fails the publish with nothing written, and nothing after the publish, a camera's clear at its removal from a bridge or
+    // at an unpairing among it, is the record's first read.
+    HAPStorage.records().getItem(RecordingProvisioning.persistKey(info.username))
+
     hksvDebug('[%s] publish: UUID=%s lastKnownUsername=%s newUsername=%s',
       this.displayName, this.UUID, this.lastKnownUsername, info.username)
 
@@ -1648,8 +1653,8 @@ export class Accessory extends EventEmitter {
    * A bridged accessory first leaves its bridge, as {@link removeBridgedAccessory} takes it off. Its controllers, and those of each accessory bridged to
    * it, hear that it is not published, and a camera ends its own streams within the call.
    *
-   * The promise settles once the unpublish has and every record the destroy removed or cleared is off the disk, and rejects with the unpublish's failure
-   * only then.
+   * The promise settles once the unpublish has and each removal or clear the destroy made has reached the place the library keeps its records, or has
+   * failed, which the store warns of, and rejects with the unpublish's failure only then.
    */
   public destroy(): Promise<void> {
     // a bridge that published holds a username, under which the removal below clears this accessory's recording provisioning entry
@@ -1682,7 +1687,7 @@ export class Accessory extends EventEmitter {
     // marked is queued in the store, as one asked within the call would settle before that save was wanted. It is asked only where the destroy removed or
     // cleared a record: an accessory that never published and is on no published bridge builds no store.
     const idle = (clearsOnBridge || removesRecords)
-      ? Promise.resolve().then(() => HAPStorage.storage().idle())
+      ? Promise.resolve().then(() => HAPStorage.records().idle())
       : undefined
 
     return Promise.allSettled([unpublished, idle]).then(([outcome]) => {
@@ -1697,9 +1702,11 @@ export class Accessory extends EventEmitter {
    * it, hear that it is not published before the call's first wait, which means a camera ends its own streams within the call's synchronous part. A controller's
    * failure there is logged and stops nothing of the unpublish.
    *
-   * The promise settles once every record stored under the accessory's username is on disk, a caller that awaits it knowing they are, and a store failure
-   * never rejects it: the store warns of it and writes the record again at its next save or at the exit. An advertisement that fails to end rejects it
-   * once the records are on disk.
+   * The promise settles once each record stored under the accessory's username is saved, in the library's files or in the store an application gave it,
+   * or its save has failed, which the store warns of, a record whose last save failed being tried once more first. A failed save never rejects it: the
+   * record is saved again at its next save, and the library's files also write it at the process's exit. An application that gave the library a store of
+   * its own through {@link HAPStorage.setStore} awaits it before the process exits, as nothing reaches that store at the exit. An advertisement that fails
+   * to end rejects it once the records have settled.
    */
   public async unpublish(): Promise<void> {
     this.unpublishCount++ // cancels a publish() which is still checking its advertiser
@@ -1743,9 +1750,9 @@ export class Accessory extends EventEmitter {
     ]
   }
 
-  // Settles once every record stored under the username is on disk as wanted or its write has failed, which asking tries again. It never rejects.
+  // Settles once every record stored under the username is saved as wanted or its write has failed, which asking tries again. It never rejects.
   private static async recordsSettled(username: MacAddress): Promise<void> {
-    const store = HAPStorage.storage()
+    const store = HAPStorage.records()
 
     await Promise.all(Accessory.usernameRecords().map(record => store.settled(record.persistKey(username)).catch(() => undefined)))
   }

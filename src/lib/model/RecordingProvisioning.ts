@@ -61,7 +61,7 @@ interface StoredEntry {
  * beside the one entry it changes. A stored value that is not an object holding an accessories object reads as an empty map.
  */
 function storedAccessories(key: string): Record<string, unknown> {
-  const stored: unknown = HAPStorage.storage().getItem(key)
+  const stored: unknown = HAPStorage.records().getItem(key)
 
   return isPlainObject(stored) && isPlainObject(stored.accessories)
     ? stored.accessories
@@ -74,10 +74,10 @@ function storedAccessories(key: string): Record<string, unknown> {
  */
 function writeEntry(key: string, accessories: Record<string, unknown>, accessoryUUID: string, stored: object): Promise<void> {
   if (isDeepStrictEqual(accessories[accessoryUUID], stored)) {
-    return HAPStorage.storage().settled(key)
+    return HAPStorage.records().settled(key)
   }
 
-  return HAPStorage.storage().setItem(key, {
+  return HAPStorage.records().setItem(key, {
     accessories: {
       ...accessories,
       [accessoryUUID]: stored,
@@ -324,7 +324,7 @@ export class RecordingProvisioning {
     }
 
     if (Object.keys(entry).length === 0) {
-      return HAPStorage.storage().settled(key)
+      return HAPStorage.records().settled(key)
     }
 
     return writeEntry(key, accessories, accessoryUUID, entry)
@@ -341,16 +341,16 @@ export class RecordingProvisioning {
     const accessories = storedAccessories(key)
 
     if (!Object.hasOwn(accessories, accessoryUUID)) {
-      return HAPStorage.storage().settled(key)
+      return HAPStorage.records().settled(key)
     }
 
     const remaining = Object.fromEntries(Object.entries(accessories).filter(([uuid]) => uuid !== accessoryUUID))
 
     if (Object.keys(remaining).length === 0) {
-      return HAPStorage.storage().removeItem(key)
+      return HAPStorage.records().removeItem(key)
     }
 
-    return HAPStorage.storage().setItem(key, { accessories: remaining })
+    return HAPStorage.records().setItem(key, { accessories: remaining })
   }
 
   /**
@@ -382,14 +382,14 @@ export class RecordingProvisioning {
     }
 
     if (isDeepStrictEqual(cleared, accessories)) {
-      return HAPStorage.storage().settled(key)
+      return HAPStorage.records().settled(key)
     }
 
     if (Object.keys(cleared).length === 0) {
-      return HAPStorage.storage().removeItem(key)
+      return HAPStorage.records().removeItem(key)
     }
 
-    return HAPStorage.storage().setItem(key, { accessories: cleared })
+    return HAPStorage.records().setItem(key, { accessories: cleared })
   }
 
   /**
@@ -398,6 +398,6 @@ export class RecordingProvisioning {
    * @returns The store's promise for the removal.
    */
   static remove(username: MacAddress): Promise<void> {
-    return HAPStorage.storage().removeItem(RecordingProvisioning.persistKey(username))
+    return HAPStorage.records().removeItem(RecordingProvisioning.persistKey(username))
   }
 }
