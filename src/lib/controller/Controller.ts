@@ -81,7 +81,7 @@ export interface ControllerAccessoryContext {
 /**
  * A Controller represents a somewhat more complex arrangement of multiple services which together form an accessory
  * like for example cameras, remotes, tvs or routers.
- * Controllers implementing this interface are capable of being serialized and thus stored on and recreated from disk.
+ * Controllers implementing this interface are capable of being serialized and thus saved and recreated from what was saved.
  * Meaning services, characteristic configurations and optionally additional controller states can be persistently saved.
  * As a result, implementors of this interface need to follow strict guidelines on how to initialize their
  * services and characteristics.
@@ -93,7 +93,7 @@ export interface ControllerAccessoryContext {
  * The constructor of a Controller should only initialize controller specific configuration and states
  * and MUST NOT create any services or characteristics.
  * Additionally, it must implement all necessary methods as noted below. Those methods will get called
- * when the controller gets added to an Accessory or an Accessory is restored from disk.
+ * when the controller gets added to an Accessory or an Accessory is restored from its saved state.
  * @group Controller API
  */
 export interface Controller<M extends ControllerServiceMap = ControllerServiceMap> {
@@ -111,7 +111,7 @@ export interface Controller<M extends ControllerServiceMap = ControllerServiceMa
 
   /**
    * This method is called by the accessory the controller is added to. This method is only called if a new controller
-   * is constructed (aka the controller is not restored from disk {@link initWithServices}).
+   * is constructed (aka the controller is not restored from its saved state {@link initWithServices}).
    * It MUST create all needed services and characteristics.
    * It MAY create links between services or mark them as hidden or primary.
    * It MUST NOT configure any event handlers.
@@ -179,7 +179,7 @@ export interface Controller<M extends ControllerServiceMap = ControllerServiceMa
  * which needs to be persistently stored. For example current target configuration for an AppleTV remote.
  *
  * `S` is the type of the data the controller saves. Name it, as otherwise the data is typed as `unknown`.
- * What is read back from disk was written by an earlier version of the controller, so {@link deserialize}
+ * What is read back was written by an earlier version of the controller, which is why {@link deserialize}
  * should check it before relying on it.
  * @group Controller API
  */
@@ -193,8 +193,8 @@ export interface SerializableController<M extends ControllerServiceMap = Control
   serialize(): S | undefined
 
   /**
-   * This method is called to restore the controller state from disk.
-   * This is only called once, when the data was loaded from disk and the Accessory is to be published.
+   * This method is called to restore the controller's saved state.
+   * This is only called once, when the data was loaded and the Accessory is to be published.
    * A controller MUST provide backwards compatibility for any configuration layout exposed at any time.
    * A Controller MUST NOT depend on any specific calling order.
    *
@@ -210,8 +210,7 @@ export interface SerializableController<M extends ControllerServiceMap = Control
   /**
    * This method is called once upon setup. It supplies a function used by the Controller to signal state changes.
    * The implementing controller SHOULD store the function and call it every time the internal controller state changes.
-   * It should be expected that the {@link serialize} method will be called next and that the state will be stored
-   * to disk.
+   * It should be expected that the {@link serialize} method will be called next and that the state will be saved.
    * The delegate parameter can be undefined when the controller is removed and the state change delegate is reset.
    *
    * @param delegate - The {@link StateChangeDelegate} to call when controller state has changed

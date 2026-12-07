@@ -80,7 +80,7 @@ interface SavedAccessoryInfo {
 
 /**
  * AccessoryInfo is a model class containing a subset of Accessory data relevant to the internal HAP server,
- * such as encryption keys and username. It is persisted to disk.
+ * such as encryption keys and username. It is persisted in the library's files, or in the store an application gave the library.
  * @group Model
  */
 export class AccessoryInfo {
@@ -292,7 +292,7 @@ export class AccessoryInfo {
   /**
    * Saves the record in the background: the store holds it from this call on, and its write is made off the calling thread.
    *
-   * @returns The store's promise for this save, which settles once the disk holds this state or a later one of the record, and rejects where that write
+   * @returns The store's promise for this save, which settles once this state or a later one of the record is saved, and rejects where that write
    * failed. It is marked handled: a caller that does not wait on it never ends the process, and the store warns of a failed write itself.
    */
   save(): Promise<void> {
@@ -399,7 +399,7 @@ export class AccessoryInfo {
   /**
    * Removes the record in the background.
    *
-   * @returns The store's promise for the removal, settled once the disk holds no file for the record, marked handled as every save's is.
+   * @returns The store's promise for the removal, settled once the record is removed, marked handled as every save's is.
    */
   static remove(username: MacAddress): Promise<void> {
     const key = AccessoryInfo.persistKey(username)
