@@ -1450,6 +1450,11 @@ export class Accessory extends EventEmitter {
     }
     service.setCharacteristic(Characteristic.Version, CiaoAdvertiser.protocolVersionService)
 
+    // The username's recording provisioning record is read before anything is removed or saved, as its other records are read by their loads below: a
+    // store that cannot read it fails the publish with nothing written, and nothing after the publish, a camera's clear at its removal from a bridge or
+    // at an unpairing among it, is the record's first read.
+    HAPStorage.records().getItem(RecordingProvisioning.persistKey(info.username))
+
     hksvDebug('[%s] publish: UUID=%s lastKnownUsername=%s newUsername=%s',
       this.displayName, this.UUID, this.lastKnownUsername, info.username)
 

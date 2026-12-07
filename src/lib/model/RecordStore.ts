@@ -52,7 +52,7 @@ export abstract class RecordStore {
 
   // the text each record holds where it is kept, as far as this store knows, from what it read and its own writes: a wanted state equal to it writes
   // nothing. No entry is no record. Null, which no wanted state equals, marks a record whose state the store does not know
-  protected readonly disk = new Map<string, string | null>()
+  protected readonly saved = new Map<string, string | null>()
 
   // keys whose record could not be read, or held no record of its kind when a record loaded it, each with what the store says of the record. Such a
   // record is only warned about when HAP-NodeJS reads its key, and only set aside when it saves or removes that key: a record HAP-NodeJS never uses
@@ -169,7 +169,7 @@ export abstract class RecordStore {
   // What the process's exit does with every record not yet saved as wanted. It never throws.
   protected abstract flushNow(): void
 
-  // How a warning names a record.
+  // How a warning names a record: its file, or its key in an application's store.
   protected abstract describe(key: string): string
 
   // When a record whose write failed is written again, as its warning says.
@@ -187,14 +187,14 @@ export abstract class RecordStore {
   }
 
   // Whether the record holds its wanted state where it is kept, as far as this store knows: a record the store could not use never does.
-  protected matchesDisk(key: string): boolean {
-    return !this.unreadable.has(key) && this.disk.get(key) === this.data.get(key)
+  protected matchesSaved(key: string): boolean {
+    return !this.unreadable.has(key) && this.saved.get(key) === this.data.get(key)
   }
 
   // The answer to a save whose state is in memory: settled at once where the record already holds it and no write of the record is waiting or in
   // flight, and otherwise the write that covers it.
   private want(key: string): Promise<void> {
-    if (!this.queued.has(key) && this.flight?.key !== key && this.matchesDisk(key)) {
+    if (!this.queued.has(key) && this.flight?.key !== key && this.matchesSaved(key)) {
       this.failed.delete(key)
       this.track()
 
@@ -274,7 +274,7 @@ export abstract class RecordStore {
   // One record's write in the background, its waiters settled by its outcome. It never throws: a failure is warned of and rejects the waiters.
   private async writeRecord(key: string, waiters: Waiter[]): Promise<void> {
     // the store's comparison with what it knows is saved is the one skip: a state the record holds is not written again
-    if (this.matchesDisk(key)) {
+    if (this.matchesSaved(key)) {
       this.failed.delete(key)
       RecordStore.resolve(waiters)
 
@@ -312,9 +312,9 @@ export abstract class RecordStore {
   // The record holds its state where it is kept: its text, or no record where the text is undefined.
   protected wrote(key: string, text: string | undefined): void {
     if (text === undefined) {
-      this.disk.delete(key)
+      this.saved.delete(key)
     } else {
-      this.disk.set(key, text)
+      this.saved.set(key, text)
     }
 
     this.failed.delete(key)

@@ -99,6 +99,9 @@ const UNSUPPORTED_METHODS = [
  *
  * Writes are atomic, which node-persist's were not: see {@link setItemSync}.
  *
+ * The library keeps its records in one of these, which {@link HAPStorage.storage} answers, unless the application gave it a store of its own through
+ * {@link HAPStorage.setStore}.
+ *
  * @group Model
  */
 export class HAPFileStorage extends RecordStore {
@@ -143,7 +146,7 @@ export class HAPFileStorage extends RecordStore {
     }
 
     // what the disk holds is read again from the directory this start reads
-    this.disk.clear()
+    this.saved.clear()
 
     if (fs.existsSync(this.dir)) {
       for (const entry of fs.readdirSync(this.dir, { withFileTypes: true })) {
@@ -169,7 +172,7 @@ export class HAPFileStorage extends RecordStore {
         try {
           JSON.parse(json)
           this.data.set(entry.name, json)
-          this.disk.set(entry.name, json)
+          this.saved.set(entry.name, json)
         } catch {
           // node-persist 0.0.12 swallowed unparseable files, leaving the value undefined. That stays (see `unreadable`): the folder is shared with plugins,
           // one of which keeps a binary certificate there, and a file HAP-NodeJS never reads is never warned about
@@ -578,7 +581,7 @@ export class HAPFileStorage extends RecordStore {
     }
 
     for (const key of keys) {
-      if (this.matchesDisk(key)) {
+      if (this.matchesSaved(key)) {
         continue
       }
 
@@ -651,7 +654,7 @@ export class HAPFileStorage extends RecordStore {
       return
     }
 
-    this.disk.set(key, null)
+    this.saved.set(key, null)
 
     if (!this.queued.has(key)) {
       this.queued.set(key, [])
