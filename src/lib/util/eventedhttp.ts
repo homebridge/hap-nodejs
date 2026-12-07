@@ -1,9 +1,9 @@
-import type { SrpServer } from 'fast-srp-hap'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 
 import type { CharacteristicEventNotification, EventNotification, PairingStates } from '../../internal-types.js'
 import type { CharacteristicValue, Nullable, SessionIdentifier } from '../../types.js'
+import type { SRPServer } from './srp.js'
 
 /* global NodeJS */
 import assert from 'node:assert'
@@ -473,7 +473,10 @@ export class HAPConnection extends EventEmitter {
 
   username?: HAPUsername // username is unique to every user in the home, basically identifies an Apple ID
   encryption?: HAPEncryption // created in handlePairVerifyM1
-  srpServer?: SrpServer
+  /**
+   * @private
+   */
+  srpServer?: SRPServer
   _pairSetupState?: PairingStates
   _pairVerifyState?: PairingStates
 
