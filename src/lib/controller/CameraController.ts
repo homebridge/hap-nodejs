@@ -361,6 +361,10 @@ export type CameraSourceState = 'available' | 'recovering' | 'away'
  *
  * The services can be accessed through the documented property after the call to {@link Accessory.configureController} has returned.
  *
+ * The camera owns every motion and occupancy link on its recording service. At every start it links the sensors stated here to that service and unlinks any
+ * other motion or occupancy sensor from it, one a plugin linked there by hand among them. A sensor of the plugin's own stays on its accessory once unlinked. A
+ * motion sensor that should start recordings is stated here.
+ *
  * @group Camera
  */
 export interface CameraSensorOptions {
