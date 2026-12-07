@@ -1682,7 +1682,7 @@ export class Accessory extends EventEmitter {
     // marked is queued in the store, as one asked within the call would settle before that save was wanted. It is asked only where the destroy removed or
     // cleared a record: an accessory that never published and is on no published bridge builds no store.
     const idle = (clearsOnBridge || removesRecords)
-      ? Promise.resolve().then(() => HAPStorage.storage().idle())
+      ? Promise.resolve().then(() => HAPStorage.records().idle())
       : undefined
 
     return Promise.allSettled([unpublished, idle]).then(([outcome]) => {
@@ -1745,7 +1745,7 @@ export class Accessory extends EventEmitter {
 
   // Settles once every record stored under the username is on disk as wanted or its write has failed, which asking tries again. It never rejects.
   private static async recordsSettled(username: MacAddress): Promise<void> {
-    const store = HAPStorage.storage()
+    const store = HAPStorage.records()
 
     await Promise.all(Accessory.usernameRecords().map(record => store.settled(record.persistKey(username)).catch(() => undefined)))
   }

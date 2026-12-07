@@ -1,4 +1,6 @@
 /* global NodeJS */
+import type { RecordStore } from './RecordStore.js'
+
 import { accessSync, constants } from 'node:fs'
 
 import { HAPFileStorage } from './HAPFileStorage.js'
@@ -18,6 +20,15 @@ export class HAPStorage {
 
   public static setCustomStoragePath(path: string): void {
     this.INSTANCE.setCustomStoragePath(path)
+  }
+
+  /**
+   * The store every record of the library reads and saves through.
+   *
+   * @private
+   */
+  public static records(): RecordStore {
+    return this.INSTANCE.records()
   }
 
   public storage(): HAPFileStorage {
@@ -40,6 +51,15 @@ export class HAPStorage {
     }
 
     return this.localStore
+  }
+
+  /**
+   * The store every record of the library reads and saves through.
+   *
+   * @private
+   */
+  public records(): RecordStore {
+    return this.storage()
   }
 
   /**

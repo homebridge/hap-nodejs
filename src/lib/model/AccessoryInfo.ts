@@ -320,7 +320,7 @@ export class AccessoryInfo {
 
     const key = AccessoryInfo.persistKey(this.username)
 
-    return HAPStorage.storage().setItem(key, saved)
+    return HAPStorage.records().setItem(key, saved)
   }
 
   // Gets a key for storing this AccessoryInfo in the filesystem, like "AccessoryInfo.CC223DE3CEF3.json"
@@ -348,11 +348,11 @@ export class AccessoryInfo {
 
     const key = AccessoryInfo.persistKey(username)
     // a file written by an older version, or one edited by hand, may lack any of the fields
-    const saved: Partial<SavedAccessoryInfo> | undefined = HAPStorage.storage().getItem(key)
+    const saved = HAPStorage.records().getItem(key) as Partial<SavedAccessoryInfo> | undefined
 
     // a value that parses and is no pairing record is set aside, as a file that does not parse is, and the accessory starts as a new one
     if (saved && !isPairingRecord(saved)) {
-      HAPStorage.storage().markUnreadable(key)
+      HAPStorage.records().markUnreadable(key)
 
       return null
     }
@@ -403,7 +403,7 @@ export class AccessoryInfo {
    */
   static remove(username: MacAddress): Promise<void> {
     const key = AccessoryInfo.persistKey(username)
-    return HAPStorage.storage().removeItem(key)
+    return HAPStorage.records().removeItem(key)
   }
 
   static assertValidUsername(username: MacAddress): void {
