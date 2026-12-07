@@ -22,13 +22,13 @@ import { EventEmitter } from 'node:events'
 import { URL } from 'node:url'
 
 import createDebug from 'debug'
-import { SRP, SrpServer } from 'fast-srp-hap'
 
 import { consideredTrue, HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { EventedHTTPServer, EventedHTTPServerEvent, HAPEncryption } from './util/eventedhttp.js'
 import * as hapCrypto from './util/hapCrypto.js'
 import { once } from './util/once.js'
+import { SRPServer } from './util/srp.js'
 import * as tlv from './util/tlv.js'
 
 const debug = createDebug('HAP-NodeJS:HAPServer')
@@ -597,26 +597,20 @@ export class HAPServer extends EventEmitter {
     debug('[%s] Pair step 1/5', this.accessoryInfo.username)
     const salt = crypto.randomBytes(16)
 
-    const srpParams = SRP.params.hap
-    const identity = Buffer.from('Pair-Setup')
-    SRP.genKey(32).then((key) => {
-      const verifier = SRP.computeVerifier(srpParams, salt, identity, Buffer.from(this.accessoryInfo.pincode))
-      // B = k*v + g^b, so whoever learns b (and sees B) can work out the verifier v. Hashing the random key with
-      // the verifier means b alone gives nothing away. The controller can not tell the difference.
-      const secret = crypto.createHash('sha512').update(key).update(verifier).digest()
-      // create a new SRP server
-      const srpServer = new SrpServer(srpParams, { username: identity, salt, verifier }, secret)
-      const srpB = srpServer.computeB()
-      // attach it to the current TCP session
-      connection.srpServer = srpServer
-      response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
-      response.end(tlv.encode(TLVValues.SEQUENCE_NUM, PairingStates.M2, TLVValues.SALT, salt, TLVValues.PUBLIC_KEY, srpB))
-      connection._pairSetupState = PairingStates.M2
-    }).catch((error) => {
-      debug('[%s] Error occurred when generating srp key: %s', this.accessoryInfo.username, error.message)
+    let srpServer: SRPServer
+    try {
+      srpServer = new SRPServer(salt, Buffer.from('Pair-Setup'), Buffer.from(this.accessoryInfo.pincode), crypto.randomBytes(32))
+    } catch (error) {
+      debug('[%s] Error occurred when generating srp key: %s', this.accessoryInfo.username, errorMessage(error))
       response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
-    })
+      return
+    }
+    // attach it to the current TCP session
+    connection.srpServer = srpServer
+    response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
+    response.end(tlv.encode(TLVValues.SEQUENCE_NUM, PairingStates.M2, TLVValues.SALT, salt, TLVValues.PUBLIC_KEY, srpServer.computeB()))
+    connection._pairSetupState = PairingStates.M2
   }
 
   private handlePairSetupM3(connection: HAPConnection, response: ServerResponse, tlvData: Record<number, Buffer>): void {
