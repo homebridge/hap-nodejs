@@ -39,7 +39,6 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - fix(datastream): answer every request once and survive a plugin's error (#1156) (@hjdhjd)
 - fix(advertiser): release the mDNS responder when a goodbye fails (#1156) (@hjdhjd)
 - feat(definitions): add apple's new camera definitions from the latest v891 metadata
-- chore(deps): dependency updates
 - test(storage): skip the unwritable persist directory check when the tests run as root (#1166) (@ZeliardM)
 - feat(lock): let a delegate make the access code changes on a lock which holds its codes itself (#1165) (@ZeliardM)
 - fix(definitions): keep the answers of the access code control point from other controllers and the cache (#1163) (@ZeliardM)
@@ -47,6 +46,7 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - fix(definitions): keep the reader key and the answers of the nfc access control point from other controllers and the cache (#1164) (@ZeliardM)
 - fix(camera): unlink a manually supplied sensor which was replaced or dropped from the recording management of a saved camera (#1162) (@ZeliardM)
 - refactor(advertiser): use `@homebridge/bonjour` from `bonjour-hap`
+- chore(deps): dependency updates
 
 ### Homebridge Dependencies
 
