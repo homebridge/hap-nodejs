@@ -47,6 +47,7 @@ All notable changes to `@homebridge/hap-nodejs` will be documented in this file.
 - fix(camera): unlink a manually supplied sensor which was replaced or dropped from the recording management of a saved camera (#1162) (@ZeliardM)
 - refactor(advertiser): use `@homebridge/bonjour` from `bonjour-hap`
 - chore(deps): dependency updates
+- ci: replace the wiki discord notification action, which crashed on an edit summary
 
 ### Homebridge Dependencies
 
