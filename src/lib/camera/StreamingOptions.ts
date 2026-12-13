@@ -183,14 +183,16 @@ export type TierDemandReason = 'keepRunning' | 'recording' | 'view'
  * from the latest such keyframe on, on timestamps that begin past every timestamp the tier has sent and run at many times the stream's speed, lower for a
  * stretch heavier than the specification's heaviest maximum so its burst stays that of a stream at the maximum, each as the live releases reach it and at
  * home as fast as its session's sender has room, and then each picture the pacer releases, which is why its picture starts at once and is level with the live
- * releases within a small fraction of the stretch where its sender has room, while its sound joins the live releases at once.
+ * releases within a small fraction of the stretch where its sender has room, while its sound joins the live releases at once. From the pacer's release
+ * of a run's first keyframe until the run ends, the tier's stream stops or the buffer passes a ceiling, the buffer keeps a keyframe the pacer has
+ * released, however long the pacer holds a newer keyframe back.
  * A viewer that joins a tier whose buffer keeps no keyframe the pacer has released is sent each sound the pacer releases from its join on and no picture
  * before the next keyframe the pacer releases, whether the buffer holds it already or the stream has yet to bring it, and its picture starts at that
  * keyframe. Each run's opening holds every viewer of the live pictures the same way: after a restart a viewer is sent no picture before the run's first
  * keyframe while its sound flows meanwhile, and a view opened from the camera buffer starts at a keyframe already. A viewer still opening when the
- * buffer lets its keyframe go, at a restart, a ceiling or as the buffer moves on, carries on from the latest keyframe the pacer has released that the
- * buffer keeps, its timestamps beginning afresh, and with none waits, sent nothing, and opens from the next keyframe as the pacer releases it, which means it is
- * never sent a picture it cannot decode.
+ * buffer lets its keyframe go, at a restart, a ceiling or once the pacer has released a later keyframe, carries on from the latest keyframe the pacer
+ * has released that the buffer keeps, its timestamps beginning afresh, and with none waits, sent nothing, and opens from the next keyframe as the pacer
+ * releases it, which means it is never sent a picture it cannot decode.
  *
  * A viewer's keyframe request, a report of a lost picture or an ask for a full intra frame, at home from its session and from away from its stream, opens
  * the consumer it came through again from the latest keyframe the pacer has released, as a joining viewer opens, once for each keyframe: a lost
@@ -231,7 +233,7 @@ export interface TierStream extends ResourceScope {
    * Writes the stream's next bytes, which may end anywhere in a box. The library keeps each sample in the tier's camera buffer as the write completes its
    * octets and those of every sample the stream places before it, and the tier's one pacer sends it to every consumer of the tier later, a picture to none
    * still waiting for a keyframe, in a turn of its own and never inside this call: a fragment once its last byte is written, its first picture held to the
-   * lateness the stream's recent fragments arrived at, by at most 200 milliseconds, and each later sample at its decode time's distance from that picture.
+   * lateness the stream's recent fragments arrived at, by at most a second, and each later sample at its decode time's distance from that picture.
    * A recording's lead-up is kept for the recording and sent to no viewer. A plugin writes each fragment as it has it and the library sends every viewer
    * one steady schedule. A chunk belongs to the library once written: the plugin never changes or reuses it, since the library may keep a view of it. A
    * sample whose octets the library cannot send, a picture whose lengths do not tile it or a sound of no octets, is dropped and counted and reaches no
@@ -335,9 +337,9 @@ export interface TalkbackSink {
  * with no viewer while the camera is in service, its accessory published and its source not stated away: each buffered tier the camera records while the
  * user's switch allows recording, each tier it records on demand from a hub's recording open while a recording is open or motion is detected, and each
  * tier marked {@link CameraVideoTier.keepRunning} while the user's switch allows streaming. A stream's {@link TierStream.reason} names which of them
- * raised its demand. An opening needs the tier's stream already running, its frames since its latest keyframe kept in its camera buffer: a view starts
- * at once on a tier the library holds, but where that tier holds a recording's lead-up and no live keyframe yet, the view waits for the first live
- * keyframe, while the first viewer of any other tier waits for that tier's stream to start and bring its first keyframe. A plugin marks a tier
+ * raised its demand. An opening needs the tier's stream already running, its frames since the latest keyframe its pacer has released kept in its camera
+ * buffer: a view starts at once on a tier the library holds, but where that tier holds a recording's lead-up and no live keyframe yet, the view waits for
+ * the first live keyframe, while the first viewer of any other tier waits for that tier's stream to start and bring its first keyframe. A plugin marks a tier
  * `keepRunning` when its views should start at once, at the cost of that tier's encoding running while nobody watches, and leaves unmarked a tier whose
  * encoding costs too much to run unwatched.
  *

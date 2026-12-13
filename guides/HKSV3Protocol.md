@@ -306,7 +306,7 @@ The second way has a catch, and it cost me a few days: **the timestamps have to 
 
 How fast you hand the buffered stretch over is yours to choose. At twice the stream's speed the viewer sees a fast-forward. At fifty times it sees nothing but a view that starts at once.
 
-**In HAP-NodeJS** every running tier keeps its video back to the latest keyframe. A view opens from that keyframe, stamped past everything already sent, at up to fifty times the stream's speed, and a plugin is never asked to make a keyframe. A recording's lead-up is the one exception: no view opens from it, and a view waits for the first live keyframe instead.
+**In HAP-NodeJS** every running tier keeps its video back to the latest keyframe the library has sent. A view opens from that keyframe, stamped past everything already sent, at up to fifty times the stream's speed, and a plugin is never asked to make a keyframe. A recording's lead-up is the one exception: no view opens from it, and a view waits for the first live keyframe instead.
 
 #### When A Packet Is Lost
 
