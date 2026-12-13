@@ -18,6 +18,7 @@ import type { BufferRecorder, LevelPacket, RecorderPacket, RecordingAdmission } 
 import type { ServedRecording, ServedRecordings } from './ServedRecording.js'
 
 import { Buffer } from 'node:buffer'
+import { getEventListeners } from 'node:events'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -2542,6 +2543,22 @@ describe('bufferRecorder', () => {
       expect(keyframeTimes(opened.buffer())).toEqual([6])
       expect(opened.reading.done).toBe(true)
       expect(opened.reading.packets.at(-1)!.isLast).toBe(false)
+    })
+
+    it('holds one listener on its stream\'s signal while its packets are read, and none once they end', async () => {
+      const opened = ready()
+      const stream = new AbortController()
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve(stream.signal))
+
+      await settle()
+
+      const whileRead = getEventListeners(stream.signal, 'abort').length
+
+      opened.recorder.acknowledgeStream(1)
+      await settle()
+
+      expect([whileRead, reading.done, getEventListeners(stream.signal, 'abort').length]).toEqual([1, true, 0])
     })
 
     it('ends once at a hub\'s close with the reason TIMEOUT, as failed, carrying the reason on its end and its debug event and raising one '

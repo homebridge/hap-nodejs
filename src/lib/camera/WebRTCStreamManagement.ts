@@ -25,6 +25,7 @@ import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { CommandQueue } from '../util/commandQueue.js'
 import { HapStatusError } from '../util/hapStatusError.js'
+import { onAbort } from '../util/onAbort.js'
 import * as uuid from '../util/uuid.js'
 import { encodeSupportedAudioStreamTiers, encodeSupportedVideoStreamTiers } from './capabilities/streamTiers.js'
 import {
@@ -280,7 +281,8 @@ class WebRTCSession implements AsyncDisposable {
   readonly fields: FailureFields
   // The signal the library's waits on the session carry: the controller's, composed with the offer expiry while the session is offered.
   signal: AbortSignal
-  private readonly expiry: AbortSignal
+  // The registration on the offer's expiry, a timeout made with the session, which comes off once the session connects or ends.
+  private readonly expiry: Disposable
   private readonly sessions: ConnectionSessions<WebRTCSession>
   readonly context: WebRTCSessionContext
 
@@ -297,16 +299,18 @@ class WebRTCSession implements AsyncDisposable {
     this.sessions = sessions
     this.context = context
     this.fields = { sensorUUID: context.sensorUUID, sessionIdentifier }
-    this.expiry = AbortSignal.timeout(OFFER_ANSWER_TIMEOUT)
-    this.signal = AbortSignal.any([this.controller.signal, this.expiry])
-    this.expiry.addEventListener('abort', this.expire, { once: true })
+
+    const expiry = AbortSignal.timeout(OFFER_ANSWER_TIMEOUT)
+
+    this.signal = AbortSignal.any([this.controller.signal, expiry])
+    this.expiry = onAbort(expiry, this.expire)
   }
 
   // The accepted answer connects the session, and a connected session never expires.
   connect(): void {
     this.state = 'connected'
     this.signal = this.controller.signal
-    this.expiry.removeEventListener('abort', this.expire)
+    this.expiry[Symbol.dispose]()
   }
 
   // Ends the session through the session table's exit, for every path that ends it from outside the management's own commands.
@@ -326,7 +330,7 @@ class WebRTCSession implements AsyncDisposable {
       return
     }
 
-    this.expiry.removeEventListener('abort', this.expire)
+    this.expiry[Symbol.dispose]()
     this.controller.abort()
 
     if (this.state === 'connected') {
