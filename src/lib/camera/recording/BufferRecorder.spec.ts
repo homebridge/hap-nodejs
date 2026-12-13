@@ -29,10 +29,11 @@ import {
   FRAME_TICKS,
   frames,
   handPublishedContext,
+  keptRunning,
   pendingStart,
+  recordingUses,
   SOUND_TICKS,
   streamsOf,
-  tiersOf,
   UNREAD_SOUND,
 } from '../../../test-utils/cameraFixtures.js'
 import { DataStreamClient } from '../../../test-utils/dataStreamClient.js'
@@ -107,12 +108,12 @@ afterEach(() => {
 })
 
 /* The fixture's two-sensor camera with the camera capabilities block, recording from its camera buffer the tiers of its first video sensor given by
- * their ids, its best tier alone unless the row names others or null for the option's default of every tier, those the row lists as on demand marked
- * onDemand, with the shouldRecord given, that sensor's audio stating the source given or none, its streaming delegate a script, configured, handed a
+ * their ids, each other tier viewed alone, its best tier alone unless the row names others or null for every tier, those the row lists as on demand
+ * stating recordOnDemand, with the shouldRecord given, that sensor's audio stating the source given or none, its streaming delegate a script, configured, handed a
  * published context of an accessory of its own, whose problems it reads, and its recording allowed unless the row says otherwise. Given a prebuffer, it
- * records each tier not marked onDemand buffered at that prebuffer, held while recording is allowed. Given none, it states a prebuffer of false and records every
- * tier on demand, its best tier marked keepRunning unless the row stops it: a running tier whose buffer spans nothing, held while streaming is allowed,
- * which serves each recording at once from its latest keyframe with no lead-up.
+ * records each tier that states no recordOnDemand buffered at that prebuffer, held while recording is allowed. Given none, it states a prebuffer of false
+ * and records every tier on demand, its best tier marked keepRunning unless the row stops it: a running tier whose buffer spans nothing, held while
+ * streaming is allowed, which serves each recording at once from its latest keyframe with no lead-up.
  */
 function rig({ allowed = true, audio = true, kept = true, onDemand = [], prebuffer, shouldRecord, source, tierIds = [1] }: {
   allowed?: boolean
@@ -124,22 +125,20 @@ function rig({ allowed = true, audio = true, kept = true, onDemand = [], prebuff
   source?: CameraAudioTier['source']
   tierIds?: CameraRecordingTierIds | null
 } = {}): Rig {
-  const named = (tierIds === null)
-    ? {}
-    : {
-        tiers: tiersOf(tierIds, onDemand),
-      }
   const { delegate, options, stream } = bufferCamera({
     prebuffer: prebuffer ?? false,
     shouldRecord,
-    ...named,
   })
   const [recordedSensor] = options.cameraCapabilities.videoSensors
 
   recordedSensor.audio = { ...recordedSensor.audio, source }
 
+  if (tierIds !== null) {
+    recordedSensor.tiers = recordingUses(tierIds, onDemand)
+  }
+
   if ((prebuffer === undefined) && kept) {
-    recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))
+    recordedSensor.tiers = recordedSensor.tiers.map(tier => keptRunning(tier, tier.id === 1))
   }
 
   const camera = new CameraController(options)
@@ -4819,12 +4818,11 @@ describe('bufferRecorder', () => {
     })
 
     it('raises the demand at an open of a doorbell with the block and no motion sensor, and ends it at the hub\'s normal close', async () => {
-      const { delegate, options } = bufferCamera({
-        prebuffer: false,
-        tiers: [
-          { id: 1 },
-        ],
-      })
+      const { delegate, options } = bufferCamera({ prebuffer: false })
+      const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+      recordedSensor.tiers = recordingUses([1])
+
       const camera = new DoorbellController({
         ...options,
         sensors: { occupancy: true },
@@ -4854,8 +4852,8 @@ describe('bufferRecorder', () => {
   })
 
   describe('the tiers it records', () => {
-    it('tells recording-started, recording-ended, shouldRecord\'s start and the recording-ended debug event the tiers it records, in the order its option '
-      + 'names them, and in its sensor\'s order where the option names none', async () => {
+    it('tells recording-started, recording-ended, shouldRecord\'s start and the recording-ended debug event the tiers it records, in its sensor\'s order '
+      + 'whatever the order a row gives them in, and every tier where none states a use', async () => {
       const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
       // The tiers each telling of one recording carried, on a camera recording the tiers given.
       const told = async (tierIds: CameraRecordingTierIds | null): Promise<unknown[]> => {
@@ -4879,21 +4877,21 @@ describe('bufferRecorder', () => {
       }
 
       expect([
-        await told([3, 1, 2]),
+        await told([3, 1]),
         await told(null),
       ]).toEqual([
         [
           [
-            [3, 1, 2],
+            [1, 3],
           ],
           [
-            [3, 1, 2],
+            [1, 3],
           ],
           [
-            [3, 1, 2],
+            [1, 3],
           ],
           [
-            [3, 1, 2],
+            [1, 3],
           ],
         ],
         [

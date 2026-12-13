@@ -78,8 +78,8 @@ export function validateBufferRecordingOptions(options: CameraBufferRecordingOpt
 
 /**
  * The keepers of the tiers a camera records, each the tier's one keeper whatever other reason holds it, in the lists the recorder drives their
- * recording reason by, each the served tier's first where it stands in it and then in the order the option names them or the sensor lists them: every
- * recorded tier's, the buffered tiers', which the user's switch holds, and the on-demand tiers', which a hub's open raises.
+ * recording reason by, each the served tier's first where it stands in it and then in the sensor's order: every recorded tier's, a tier no viewer is
+ * offered among them, the buffered tiers', which the user's switch holds, and the on-demand tiers', which a hub's open raises.
  */
 export interface RecordedKeepers {
   readonly buffered: readonly TierKeeper[]
@@ -1951,13 +1951,13 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
    * on the tier, is told of, raises each keeper of a tier on demand and begins. Where the served tier is on demand, and so is every recorded tier, it opens
    * at once at the head of a ready buffer, its stream running for a viewer or under keepRunning, and otherwise waits; it takes its place and is told of,
    * and only where it is still the open one once the event returns does it raise each keeper of a tier on demand, begin, and arm its failsafe where it
-   * still waits. Each raise asks for the tier's stream at once, the served tier's first where it is on demand and then in the order the option names them
-   * or the sensor lists them, and comes after the event: a listener of the event runs in the same turn and may stop the recorder, turning recording off or
-   * stating the source away, which would otherwise leave the tiers held out of service, and a keeper's raise calls the plugin's tierDemandStarted in the
-   * same turn, which may end the recording as well. The open recording is read at each keeper, and none is raised once the recording is no longer the open
-   * one. A buffered served tier's begin is read at no keeper: a recording ended before it sends nothing. Each recorded tier but the served one is written
-   * beside the recording as a video level from its own buffer, reaching by its own tier's prebuffer, each level's place taken with the recording's, which
-   * it begins once the recording has opened.
+   * still waits. Each raise asks for the tier's stream at once, the served tier's first where it is on demand and then in the sensor's order, and comes
+   * after the event: a listener of the event runs in the same turn and may stop the recorder, turning recording off or stating the source away, which
+   * would otherwise leave the tiers held out of service, and a keeper's raise calls the plugin's tierDemandStarted in the same turn, which may end the
+   * recording as well. The open recording is read at each keeper, and none is raised once the recording is no longer the open one. A buffered served
+   * tier's begin is read at no keeper: a recording ended before it sends nothing. Each recorded tier but the served one is written beside the recording as
+   * a video level from its own buffer, reaching by its own tier's prebuffer, each level's place taken with the recording's, which it begins once the
+   * recording has opened.
    */
   private serve({ opening, start, tier }: AdmittedRecording): OpenRecording {
     const { policy, prebuffer, prebuffers, sensorUUID, served, started, tierIds, tierTable } = this.options

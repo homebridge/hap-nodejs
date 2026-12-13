@@ -650,11 +650,15 @@ That time is **not required** to be the moment the video was taken. A recording 
 - A hub that timed out asked once more, 5 seconds after its close, while Motion Detected was still raised. After a second timeout it didn't ask again, and where motion had already cleared it didn't ask a second time at all.
 - A recording that starts late carries no video from before the motion. The hub judged it as usual, and its clip showed in the Home app's timeline and played.
 
-**In HAP-NodeJS** each tier a camera records is buffered or on demand. A tier is buffered where the camera states a prebuffer and the tier isn't marked on
-demand, and a camera that can't keep its streams open states no prebuffer, or marks the tiers it can't keep open. The library asks for each tier on demand at
+**In HAP-NodeJS** each tier a camera records is buffered or on demand. A tier is buffered where the camera states a prebuffer and the tier isn't recorded on
+demand, and a camera that can't keep its streams open states no prebuffer, or records on demand the tiers it can't keep open. The library asks for each tier on demand at
 the hub's open. A hub's recording is pulled from the best buffered tier, and opens at once on its recent video. Where every tier is on demand it's pulled from
 the best tier and opens at that stream's first decodable keyframe, carrying the lead-up the plugin's stream brings, and nothing from before the open where the
 stream brings none.
+
+**In HAP-NodeJS** a camera can record a tier it offers to no viewer: a tier whose use is `'record'` is in no stream tier list and no Camera Capabilities
+entry, and it is recorded and uploaded as any recorded tier, the tier a hub's recording is pulled from where it is the best buffered tier, or the best tier
+where every tier is on demand. The lists a hub reads stay one for one with the tiers viewers are offered, the only shape any hub run has read.
 
 One recording was refused outright. Its samples had been nudged by a tick to keep their decode times apart, which left some composition offsets below zero, and more than one hub closed it at once with the reason UNEXPECTED_FAILURE. The same picture and sound, cut cleanly by duration, was taken. I didn't work out which detail the hubs objected to. Give every sample its true time.
 

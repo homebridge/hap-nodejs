@@ -6,8 +6,9 @@ import type { Mock } from 'vitest'
 import type * as werift from 'werift'
 import type { RTCPeerConnection, RTCPeerConnectionConfig } from 'werift'
 
+import type { SupportedVideoStreamTiersPayload } from '../lib/camera/capabilities/streamTiers.js'
 import type * as packetRules from '../lib/camera/rtp/packetRules.js'
-import type { CameraVideoTier, SensorStreamTiers } from '../lib/camera/StreamingOptions.js'
+import type { CameraVideoTierOptions, SensorStreamTiers } from '../lib/camera/StreamingOptions.js'
 import type { Werift } from '../lib/camera/webrtc/werift.js'
 
 import { Buffer } from 'node:buffer'
@@ -26,48 +27,57 @@ import { FRAME_LENGTH_SIZE } from '../lib/camera/StreamingOptions.js'
 export const SENSOR_UUID = '7d3e0f9a-1b2c-4d5e-8f60-718293a4b5c6'
 
 // The settled entries of a literal tier set, by identifier, each frozen, carrying the sensor's UUID and marked to carry the sensor's sound, as the options
-// boundary leaves them for a sensor whose audio states its source 'tier'.
-function settled(...tiers: (Required<CameraVideoTier> & { recorded: boolean })[]): SensorStreamTiers['tiers'] {
+// boundary leaves them for a sensor whose audio states its source 'tier' and offers every tier to viewers.
+function settled(...tiers: Required<CameraVideoTierOptions>[]): SensorStreamTiers['tiers'] {
   return new Map(tiers.map(tier => [
     tier.id,
     Object.freeze({ ...tier, sensorUUID: SENSOR_UUID, sound: true }),
   ]))
 }
 
+// The encodings of a literal tier set that offers every tier it uses, by identifier: the very objects its own stream tiers advertise.
+function encodingsOf(videoStreamTiers: SupportedVideoStreamTiersPayload): SensorStreamTiers['encodings'] {
+  return new Map(videoStreamTiers.tiers.map(tier => [tier.identifier, tier]))
+}
+
+// The stream tiers of a sensor of several video tiers, the largest first, all synthetic.
+const STREAM_VIDEO_TIERS: SupportedVideoStreamTiersPayload = {
+  codec: TieredVideoCodecType.H265,
+  payloadType: 99,
+  tiers: [
+    {
+      identifier: 1,
+      quality: CameraVideoQuality.HIGHEST,
+      targetAverageBitrate: 1700,
+      width: 1920,
+      height: 1080,
+      frameRate: 30,
+    },
+    {
+      identifier: 2,
+      quality: CameraVideoQuality.MEDIUM,
+      targetAverageBitrate: 600,
+      width: 1280,
+      height: 720,
+      frameRate: 30,
+    },
+    {
+      identifier: 3,
+      quality: CameraVideoQuality.LOW,
+      targetAverageBitrate: 150,
+      width: 640,
+      height: 360,
+      frameRate: 15,
+    },
+  ],
+}
+
 // A sensor of several video tiers, the largest first, and its audio tier, all synthetic, each tier's stream carrying its own sound and the best tier the
 // sound tier.
 export const STREAM_TIERS: SensorStreamTiers = {
   sensorUUID: SENSOR_UUID,
-  videoStreamTiers: {
-    codec: TieredVideoCodecType.H265,
-    payloadType: 99,
-    tiers: [
-      {
-        identifier: 1,
-        quality: CameraVideoQuality.HIGHEST,
-        targetAverageBitrate: 1700,
-        width: 1920,
-        height: 1080,
-        frameRate: 30,
-      },
-      {
-        identifier: 2,
-        quality: CameraVideoQuality.MEDIUM,
-        targetAverageBitrate: 600,
-        width: 1280,
-        height: 720,
-        frameRate: 30,
-      },
-      {
-        identifier: 3,
-        quality: CameraVideoQuality.LOW,
-        targetAverageBitrate: 150,
-        width: 640,
-        height: 360,
-        frameRate: 15,
-      },
-    ],
-  },
+  videoStreamTiers: STREAM_VIDEO_TIERS,
+  encodings: encodingsOf(STREAM_VIDEO_TIERS),
   audioStreamTiers: {
     codec: TieredAudioCodecType.OPUS,
     payloadType: 110,
@@ -93,7 +103,8 @@ export const STREAM_TIERS: SensorStreamTiers = {
       keepRunning: false,
       peakBitrate: 1800,
       quality: CameraVideoQuality.HIGHEST,
-      recorded: true,
+      recordOnDemand: false,
+      use: 'both',
       width: 1920,
     },
     {
@@ -104,7 +115,8 @@ export const STREAM_TIERS: SensorStreamTiers = {
       keepRunning: false,
       peakBitrate: 800,
       quality: CameraVideoQuality.MEDIUM,
-      recorded: false,
+      recordOnDemand: false,
+      use: 'view',
       width: 1280,
     },
     {
@@ -115,47 +127,52 @@ export const STREAM_TIERS: SensorStreamTiers = {
       keepRunning: false,
       peakBitrate: 190,
       quality: CameraVideoQuality.LOW,
-      recorded: false,
+      recordOnDemand: false,
+      use: 'view',
       width: 640,
     },
   ),
   strict: false,
 }
 
-// The same sensor with its best tier, its sound tier, advertised after another: a smaller tier first, then two of one size, the later at the higher
+// The stream tiers of the same sensor with its best tier advertised after another: a smaller tier first, then two of one size, the later at the higher
 // target bitrate.
+const LATER_BEST_VIDEO_TIERS: SupportedVideoStreamTiersPayload = {
+  ...STREAM_VIDEO_TIERS,
+  tiers: [
+    {
+      identifier: 1,
+      quality: CameraVideoQuality.MEDIUM,
+      targetAverageBitrate: 600,
+      width: 1280,
+      height: 720,
+      frameRate: 30,
+    },
+    {
+      identifier: 2,
+      quality: CameraVideoQuality.HIGH,
+      targetAverageBitrate: 1000,
+      width: 1920,
+      height: 1080,
+      frameRate: 30,
+    },
+    {
+      identifier: 3,
+      quality: CameraVideoQuality.HIGH,
+      targetAverageBitrate: 1700,
+      width: 1920,
+      height: 1080,
+      frameRate: 30,
+    },
+  ],
+}
+
+// The same sensor with its best tier, its sound tier, advertised after another, its encodings the very objects of its own stream tiers.
 export const LATER_BEST_TIERS: SensorStreamTiers = {
   ...STREAM_TIERS,
+  encodings: encodingsOf(LATER_BEST_VIDEO_TIERS),
   soundTierId: 3,
-  videoStreamTiers: {
-    ...STREAM_TIERS.videoStreamTiers,
-    tiers: [
-      {
-        identifier: 1,
-        quality: CameraVideoQuality.MEDIUM,
-        targetAverageBitrate: 600,
-        width: 1280,
-        height: 720,
-        frameRate: 30,
-      },
-      {
-        identifier: 2,
-        quality: CameraVideoQuality.HIGH,
-        targetAverageBitrate: 1000,
-        width: 1920,
-        height: 1080,
-        frameRate: 30,
-      },
-      {
-        identifier: 3,
-        quality: CameraVideoQuality.HIGH,
-        targetAverageBitrate: 1700,
-        width: 1920,
-        height: 1080,
-        frameRate: 30,
-      },
-    ],
-  },
+  videoStreamTiers: LATER_BEST_VIDEO_TIERS,
   tiers: settled(
     {
       bitrate: 600,
@@ -165,7 +182,8 @@ export const LATER_BEST_TIERS: SensorStreamTiers = {
       keepRunning: false,
       peakBitrate: 800,
       quality: CameraVideoQuality.MEDIUM,
-      recorded: false,
+      recordOnDemand: false,
+      use: 'view',
       width: 1280,
     },
     {
@@ -176,7 +194,8 @@ export const LATER_BEST_TIERS: SensorStreamTiers = {
       keepRunning: false,
       peakBitrate: 1800,
       quality: CameraVideoQuality.HIGH,
-      recorded: false,
+      recordOnDemand: false,
+      use: 'view',
       width: 1920,
     },
     {
@@ -187,7 +206,8 @@ export const LATER_BEST_TIERS: SensorStreamTiers = {
       keepRunning: false,
       peakBitrate: 1800,
       quality: CameraVideoQuality.HIGH,
-      recorded: true,
+      recordOnDemand: false,
+      use: 'both',
       width: 1920,
     },
   ),
