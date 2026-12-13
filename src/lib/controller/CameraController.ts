@@ -838,8 +838,9 @@ export interface CameraRecordingDelegate {
    *
    * There are three ways an ongoing recording stream can be closed:
    * - Closed by the Accessory: There are no further fragments to transmit. The delegate MUST signal this by setting {@link RecordingPacket.isLast}
-   *   to `true`. Once the HomeKit Controller receives this last fragment it will call {@link acknowledgeStream} to notify the accessory about
-   *   the successful transmission.
+   *   to `true`. HAP has the HomeKit Controller acknowledge this last fragment through {@link acknowledgeStream}, and hubs have been seen to send no
+   *   acknowledgment: the stream then ends through {@link closeRecordingStream}, at the hub's close with the reason TIMEOUT or at the library's own close as
+   *   cancelled once its close wait has passed.
    * - Closed by the HomeKit Controller (expectedly): After the event trigger has been reset, the accessory continues to stream fragments.
    *   At some point the HomeKit Controller will decide to shut down the stream by calling {@link closeRecordingStream} with a reason
    *   of {@link HDSProtocolSpecificErrorReason.NORMAL}.
@@ -1060,8 +1061,9 @@ export interface CameraRecordingStart {
 }
 
 /**
- * How a recording from the camera buffer ended, each end coming after its last whole segment, and at the camera's source stated away, a long gap or a
- * changed description after its segment in progress closed as it stands.
+ * How a recording from the camera buffer ended. At the camera's source stated away, a long gap or a changed description the recording ends with its
+ * segment in progress closed as it stands, sent as its last fragment and marked as the end of the stream, and every other end comes after its last whole
+ * segment.
  *
  * - `ended`: the hub acknowledged the recording's end or closed it normally.
  * - `cancelled`: the hub closed it as not allowed, or the camera ended it as recording stopped being allowed or the camera went out of service, at a
@@ -1071,9 +1073,11 @@ export interface CameraRecordingStart {
  *   the recording ending after its segment in progress.
  * - `failed`: a track the recording carries changed its codec description, the recording ending after its segment in progress, a ceiling of the camera
  *   buffer trimmed past the segment in progress, the recording ending after its last whole segment, the recorder failed as it read the camera buffer,
- *   the hub closed the recording for any other reason, which {@link CameraRecordingEnd.reason} names, or its connection closed, or a recording served
- *   from an on-demand tier still waited for its first keyframe 30 seconds after the hub's open. A close of the segment in progress that fails at a changed
- *   description still ends the recording `failed`, without that segment, its failure raised as a `library-failure` problem.
+ *   the recording's packets waiting for the hub passed the camera's limit on recorded video, the hub closed the recording for any other reason, which
+ *   {@link CameraRecordingEnd.reason} names, the library closed the recording's stream, its connection taking nothing for 12 seconds or the stream
+ *   failing as it sent, or its connection closed, or a recording served from an on-demand tier still waited for its first keyframe 30 seconds after the
+ *   hub's open. A close of the segment in progress that fails at a changed description still ends the recording `failed`, without that segment, its
+ *   failure raised as a `library-failure` problem.
  *
  * @group Camera
  */
@@ -1091,7 +1095,7 @@ export interface CameraRecordingEnd extends CameraRecordingStart {
   readonly outcome: CameraRecordingOutcome
   /**
    * The reason the hub named as it closed the recording, absent where its connection closed or the library ended it. A hub's close with the reason
-   * TIMEOUT also raises a `recording-timed-out` problem on the camera's channel.
+   * TIMEOUT of a recording still open also raises a `recording-timed-out` problem on the camera's channel.
    */
   readonly reason?: HDSProtocolSpecificErrorReason
   /**

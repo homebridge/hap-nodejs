@@ -6651,7 +6651,8 @@ describe('multiTierStreamManagement', () => {
       /* What every row reads once the camera has left service: each of its tiers ended, its recording cancelled, its view at home ended while each Status
        * Active stays on, since the user's switches alone move it, and the kept tier's pending start withdrawn with a debug line, its signal aborted, and no
        * warning. The recording has sent its initialization segment alone, under the four-second target: a camera that leaves service by its accessory's
-       * path closes it to the hub as cancelled, and one whose source is stated away sends its segment in progress as it stands and then the end marker.
+       * path closes it to the hub as cancelled, and one whose source is stated away sends its segment in progress as it stands as its last fragment, a
+       * media segment marked last with no end marker after it.
        */
       const ENDED = {
         alerts: [],
@@ -6666,17 +6667,18 @@ describe('multiTierStreamManagement', () => {
         ],
       }
 
-      // How the recording ends, as its outcomes and what its packets end with: the close the recorder threw, naming its reason, or the last packet.
+      // How the recording ends, as its outcomes and what its packets end with: the close the recorder threw, naming its reason, or the last packet, which
+      // a last fragment is as a media segment marked last, longer than the one octet of the end marker.
       const CLOSED = [
         ['cancelled'],
         HDSProtocolSpecificErrorReason.CANCELLED,
       ]
-      const MARKED = [
+      const LAST_FRAGMENT = [
         ['cancelled'],
-        {
-          data: Buffer.alloc(1),
+        expect.objectContaining({
+          data: expect.toSatisfy((data: Buffer) => data.length > 1),
           isLast: true,
-        },
+        }),
       ]
 
       // The accessories a row publishes or bridges, destroyed after it. No server, record or context outlives its row.
@@ -6888,7 +6890,7 @@ describe('multiTierStreamManagement', () => {
       it.each([
         ['its accessory is unpublished and published again', alone, CLOSED],
         ['its accessory is taken off its published bridge and put back', bridged, CLOSED],
-        ['its source is stated away and then available', stated, MARKED],
+        ['its source is stated away and then available', stated, LAST_FRAGMENT],
       ] as const)('ends its kept and recorded tiers, its recording and its view at home, withdrawing its kept tier\'s pending start with no warning, as '
         + '%s, and raises each tier it holds afresh with no alert once back', async (_path, enter, recording) => {
         const served = await serving(enter)

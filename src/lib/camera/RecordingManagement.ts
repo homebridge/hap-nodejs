@@ -373,8 +373,8 @@ export interface RecordingPacket {
    */
   data: Buffer
   /**
-   * Defines if this `RecordingPacket` is the last one in the recording stream.
-   * If `true` this will signal an end of stream and closes the recording stream.
+   * Whether this packet is the recording's last: its last chunk tells the hub the stream has ended, and nothing a delegate yields after it is sent. The
+   * stream then stands until the hub acknowledges or closes it, and the library closes it as cancelled where neither comes within its close wait.
    */
   isLast: boolean
 }
@@ -1773,7 +1773,9 @@ class CameraRecordingStream extends EventEmitter {
 
         lastFragmentWasMarkedLast = packet.isLast
 
-        if (packet.isLast) {
+        // A delegate's packet marked last ends its stream, and nothing it yields after is sent. The recorder's stream is read on to its end, since the video
+        // level packets it queues behind its last fragment go to the served recording, and it queues nothing for the hub after that fragment.
+        if (packet.isLast && (this.admission === undefined)) {
           break
         }
 
@@ -1822,9 +1824,8 @@ class CameraRecordingStream extends EventEmitter {
       }
 
       if (!this.closed) {
-        // e.g. when returning with `endOfStream` we rely on the HomeHub to send an ACK event to close the recording.
-        // With this timer we ensure that the HomeHub has the chance to close the stream gracefully but at the same time
-        // ensure that if something fails the recording stream is freed nonetheless.
+        // After a packet marked last the stream stands for the hub's answer: HAP has the hub acknowledge an end of stream, and hubs have been seen to send
+        // none, closing the stream with the reason TIMEOUT instead or leaving it open. The close wait frees a stream the hub leaves open.
         this.kickOffCloseTimeout()
       }
     }
@@ -1837,9 +1838,8 @@ class CameraRecordingStream extends EventEmitter {
     const streamId = message.streamId
     const endOfStream = message.endOfStream
 
-    // The HomeKit Controller will send a DATA_SEND ACK if we set the `endOfStream` flag in the last packet
-    // of our DATA_SEND DATA packet.
-    // In my testing the session is then considered complete and the HomeKit controller will close the HDS Connection after 5 seconds.
+    // HAP has the hub acknowledge a data event marked as the end of the stream, though hubs have been seen to send none, closing such a stream with the
+    // reason TIMEOUT instead or leaving it open until the close wait closes it.
 
     debug('[HDS %s] Received DATA_SEND ACK packet for streamId %s. Acknowledged %s.', this.connection.remoteAddress, streamId, endOfStream)
 
