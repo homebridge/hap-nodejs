@@ -550,13 +550,14 @@ describe('bufferRecorder', () => {
         ])
       })
 
-      it('records an open it answers with neither true nor false, undefined, a string and a promise resolved or rejected alike, reporting that answer '
-        + 'once and a rejection once it settles', async () => {
+      it('records an open it answers with something other than true, false or an AbortSignal, undefined, a string, an AbortController and a promise '
+        + 'resolved or rejected alike, reporting that answer once and a rejection once it settles', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
         const failure = new Error('The plugin\'s answer failed.')
         const answers: (() => unknown)[] = [
           () => undefined,
           () => 'no',
+          () => new AbortController(),
           async () => false,
           async () => {
             throw failure
@@ -564,10 +565,10 @@ describe('bufferRecorder', () => {
         ]
         const asked = asking(() => answers.shift()!() as boolean)
 
-        openEach(asked, [1, 2, 3, 4])
+        openEach(asked, [1, 2, 3, 4, 5])
         await settle()
 
-        expect(asked.starts.map(({ streamId }) => streamId)).toEqual([1, 2, 3, 4])
+        expect(asked.starts.map(({ streamId }) => streamId)).toEqual([1, 2, 3, 4, 5])
         expect(errorLines(error)).toEqual([])
         expect(firstLines(asked.alerts)).toEqual([
           {
@@ -575,7 +576,8 @@ describe('bufferRecorder', () => {
             kind: 'plugin-failure',
             level: 'error',
             sensorUUID: SENSOR_UUID,
-            sentence: `The shouldRecord function answered a recording of ${TIER} with neither true nor false, and the library records it.`,
+            sentence: `The shouldRecord function answered a recording of ${TIER} with something other than true, false or an AbortSignal, and the library `
+              + 'records it.',
             tierIds: [1],
           },
           {
@@ -589,6 +591,144 @@ describe('bufferRecorder', () => {
           },
         ])
       })
+
+      it('refuses as busy an open it answers with a signal already aborted, raising no alert, telling of no recording, starting no stream of a tier on '
+        + 'demand and leaving no listener on the signal, its debug event naming the signal', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+        const event = new AbortController()
+
+        event.abort()
+
+        const asked = rig({
+          kept: false,
+          shouldRecord: () => event.signal,
+        })
+        const refused = asked.recorder.admit(1)
+
+        await settle()
+
+        expect([
+          refused,
+          asked.alerts,
+          [asked.starts, asked.ends],
+          streamsOf(asked.delegate).length,
+          getEventListeners(event.signal, 'abort').length,
+          events.filter(({ kind }) => kind === 'recording-refused').map(({ cause }) => cause),
+        ]).toEqual([
+          REFUSED,
+          [],
+          [[], []],
+          0,
+          0,
+          ['the plugin\'s shouldRecord answered a signal already aborted'],
+        ])
+      })
+
+      it('leaves no listener on a signal for an open refused on a buffer not ready, which asks the plugin for none, one refused as its call '
+        + 'stopped the recorder, and one admitted and never served', async () => {
+        const [unready, stopped, unserved] = [
+          new AbortController(),
+          new AbortController(),
+          new AbortController(),
+        ]
+        const askedUnready = vi.fn(() => unready.signal)
+        const filling = rig({
+          prebuffer: 2000,
+          shouldRecord: askedUnready,
+        })
+        const stopping: Rig = asking(() => {
+          stopping.camera.updateSourceState('away')
+
+          return stopped.signal
+        })
+        const admitting = asking(() => unserved.signal)
+        const refusals = [
+          filling.recorder.admit(1),
+          stopping.recorder.admit(2),
+        ]
+        const admitted = admitting.recorder.admit(3)
+
+        await settle()
+
+        expect([
+          refusals,
+          admitted,
+          [unready, stopped, unserved].map(({ signal }) => getEventListeners(signal, 'abort').length),
+          [filling, stopping, admitting].flatMap(({ starts }) => starts),
+          askedUnready.mock.calls.length,
+        ]).toEqual([
+          [REFUSED, REFUSED],
+          expect.objectContaining({ admitted: true }),
+          [0, 0, 0],
+          [],
+          0,
+        ])
+      })
+
+      it('names the recorder\'s stop as the cause of its refusal of an open whose call stopped the recorder and answered a signal already aborted',
+        async () => {
+          const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+          const event = new AbortController()
+
+          event.abort()
+
+          const stopping: Rig = asking(() => {
+            stopping.camera.updateSourceState('away')
+
+            return event.signal
+          })
+
+          expect([
+            stopping.recorder.admit(1),
+            events.filter(({ kind }) => kind === 'recording-refused').map(({ cause }) => cause),
+          ]).toEqual([
+            REFUSED,
+            ['the recorder stopped during the plugin\'s shouldRecord'],
+          ])
+        })
+
+      it('asks its shouldRecord again at the hub\'s next open once a signal it answered has ended the recording, the same signal declining that open',
+        async () => {
+          const event = new AbortController()
+          const shouldRecord = vi.fn<(start: CameraRecordingStart) => AbortSignal>(() => event.signal)
+          const asked = asking(shouldRecord)
+          const reading = read(asked.recorder.handleRecordingStreamRequest(1))
+
+          await settle()
+          event.abort()
+          await settle()
+
+          const next = asked.recorder.admit(2)
+
+          expect([
+            asked.ends.map(({ outcome }) => outcome),
+            reading.done,
+            next,
+            shouldRecord.mock.calls.map(([{ streamId }]) => streamId),
+          ]).toEqual([
+            ['aborted'],
+            true,
+            REFUSED,
+            [1, 2],
+          ])
+        })
+
+      it('takes true, false, a signal and the platform\'s composed signals as its answer at compile time, and refuses an AbortController or a promise',
+        () => {
+          const answers: CameraBufferRecordingOptions['shouldRecord'][] = [
+            () => true,
+            () => false,
+            () => new AbortController().signal,
+            () => AbortSignal.timeout(120000),
+            () => AbortSignal.any([new AbortController().signal]),
+            // @ts-expect-error: an AbortController is not its signal.
+            () => new AbortController(),
+            // @ts-expect-error: a promise is not an answer on the spot.
+            async () => true,
+          ]
+
+          expect(answers.every(answer => typeof answer === 'function')).toBe(true)
+        })
 
       it('records an open whose answer throws, reporting the throw at each open', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -2441,10 +2581,10 @@ describe('bufferRecorder', () => {
 
     /* A ready recording of one whole segment, its segment in progress opening at the keyframe of 4 seconds and holding later keyframes: its place holds
      * the buffer past its span. Given a prebuffer, the camera records its tier buffered at that prebuffer, held while recording is allowed, and its
-     * buffer is ready once its second frame stands a prebuffer of 1 millisecond past the keyframe it opens on.
+     * buffer is ready once its second frame stands a prebuffer of 1 millisecond past the keyframe it opens on. Given a shouldRecord, the camera asks it.
      */
-    async function recording(options: FrameOptions = {}, prebuffer?: number): Promise<Opened> {
-      const opened = rig({ prebuffer })
+    async function recording(options: FrameOptions = {}, prebuffer?: number, shouldRecord?: CameraBufferRecordingOptions['shouldRecord']): Promise<Opened> {
+      const opened = rig({ prebuffer, shouldRecord })
 
       initialize(opened.stream())
       frames(opened.stream(), 0, 2, options)
@@ -2458,9 +2598,10 @@ describe('bufferRecorder', () => {
       return { ...opened, admission, reading }
     }
 
-    // A buffered recording a hub opened over its data stream connection, which has sent its first segment, and the hub's client.
-    async function hubRecording(): Promise<Rig & { client: DataStreamClient }> {
-      const opened = rig({ prebuffer: 2000 })
+    // A buffered recording a hub opened over its data stream connection, which has sent its first segment, and the hub's client, the camera asking the
+    // shouldRecord given, if any.
+    async function hubRecording(shouldRecord?: CameraBufferRecordingOptions['shouldRecord']): Promise<Rig & { client: DataStreamClient }> {
+      const opened = rig({ prebuffer: 2000, shouldRecord })
       const stream = opened.stream()
 
       initialize(stream)
@@ -3446,6 +3587,324 @@ describe('bufferRecorder', () => {
         'tier-failed',
       ])
     })
+
+    describe('at the signal its shouldRecord answers', () => {
+      it('ends a recording at its signal\'s abort after a media segment as aborted with no reason, its segment in progress the last fragment the hub '
+        + 'reads, a hub\'s later TIMEOUT close telling nothing, and its buffered tier keeping its reason, its prebuffer and its stream', async () => {
+        const event = new AbortController()
+        const opened = await hubRecording(() => event.signal)
+        // The buffered keeper of the served tier, the recorded tier.
+        // @ts-expect-error: private access
+        const { keepers: { buffered: [keeper] } } = opened.recorder.options
+
+        event.abort()
+        await settle()
+        opened.client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.TIMEOUT, streamId: 1 })
+        await settle()
+
+        const data = opened.client.events(Protocols.DATA_SEND, Topics.DATA)
+
+        expect([
+          opened.ends,
+          data.map(({ endOfStream }) => endOfStream),
+          walkBoxes(data.at(-1)!.packets[0].data).boxes.map(({ type }) => type),
+          alertsOf(opened),
+          // @ts-expect-error: private access
+          keeper.reasons.has('recording'),
+          opened.buffer()!.samples.length > 0,
+          [
+            streamsOf(opened.delegate).length,
+            endsOf(opened.delegate),
+          ],
+        ]).toStrictEqual([
+          [
+            {
+              outcome: 'aborted',
+              segments: 2,
+              sensorUUID: SENSOR_UUID,
+              streamId: 1,
+              tierIds: [1],
+            },
+          ],
+          [false, false, true],
+          ['prft', 'moof', 'mdat'],
+          [],
+          true,
+          true,
+          [1, 0],
+        ])
+      })
+
+      it.each([
+        {
+          end: ({ recorder }: Opened): void => recorder.acknowledgeStream(1),
+          ending: 'the hub\'s acknowledgement',
+        },
+        {
+          end: ({ admission }: Opened): void => admission.hubClosed(HDSProtocolSpecificErrorReason.NORMAL),
+          ending: 'the hub\'s normal close',
+        },
+        {
+          end: ({ admission }: Opened): void => admission.hubClosed(HDSProtocolSpecificErrorReason.TIMEOUT),
+          ending: 'the hub\'s close with the reason TIMEOUT',
+        },
+        {
+          end: ({ recorder }: Opened): void => recorder.closeRecordingStream(1, undefined),
+          ending: 'its connection\'s close',
+        },
+        {
+          end: ({ allow }: Opened): void => allow(false),
+          ending: 'recording turned off',
+        },
+        {
+          end: ({ camera }: Opened): void => {
+            camera.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive)
+              .updateValue(Characteristic.HomeKitCameraActive.OFF)
+          },
+          ending: 'HomeKit Camera Active turning off',
+        },
+        {
+          end: ({ services }: Opened): void => {
+            services['cameraCapabilities:cameraCapabilities']!.getCharacteristic(Characteristic.ManuallyDisabled).updateValue(1)
+          },
+          ending: 'the camera manually disabled',
+        },
+        {
+          end: ({ camera }: Opened): void => camera.updateSourceState('away'),
+          ending: 'the camera\'s source stated away',
+        },
+        {
+          end: ({ accessoryUUID, camera }: Opened): void => camera.handleAccessoryContext({
+            accessoryInformation: new Service.AccessoryInformation('Camera') as AccessoryInformation,
+            accessoryUUID,
+            published: false,
+            username: undefined,
+          }),
+          ending: 'the accessory\'s unpublish',
+        },
+        {
+          end: ({ camera }: Opened): void => camera.handleFactoryReset(),
+          ending: 'a factory reset',
+        },
+        {
+          end: ({ camera }: Opened): void => camera.handleControllerRemoved(),
+          ending: 'the controller\'s removal',
+        },
+        {
+          end: ({ recorder }: Opened): void => recorder.lapsed(),
+          ending: 'a long gap',
+        },
+        {
+          end: (opened: Opened): void => opened.stream().write(resized(128, 72)),
+          ending: 'a changed description',
+        },
+      ])('leaves no listener on the signal its shouldRecord answered once its recording ends at $ending', async ({ end }) => {
+        const event = new AbortController()
+        const opened = await recording({}, undefined, () => event.signal)
+        const open = getEventListeners(event.signal, 'abort').length
+
+        end(opened)
+        await settle()
+
+        expect([open, opened.ends.length, getEventListeners(event.signal, 'abort').length]).toEqual([1, 1, 0])
+      })
+
+      it('ends no recording inside its signal\'s abort, and ends it in the microtask after the abort returns', async () => {
+        const event = new AbortController()
+        const opened = await recording({}, undefined, () => event.signal)
+
+        event.abort()
+
+        const inside = opened.ends.length
+
+        await Promise.resolve()
+
+        expect([
+          inside,
+          opened.ends.map(({ outcome }) => outcome),
+        ]).toEqual([
+          0,
+          ['aborted'],
+        ])
+      })
+
+      it('raises one library-failure problem for the end its signal\'s abort asks for that throws, and no uncaught exception', async () => {
+        const event = new AbortController()
+        const opened = await recording({}, undefined, () => event.signal)
+        const end = vi.spyOn(opened.recorder as unknown as { end: () => void }, 'end').mockImplementation(() => {
+          throw new Error('The end failed.')
+        })
+
+        event.abort()
+        await settle()
+        end.mockRestore()
+
+        expect(alertsOf(opened)).toEqual([
+          {
+            kind: 'library-failure',
+            level: 'error',
+            sensorUUID: SENSOR_UUID,
+            sentence: expect.stringContaining(`The recording of stream 1 of the video tier 1 of the video sensor "${SENSOR_UUID}" failed to end as its `
+              + 'plugin\'s signal aborted: Error: The end failed.'),
+            tierId: 1,
+          },
+        ])
+      })
+
+      it('leaves a later recording\'s segment in progress open where an earlier recording\'s signal aborts, that recording ends and the next is served in '
+        + 'the same turn', async () => {
+        const first = new AbortController()
+        const answers = [first.signal, new AbortController().signal]
+        const opened = await recording({}, undefined, () => answers.shift()!)
+
+        first.abort()
+        opened.recorder.acknowledgeStream(1)
+
+        const second = read(opened.recorder.handleRecordingStreamRequest(2))
+
+        await settle()
+
+        expect([
+          opened.ends.map(({ outcome, streamId }) => [outcome, streamId]),
+          second.packets.map(({ isLast }) => isLast),
+          second.done,
+        ]).toEqual([
+          [
+            ['ended', 1],
+          ],
+          [false],
+          false,
+        ])
+      })
+
+      it('ends a recording as it starts where its signal aborts inside a recording-started listener, after every listener has heard the start: its '
+        + 'initialization segment, then a close naming CANCELLED, no keeper of a tier on demand raised and no listener left', async () => {
+        const event = new AbortController()
+        const opened = ready({
+          onDemand: [2],
+          shouldRecord: () => event.signal,
+          tierIds: [1, 2],
+        })
+        const told: string[] = []
+
+        opened.camera.on('recording-started', () => event.abort())
+        opened.camera.on('recording-started', () => told.push('started'))
+        opened.camera.on('recording-ended', ({ outcome }) => told.push(`ended ${outcome}`))
+
+        const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+        await settle()
+
+        expect([
+          told,
+          reading.packets.map(({ isLast }) => isLast),
+          closeOf(reading),
+          streamsOf(opened.delegate, 2).length,
+          getEventListeners(event.signal, 'abort').length,
+        ]).toEqual([
+          ['started', 'ended aborted'],
+          [false],
+          HDSProtocolSpecificErrorReason.CANCELLED,
+          0,
+          0,
+        ])
+      })
+
+      it.each([
+        {
+          end: ({ allow }: Rig): void => allow(false),
+          ending: 'stops the recorder',
+        },
+        {
+          end: ({ camera }: Rig): void => camera.handleFactoryReset(),
+          ending: 'resets the camera',
+        },
+        {
+          end: ({ camera }: Rig): void => camera.handleControllerRemoved(),
+          ending: 'removes the camera',
+        },
+      ])('leaves no listener on the signal its shouldRecord answered where a recording-started listener $ending, ending the recording before its '
+        + 'signal is read', async ({ end }) => {
+        const event = new AbortController()
+        const opened = ready({
+          shouldRecord: () => event.signal,
+        })
+
+        opened.camera.on('recording-started', () => end(opened))
+
+        const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+        await settle()
+
+        expect([
+          opened.ends.map(({ outcome }) => outcome),
+          reading.done,
+          getEventListeners(event.signal, 'abort').length,
+        ]).toEqual([
+          ['cancelled'],
+          true,
+          0,
+        ])
+      })
+
+      it('holds one listener at a time on a signal answered for two recordings in turn, and ends the open recording of each camera the signal was '
+        + 'answered for', async () => {
+        const event = new AbortController()
+        const opened = await recording({}, undefined, () => event.signal)
+        const listening = [getEventListeners(event.signal, 'abort').length]
+
+        opened.recorder.acknowledgeStream(1)
+        listening.push(getEventListeners(event.signal, 'abort').length)
+        read(opened.recorder.handleRecordingStreamRequest(2))
+        listening.push(getEventListeners(event.signal, 'abort').length)
+
+        const other = await recording({}, undefined, () => event.signal)
+
+        listening.push(getEventListeners(event.signal, 'abort').length)
+        event.abort()
+        await settle()
+
+        expect([
+          listening,
+          opened.ends.map(({ outcome, streamId }) => [outcome, streamId]),
+          other.ends.map(({ outcome, streamId }) => [outcome, streamId]),
+          getEventListeners(event.signal, 'abort').length,
+        ]).toEqual([
+          [1, 0, 1, 2],
+          [
+            ['ended', 1],
+            ['aborted', 2],
+          ],
+          [
+            ['aborted', 1],
+          ],
+          0,
+        ])
+      })
+
+      it('ends a recording its shouldRecord bounds with AbortSignal.timeout as the bound passes, and not before', async () => {
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        })
+        fakeTimeoutSignals()
+
+        const opened = await recording({}, undefined, () => AbortSignal.timeout(5000))
+
+        await vi.advanceTimersByTimeAsync(4999)
+
+        const before = opened.ends.length
+
+        await vi.advanceTimersByTimeAsync(1)
+
+        expect([
+          before,
+          opened.ends.map(({ outcome }) => outcome),
+        ]).toEqual([
+          0,
+          ['aborted'],
+        ])
+      })
+    })
   })
 
   describe('a camera that buffers its tiers beside a camera on demand', () => {
@@ -4389,6 +4848,37 @@ describe('bufferRecorder', () => {
         streamId: 1,
         tierIds: [1],
       }
+
+      it('ends a waiting recording at its signal\'s abort as aborted with no reason, closed with CANCELLED, leaving no failsafe standing', async () => {
+        const event = new AbortController()
+        const opened = await demanding({
+          bounded: false,
+          shouldRecord: () => event.signal,
+        })
+        const open = performance.now()
+
+        openRecording(opened.client, 1)
+        await settle()
+        event.abort()
+        await settle()
+
+        expect([
+          opened.ends,
+          closesOf(opened.client),
+        ]).toStrictEqual([
+          [
+            {
+              outcome: 'aborted',
+              segments: 0,
+              sensorUUID: SENSOR_UUID,
+              streamId: 1,
+              tierIds: [1],
+            },
+          ],
+          [HDSProtocolSpecificErrorReason.CANCELLED],
+        ])
+        expect(await atFailsafe(opened, open)).toEqual([0, 1])
+      })
 
       it('keeps a waiting recording through a refused first start, the keeper\'s ask after its first wait serving it from the next start\'s stream',
         async () => {
@@ -5960,6 +6450,57 @@ describe('bufferRecorder', () => {
         ],
         720000n,
         [Infinity],
+      ])
+    })
+
+    it('ends a recording once, in the microtask after its signal aborts inside a level-ended subscriber as a level\'s run ends at its limit, every run of '
+      + 'the level ending with its end packet and no level packet queued after the recording\'s finish', async () => {
+      const event = new AbortController()
+      const made = rig({
+        prebuffer: 1000,
+        shouldRecord: () => event.signal,
+        tierIds: [1, 2],
+      })
+      const [served, level] = [
+        tierStream(made, 1),
+        tierStream(made, 2),
+      ]
+      // A plugin's subscriber of the recorder's debug channel, which aborts its signal as a level's run ends, inside the served writer's step.
+      const abortAtLevelEnd = (message: unknown): void => {
+        if ((message as { kind?: string }).kind === 'level-ended') {
+          event.abort()
+        }
+      }
+
+      subscribe('HAP-NodeJS:Camera:BufferRecorder', abortAtLevelEnd)
+      onTestFinished(() => {
+        unsubscribe('HAP-NodeJS:Camera:BufferRecorder', abortAtLevelEnd)
+      })
+      initialize(served)
+      initialize(level)
+      clocked(served, 0, 45, 0, 30)
+      clocked(level, 0, 45, 0, 30)
+
+      const reading = read(made.recorder.handleRecordingStreamRequest(1))
+
+      // The level's stream stops at 7.9 seconds, its fragment from 4 seconds still in progress with keyframes at 5, 6 and 7, while the served tier sends
+      // on: its send through 36 seconds leaves the level's reach of 4 seconds 32 behind, and the level begins again at its keyframe of 6 seconds.
+      clocked(level, 45, 238, 0, 30)
+      clocked(served, 45, 1100, 0, 30)
+      await settle()
+
+      const marks = marksOf(reading).map(([kind]) => kind)
+
+      expect([
+        made.ends.map(({ outcome }) => outcome),
+        reading.done,
+        marks.filter(kind => kind === 'initialization').length === marks.filter(kind => kind === 'end').length,
+        marks.at(-1),
+      ]).toEqual([
+        ['aborted'],
+        true,
+        true,
+        'end',
       ])
     })
 

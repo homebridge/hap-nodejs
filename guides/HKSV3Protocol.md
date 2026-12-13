@@ -707,10 +707,10 @@ So a clip is always a run of whole fragments of the recording the hub just pulle
 - In the Home app each of the first two clips played, and ran on into the next recording as one event, with a break where it ended.
 - After Stop, a hub asks nothing more about the clip.
 
-**In HAP-NodeJS** a recording ended by a long gap in the served tier's video, the camera's source stated away or a changed codec description sends its
-fragment in progress as it stands as its last fragment, marked as the end of the stream, with nothing after it. Where no fragment is in progress, as
-where the stream failed before a long gap, and at the library's other ends of a recording, it sends the empty end of stream after a fragment, or closes
-the stream with a reason.
+**In HAP-NodeJS** a recording ended by a long gap in the served tier's video, the camera's source stated away, a changed codec description or the abort
+of the signal a plugin's `shouldRecord` answered sends its fragment in progress as it stands as its last fragment, marked as the end of the stream, with
+nothing after it. Where no fragment is in progress, as where the stream failed before a long gap, and at the library's other ends of a recording, it
+sends the empty end of stream after a fragment, or closes the stream with a reason.
 
 **In HAP-NodeJS** the camera ends a clip itself where its next fragment would end more than 300 seconds after the clip's start, and carries the recording on at
 once in a new clip. A hub's Start under a new Session ID inside that new clip joins it, and is answered its Clip ID. A level's segment goes in the clip of
