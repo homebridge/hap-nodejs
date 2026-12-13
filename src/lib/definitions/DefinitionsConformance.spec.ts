@@ -1,8 +1,10 @@
 import type { WithUUID } from '../../types.js'
+import type { CharacteristicProps } from '../Characteristic.js'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
-import { Access, Characteristic, Formats, Perms } from '../Characteristic.js'
+import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
+import { Access, Characteristic, CharacteristicEventTypes, Formats, Perms } from '../Characteristic.js'
 import { Service } from '../Service.js'
 import * as definitions from './index.js'
 
@@ -442,26 +444,31 @@ describe('definitionsConformance', () => {
   })
 
   describe('characteristic flags', () => {
-    // The class name of each characteristic the definitions export whose definition carries the flag. The set is read across the whole corpus.
-    function flagged(flag: 'sensitive' | 'transient'): string[] {
+    // The class name of each characteristic the definitions export whose props pass the test. The set is read across the whole corpus.
+    function named(test: (props: CharacteristicProps) => boolean | undefined): string[] {
       return Object.entries(definitions)
-        .filter(([, value]) => value.prototype instanceof Characteristic && new (value as new () => Characteristic)().props[flag])
+        .filter(([, value]) => value.prototype instanceof Characteristic && test(new (value as new () => Characteristic)().props))
         .map(([name]) => name)
         .sort()
     }
 
-    it('marks exactly the write response control points, Setup Data Stream Transport, Setup Endpoints, Camera Key and Camera Client Certificate transient', () => {
-      expect(flagged('transient')).toEqual([
+    it('marks exactly the write response characteristics answered for the writer alone, Setup Endpoints, Camera Key and Camera Client Certificate transient', () => {
+      expect(named(props => props.transient)).toEqual([
         'AccessCodeControlPoint',
         'BufferEventCommand',
         'BufferUploadCommand',
         'CameraClientCSR',
         'CameraClientCertificate',
         'CameraKey',
+        'CryptoHash',
         'NFCAccessControlPoint',
+        'NetworkAccessViolationControl',
+        'NetworkClientProfileControl',
+        'NetworkClientStatusControl',
         'RTPStreamingControl',
         'SetupDataStreamTransport',
         'SetupEndpoints',
+        'SetupTransferTransport',
         'WebRTCProvideAnswer',
         'WebRTCReoffer',
         'WebRTCSolicitOffer',
@@ -471,16 +478,76 @@ describe('definitionsConformance', () => {
     })
 
     it('marks exactly the characteristics whose values carry keys or credentials sensitive', () => {
-      expect(flagged('sensitive')).toEqual([
+      expect(named(props => props.sensitive)).toEqual([
         'AccessCodeControlPoint',
         'CameraClientCertificate',
         'CameraKey',
         'NFCAccessControlPoint',
+        'NetworkClientProfileControl',
         'SetupEndpoints',
         'WebRTCReoffer',
         'WebRTCSolicitOffer',
         'WebRTCUpdateSession',
       ])
+    })
+
+    // Characteristic Value Transition Control and Target Control List answer a read with the accessory's own state, and the rest have no published definition
+    // of what a read answers, which is why each of them keeps its value for a read.
+    it('leaves the transient flag off exactly the write response characteristics whose reads answer state or have no published definition', () => {
+      expect(named(props => props.perms.includes(Perms.WRITE_RESPONSE) && !props.transient)).toEqual([
+        'AVCStreamNegotiation',
+        'AVCStreamingControl',
+        'AVCViewerRegistration',
+        'CharacteristicValueTransitionControl',
+        'DataStreamHAPTransport',
+        'SelectedSleepConfiguration',
+        'TargetControlList',
+        'WiFiConfigurationControl',
+      ])
+    })
+
+    // A paired controller's write and the answer a set handler gives it reach that writer alone: neither becomes the value, a change event or the accessory
+    // cache's entry, and a write no handler takes stores nothing. Where the class has a read, the writer's read answers its own answer and another connection's
+    // read answers the default.
+    it.each([
+      {
+        reads: [],
+        type: Characteristic.CryptoHash,
+      },
+      {
+        reads: ['AQEB', ''],
+        type: Characteristic.NetworkAccessViolationControl,
+      },
+      {
+        reads: ['AQEB', ''],
+        type: Characteristic.NetworkClientProfileControl,
+      },
+      {
+        reads: ['AQEB', ''],
+        type: Characteristic.NetworkClientStatusControl,
+      },
+      {
+        reads: [],
+        type: Characteristic.SetupTransferTransport,
+      },
+    ])('keeps a write to $type.name and its answer for the writer alone', async ({ reads, type }) => {
+      const characteristic = new type()
+      const writer = buildEmitterConnection()
+      const change = vi.fn()
+      characteristic.on(CharacteristicEventTypes.CHANGE, change)
+
+      await expect(characteristic.handleSetRequest('AQEC', writer)).resolves.toBeUndefined()
+      expect(characteristic.value).toBe('')
+
+      characteristic.onSet(() => 'AQEB')
+
+      await expect(characteristic.handleSetRequest('AQEC', writer)).resolves.toBe('AQEB')
+      expect(characteristic.value).toBe('')
+      expect(Characteristic.serialize(characteristic).value).toBeNull()
+      expect(change).not.toHaveBeenCalled()
+      expect(characteristic.props.perms.includes(Perms.PAIRED_READ)
+        ? [await characteristic.handleGetRequest(writer), await characteristic.handleGetRequest(buildEmitterConnection())]
+        : []).toEqual(reads)
     })
   })
 

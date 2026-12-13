@@ -3102,7 +3102,7 @@ describe('transient characteristics', () => {
     const json = Characteristic.serialize(createTransientCharacteristic())
 
     expect(Characteristic.deserialize(json).props.transient).toBe(true)
-    expect(Characteristic.deserialize({ ...json, constructorName: 'CryptoHash', UUID: Characteristic.CryptoHash.UUID }).props.transient).toBe(true)
+    expect(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).props.transient).toBe(true)
   })
 
   it('stores and serves an onSet write response without the flag', async () => {
@@ -3139,7 +3139,7 @@ describe('transient characteristics', () => {
     }
 
     expect(Characteristic.deserialize(json).value).toBeNull()
-    expect(Characteristic.deserialize({ ...json, constructorName: 'CryptoHash', UUID: Characteristic.CryptoHash.UUID }).value).toBe('')
+    expect(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).value).toBe('')
   })
 
   it('holds an onSet answer for its writer, whose read answers it, while another connection and a read without one answer the default', async () => {
@@ -3432,6 +3432,6 @@ describe('sensitive characteristics', () => {
 
     expect(json.props.sensitive).toBe(true)
     expect(Characteristic.deserialize(json).props.sensitive).toBe(true)
-    expect(Characteristic.deserialize({ ...json, constructorName: 'CryptoHash' }).props.sensitive).toBe(true)
+    expect(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).props.sensitive).toBe(true)
   })
 })
