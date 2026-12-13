@@ -403,6 +403,39 @@ export const CharacteristicOverriding: Map<string, (generated: GeneratedCharacte
     },
   ],
   [
+    'network-client-control',
+    (generated) => {
+      // A write that adds or updates a client profile can carry the client's Wi-Fi pre-shared key, and the answer to a Read operation carries the profile itself,
+      // which is why no request or answer may stay behind as the value for every controller to read and for the accessory cache to save.
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'network-client-status-control',
+    (generated) => {
+      // Each answer carries the addresses, and any names, of the connected network clients its request asked about, and a write nothing answers would stay
+      // behind as the value, which is why no request or answer may stay behind for every controller to read and for the accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'network-access-violation-control',
+    (generated) => {
+      // The answer to a list carries the access violations of every managed network client, and a write nothing answers would stay behind as the value, which is
+      // why no request or answer may stay behind for every controller to read and for the accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'setup-transfer-transport',
+    (generated) => {
+      // Setup Transfer Transport has no read and each answer belongs to its own write, which is why no request or answer may stay behind as the value or in the
+      // accessory cache.
+      generated.transient = true
+    },
+  ],
+  [
     'setup-stream-endpoint',
     (generated) => {
       // The answer carries the accessory's SRTP master keys and salts and reaches its writer only through a plain read, which is why it is held per connection.
@@ -428,6 +461,7 @@ export const CharacteristicManualAdditions: Map<string, GeneratedCharacteristic>
       maxValue: 360,
     },
   ],
+  // Crypto Hash has no read and each answer belongs to its own write, which is why no request or answer may stay behind as the value or in the accessory cache.
   [
     'crypto-hash',
     {
@@ -438,6 +472,7 @@ export const CharacteristicManualAdditions: Map<string, GeneratedCharacteristic>
       since: '14.0',
       format: 'tlv8',
       properties: 132, // write (4) + write_response (128)
+      transient: true,
     },
   ],
   [
