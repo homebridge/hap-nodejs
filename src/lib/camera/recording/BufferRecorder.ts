@@ -133,11 +133,11 @@ export interface BufferRecorderOptions {
   readonly sensorUUID: string
   /**
    * The plugin's answer to whether a hub's recording opens, asked with the start the recorder would tell of before the open is answered, once the camera
-   * is in service and, where the served tier is buffered, its buffer is ready. A recording whose call stopped the recorder, the camera leaving service even
-   * for a moment, recording turned off, the camera switched off or manually disabled, or the camera reset or removed, is refused whatever the answer.
-   * Absent, every such recording opens.
+   * is in service and, where the served tier is buffered, its buffer is ready. A signal opens the recording until it aborts, which ends it, and one that
+   * has aborted already declines it. A recording whose call stopped the recorder, the camera leaving service even for a moment, recording turned off, the
+   * camera switched off or manually disabled, or the camera reset or removed, is refused whatever the answer. Absent, every such recording opens.
    */
-  readonly shouldRecord?: (start: CameraRecordingStart) => boolean
+  readonly shouldRecord?: (start: CameraRecordingStart) => boolean | AbortSignal
   /**
    * Tells of a recording the recorder begins to serve.
    */
@@ -224,19 +224,22 @@ const REFUSED: RecordingAdmission = { admitted: false, reason: HDSProtocolSpecif
 type DeclinedCause = Extract<CameraProblem, { readonly kind: 'recording-declined' }>['cause']
 type TimedOutCause = Extract<CameraProblem, { readonly kind: 'recording-timed-out' }>['cause']
 
-/* What an admission read, which the admitted recording opens on: the served tier's buffer and the start the recording events carry, and where the
- * served tier is buffered the keyframe at the buffer's head with its picture's description. A served tier on demand reads neither: its recording reads the
- * buffer as it is served, opening at once on a ready buffer and otherwise at the stream's first decodable keyframe.
+/* What an admission read, which the admitted recording opens on: the served tier's buffer and the start the recording events carry, where the served
+ * tier is buffered the keyframe at the buffer's head with its picture's description, and the signal the plugin's shouldRecord answered, which ends the
+ * recording as it aborts, absent where the plugin answered none. A served tier on demand reads no keyframe: its recording reads the buffer as it is
+ * served, opening at once on a ready buffer and otherwise at the stream's first decodable keyframe.
  */
 interface AdmittedRecording {
   readonly opening?: { readonly head: BufferedSample, readonly video: Mp4StreamVideoTrack }
+  readonly pluginSignal?: AbortSignal
   readonly start: CameraRecordingStart
   readonly tier: TierBuffer
 }
 
-// What an open recording reaches in its recorder: the problem of a segment that reached the cap, and its own end, marked unless the end's own closing sent
-// the recording's last fragment.
+// What an open recording reaches in its recorder: the end its plugin's signal asks for, the problem of a segment that reached the cap, and its own end,
+// marked unless the end's own closing sent the recording's last fragment.
 interface RecordingRoutes {
+  readonly aborted: () => void
   readonly capped: () => void
   readonly end: (outcome: CameraRecordingOutcome, marked?: boolean) => void
 }
@@ -275,6 +278,22 @@ function outcomeOf(reason: HDSProtocolSpecificErrorReason | undefined): CameraRe
 
     default:
       return 'failed'
+  }
+}
+
+// The close a marked end sends a hub in place of the end marker where no media segment has gone, by the end's outcome: an end the user, HomeKit or the
+// plugin's signal asked for cancels the recording, and every other is a failure. The switch names every outcome, which is why a new one does not compile
+// until it is placed here.
+function closeBeforeMedia(outcome: CameraRecordingOutcome): HDSProtocolSpecificErrorReason {
+  switch (outcome) {
+    case 'aborted':
+    case 'cancelled':
+      return HDSProtocolSpecificErrorReason.CANCELLED
+
+    case 'ended':
+    case 'failed':
+    case 'gap':
+      return HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE
   }
 }
 
@@ -1080,23 +1099,24 @@ class LevelWriter implements BufferPlace {
  * whatever the stream stated for it, and a run's lone sound whose length nothing tells, with no sound sent before it, is not written. Each track's decode
  * times on the recording rise as the stream's own do, which the stream reader holds within a run, and across a run's end.
  *
- * The end of a run closes the segment in progress as it stands, and so does an end the stream caused before the recording ends: the camera's source
- * stated away, a long gap or a new description that does not match, whose closed segment goes as the recording's last fragment, marked as the end of
- * the stream, queued at the place every segment takes. The segment's sound ends at the least decode time the next run's first sound can take
- * on the recording, the picture's end on the sound's timescale: a sound standing there or after is left out, and the last sound carried ends no later,
- * since no later sample of the run follows it. Such a segment spans no more than the camera buffer's longest reach at the recording's prebuffer, which a
- * segment cut at a keyframe keeps within already, the buffer dropping a keyframe its newest picture reaches back past: its newest picture's stand-in is
- * cut to the time that reach leaves it, and a newest picture it leaves none is left out and counted as dropped. A segment under the reach is written as
- * it stands. A segment whose pictures span no time, a run's lone picture of no length before any picture's length is known, is not sent, and the next
- * run's first picture takes the decode time it would have held. After a run's end the recording carries on from the next keyframe the buffer keeps, the
- * lead-up a restart brings included, which means a clip can repeat video the restart hands over again and loses none, the repeat standing in the clip's
- * time like any other video. Its packets wait in a queue its iterable reads, the initialization segment first, each segment's packet carrying the wall
- * clock its first picture was taken at. The queue's octets, every video level's packets among them, are held to the camera's limit on recorded video,
- * `SERVED_RECORDINGS_CEILING`: a queue that passes it, the backlog of a hub that reads slowly, ends the recording as failed, as a displacement of its
- * place does, in the microtask after the turn that queued the packet, since a writer may still be inside its own step. An end the recorder makes itself
- * whose closing sent no last fragment ends its iterable with the end marker once a media segment has gone, and before any, the recording waiting or
- * opened on its initialization segment alone, with a throw naming the close's reason, which the recording stream turns into a close to the hub. One
- * whose closing sent the last fragment ends its iterable with nothing more once the level packets queued behind that fragment are read.
+ * The end of a run closes the segment in progress as it stands, and so does an end the stream caused before the recording ends, the camera's source
+ * stated away, a long gap or a new description that does not match, and the end the plugin's signal asks for, whose closed segment goes as the
+ * recording's last fragment, marked as the end of the stream, queued at the place every segment takes. A recording whose plugin answered a signal holds
+ * its registration on that signal from the telling of its start to its finish. The segment's sound ends at the least decode time the next run's first
+ * sound can take on the recording, the picture's end on the sound's timescale: a sound standing there or after is left out, and the last sound carried
+ * ends no later, since no later sample of the run follows it. Such a segment spans no more than the camera buffer's longest reach at the recording's
+ * prebuffer, which a segment cut at a keyframe keeps within already, the buffer dropping a keyframe its newest picture reaches back past: its newest
+ * picture's stand-in is cut to the time that reach leaves it, and a newest picture it leaves none is left out and counted as dropped. A segment under the
+ * reach is written as it stands. A segment whose pictures span no time, a run's lone picture of no length before any picture's length is known, is not
+ * sent, and the next run's first picture takes the decode time it would have held. After a run's end the recording carries on from the next keyframe the
+ * buffer keeps, the lead-up a restart brings included, which means a clip can repeat video the restart hands over again and loses none, the repeat
+ * standing in the clip's time like any other video. Its packets wait in a queue its iterable reads, the initialization segment first, each segment's
+ * packet carrying the wall clock its first picture was taken at. The queue's octets, every video level's packets among them, are held to the camera's
+ * limit on recorded video, `SERVED_RECORDINGS_CEILING`: a queue that passes it, the backlog of a hub that reads slowly, ends the recording as failed, as a
+ * displacement of its place does, in the microtask after the turn that queued the packet, since a writer may still be inside its own step. An end the
+ * recorder makes itself whose closing sent no last fragment ends its iterable with the end marker once a media segment has gone, and before any, the
+ * recording waiting or opened on its initialization segment alone, with a throw naming the close's reason, which the recording stream turns into a close
+ * to the hub. One whose closing sent the last fragment ends its iterable with nothing more once the level packets queued behind that fragment are read.
  *
  * Beside it the recording writes each recorded tier but the served one as a video level, telling each level of every run it opens, every segment it sends
  * and every end, and keeping the timeline the levels read: each run's opening keyframe and picture time, a mark of each of the run's keyframes, and how far
@@ -1127,6 +1147,8 @@ class OpenRecording implements BufferPlace {
   // Whether the recording has queued its last fragment. No end marker follows one, whatever ends the recording: an end made as that fragment is queued,
   // by a subscriber of a bare diagnostics channel that calls back into the camera against that channel's rule, is the one no caller's mark covers.
   private lastSent = false
+  // The registration on the plugin's signal, which ends the recording as the signal aborts, absent where the plugin answered none.
+  private aborting?: Disposable
   // Resolves the wait of the recording's iterable for its next packet.
   private wake?: () => void
   // The decode time the stream's own times give the next picture the recording sends, in the picture's timescale, from zero at the recording's first.
@@ -1223,6 +1245,15 @@ class OpenRecording implements BufferPlace {
    */
   armFailsafe(): void {
     this.failsafe = setTimeout(() => this.routes.end('failed'), DELEGATE_CALL_TIMEOUT).unref()
+  }
+
+  /* Registers the end the plugin's signal asks for, on a signal that has not aborted. The end runs in the microtask after the abort, never inside it: the
+   * listener is called inside the plugin's own `abort()`, and a plugin listening on the camera's channels can abort inside a step of the camera buffer,
+   * where an end at once would finish the recording under that step, which is why the queue's ceiling defers its own end too. The registration is
+   * disposed at the recording's finish, which every end passes, which means a signal that never aborts holds no listener of a recording that has ended.
+   */
+  endAtAbort(signal: AbortSignal): void {
+    this.aborting = onAbort(signal, () => queueMicrotask(() => this.routes.aborted()))
   }
 
   // Whether the recording still waits for the keyframe it opens on.
@@ -1380,10 +1411,9 @@ class OpenRecording implements BufferPlace {
   /* Ends the recording's packets after the packets already queued, and gives up its place in the buffer, which falls back to its span at once. A marked
    * end, one the recorder makes itself whose own closing sent no last fragment, is read from what the hub has received once that closing has run: after a
    * media segment its packets end with the end marker, which a hub closes at once as an unexpected failure, leaving the fragment sent just before it
-   * unjudged, and before any with a close naming CANCELLED for an end cancelled and UNEXPECTED_FAILURE for any other, since a hub leaves open a stream
-   * that sends the end marker and no media segment, and the close frees it at once. An end not marked, a hub's own or one whose closing sent the
-   * recording's last fragment, adds nothing after the packets queued. Every level ends with it, its last packets queued ahead of the finish, and gives its
-   * place up in the same turn.
+   * unjudged, and before any with the close `closeBeforeMedia` chooses by the end's outcome, since a hub leaves open a stream that sends the end marker and
+   * no media segment, and the close frees it at once. An end not marked, a hub's own or one whose closing sent the recording's last fragment, adds nothing
+   * after the packets queued. Every level ends with it, its last packets queued ahead of the finish, and gives its place up in the same turn.
    */
   finish(outcome: CameraRecordingOutcome, marked: boolean): void {
     const sent = this.segments > 0
@@ -1394,14 +1424,14 @@ class OpenRecording implements BufferPlace {
 
     this.finished = {
       close: marked && !sent
-        ? (outcome === 'cancelled')
-            ? HDSProtocolSpecificErrorReason.CANCELLED
-            : HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE
+        ? closeBeforeMedia(outcome)
         : undefined,
       marked: marked && sent && !this.lastSent,
     }
-    // Every end of a recording passes here, which is why this one clear leaves no end with the failsafe standing.
+    // Every end of a recording passes here, which is why this one clear leaves no end with the failsafe standing, and this one disposal none with a
+    // listener on the plugin's signal.
     clearTimeout(this.failsafe)
+    this.aborting?.[Symbol.dispose]()
     this.keyframe = undefined
     this.buffer.givePlaceUp(this)
     this.wake?.()
@@ -1749,18 +1779,19 @@ class OpenRecording implements BufferPlace {
  * answer as busy: no stream opens and no recording event is told. An open on a camera out of service is refused with no problem, and where the served
  * tier is buffered one on a buffer that is not ready with one `recording-declined` problem. An open the recorder would serve asks the plugin's
  * shouldRecord, where it gives one, with the start `recording-started` would carry, before any stream of a tier on demand is asked for, and one it
- * declines is refused with no problem, as is one whose call stopped the recorder whatever it answered: the camera left service, even for a moment,
- * recording was turned off, the camera was switched off or manually disabled, or the camera was reset or removed. An open it admits begins a recording
- * once it is answered, told of through `recording-started` with that same start, which yields an initialization segment of the picture and, unless
- * Recording Audio Active reads off as the recording opens, the sound, and then segments, those the buffer holds whole at once and each later one at the end of a
- * fragment, once the fragment holding its closing keyframe has ended and the sound timed inside the segment has arrived, or its newest picture stands
- * `SOUND_WAIT` past that keyframe, the bound on how long a stream whose sound has stopped holds a segment back, or within `SOUND_WAIT` of the buffer's
- * longest reach, read at each picture too, which keeps a held segment's place out of the buffer's trim whatever a fragment's length. A recording served
- * from a tier on demand on a buffer that is not ready waits through every failure of its stream for the stream's first decodable keyframe, its lead-up's
- * where the stream brings one, and opens on it, and the failsafe ends a recording still waiting `DELEGATE_CALL_TIMEOUT` after the hub's open, whatever
- * its stream does. A recording served from a buffered tier opens at once and never waits, which is why no failsafe is armed for it. Recording Audio
- * Active turned off during a recording ends its sound at once and for the rest of it, even where the setting turns on again, each segment written from
- * then on carrying none, and turned on it takes effect at the next recording.
+ * declines, answering false or a signal that has aborted already, is refused with no problem, as is one whose call stopped the recorder whatever it
+ * answered: the camera left service, even for a moment, recording was turned off, the camera was switched off or manually disabled, or the camera was
+ * reset or removed. A signal it answers otherwise ends the recording as it aborts. An open it admits begins a recording once it is answered, told of
+ * through `recording-started` with that same start, which yields an initialization segment of the picture and, unless Recording Audio Active reads off as
+ * the recording opens, the sound, and then segments, those the buffer holds whole at once and each later one at the end of a fragment, once the fragment
+ * holding its closing keyframe has ended and the sound timed inside the segment has arrived, or its newest picture stands `SOUND_WAIT` past that keyframe,
+ * the bound on how long a stream whose sound has stopped holds a segment back, or within `SOUND_WAIT` of the buffer's longest reach, read at each picture
+ * too, which keeps a held segment's place out of the buffer's trim whatever a fragment's length. A recording served from a tier on demand on a buffer that
+ * is not ready waits through every failure of its stream for the stream's first decodable keyframe, its lead-up's where the stream brings one, and opens
+ * on it, and the failsafe ends a recording still waiting `DELEGATE_CALL_TIMEOUT` after the hub's open, whatever its stream does. A recording served from a
+ * buffered tier opens at once and never waits, which is why no failsafe is armed for it. Recording Audio Active turned off during a recording ends its
+ * sound at once and for the rest of it, even where the setting turns on again, each segment written from then on carrying none, and turned on it takes
+ * effect at the next recording.
  *
  * An admitted recording writes each recorded tier but the served one beside it as a video level from that tier's own buffer, video only and never sent to
  * a hub, which the recording stream hands to the served recording: a level begins at its first keyframe dated at or after the served run's opening
@@ -1774,12 +1805,13 @@ class OpenRecording implements BufferPlace {
  * off closing it as not allowed ahead of the recorder's own stop, its connection staying full for the close wait or its loop failing, and at its
  * connection's close; and at an end the recorder makes itself: recording no longer allowed or the camera going out of service, a reset or a removal, a
  * long gap, a change of a carried track's description, a ceiling's trim past its place, a throw from its own reading of the buffer, which takes its place
- * off, its queue passing the camera's limit on recorded video, and the failsafe's end of a recording still waiting. An end the stream caused, the camera's
- * source stated away while recording is still allowed and the accessory published, a long gap or a change of a carried track's description, closes the
- * segment in progress as it stands, as a run's end closes it, a segment held for its sound with what follows it, and sends it as the recording's last
- * fragment, marked as the end of the stream, with nothing after it. Every other end drops that segment, a held one with it, and every other end the
- * recorder makes itself, one the stream caused that finds no segment to send among them, yields the end marker after a media segment, and before any,
- * whatever the supply, a close naming a reason.
+ * off, its queue passing the camera's limit on recorded video, the failsafe's end of a recording still waiting, and the abort of the signal its plugin's
+ * shouldRecord answered, in the microtask after the abort, or at once where the signal has aborted as the start's telling returns. An end the stream
+ * caused, the camera's source stated away while recording is still allowed and the accessory published, a long gap or a change of a carried track's
+ * description, and the end the plugin's signal asks for after the abort, close the segment in progress as it stands, as a run's end closes it, a segment
+ * held for its sound with what follows it, and send it as the recording's last fragment, marked as the end of the stream, with nothing after it. Every
+ * other end drops that segment, a held one with it, and every other end the recorder makes itself, one of those that finds no segment to send among
+ * them, yields the end marker after a media segment, and before any, whatever the supply, a close naming a reason.
  *
  * Every listener hears a recording's start before its end. An end decided while `recording-started` is told, a stop or a factory reset made in one of
  * its listeners among them, keeps that moment for its debug event and any problem, and its `recording-ended` is told as the event returns, before
@@ -1794,7 +1826,8 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
    * recording served from a listener of the start, and the outermost telling tells what it kept.
    */
   private hold?: CameraRecordingEnd[]
-  // Whether the plugin's shouldRecord has answered with neither true nor false, which is reported as a plugin-failure problem once for the recorder.
+  // Whether the plugin's shouldRecord has answered with something other than true, false or an AbortSignal, which is reported as a plugin-failure problem
+  // once for the recorder.
   private answeredOtherwise = false
   /* How many times the recorder has stopped: at each move of the policy's `recordingInService` to false, which the camera leaving service, recording
    * turned off and the camera switched off or manually disabled each make, at a reset and at a removal. An open compares its reading before the plugin's
@@ -1884,8 +1917,9 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
 
   /**
    * Decides a hub's recording open, which the recording management asks before it answers the open: refused as busy while the camera is out of service,
-   * where the served tier is buffered while its buffer is not ready, or where the plugin's shouldRecord answers false or its call stopped the recorder,
-   * and otherwise admitted with the function that serves the recording from what the decision read and the route of the hub's own close of the stream.
+   * where the served tier is buffered while its buffer is not ready, or where the plugin's shouldRecord answers false or a signal that has aborted, or its
+   * call stopped the recorder, and otherwise admitted with the function that serves the recording from what the decision read, the signal the plugin
+   * answered among it, and the route of the hub's own close of the stream.
    * The decision is made once and the recorder holds nothing until it is served, which means a declined open starts no stream of a tier on demand.
    * @param streamId - The hub's recording stream.
    * @returns The refusal, or the admission, its serving function and its route of the hub's close.
@@ -1933,16 +1967,27 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
 
     // The plugin is asked only once the library would record, with the start the recording-started event then carries, and its decline raises no problem,
     // since the plugin chose it. Plugin code inside the call can stop the recorder, taking the camera out of service even for a moment, turning recording
-    // off, or resetting or removing the camera. The stop count is read around the call and such an open is refused whatever the answer.
+    // off, or resetting or removing the camera. The stop count is read around the call and such an open is refused whatever the answer. A signal that has
+    // aborted already declines the open as false does, and any other the open carries to its serve.
     const start: CameraRecordingStart = { sensorUUID, streamId, tierIds }
     const stops = this.stops
+    const answer = this.pluginAllows(start)
 
-    if (!this.pluginAllows(start) || (this.stops !== stops)) {
-      return this.refused(streamId, (this.stops !== stops)
-        ? 'the recorder stopped during the plugin\'s shouldRecord'
-        : 'the plugin\'s shouldRecord declined it')
+    if (this.stops !== stops) {
+      return this.refused(streamId, 'the recorder stopped during the plugin\'s shouldRecord')
     }
 
+    if ((answer instanceof AbortSignal) && answer.aborted) {
+      return this.refused(streamId, 'the plugin\'s shouldRecord answered a signal already aborted')
+    }
+
+    if (answer === false) {
+      return this.refused(streamId, 'the plugin\'s shouldRecord declined it')
+    }
+
+    const pluginSignal = (answer instanceof AbortSignal)
+      ? answer
+      : undefined
     // The recording the stream's serve makes, which the stream's close takes the last level packets from, whether or not the recorder has ended it.
     let recording: OpenRecording | undefined
 
@@ -1955,7 +2000,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
           error, { sensorUUID, tierId })
       },
       serve: (signal) => {
-        recording = this.serve({ opening, start, tier })
+        recording = this.serve({ opening, pluginSignal, start, tier })
 
         return recording.packets(signal)
       },
@@ -1985,15 +2030,17 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
    * at once at the head of a ready buffer, its stream running for a viewer or under keepRunning, and otherwise waits; it takes its place and is told of,
    * and only where it is still the open one once the event returns does it raise each keeper of a tier on demand, begin, and arm its failsafe where it
    * still waits. The event is told under the hold: an end a listener makes has its `recording-ended` told as the event returns, before anything after
-   * it, and a removal's alone is told at once. Each raise asks for the tier's stream at once, the served tier's first where it is on demand and then in
-   * the sensor's order, and comes after the event: a listener of the event runs in the same turn and may stop the recorder, turning recording off or
-   * stating the source away, which would otherwise leave the tiers held out of service, and a keeper's raise calls the plugin's tierDemandStarted in the
-   * same turn, which may end the recording as well. The open recording is read at each keeper, and none is raised once the recording is no longer the open
-   * one. A buffered served tier's begin is read at no keeper: a recording ended before it sends nothing. Each recorded tier but the served one is written
-   * beside the recording as a video level from its own buffer, reaching by its own tier's prebuffer, each level's place taken with the recording's, which
-   * it begins once the recording has opened.
+   * it, and a removal's alone is told at once. The plugin's signal is read once the event returns and the held end is told, while the recording is still
+   * the open one, ahead of every raise: a signal that has aborted by then, in a listener of the event among other places, ends the recording at once, no
+   * keeper of a tier on demand raised, and any other is registered on the recording, which disposes it at its finish. Each raise asks for the tier's
+   * stream at once, the served tier's first where it is on demand and then in the sensor's order, and comes after the event: a listener of the event runs
+   * in the same turn and may stop the recorder, turning recording off or stating the source away, which would otherwise leave the tiers held out of
+   * service, and a keeper's raise calls the plugin's tierDemandStarted in the same turn, which may end the recording as well. The open recording is read
+   * at each keeper, and none is raised once the recording is no longer the open one. A buffered served tier's begin is read at no keeper: a recording
+   * ended before it sends nothing. Each recorded tier but the served one is written beside the recording as a video level from its own buffer, reaching by
+   * its own tier's prebuffer, each level's place taken with the recording's, which it begins once the recording has opened.
    */
-  private serve({ opening, start, tier }: AdmittedRecording): OpenRecording {
+  private serve({ opening, pluginSignal, start, tier }: AdmittedRecording): OpenRecording {
     const { policy, prebuffer, prebuffers, sensorUUID, served, tierIds, tierTable } = this.options
     const { streamId } = start
     const table = tierTable(sensorUUID)
@@ -2015,6 +2062,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       levels,
       prebuffer,
       routes: {
+        aborted: () => this.pluginAborted(recording),
         capped: () => this.capped(served),
         end: (outcome, marked = true) => {
           this.end(recording, outcome, marked)
@@ -2029,6 +2077,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       this.recording = recording
       this.takePlaces(tier, recording)
       this.tellStarted(start)
+      this.listen(recording, pluginSignal)
       this.raiseOnDemand(recording)
       recording.begin()
 
@@ -2045,6 +2094,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
     this.recording = recording
     this.takePlaces(tier, recording)
     this.tellStarted(start)
+    this.listen(recording, pluginSignal)
 
     if (this.recording === recording) {
       this.raiseOnDemand(recording)
@@ -2081,6 +2131,43 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
     for (const end of ends) {
       this.options.ended(end)
     }
+  }
+
+  /* Reads the plugin's signal as a recording's start has been told, while the recording is still the open one: a signal that has aborted by then ends it
+   * at once as aborted, marked and its segment in progress dropped, before any keeper of a tier on demand is raised, and any other is registered on the
+   * recording. Nothing registers at the admission, where an open refused after it or never served would leave a listener on the signal for good.
+   */
+  private listen(recording: OpenRecording, signal: AbortSignal | undefined): void {
+    if ((signal === undefined) || (this.recording !== recording)) {
+      return
+    }
+
+    if (signal.aborted) {
+      this.end(recording, 'aborted', true)
+
+      return
+    }
+
+    recording.endAtAbort(signal)
+  }
+
+  /* Ends a recording as its plugin's signal asked, in the microtask after the abort, through the reporter's guard as the library's failure, since the
+   * abort is the plugin's own call and a throw out of the end would otherwise be an uncaught exception. A recording that is no longer the open one is left
+   * as it is before anything is closed, since the close of a segment reads the open recording, which by this microtask can be a later one. The open one
+   * ends as the long gap's end does, its segment in progress sent as its last fragment and the end marked only where none was sent.
+   */
+  private pluginAborted(recording: OpenRecording): void {
+    const { reporter, sensorUUID, served } = this.options
+
+    reporter.guard('library-failure', () => {
+      if (this.recording !== recording) {
+        return
+      }
+
+      const last = this.closeSegment()
+
+      this.end(recording, 'aborted', !last)
+    }, `The recording of stream ${recording.streamId} of ${this.servedName} failed to end as its plugin's signal aborted`, { sensorUUID, tierId: served })
   }
 
   // Raises the recording reason of each keeper of a tier on demand, asking for its stream at once, while the recording given is still the open one, read
@@ -2224,11 +2311,12 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
 
   /* Closes the open recording's segment in progress as it stands and sends it as the recording's last fragment, marked as the end of the stream, and
    * answers whether it sent one, sending nothing where no recording is open. An end the stream caused, the camera's source stated away, a long gap or a
-   * changed description, sends that segment, which means the recording keeps the event's last seconds and a hub judges the fragment it ends on, and the
-   * end that follows is marked only where nothing was sent. An end the user or HomeKit asked for drops that segment. The source's close and the gap's
-   * run here, through the reporter's guard as the library's failure, since the keeper calls the gap's end from a timer with no guard of its own and the
-   * stop runs inside the recompute a statement of the source makes: a throw raises one library-failure problem and sends nothing, and the caller goes on
-   * to end the recording with its marker, without that segment. A changed description's close runs inside the buffer's own guarded step.
+   * changed description, and the end the plugin's signal asks for send that segment, which means the recording keeps the event's last seconds and a hub
+   * judges the fragment it ends on, and the end that follows is marked only where nothing was sent. Every other end the recorder makes, one the user or
+   * HomeKit asked for among them, drops that segment. The source's, the gap's and the signal's closes run here, through the reporter's guard as the
+   * library's failure, since the keeper calls the gap's end from a timer with no guard of its own and the stop runs inside the recompute a statement of
+   * the source makes: a throw raises one library-failure problem and sends nothing, and the caller goes on to end the recording with its marker, without
+   * that segment. A changed description's close runs inside the buffer's own guarded step.
    */
   private closeSegment(): boolean {
     const { recording } = this
@@ -2353,12 +2441,13 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
     return REFUSED
   }
 
-  /* Whether the plugin lets a recording the library would serve open, by its shouldRecord where it gives one, asked on the spot: false declines it, and
-   * every other answer lets it through. An answer that is neither true nor false is the plugin's failure, reported as a plugin-failure problem once for
-   * the recorder, and a promise among such answers has its rejection reported as one too, which means none goes unhandled. A throw is reported as one at each call,
-   * each with its own error.
+  /* Whether the plugin lets a recording the library would serve open, by its shouldRecord where it gives one, asked on the spot: false declines it, a
+   * signal goes to the open as it stands, which declines one that has aborted already and lets any other through until it aborts, and every other answer
+   * lets it through. The answer is read as a signal before it is read as a boolean. An answer that is none of true, false and an AbortSignal is the
+   * plugin's failure, reported as a plugin-failure problem once for the recorder, and a promise among such answers has its rejection reported as one too,
+   * which means none goes unhandled. A throw is reported as one at each call, each with its own error.
    */
-  private pluginAllows(start: CameraRecordingStart): boolean {
+  private pluginAllows(start: CameraRecordingStart): boolean | AbortSignal {
     const { reporter, sensorUUID, shouldRecord, tierIds } = this.options
 
     if (shouldRecord === undefined) {
@@ -2376,6 +2465,10 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       return true
     }
 
+    if (answer instanceof AbortSignal) {
+      return answer
+    }
+
     if (typeof answer === 'boolean') {
       return answer
     }
@@ -2386,7 +2479,8 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
         kind: 'plugin-failure',
         level: 'error',
         sensorUUID,
-        sentence: `The shouldRecord function answered a recording of ${this.recordingName} with neither true nor false, and the library records it.`,
+        sentence: `The shouldRecord function answered a recording of ${this.recordingName} `
+          + 'with something other than true, false or an AbortSignal, and the library records it.',
         tierIds,
       })
     }

@@ -294,17 +294,34 @@ export interface CameraBufferRecordingOptions {
    */
   prebuffer?: boolean | number
   /**
-   * Whether the camera records a hub's recording, asked once a hub asks for one, the camera in service and, where its served tier is buffered, its camera
-   * buffer ready, before the library answers the hub's open, with what the `recording-started` event would carry, and answered on the spot. It is asked
-   * before the stream of any tier the camera records on demand starts, which means a declined recording wakes no such stream. `false` declines the
-   * recording, which the library refuses in its answer to the open as busy, raising no problem and no recording event, and `true` records it. Any other
-   * answer, a promise among them, records it with a `plugin-failure` problem on the camera's channel once for each configuration of the camera, and a
-   * throw records it with one at each call, each printed where nothing subscribes to that channel. Whatever the answer, a recording whose call stopped the
-   * recorder is refused the same way as one answered `false`: the camera left service, even for a moment, the function stating its source away or
-   * unpublishing its accessory, recording was turned off, the camera was switched off or manually disabled, or the camera was reset or removed. The camera
-   * controller's constructor throws a `TypeError` for a value that is not a function.
+   * Whether the camera records a hub's recording, asked once for each open a hub makes, the camera in service and, where its served tier is buffered,
+   * its camera buffer ready, before the library answers the hub's open, with what the `recording-started` event would carry, and answered on the spot. It
+   * is asked before the stream of any tier the camera records on demand starts, which means a declined recording wakes no such stream. `false` declines
+   * the recording, which the library refuses in its answer to the open as busy, raising no problem and no recording event, and `true` records it.
+   *
+   * An `AbortSignal` records the recording until the signal aborts, and the library then ends that recording and no other: its segment in progress goes
+   * to the hub as its last fragment, and `recording-ended` tells of it with the outcome `'aborted'`. The end comes in the microtask after `abort()`
+   * returns, never inside it. A signal that has aborted already declines the recording as `false` does, and one that aborts after the hub's open is
+   * answered but before `recording-started` has reached every listener ends the recording as it starts, before any video is sent. A signal that has
+   * aborted declines every later open it answers, with no problem raised: the signal of a plugin's own event ends the open recording as the event ends
+   * and declines the open a hub makes after it with the same answer, and a plugin that ends one recording and records the next answers a new signal at
+   * each open, one signal for each recording ending that recording alone. The library reads nothing of the signal's reason. This is the one signal a
+   * plugin hands the library, where each of the camera's other signals goes from the library to the plugin. `AbortSignal.timeout` bounds a recording's
+   * length, and `AbortSignal.any` joins that bound to the plugin's own event.
+   *
+   * Ending a recording departs from the HomeKit Accessory Protocol specification, which has the accessory keep recording for as long as the hub's data
+   * stream session is active (section 10.6.3). A hub keeps everything the recording sent, its last fragment among it, and does not take the end as the end
+   * of its event: in testing it left the stream open, which the library closes itself once its close wait has passed, finalized the clip, and with Motion
+   * Detected still raised asked for another recording about 19 seconds after the end, once, which a signal that has aborted declines. With Motion Detected
+   * cleared as the recording ended it asked for none. The signal writes nothing to Motion Detected, and a plugin clears it with the end.
+   *
+   * Any other answer, a promise among them, records the recording with a `plugin-failure` problem on the camera's channel once for each configuration of
+   * the camera, and a throw records it with one at each call, each printed where nothing subscribes to that channel. Whatever the answer, a recording
+   * whose call stopped the recorder is refused the same way as one answered `false`: the camera left service, even for a moment, the function stating its
+   * source away or unpublishing its accessory, recording was turned off, the camera was switched off or manually disabled, or the camera was reset or
+   * removed. The camera controller's constructor throws a `TypeError` for a value that is not a function.
    */
-  shouldRecord?: (start: CameraRecordingStart) => boolean
+  shouldRecord?: (start: CameraRecordingStart) => boolean | AbortSignal
 }
 
 /**
@@ -637,10 +654,11 @@ export interface CameraCapabilitiesOptions {
    * ends that recording's sound at once and for the rest of it, even where it is turned on again. Turned on, it takes effect at the next recording, and a
    * recording on demand still waiting for its first picture takes the setting as it reads then. A recording asked for while the camera is out of
    * service, or where the served tier is buffered before its camera buffer holds the prebuffer, is declined, and so is one its `shouldRecord` answers
-   * false or whose call stopped the recorder, each decided once before the hub's open is answered and refused in that answer as busy. The controller
-   * tells of each recording through the `recording-started` and `recording-ended` events, and raises the problems of each held tier and its buffer on the
-   * camera's channel. The camera controller's constructor throws a `TypeError` for a `recording` that is neither `false` nor an object, for a member
-   * its own documentation names and for a tier's use the sensor it records does not fit, as {@link CameraVideoTierOptions.use} sets out.
+   * false or with a signal that has aborted, or whose call stopped the recorder, each decided once before the hub's open is answered and refused in that
+   * answer as busy. One its `shouldRecord` answers with an `AbortSignal` ends as that signal aborts. The controller tells of each recording through the
+   * `recording-started` and `recording-ended` events, and raises the problems of each held tier and its buffer on the camera's channel. The camera
+   * controller's constructor throws a `TypeError` for a `recording` that is neither `false` nor an object, for a member its own documentation names and
+   * for a tier's use the sensor it records does not fit, as {@link CameraVideoTierOptions.use} sets out.
    *
    * `false` records nothing. The camera publishes none of its recording services, Camera Recording Management, Camera Operating Mode, Data Stream
    * Transport Management, Camera Buffer Management, Camera Key Management and Camera Client Certificate Management, and everything else as a camera that
@@ -746,8 +764,8 @@ export interface CameraStreamingDelegate {
  *    is buffered, a tier no viewer is offered among them. {@link CameraBufferRecordingOptions} states the formats Apple's guide requires of
  *    each recorded tier's stream, its bitrates and the cap on a segment.
  *    A recording a hub asks for while the camera is out of service, or where the served tier is buffered before its camera buffer holds the prebuffer, is
- *    declined, and so is one the option's `shouldRecord` answers false or whose call stopped the recorder, each refused in the answer to the hub's open
- *    as busy.
+ *    declined, and so is one the option's `shouldRecord` answers false or with a signal that has aborted, or whose call stopped the recorder, each
+ *    refused in the answer to the hub's open as busy. One it answers with an `AbortSignal` ends as that signal aborts.
  *    A clip a hub uploads from a recording finishes with what that recording served when the camera's source is stated away.
  *    The controller tells your plugin of each recording through its `recording-started` and `recording-ended` events, and raises the problems of each
  *    held tier, its buffer and the recordings it serves on the camera's channel, which `onCameraProblem` subscribes to.
@@ -1061,9 +1079,9 @@ export interface CameraRecordingStart {
 }
 
 /**
- * How a recording from the camera buffer ended. At the camera's source stated away, a long gap or a changed description the recording ends with its
- * segment in progress closed as it stands, sent as its last fragment and marked as the end of the stream, and every other end comes after its last whole
- * segment.
+ * How a recording from the camera buffer ended. At the camera's source stated away, a long gap, a changed description or the plugin's signal the
+ * recording ends with its segment in progress closed as it stands, sent as its last fragment and marked as the end of the stream, and every other end
+ * comes after its last whole segment.
  *
  * - `ended`: the hub acknowledged the recording's end or closed it normally.
  * - `cancelled`: the hub closed it as not allowed, or the camera ended it as recording stopped being allowed or the camera went out of service, at a
@@ -1078,10 +1096,12 @@ export interface CameraRecordingStart {
  *   failing as it sent, or its connection closed, or a recording served from an on-demand tier still waited for its first keyframe 30 seconds after the
  *   hub's open. A close of the segment in progress that fails at a changed description still ends the recording `failed`, without that segment, its
  *   failure raised as a `library-failure` problem.
+ * - `aborted`: the `AbortSignal` the plugin's `shouldRecord` answered aborted, the recording ending after its segment in progress, and with a close
+ *   naming CANCELLED where it had sent no media segment.
  *
  * @group Camera
  */
-export type CameraRecordingOutcome = 'ended' | 'cancelled' | 'gap' | 'failed'
+export type CameraRecordingOutcome = 'ended' | 'cancelled' | 'gap' | 'failed' | 'aborted'
 
 /**
  * The end of a recording from the camera buffer, as the `recording-ended` event tells of it.
@@ -1094,8 +1114,8 @@ export interface CameraRecordingEnd extends CameraRecordingStart {
    */
   readonly outcome: CameraRecordingOutcome
   /**
-   * The reason the hub named as it closed the recording, absent where its connection closed or the library ended it. A hub's close with the reason
-   * TIMEOUT of a recording still open also raises a `recording-timed-out` problem on the camera's channel.
+   * The reason the hub named as it closed the recording, absent where its connection closed, the library ended it or the plugin's signal did. A hub's
+   * close with the reason TIMEOUT of a recording still open also raises a `recording-timed-out` problem on the camera's channel.
    */
   readonly reason?: HDSProtocolSpecificErrorReason
   /**
