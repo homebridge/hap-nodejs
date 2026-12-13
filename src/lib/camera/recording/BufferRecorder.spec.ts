@@ -274,6 +274,19 @@ function segmentsOf(reading: Reading): ReadSegment[] {
   return reading.packets.slice(1).filter(({ data }) => data.length > 1).map(({ data }) => segmentOf(data))
 }
 
+// The handler of each track a recording's initialization segment declares, in its order.
+function handlersOf(reading: Reading): string[] {
+  const [initialization] = reading.packets
+  const moov = walkBoxes(initialization.data).boxes.find(({ type }) => type === 'moov')!
+
+  return readTrackBoxes(initialization.data, moov).map(({ track }) => track.handler)
+}
+
+// The camera's Recording Audio Active, on its recording management.
+function recordingAudioActive({ camera }: Pick<Rig, 'camera'>): Characteristic {
+  return camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive)
+}
+
 // The reason of the close a recording's iterable threw as it ended, absent for one that ended without.
 function closeOf({ thrown }: Reading): HDSProtocolSpecificErrorReason | undefined {
   return (thrown instanceof HDSProtocolError)
@@ -1098,15 +1111,257 @@ describe('bufferRecorder', () => {
 
       await settle()
 
-      const [initialization] = reading.packets
-      const moov = walkBoxes(initialization.data).boxes.find(({ type }) => type === 'moov')!
-
-      expect(readTrackBoxes(initialization.data, moov).map(({ track }) => track.handler)).toEqual(['vide'])
+      expect(handlersOf(reading)).toEqual(['vide'])
       expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
         [120, 0],
         [120, 0],
       ])
     })
+
+    it.each([
+      {
+        how: 'an update',
+        off: (opened: Rig): void => {
+          recordingAudioActive(opened).updateValue(false)
+        },
+        reason: 'update',
+      },
+      {
+        how: 'a write',
+        off: (opened: Rig): void => {
+          recordingAudioActive(opened).setValue(false)
+        },
+        reason: 'write',
+      },
+      {
+        how: 'a restore',
+        off: ({ camera }: Rig): void => {
+          // @ts-expect-error: private access
+          camera.operatingMode.restore({ recordingAudioActive: false })
+        },
+        reason: 'restore',
+      },
+    ] as const)('ends the sound of the segment in progress and of every later one when Recording Audio Active turns off during a recording by $how, the '
+      + 'segments sent before keeping theirs and its initialization segment still declaring the sound track', async ({ off, reason }) => {
+      const opened = rig({ prebuffer: 8000 })
+      const stream = opened.stream()
+      const changes = vi.fn()
+
+      opened.camera.on('operating-mode-change', changes)
+      initialize(stream)
+      frames(stream, 0, 241)
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+      // The segment in progress, from the keyframe of 8 seconds, holds two seconds of its pictures and their sound as the setting turns off.
+      frames(stream, 241, 301)
+      off(opened)
+      await settle()
+      frames(stream, 301, 481)
+      await settle()
+
+      expect(handlersOf(reading)).toEqual(['vide', 'soun'])
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 200],
+        [120, 200],
+        [120, 0],
+        [120, 0],
+      ])
+      expect(changes.mock.calls).toEqual([
+        [
+          { field: 'recordingAudioActive', reason, value: false },
+        ],
+      ])
+    })
+
+    it.each([
+      {
+        atOpen: true,
+        changes: [false, true],
+        handlers: ['vide', 'soun'],
+        sounds: [200, 200, 0, 0],
+        why: 'turns off and on again',
+      },
+      {
+        atOpen: false,
+        changes: [true],
+        handlers: ['vide'],
+        sounds: [0, 0, 0, 0],
+        why: 'turns on',
+      },
+    ] as const)('carries no sound in the rest of a recording whose Recording Audio Active $why during it, and records the sound of the next recording',
+      async ({ atOpen, changes, handlers, sounds }) => {
+        const opened = rig({ audio: atOpen, prebuffer: 8000 })
+        const stream = opened.stream()
+
+        initialize(stream)
+        frames(stream, 0, 241)
+
+        const first = read(opened.recorder.handleRecordingStreamRequest(1))
+
+        await settle()
+        frames(stream, 241, 301)
+
+        for (const on of changes) {
+          recordingAudioActive(opened).updateValue(on)
+        }
+
+        await settle()
+        frames(stream, 301, 481)
+        await settle()
+        opened.recorder.acknowledgeStream(1)
+
+        const next = read(opened.recorder.handleRecordingStreamRequest(2))
+
+        await settle()
+
+        expect(handlersOf(first)).toEqual(handlers)
+        expect(segmentsOf(first).map(({ audio }) => audio.length)).toEqual(sounds)
+        expect(handlersOf(next)).toEqual(['vide', 'soun'])
+        expect(segmentsOf(next).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+          [120, 200],
+          [120, 200],
+        ])
+      })
+
+    it.each([
+      {
+        atOpen: true,
+        changes: [false],
+        handlers: ['vide'],
+        sounds: 0,
+        why: 'turned off',
+      },
+      {
+        atOpen: false,
+        changes: [true],
+        handlers: ['vide', 'soun'],
+        sounds: 200,
+        why: 'turned on',
+      },
+      {
+        atOpen: true,
+        changes: [false, true],
+        handlers: ['vide', 'soun'],
+        sounds: 200,
+        why: 'turned off and on again',
+      },
+    ] as const)('takes Recording Audio Active as it reads at the first picture of a recording on demand still waiting, the setting $why after the hub\'s '
+      + 'open', async ({ atOpen, changes, handlers, sounds }) => {
+      const opened = rig({ audio: atOpen, kept: false })
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
+
+      for (const on of changes) {
+        recordingAudioActive(opened).updateValue(on)
+      }
+
+      await settle()
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 121)
+      await settle()
+
+      expect(handlersOf(reading)).toEqual(handlers)
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, sounds],
+      ])
+    })
+
+    it('ends a recording at a factory reset before the reset turns Recording Audio Active off, the next recording reading that off as it opens and a '
+      + 'later one\'s sound still ending when the setting turns off during it', async () => {
+      const opened = rig({ prebuffer: 8000 })
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 241)
+
+      const reset = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+      opened.camera.handleFactoryReset()
+      await settle()
+
+      // The reset turned recording off too, and the buffered tier's stream starts again once recording is allowed.
+      opened.allow(true)
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 241)
+
+      const silent = read(opened.recorder.handleRecordingStreamRequest(2))
+
+      await settle()
+      opened.recorder.acknowledgeStream(2)
+      recordingAudioActive(opened).updateValue(true)
+
+      const later = read(opened.recorder.handleRecordingStreamRequest(3))
+
+      await settle()
+      frames(opened.stream(), 241, 301)
+      recordingAudioActive(opened).updateValue(false)
+      await settle()
+      frames(opened.stream(), 301, 481)
+      await settle()
+
+      expect(opened.ends.map(({ outcome, streamId }) => [streamId, outcome])).toEqual([
+        [1, 'cancelled'],
+        [2, 'ended'],
+      ])
+      expect(segmentsOf(reset).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 200],
+        [120, 200],
+      ])
+      expect([
+        handlersOf(silent),
+        handlersOf(later),
+      ]).toEqual([
+        ['vide'],
+        ['vide', 'soun'],
+      ])
+      expect(segmentsOf(later).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 200],
+        [120, 200],
+        [120, 0],
+        [120, 0],
+      ])
+    })
+
+    it('ends the sound of a recording on the configuration a removal makes again, whose restore tells Recording Audio Active while no recording is open',
+      async () => {
+        const opened = rig({ prebuffer: 8000 })
+        const { camera } = opened
+        const saved = camera.serialize()!
+
+        // The removal's reset runs before the removal, as an accessory's removal runs it, and the configuration after it restores the saved state.
+        camera.handleFactoryReset()
+        camera.handleControllerRemoved()
+        camera.constructServices()
+        camera.configureServices()
+        camera.deserialize(saved)
+        handPublishedContext(camera, undefined, opened.accessoryUUID)
+
+        const recorder = camera.recordingManagement!.delegate as BufferRecorder
+        const stream = opened.stream()
+
+        initialize(stream)
+        frames(stream, 0, 241)
+
+        const reading = read(recorder.handleRecordingStreamRequest(1))
+
+        await settle()
+        frames(stream, 241, 301)
+        recordingAudioActive(opened).updateValue(false)
+        await settle()
+        frames(stream, 301, 481)
+        await settle()
+
+        expect(recorder).not.toBe(opened.recorder)
+        expect(handlersOf(reading)).toEqual(['vide', 'soun'])
+        expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+          [120, 200],
+          [120, 200],
+          [120, 0],
+          [120, 0],
+        ])
+      })
 
     it('keeps its sound while Recording Audio Active reads on and the camera\'s Microphone is muted, which holds back the live views\' sound alone', async () => {
       const [unmuted, muted] = [false, true].map((mute) => {
@@ -3470,6 +3725,87 @@ describe('bufferRecorder', () => {
         [],
         [],
       ])
+    })
+
+    it('ends the sound of an opened recording whose Recording Audio Active turns off while it waits between runs after its stream\'s failure, the '
+      + 'restart\'s segments carrying none', async () => {
+      vi.useFakeTimers({
+        now: MOMENT,
+        toFake: [
+          'setTimeout',
+          'clearTimeout',
+          'performance',
+          'Date',
+        ],
+      })
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const opened = rig({ kept: false })
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 90, { clock: BEHIND, inBand: true })
+      inRealTime(opened.stream(), 90, 240)
+      await settle()
+      opened.stream().fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(1000)
+      // The recording waits between runs, holding no keyframe, as the setting turns off, and the restart's first keyframe opens its next run.
+      recordingAudioActive(opened).updateValue(false)
+
+      const restart = opened.stream()
+
+      initialize(restart)
+      frames(restart, 195, 285, { clock: BEHIND, inBand: true })
+      inRealTime(restart, 285, 435)
+      await settle()
+
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 200],
+        [120, 200],
+        [120, 0],
+      ])
+      expect(opened.ends).toEqual([])
+    })
+
+    it('carries on a recording whose sound ended when its stream\'s restart describes its sound anew, since it carries no sound to match', async () => {
+      vi.useFakeTimers({
+        now: MOMENT,
+        toFake: [
+          'setTimeout',
+          'clearTimeout',
+          'performance',
+          'Date',
+        ],
+      })
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const opened = rig({ kept: false })
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
+
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 90, { clock: BEHIND, inBand: true })
+      inRealTime(opened.stream(), 90, 240)
+      await settle()
+      opened.stream().fail('The camera went away.')
+      await vi.advanceTimersByTimeAsync(1000)
+      recordingAudioActive(opened).updateValue(false)
+
+      // The restart's initialization segment states its sound at a timescale of 16000, a description the recording's opened sound track would not match.
+      const restart = opened.stream()
+
+      restart.write(retimed('soun', 16000))
+      frames(restart, 195, 285, { clock: BEHIND, inBand: true })
+      inRealTime(restart, 285, 435)
+      await settle()
+
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 200],
+        [120, 200],
+        [120, 0],
+      ])
+      expect(opened.ends).toEqual([])
     })
 
     // The reason each start of the recorded tier read, in the order of the starts.

@@ -7359,6 +7359,50 @@ describe('cMAFRecordingManagement', () => {
         expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
       })
 
+      it('declares audio1 in the next clip of a recording whose sound ended before the cut, and sends that clip no audio segment', async () => {
+        await using camera = await clipCamera({ sound: true })
+
+        serveWithSound(camera)
+        await judge(camera, 0)
+
+        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+
+        // The recording's sound ends after its tenth fragment: each later fragment carries its picture alone, as the recorder writes every segment once
+        // Recording Audio Active turns off.
+        for (let fragment = 1; fragment < 76; fragment++) {
+          serveWithSound(camera, 1, { sound: fragment < 10 })
+          await judge(camera, fragment)
+        }
+
+        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+
+        expect(await stopAt(camera, after(camera, 300))).toBe(1n)
+        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+
+        for (let fragment = 76; fragment < 78; fragment++) {
+          serveWithSound(camera, 1, { sound: false })
+          await judge(camera, fragment)
+        }
+
+        expect(await stopAt(camera, endOf(camera, 77), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
+        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.startsWith('session_1/audio1/segment_'))).toHaveLength(10)
+        expect(foldersOf(paths(camera).filter(path => path.startsWith('session_2/')))).toEqual(foldersOf([
+          'session_2/index.m3u8',
+          'session_2/high/index.m3u8',
+          'session_2/high/high.init',
+          'session_2/audio1/index.m3u8',
+          'session_2/audio1/audio1.init',
+          ...segmentsOf(2n, 3),
+          'session_2/high/index.m3u8',
+          'session_2/audio1/index.m3u8',
+        ]))
+        expect(body(camera, 'session_2/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, []))
+        expect(body(camera, 'session_2/index.m3u8').toString()).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,'
+          + 'CHANNELS="1",URI="audio1/index.m3u8"\n')
+      })
+
       it('routes the hub\'s commands at five minutes by Session ID over fragments of seven seconds, which do not divide five minutes', async () => {
         await using camera = await clipCamera()
 
@@ -8647,6 +8691,24 @@ describe('cMAFRecordingManagement', () => {
       await eventually(() => expect(clip.recording.length).toBe(served + count))
     }
 
+    // Each media packet the hub received over the data stream, its chunks joined in order, which is a fragment's bytes as served.
+    function mediaPacketsOf(client: DataStreamClient): Buffer[] {
+      const packets = new Map<number, Buffer[]>()
+
+      for (const { data, metadata } of client.events(Protocols.DATA_SEND, Topics.DATA).flatMap(({ packets: sent }) => sent)) {
+        if (metadata.dataType === PacketDataType.MEDIA_FRAGMENT) {
+          packets.set(metadata.dataSequenceNumber, [
+            ...packets.get(metadata.dataSequenceNumber) ?? [],
+            data,
+          ])
+        }
+      }
+
+      return [
+        ...packets.values(),
+      ].map(chunks => Buffer.concat(chunks))
+    }
+
     it('builds its services under their keys at the end of the block, and adopts them at a restore, building one the saved map lacks', () => {
       const map = wiredCamera().camera.constructServices()
 
@@ -9194,22 +9256,7 @@ describe('cMAFRecordingManagement', () => {
       }
 
       // Each media packet of the data stream, its chunks joined in order, is a fragment's bytes as served.
-      const packets = new Map<number, Buffer[]>()
-
-      for (const { data, metadata } of clip.client.events(Protocols.DATA_SEND, Topics.DATA).flatMap(({ packets: sent }) => sent)) {
-        if (metadata.dataType === PacketDataType.MEDIA_FRAGMENT) {
-          packets.set(metadata.dataSequenceNumber, [
-            ...packets.get(metadata.dataSequenceNumber) ?? [],
-            data,
-          ])
-        }
-      }
-
-      const media = [
-        ...packets.values(),
-      ].map(chunks => Buffer.concat(chunks))
-
-      expect(media.slice(0, 2)).toEqual(served)
+      expect(mediaPacketsOf(clip.client).slice(0, 2)).toEqual(served)
 
       for (const packet of served) {
         const boxes = walkBoxes(packet).boxes
@@ -9218,6 +9265,41 @@ describe('cMAFRecordingManagement', () => {
         expect(boxes.map(({ type }) => type)).toEqual(['prft', 'moof', 'mdat'])
         expect(walkBoxes(packet, moof.payload, moof.end).boxes.map(({ type }) => type)).toEqual(['mfhd', 'traf', 'traf'])
       }
+    })
+
+    it('sends the hub no sound run and uploads no audio1 segment for each segment a wired recording writes once Recording Audio Active turns off during '
+      + 'it, its clip still declaring audio1', async () => {
+      await using clip = await wiredClip({}, { sound: true })
+
+      await stream(clip)
+      await judge(clip, 0)
+
+      const clipID = await startAt(clip, placeOf(clip, 0))
+
+      // The segment in progress from the keyframe of 4 seconds holds that keyframe and its sound as the setting turns off, while the clip uploads.
+      clip.camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).updateValue(false)
+
+      for (const index of [1, 2]) {
+        await stream(clip)
+        await judge(clip, index)
+      }
+
+      await stopAt(clip, endOf(clip, 2))
+
+      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      await eventually(() => expect(mediaPacketsOf(clip.client)).toHaveLength(3))
+      expect(mediaPacketsOf(clip.client).map((packet) => {
+        const moof = walkBoxes(packet).boxes[1]
+
+        return walkBoxes(packet, moof.payload, moof.end).boxes.filter(({ type }) => type === 'traf').length
+      })).toEqual([2, 1, 1])
+      expect(foldersOf(paths(clip).filter(path => path.includes('/segment_')))).toEqual({
+        [`session_${clipID}/audio1`]: [`session_${clipID}/audio1/segment_1001.m4s`],
+        [`session_${clipID}/high`]: segmentsOf(clipID, 3),
+      })
+      expect(paths(clip)).toContain(`session_${clipID}/audio1/audio1.init`)
+      expect(body(clip, `session_${clipID}/index.m3u8`).toString()).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,'
+        + 'CHANNELS="1",URI="audio1/index.m3u8"\n')
     })
 
     it('sends the hub the served fragments alone from a camera recording three tiers with sound, each one prft, one moof of both tracks\' runs and one '
@@ -9255,22 +9337,9 @@ describe('cMAFRecordingManagement', () => {
       await eventually(() => expect(recording.length).toBe(2))
       await settle()
 
-      const packets = new Map<number, Buffer[]>()
-
-      for (const { data, metadata } of client.events(Protocols.DATA_SEND, Topics.DATA).flatMap(({ packets: sent }) => sent)) {
-        if (metadata.dataType === PacketDataType.MEDIA_FRAGMENT) {
-          packets.set(metadata.dataSequenceNumber, [
-            ...packets.get(metadata.dataSequenceNumber) ?? [],
-            data,
-          ])
-        }
-      }
-
       const served = [0, 1].map(index => recording.fragment(index)!.bytes!)
 
-      expect([
-        ...packets.values(),
-      ].map(chunks => Buffer.concat(chunks))).toEqual(served)
+      expect(mediaPacketsOf(client)).toEqual(served)
 
       for (const packet of served) {
         const boxes = walkBoxes(packet).boxes

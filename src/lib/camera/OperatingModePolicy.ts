@@ -88,7 +88,9 @@ export type OperatingModeField = keyof OperatingModeState
 export type CameraChangeReason = 'write' | 'update' | 'restore' | 'reset'
 
 /**
- * One change of an operating-mode field, as the camera controller's operating-mode event reports it.
+ * One change of an operating-mode field, as the camera controller's operating-mode event reports it. A change of `recordingAudioActive` during a recording
+ * is reported as it happens. Where it turns off, a camera with the camera capabilities block has ended that recording's sound by the time the change is
+ * reported, and a recording delegate must include no audio in the fragments it yields from then on.
  *
  * @group Camera
  */
@@ -253,6 +255,7 @@ const WRITE_ORDER: readonly OperatingModeField[] = [
 // Every projection of these fields takes admin-only write. A write through any projection, which the refresh carries to every other, needs an admin.
 const ADMIN_ONLY_FIELDS: ReadonlySet<OperatingModeField> = new Set<OperatingModeField>([
   'recordingActive',
+  'recordingAudioActive',
   'eventSnapshotsActive',
   'periodicSnapshotsActive',
   'homeKitCameraActive',

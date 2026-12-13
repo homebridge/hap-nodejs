@@ -649,14 +649,16 @@ export interface CameraCapabilitiesOptions {
   /**
    * The camera's recording from its camera buffer, in which the library builds every recording and the plugin builds no clip. The library holds each
    * tier the camera records itself, through the multi-tier streaming delegate's `tierDemandStarted`, keeps its recent samples, and builds and serves each
-   * recording a hub asks for from the served tier's, its picture and, while Recording Audio Active is on, its sound: each buffered tier while the user's
-   * switch allows recording and the camera is in service, its accessory published and its source not stated away, and each tier on demand from a hub's
-   * recording open while a recording is open or Motion Detected reads raised. A recording asked for while the camera is out of service, or where the
-   * served tier is buffered before its camera buffer holds the prebuffer, is declined, and so is one its `shouldRecord` answers false or whose call
-   * stopped the recorder, each decided once before the hub's open is answered and refused in that answer as busy. The controller tells of each recording
-   * through the `recording-started` and `recording-ended` events, and raises the problems of each held tier and its buffer on the camera's channel. The
-   * camera controller's constructor throws a `TypeError` for a `recording` that is neither `false` nor an object and for a member its own documentation
-   * names.
+   * recording a hub asks for from the served tier's, its picture and, where Recording Audio Active is on as the recording opens, its sound: each buffered
+   * tier while the user's switch allows recording and the camera is in service, its accessory published and its source not stated away, and each tier on
+   * demand from a hub's recording open while a recording is open or Motion Detected reads raised. Recording Audio Active turned off during a recording
+   * ends that recording's sound at once and for the rest of it, even where it is turned on again. Turned on, it takes effect at the next recording, and a
+   * recording on demand still waiting for its first picture takes the setting as it reads then. A recording asked for while the camera is out of
+   * service, or where the served tier is buffered before its camera buffer holds the prebuffer, is declined, and so is one its `shouldRecord` answers
+   * false or whose call stopped the recorder, each decided once before the hub's open is answered and refused in that answer as busy. The controller
+   * tells of each recording through the `recording-started` and `recording-ended` events, and raises the problems of each held tier and its buffer on the
+   * camera's channel. The camera controller's constructor throws a `TypeError` for a `recording` that is neither `false` nor an object and for a member
+   * its own documentation names.
    *
    * `false` records nothing. The camera publishes none of its recording services, Camera Recording Management, Camera Operating Mode, Data Stream
    * Transport Management, Camera Buffer Management, Camera Key Management and Camera Client Certificate Management, and everything else as a camera that
@@ -751,7 +753,9 @@ export interface CameraStreamingDelegate {
  *    its multi-tier streaming delegate's `tierDemandStarted` is given.
  *    The library holds each tier the camera records itself and keeps its recent samples, each buffered tier while the user's switch allows recording
  *    and the camera is in service, its accessory published and its source not stated away, and each tier on demand from a hub's recording open. It
- *    builds every recording a hub asks for from the served tier's: the picture, and the sound while Recording Audio Active is on.
+ *    builds every recording a hub asks for from the served tier's: the picture, and the sound where Recording Audio Active is on as the recording opens.
+ *    Recording Audio Active turned off during a recording ends that recording's sound at once and for the rest of it, even where it is turned on again,
+ *    and turned on it takes effect at the next recording.
  *    The tiers recorded are those the block's own `recording` option names by its `sensorUUID` and `tiers`, by default every tier of the first
  *    sensor. That option's `prebuffer` says whether the camera buffers them: `true` at 5000 milliseconds, or a whole number up to 30000, and the camera
  *    records on demand where it states none. A tier its `tiers` marks `onDemand` is on demand whatever the prebuffer. The served tier is the best buffered
@@ -842,7 +846,8 @@ export interface CameraRecordingDelegate {
    *
    * NOTE: You MUST respect the value of {@link Characteristic.RecordingAudioActive} characteristic of the {@link Service.CameraRecordingManagement}
    *   service. When the characteristic is set to false you MUST NOT include audio in the mp4 fragments. You can access the characteristic via
-   *   the `CameraController.recordingManagement.recordingManagementService` property.
+   *   the `CameraController.recordingManagement.recordingManagementService` property. A change of it during a recording is told through the
+   *   controller's `operating-mode-change` event, as the field `recordingAudioActive`.
    *
    * You might throw an error in this method if encountering a non-recoverable state.
    * You may throw a {@link HDSProtocolError} to manually define the {@link HDSProtocolSpecificErrorReason} for the `DATA_SEND` `CLOSE` event.
@@ -997,9 +1002,10 @@ export enum CameraControllerEvents {
    * is stored, which is why a plugin reads the camera's whole state at this event. A field a listener writes to another value while a restore or a reset
    * emits stands, emitted by that write alone. A field written from a characteristic's own change listener while a restore or a reset still stores is
    * emitted at once, the camera's state part restored, and a field later in their order then takes their value and is emitted again. Plugins keep writing a
-   * field through its characteristic. Each listener is called in turn and the library waits on none: a throw or a rejection is a `plugin-failure` problem on
-   * the channel of a camera with the camera capabilities block and is logged on any other camera, the next listener is still called, and the write is
-   * answered as it stands.
+   * field through its characteristic. A change of `recordingAudioActive` during a recording is emitted as it happens: where it turns off, a camera with
+   * the camera capabilities block has ended that recording's sound by then, and a recording delegate must include no audio in the fragments it yields from
+   * then on. Each listener is called in turn and the library waits on none: a throw or a rejection is a `plugin-failure` problem on the channel of a camera
+   * with the camera capabilities block and is logged on any other camera, the next listener is still called, and the write is answered as it stands.
    */
   OPERATING_MODE_CHANGED = 'operating-mode-change',
   /**
