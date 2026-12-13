@@ -361,7 +361,7 @@ In the modern form you build no recording and no clip. The library holds each ti
   records in the order the sensor lists them. `shouldRecord` is handed the same start. `recording-ended` carries how it ended and, where a hub closed it, the
   hub's reason. Every listener hears a recording's start before its end: an end made inside a `recording-started` listener, a stop among them, is told once
   that event has reached every listener. Removing the controller there is the exception, its end told at once, before the controller drops its listeners.
-- **A hub's close with the reason TIMEOUT** also raises a `recording-timed-out` problem of its own, naming the served tier.
+- **A hub's close with the reason TIMEOUT** of a recording still open also raises a `recording-timed-out` problem of its own, naming the served tier.
 
 ### Motion
 

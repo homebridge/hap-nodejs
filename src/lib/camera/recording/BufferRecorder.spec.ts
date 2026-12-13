@@ -18,9 +18,10 @@ import type { BufferRecorder, LevelPacket, RecorderPacket, RecordingAdmission } 
 import type { ServedRecording, ServedRecordings } from './ServedRecording.js'
 
 import { Buffer } from 'node:buffer'
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { getEventListeners } from 'node:events'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
   bufferCamera,
@@ -58,6 +59,7 @@ import { HDSProtocolError, HDSProtocolSpecificErrorReason, HDSStatus, Protocols,
 import { Service } from '../../Service.js'
 import { ntpTime } from '../../util/ntp.js'
 import * as uuid from '../../util/uuid.js'
+import { cameraProblemsChannel } from '../diagnostics/problems.js'
 import { readTrackBoxEntryBytes, readTrackBoxes, readTrackBoxParameterSets, readTrackSamples, walkBoxes } from '../mp4/mp4Boxes.js'
 import { SERVED_RECORDINGS_CEILING } from './ServedRecording.js'
 
@@ -2807,8 +2809,56 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('raises no recording-timed-out and tells no second end at a hub\'s close with the reason TIMEOUT of a recording a long gap ended with the end '
-      + 'marker', async () => {
+    it.each([
+      {
+        end: (): void => {
+          vi.advanceTimersByTime(10000)
+        },
+        outcome: 'gap',
+        why: 'a long gap',
+      },
+      {
+        end: ({ camera }: Rig): void => camera.updateSourceState('away'),
+        outcome: 'cancelled',
+        why: 'the camera\'s source stated away',
+      },
+      {
+        end: (opened: Rig): void => opened.stream().write(resized(128, 72)),
+        outcome: 'failed',
+        why: 'a changed description',
+      },
+    ] as const)('leaves the hub reading the segment in progress closed as it stands on its last data event, marked as the end of the stream with no end '
+      + 'marker after it and no close, at $why', async ({ end, outcome }) => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const opened = await hubRecording()
+
+      end(opened)
+      await settle()
+
+      const data = opened.client.events(Protocols.DATA_SEND, Topics.DATA)
+      const last: Buffer = data.at(-1)!.packets[0].data
+
+      expect([
+        opened.ends.map(ended => [ended.outcome, ended.segments]),
+        data.map(({ endOfStream }) => endOfStream),
+        walkBoxes(last).boxes.map(({ type }) => type),
+        opened.client.events(Protocols.DATA_SEND, Topics.CLOSE),
+      ]).toEqual([
+        [
+          [outcome, 2],
+        ],
+        [false, false, true],
+        ['prft', 'moof', 'mdat'],
+        [],
+      ])
+      expect(segmentOf(last).video.length).toBe(80)
+    })
+
+    it('raises no recording-timed-out and tells no second end at a hub\'s close with the reason TIMEOUT of a recording a long gap ended with its last '
+      + 'fragment', async () => {
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout', 'performance'],
       })
@@ -2825,7 +2875,8 @@ describe('bufferRecorder', () => {
           reason: undefined,
         },
       ])
-      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+      expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
+      expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
       expect(alertsOf(opened).filter(({ kind }) => kind === 'recording-timed-out')).toEqual([])
     })
 
@@ -2880,8 +2931,8 @@ describe('bufferRecorder', () => {
       expect(opened.reading.packets.at(-1)).toEqual(MARKER)
     })
 
-    it('ends once as the camera\'s source is stated away, cancelled, with the end marker after its segment in progress closed as it stands, the hold '
-      + 'released and its tier\'s demand ended', async () => {
+    it('ends once as the camera\'s source is stated away, cancelled, with its segment in progress closed as it stands as its last fragment, no end '
+      + 'marker after it, the hold released and its tier\'s demand ended', async () => {
       const opened = await recording()
       const buffer = opened.buffer()!
       const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
@@ -2924,7 +2975,7 @@ describe('bufferRecorder', () => {
       ])
       expect(kept).toBe(80)
       expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, kept])
-      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+      expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
       expect(buffer.samples).toEqual([])
       expect(endsOf(opened.delegate)).toBe(1)
     })
@@ -3092,7 +3143,7 @@ describe('bufferRecorder', () => {
       await settle()
     })
 
-    it('ends once at a long gap, as a gap, with the end marker after its segment in progress closed as it stands', async () => {
+    it('ends once at a long gap, as a gap, with its segment in progress closed as it stands as its last fragment and no end marker after it', async () => {
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout', 'performance'],
       })
@@ -3112,15 +3163,61 @@ describe('bufferRecorder', () => {
           tierIds: [1],
         },
       ])
-      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+      expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
       expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
     })
 
+    it('sends no end marker after a last fragment where a subscriber of the camera\'s bare problems channel resets the camera as that fragment is '
+      + 'queued', async () => {
+      const made = rig()
+      const stream = made.stream()
+      const channel = cameraProblemsChannel(made.accessoryUUID)
+      // A subscriber on the bare channel, called inside the recorder's own work, which resets the camera against that channel's rule as the closing
+      // segment's cap problem is published: the last fragment is queued by then and the recording still open.
+      const resetAtTheCap = (message: unknown): void => {
+        if ((message as { kind?: string }).kind === 'segment-over-cap') {
+          made.camera.handleFactoryReset()
+        }
+      }
+
+      subscribe(channel, resetAtTheCap)
+      onTestFinished(() => {
+        unsubscribe(channel, resetAtTheCap)
+      })
+      initialize(stream)
+      frames(stream, 0, 1, { gop: 90, octets: 120000 })
+
+      const reading = read(made.recorder.handleRecordingStreamRequest(1))
+
+      frames(stream, 1, 89, { gop: 90, octets: 120000 })
+      await settle()
+      made.camera.updateSourceState('away')
+      await settle()
+
+      expect([
+        reading.packets.map(({ isLast }) => isLast),
+        made.ends.map(({ outcome }) => outcome),
+        reading.done,
+      ]).toEqual([
+        [false, true],
+        ['cancelled'],
+        true,
+      ])
+    })
+
+    // Told to each keeper first, the long gap closes the segment in progress as the recording's last fragment. Told to each tier table first, the demand's
+    // silence ends the run first, whose end closes that segment as any run's end does, and the long gap then finds none to send and ends with the marker.
     it.each([
-      { first: 'each keeper' },
-      { first: 'each tier table' },
-    ])('ends once as a gap 30 seconds after a reconnect told to $first first, with the end marker after the segment in progress the long gap closes',
-      async ({ first }) => {
+      {
+        first: 'each keeper',
+        last: [false, false, true],
+      },
+      {
+        first: 'each tier table',
+        last: [false, false, false, true],
+      },
+    ])('ends once as a gap 30 seconds after a reconnect told to $first first, after the segment in progress closed as it stands',
+      async ({ first, last }) => {
         vi.useFakeTimers({
           toFake: ['setTimeout', 'clearTimeout', 'performance'],
         })
@@ -3152,13 +3249,13 @@ describe('bufferRecorder', () => {
             tierIds: [1],
           },
         ])
-        expect(opened.reading.packets.at(-1)).toEqual(MARKER)
+        expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual(last)
         expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
       },
     )
 
-    it('ends once at a new initialization segment whose picture description differs, as failed, and runs on at one whose descriptions match, closing '
-      + 'its segment in progress as it stands', async () => {
+    it('ends once at a new initialization segment whose picture description differs, as failed, its segment in progress closed as it stands as its last '
+      + 'fragment, and runs on at one whose descriptions match, closing its segment in progress as it stands', async () => {
       const changed = await recording()
 
       changed.stream().write(tierStreamInitialization({
@@ -3176,7 +3273,8 @@ describe('bufferRecorder', () => {
           tierIds: [1],
         },
       ])
-      expect(changed.reading.packets.at(-1)).toEqual(MARKER)
+      expect(changed.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
+      expect(segmentsOf(changed.reading).map(({ video }) => video.length)).toEqual([120, 80])
 
       const matching = await recording()
 
@@ -3187,24 +3285,26 @@ describe('bufferRecorder', () => {
       expect(segmentsOf(matching.reading).map(({ video }) => video.length)).toEqual([120, 80])
     })
 
-    it('ends once at a new initialization segment whose picture keeps its hvcC and changes its size, as failed, with the end marker', async () => {
-      const opened = await recording()
+    it('ends once at a new initialization segment whose picture keeps its hvcC and changes its size, as failed, with its last fragment and no end marker',
+      async () => {
+        const opened = await recording()
 
-      opened.stream().write(resized(128, 72))
-      opened.recorder.acknowledgeStream(1)
-      await settle()
+        opened.stream().write(resized(128, 72))
+        opened.recorder.acknowledgeStream(1)
+        await settle()
 
-      expect(opened.ends).toEqual([
-        {
-          outcome: 'failed',
-          segments: 2,
-          sensorUUID: SENSOR_UUID,
-          streamId: 1,
-          tierIds: [1],
-        },
-      ])
-      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
-    })
+        expect(opened.ends).toEqual([
+          {
+            outcome: 'failed',
+            segments: 2,
+            sensorUUID: SENSOR_UUID,
+            streamId: 1,
+            tierIds: [1],
+          },
+        ])
+        expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
+        expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
+      })
 
     it('sends a segment whose closing keyframe arrived before an open only once that keyframe\'s fragment ends, with the sound the fragment carries after '
       + 'its keyframe, holding it at that end for the sound timed at its keyframe, a fragment behind, and sending it at the end of the next', async () => {
@@ -3267,28 +3367,30 @@ describe('bufferRecorder', () => {
         'soun',
         24000,
       ],
-    ] as const)('ends once at a new initialization segment that changes its %s\'s timescale alone, as failed, with the end marker', async (
-      _medium,
-      handler,
-      timescale,
-    ) => {
-      const opened = await recording()
+    ] as const)('ends once at a new initialization segment that changes its %s\'s timescale alone, as failed, with its last fragment and no end marker',
+      async (
+        _medium,
+        handler,
+        timescale,
+      ) => {
+        const opened = await recording()
 
-      opened.stream().write(retimed(handler, timescale))
-      opened.recorder.acknowledgeStream(1)
-      await settle()
+        opened.stream().write(retimed(handler, timescale))
+        opened.recorder.acknowledgeStream(1)
+        await settle()
 
-      expect(opened.ends).toEqual([
-        {
-          outcome: 'failed',
-          segments: 2,
-          sensorUUID: SENSOR_UUID,
-          streamId: 1,
-          tierIds: [1],
-        },
-      ])
-      expect(opened.reading.packets.at(-1)).toEqual(MARKER)
-    })
+        expect(opened.ends).toEqual([
+          {
+            outcome: 'failed',
+            segments: 2,
+            sensorUUID: SENSOR_UUID,
+            streamId: 1,
+            tierIds: [1],
+          },
+        ])
+        expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
+        expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
+      })
 
     it('ends once at a ceiling\'s trim past its place, as failed, before any media segment, closed with the reason UNEXPECTED_FAILURE and no end '
       + 'marker', async () => {
@@ -3493,8 +3595,8 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('sends the segment in progress as it stands and then the end marker at a plain long gap after the initialization segment alone, as a gap of one '
-      + 'segment', async () => {
+    it('sends the segment in progress as it stands as its last fragment, marked as the end of the stream, at a plain long gap after the initialization '
+      + 'segment alone, as a gap of one segment', async () => {
       const opened = await initialized()
 
       vi.advanceTimersByTime(10000)
@@ -3508,7 +3610,7 @@ describe('bufferRecorder', () => {
         [
           ['gap', 1],
         ],
-        [false, false, true],
+        [false, true],
         [],
       ])
     })
@@ -5858,6 +5960,48 @@ describe('bufferRecorder', () => {
         ],
         720000n,
         [Infinity],
+      ])
+    })
+
+    it('keeps a level\'s fragment on the served recording, raising no library-failure, where the camera\'s source stated away before any media segment '
+      + 'sends the segment in progress as the recording\'s first media segment and its last fragment, the hub sent nothing after it', async () => {
+      const made = rig({
+        prebuffer: 1000,
+        tierIds: [1, 2],
+      })
+
+      initialize(tierStream(made, 1))
+      initialize(tierStream(made, 2))
+      clocked(tierStream(made, 1), 0, 45, 0, 30)
+      clocked(tierStream(made, 2), 0, 45, 200, 30)
+
+      const { client, served } = await hubLevels(made)
+
+      // Three seconds of the served tier's picture, under the four-second target, and the level's beside it: no media segment has gone.
+      clocked(tierStream(made, 1), 45, 90, 0, 30)
+      clocked(tierStream(made, 2), 45, 90, 200, 30)
+      await settle()
+      made.camera.updateSourceState('away')
+      await settle()
+
+      // The closed segment opens the level's gate as the recording's first media segment, and the level's fragment from 0.2 seconds to the served end follows
+      // it, hanging from it.
+      expect([
+        client.events(Protocols.DATA_SEND, Topics.DATA).map(({ endOfStream }) => endOfStream),
+        client.events(Protocols.DATA_SEND, Topics.CLOSE),
+        made.ends.map(({ outcome, segments }) => [outcome, segments]),
+        fieldsOf(made).filter(({ kind }) => kind === 'library-failure'),
+        keptOf(served),
+      ]).toEqual([
+        [false, true],
+        [],
+        [
+          ['cancelled', 1],
+        ],
+        [],
+        [
+          [0, 18000n, 252000n],
+        ],
       ])
     })
 

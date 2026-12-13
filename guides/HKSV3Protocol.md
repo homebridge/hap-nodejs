@@ -626,7 +626,7 @@ A hub connects within about 150 milliseconds of Motion Detected rising. It reads
 
 #### The Recording A Hub Pulls
 
-The recording is fragmented MP4, sent as HAP's data stream recordings always have been: an initialization segment, then fragments, in chunks, until the hub closes the stream itself with the reason NORMAL.
+The recording is fragmented MP4, sent as HAP's data stream recordings always have been: an initialization segment, then fragments, in chunks, until the hub closes the stream with the reason NORMAL. A camera can end the stream as well, and The Upload Commands below tells what a hub does then.
 
 - The initialization segment is an `ftyp` box and a `moov` box.
 - Each fragment is a `prft` box, a `moof` box and an `mdat` box.
@@ -691,8 +691,26 @@ So a clip is always a run of whole fragments of the recording the hub just pulle
 - **A long recording is cut into clips of 300 seconds.** At exactly 300 seconds a hub writes Stop for the running clip, and 12 milliseconds later a Start under a new Session ID whose timestamp is that same instant.
 - **Apple has indicated** that this cut is the camera's to make. A session lasts 5 minutes at most, and a camera whose recording runs longer ends the session, finalizes its playlists and starts a new session under the next number. A camera that waits is cut by the hub, as above. Make the cut yourself.
 - A recording judged Should Not Record from end to end draws no upload command at all.
-- If the camera ends the recording stream itself, the hub writes its upload command at once and the clip can still be finalized.
+- **A camera that ends the recording stream itself has its clip finalized, and how it ends the stream decides what the clip keeps.** I read the first two
+  forms below after ten seconds without video, with motion pulsed rather than held.
+- An empty end of stream after the fragments, one zero byte marked as the end of the stream: the hub sent no acknowledgment and closed the stream with the
+  reason UNEXPECTED_FAILURE 73 milliseconds later. It wrote its Stop at once and the clip was finalized, but the fragment sent just before the end was never
+  judged and isn't in the clip, which the verdicts' timing above explains.
+- The last fragment itself marked as the end of the stream: the hub judged that fragment Should Record, sent no acknowledgment, and closed the stream with
+  the reason TIMEOUT 5.1 seconds later. It wrote its Stop at once, and the clip held every fragment of the recording. The hub then closed its data stream
+  connection, set up a new one and asked for the next recording about ten seconds after the end, with motion still raised.
+- The same last fragment with no pause in the video before it, the end a plugin makes: the hub judged it Should Record and kept it, and sent neither an
+  acknowledgment nor a close in the next 12 seconds, when the camera closed the stream itself. The hub wrote its Stop 14 to 15 seconds after the last
+  fragment, whether the camera had closed the stream 1 second or 12 seconds after it, and the clip held every fragment of the recording. With motion
+  still raised it asked for the next recording about 19 seconds after the end, once. With motion cleared as the recording ended it asked for none.
+  In the Home app each of those clips played to its end.
+- In the Home app each of the first two clips played, and ran on into the next recording as one event, with a break where it ended.
 - After Stop, a hub asks nothing more about the clip.
+
+**In HAP-NodeJS** a recording ended by a long gap in the served tier's video, the camera's source stated away or a changed codec description sends its
+fragment in progress as it stands as its last fragment, marked as the end of the stream, with nothing after it. Where no fragment is in progress, as
+where the stream failed before a long gap, and at the library's other ends of a recording, it sends the empty end of stream after a fragment, or closes
+the stream with a reason.
 
 **In HAP-NodeJS** the camera ends a clip itself where its next fragment would end more than 300 seconds after the clip's start, and carries the recording on at
 once in a new clip. A hub's Start under a new Session ID inside that new clip joins it, and is answered its Clip ID. A level's segment goes in the clip of
@@ -891,6 +909,7 @@ What the far end does when a camera says no, or gets something wrong.
 | Refuses a recording with Not Allowed                                                                                                  | Every hub in the home asks once for that motion.                                                                                                               |
 | Refuses a recording with Busy                                                                                                         | One hub asks once.                                                                                                                                             |
 | Answers a recording's open with success, then an empty end of stream                                                                  | The hub neither acknowledges nor closes it.                                                                                                                    |
+| Ends a recording after its fragments with an empty end of stream                                                                      | The hub closes it with UNEXPECTED_FAILURE at once, and the fragment sent just before the end is left out of the clip.                                          |
 | Declines a snapshot, or doesn't answer one                                                                                            | The stream is closed, and no snapshot shows.                                                                                                                   |
 | Uploads nothing after a Start                                                                                                         | No clip appears, whatever the hub decided.                                                                                                                     |
 | Uploads over HTTP/1.1, by `POST`, or with a plain `User-Agent`                                                                        | 426, 404 and 400.                                                                                                                                              |
@@ -1136,6 +1155,12 @@ All from my home, my network and my hubs. They show the pace of things and promi
 | Motion Detected                       | The Start command                                                 | Typically 2 to 4 seconds                                  |
 | The hub's request for a recording     | Its TIMEOUT close, when no fragment comes                         | 16 to 17 seconds                                          |
 | A recording that timed out            | The hub's second request, with motion still raised                | 5 seconds                                                 |
+| An empty end of stream after video    | The hub's UNEXPECTED_FAILURE close                                | 73 milliseconds                                           |
+| A last fragment after a pause         | The hub's TIMEOUT close                                           | 5.1 seconds                                               |
+| A last fragment with no pause         | The hub's close                                                   | None in 12 seconds, when the camera closed the stream     |
+| A last fragment with no pause         | The hub's Stop                                                    | 14 to 15 seconds                                          |
+| A camera's end after a pause          | The hub's next request                                            | 8 to 10 seconds                                           |
+| A camera's end with no pause          | The hub's next request, with motion still raised                  | 19 seconds                                                |
 | The hub closing a recording           | The Stop command                                                  | 5 to 38 milliseconds                                      |
 | A clip's Start                        | A forced cut to a new clip, the hub's or the camera's own         | The hub's at 300 seconds, the camera's at most 300        |
 | A viewer at home reading the database | Its Setup Endpoints write                                         | 50 to 70 milliseconds                                     |
