@@ -8962,8 +8962,8 @@ describe('cMAFRecordingManagement', () => {
       const SERVED = 2
 
       /* A clip uploading the first of the fragments a recording served, each judged Should Record, when the camera's source is stated away, and its Clip
-       * ID. The recorder ends its recording at the statement with the end marker, which a row acknowledges as the hub does where it reads the clip to its
-       * end.
+       * ID. The recorder ends its recording at the statement, its data events ending with one marked as the end of the stream, which a row acknowledges as
+       * HAP has a hub acknowledge an end of stream.
        */
       async function uploadingAway(clip: WiredClip): Promise<bigint> {
         await stream(clip, SERVED)
@@ -8980,7 +8980,7 @@ describe('cMAFRecordingManagement', () => {
         return clipID
       }
 
-      // The hub acknowledges the recording's end marker, which closes the recording its stream served.
+      // The hub acknowledges the recording's end of stream, which closes the recording its stream served.
       async function acknowledged(clip: WiredClip): Promise<void> {
         await eventually(() => expect(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream).toBe(true))
         clip.client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
@@ -9156,7 +9156,8 @@ describe('cMAFRecordingManagement', () => {
       ])
     })
 
-    it('serves a recording its recorder ends with the end marker whole and usable, a clip on it finalizing at its last fragment with Session Stop', async () => {
+    it('serves a recording its recorder ends at a long gap with its last fragment whole and usable, a clip on it finalizing at that fragment with Session '
+      + 'Stop', async () => {
       const segments = 2
 
       await using clip = await wiredClip()
@@ -9170,7 +9171,7 @@ describe('cMAFRecordingManagement', () => {
       const clipID = await startAt(clip, placeOf(clip, 0))
       const recorder = clip.camera.recordingManagement!.delegate as BufferRecorder
 
-      // The recorder ends the recording itself with the end marker at a long gap, after the segment in progress it closes as it stands.
+      // The recorder ends the recording itself at a long gap, the segment in progress it closes as it stands sent as its last fragment.
       recorder.lapsed()
       await eventually(() => expect(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream).toBe(true))
       clip.client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })

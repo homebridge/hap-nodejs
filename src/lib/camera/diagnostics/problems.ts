@@ -89,7 +89,7 @@ export type CameraProblem = {
   readonly tierId: number
 } | {
   /**
-   * A hub's close of a recording with the reason TIMEOUT.
+   * A hub's close with the reason TIMEOUT of a recording still open.
    */
   readonly kind: 'recording-timed-out'
   /**
@@ -201,8 +201,8 @@ export type CameraProblem = {
  * - `recording-declined`: a hub's recording was declined by a camera whose served tier is buffered, that tier's camera buffer not being ready to
  *   serve it, naming that tier, its `cause` naming why: `buffer-filling` while the buffer does not yet hold the prebuffer, or `undecodable-keyframe` for a
  *   stream that carries a keyframe without its parameter sets.
- * - `recording-timed-out`: a hub closed a recording with the reason TIMEOUT, which a hub gives when no segment of the recording reached it in time,
- *   naming the served tier, whose stream the hub pulls, its `cause` naming what the recording had not sent: `no-picture` for one still waiting whose
+ * - `recording-timed-out`: a hub closed a recording still open with the reason TIMEOUT, which a hub gives when no segment of the recording reached it in
+ *   time, naming the served tier, whose stream the hub pulls, its `cause` naming what the recording had not sent: `no-picture` for one still waiting whose
  *   stream handed over no picture, `no-keyframe` for one still waiting whose stream handed over no keyframe a decoder can read, or `no-segment` for one
  *   that opened and sent no media segment, and absent once a media segment had left.
  * - `plugin-failure`: a function of the plugin's threw, rejected, did not settle within its bound, or answered a value the library cannot use, a failure

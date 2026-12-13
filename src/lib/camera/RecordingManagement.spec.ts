@@ -1085,6 +1085,27 @@ describe('RecordingManagement', () => {
       expect(dataEvents(client).map(({ packets: [{ data }] }) => data)).toEqual(packets)
     })
 
+    it('ends a delegate\'s stream at its packet marked last, sending nothing the delegate yields after it', async () => {
+      const packets = [
+        packet(100),
+        packet(100, true),
+        packet(100),
+      ]
+      const delegate = recordingDelegate(async function* () {
+        yield* packets
+      })
+      const management = recordingCamera(delegate)
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+
+      open(client)
+      await settle()
+
+      expect(dataEvents(client).map(({ endOfStream, packets: [{ data }] }) => [data, endOfStream])).toEqual([
+        [packets[0].data, false],
+        [packets[1].data, true],
+      ])
+    })
+
     it('writes its own producer reference time box before each fragment, with a capability camera\'s box writing turned on', async () => {
       const [muxed, first, muxedSecond] = skeletonPackets()
       // The skeleton's packets without the muxer's own producer reference time boxes, as the library's recorder writes none.

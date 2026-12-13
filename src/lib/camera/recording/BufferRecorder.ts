@@ -234,15 +234,16 @@ interface AdmittedRecording {
   readonly tier: TierBuffer
 }
 
-// What an open recording reaches in its recorder: the problem of a segment that reached the cap, and its own end.
+// What an open recording reaches in its recorder: the problem of a segment that reached the cap, and its own end, marked unless the end's own closing sent
+// the recording's last fragment.
 interface RecordingRoutes {
   readonly capped: () => void
-  readonly end: (outcome: CameraRecordingOutcome) => void
+  readonly end: (outcome: CameraRecordingOutcome, marked?: boolean) => void
 }
 
 // One segment as an open recording cuts it: its pictures from its opening keyframe and the duration it writes for each, its sound, the keyframe the next
-// segment opens on, absent for a segment closed as it stands, whether it reached the cap, and for a segment closed as it stands the end of its sound on
-// the stream's sound ticks, which its last sound ends no later than.
+// segment opens on, absent for a segment closed as it stands, whether it reached the cap, for a segment closed as it stands the end of its sound on the
+// stream's sound ticks, which its last sound ends no later than, and whether it is the recording's last fragment, which an end closes as it stands.
 interface Segment {
   readonly pictures: readonly BufferedSample[]
   readonly durations: readonly number[]
@@ -250,10 +251,11 @@ interface Segment {
   readonly next?: BufferedSample
   readonly overCap: boolean
   readonly end?: bigint
+  readonly last?: boolean
 }
 
-// The end of a recording the recorder ends itself once it has sent a media segment: one zero octet marked last, which ends the stream after the segments
-// a hub took.
+// The end of a recording the recorder ends itself after a media segment, where the end's own closing sent no last fragment: one zero octet marked last,
+// which ends the stream after the packets already queued.
 function endMarker(): RecordingPacket {
   return {
     data: Buffer.alloc(1),
@@ -1079,7 +1081,8 @@ class LevelWriter implements BufferPlace {
  * times on the recording rise as the stream's own do, which the stream reader holds within a run, and across a run's end.
  *
  * The end of a run closes the segment in progress as it stands, and so does an end the stream caused before the recording ends: the camera's source
- * stated away, a long gap or a new description that does not match. The segment's sound ends at the least decode time the next run's first sound can take
+ * stated away, a long gap or a new description that does not match, whose closed segment goes as the recording's last fragment, marked as the end of
+ * the stream, queued at the place every segment takes. The segment's sound ends at the least decode time the next run's first sound can take
  * on the recording, the picture's end on the sound's timescale: a sound standing there or after is left out, and the last sound carried ends no later,
  * since no later sample of the run follows it. Such a segment spans no more than the camera buffer's longest reach at the recording's prebuffer, which a
  * segment cut at a keyframe keeps within already, the buffer dropping a keyframe its newest picture reaches back past: its newest picture's stand-in is
@@ -1091,8 +1094,9 @@ class LevelWriter implements BufferPlace {
  * clock its first picture was taken at. The queue's octets, every video level's packets among them, are held to the camera's limit on recorded video,
  * `SERVED_RECORDINGS_CEILING`: a queue that passes it, the backlog of a hub that reads slowly, ends the recording as failed, as a displacement of its
  * place does, in the microtask after the turn that queued the packet, since a writer may still be inside its own step. An end the recorder makes itself
- * ends its iterable with the end marker once a media segment has gone, and before any, the recording waiting or opened on its initialization segment
- * alone, with a throw naming the close's reason, which the recording stream turns into a close to the hub.
+ * whose closing sent no last fragment ends its iterable with the end marker once a media segment has gone, and before any, the recording waiting or
+ * opened on its initialization segment alone, with a throw naming the close's reason, which the recording stream turns into a close to the hub. One
+ * whose closing sent the last fragment ends its iterable with nothing more once the level packets queued behind that fragment are read.
  *
  * Beside it the recording writes each recorded tier but the served one as a video level, telling each level of every run it opens, every segment it sends
  * and every end, and keeping the timeline the levels read: each run's opening keyframe and picture time, a mark of each of the run's keyframes, and how far
@@ -1120,6 +1124,9 @@ class OpenRecording implements BufferPlace {
   private finished?: { readonly close?: HDSProtocolSpecificErrorReason, readonly marked: boolean }
   // The failsafe's timer, which ends a recording still waiting for its first keyframe, absent where the recording's serve armed none.
   private failsafe?: ReturnType<typeof setTimeout>
+  // Whether the recording has queued its last fragment. No end marker follows one, whatever ends the recording: an end made as that fragment is queued,
+  // by a subscriber of a bare diagnostics channel that calls back into the camera against that channel's rule, is the one no caller's mark covers.
+  private lastSent = false
   // Resolves the wait of the recording's iterable for its next packet.
   private wake?: () => void
   // The decode time the stream's own times give the next picture the recording sends, in the picture's timescale, from zero at the recording's first.
@@ -1296,8 +1303,9 @@ class OpenRecording implements BufferPlace {
   }
 
   /* A new description of a track the recording carries that does not match ends the recording, since it would need a second initialization segment,
-   * after the segment in progress closed as it stands, written under the description the recording opened on while the buffer still holds its run. A
-   * waiting recording takes a new description as its first, and it ends nothing.
+   * after the segment in progress closed as it stands and sent as its last fragment, written under the description the recording opened on while the
+   * buffer still holds its run. The end is marked only where that close sent nothing. A waiting recording takes a new description as its first, and it
+   * ends nothing.
    */
   describing(tracks: Mp4StreamTracks): void {
     const { opened } = this
@@ -1307,8 +1315,9 @@ class OpenRecording implements BufferPlace {
     }
 
     if (!matches(opened.video, tracks.video) || ((opened.audio !== undefined) && !matches(opened.audio, tracks.audio))) {
-      this.closeAsItStands()
-      this.routes.end('failed')
+      const last = this.closeAsItStands(true)
+
+      this.routes.end('failed', !last)
     }
   }
 
@@ -1325,15 +1334,16 @@ class OpenRecording implements BufferPlace {
   }
 
   /* Closes the segment in progress as it stands, from the place's keyframe to the newest picture the buffer took, bounded at the longest reach, the sound
-   * that would stand at or past the end of its sound dropped, which is why its last sound ends no later than its picture's end. The call does nothing for
-   * a place that holds no keyframe. A segment whose pictures span no time is dropped whole, since a later run's first picture would take its picture's
-   * decode time.
+   * that would stand at or past the end of its sound dropped, which is why its last sound ends no later than its picture's end, and answers whether it
+   * sent a segment. A close for the recording's end, `last`, sends it as the recording's last fragment, marked as the end of the stream. The call sends
+   * nothing for a place that holds no keyframe. A segment whose pictures span no time is dropped whole, since a later run's first picture would take its
+   * picture's decode time.
    */
-  closeAsItStands(): void {
+  closeAsItStands(last = false): boolean {
     const open = this.keyframe
 
     if (open === undefined) {
-      return
+      return false
     }
 
     const { pictures: walked, sounds } = this.stretch(open)
@@ -1344,7 +1354,7 @@ class OpenRecording implements BufferPlace {
       this.droppedSamples += walked.length + sounds.length
       this.keyframe = undefined
       this.sentUpTo = undefined
-      return
+      return false
     }
 
     const end = this.soundEnd(open, this.pictureTime + span)
@@ -1354,21 +1364,26 @@ class OpenRecording implements BufferPlace {
     this.send({
       durations,
       end,
+      last,
       overCap: segmentOctets(pictures, pictures.length, carried, carried.length) >= SEGMENT_CAP,
       pictures,
       sounds: carried,
     })
+
+    return true
   }
 
   displaced(): void {
     this.routes.end('failed')
   }
 
-  /* Ends the recording's packets after the whole segments already queued, and gives up its place in the buffer, which falls back to its span at once. An
-   * end the recorder makes itself is read from what the hub has received once the end's own closing has run: after a media segment its packets end with
-   * the end marker, and before any with a close naming CANCELLED for an end cancelled and UNEXPECTED_FAILURE for any other, since a hub leaves a stream
-   * open that brings the end marker alone, and the close frees it at once. Every level ends with it, its last packets queued ahead of the finish, and gives
-   * its place up in the same turn.
+  /* Ends the recording's packets after the packets already queued, and gives up its place in the buffer, which falls back to its span at once. A marked
+   * end, one the recorder makes itself whose own closing sent no last fragment, is read from what the hub has received once that closing has run: after a
+   * media segment its packets end with the end marker, which a hub closes at once as an unexpected failure, leaving the fragment sent just before it
+   * unjudged, and before any with a close naming CANCELLED for an end cancelled and UNEXPECTED_FAILURE for any other, since a hub leaves open a stream
+   * that sends the end marker and no media segment, and the close frees it at once. An end not marked, a hub's own or one whose closing sent the
+   * recording's last fragment, adds nothing after the packets queued. Every level ends with it, its last packets queued ahead of the finish, and gives its
+   * place up in the same turn.
    */
   finish(outcome: CameraRecordingOutcome, marked: boolean): void {
     const sent = this.segments > 0
@@ -1383,7 +1398,7 @@ class OpenRecording implements BufferPlace {
             ? HDSProtocolSpecificErrorReason.CANCELLED
             : HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE
         : undefined,
-      marked: marked && sent,
+      marked: marked && sent && !this.lastSent,
     }
     // Every end of a recording passes here, which is why this one clear leaves no end with the failsafe standing.
     clearTimeout(this.failsafe)
@@ -1629,9 +1644,9 @@ class OpenRecording implements BufferPlace {
    * its packet states and the last sound of a segment closed as it stands ending no later than the segment's end. A run's lone sound whose length nothing
    * tells, neither the stream, its packet nor a sound sent before it, is dropped: every sound the recording writes lasts some time. The place moves to the
    * next segment's keyframe, or waits for the next keyframe after a segment a run's end closed as it stands, and the recording ends after a segment any
-   * other end closes as it stands.
+   * other end closes as it stands, which is queued marked last as its last fragment, as every segment is queued, the levels' gate opening behind it.
    */
-  private send({ durations, end, next, overCap, pictures, sounds }: Segment): void {
+  private send({ durations, end, last = false, next, overCap, pictures, sounds }: Segment): void {
     const [open] = pictures
     const pictureTime = this.pictureTime
     const offset = this.soundOffset(open)
@@ -1679,9 +1694,10 @@ class OpenRecording implements BufferPlace {
         sequenceNumber: this.sequenceNumber++,
         video: { decodeTime: pictureTime, samples: video },
       }),
-      isLast: false,
+      isLast: last,
       wallClock: this.buffer.takenAt(open),
     })
+    this.lastSent ||= last
     // The segment is counted and its pictures' time taken together, once it is queued: the length the end reports is that of the segments it counts. The
     // levels read the picture time sent through, and the run's first segment opens the gate their packets wait behind.
     this.pictureTime = pictureTime + BigInt(durations.reduce((total, duration) => total + duration, 0))
@@ -1753,14 +1769,17 @@ class OpenRecording implements BufferPlace {
  * by a tier on demand, makes no admission decision and ends no recording, and each run of it that ends while its recording goes on is told on one
  * `level-ended` debug event naming its tier and its cause.
  *
- * A recording ends once, after its last whole segment, its `recording-ended` emitted as the end is decided: at the hub's acknowledgement or close, a close
- * telling the reason the hub named and a close with the reason TIMEOUT raising one `recording-timed-out` problem, and at an end the recorder makes itself,
- * at recording no longer allowed or the camera going out of service, a reset or a removal, a long gap, a change of a carried track's description, a
- * ceiling's trim past its place, a throw from its own reading of the buffer, which takes its place off, and the failsafe's end of a recording still
- * waiting. An end the recorder makes itself yields the end marker after a media segment, and before any, whatever the supply, a close naming a reason. An end
- * the stream caused, the camera's source stated away while recording is still allowed and the accessory published, a long gap or a change of a carried
- * track's description, comes after the segment in progress closed as it stands, as a run's end closes it, a segment held for its sound with what
- * follows it, and every other end, a hub's among them, drops that segment, a held one with it.
+ * A recording ends once, its `recording-ended` emitted as the end is decided: at the hub's acknowledgment or close, a close telling the reason the hub
+ * named and a close with the reason TIMEOUT raising one `recording-timed-out` problem; at the recording stream's own close, HomeKit Camera Active turned
+ * off closing it as not allowed ahead of the recorder's own stop, its connection staying full for the close wait or its loop failing, and at its
+ * connection's close; and at an end the recorder makes itself: recording no longer allowed or the camera going out of service, a reset or a removal, a
+ * long gap, a change of a carried track's description, a ceiling's trim past its place, a throw from its own reading of the buffer, which takes its place
+ * off, its queue passing the camera's limit on recorded video, and the failsafe's end of a recording still waiting. An end the stream caused, the camera's
+ * source stated away while recording is still allowed and the accessory published, a long gap or a change of a carried track's description, closes the
+ * segment in progress as it stands, as a run's end closes it, a segment held for its sound with what follows it, and sends it as the recording's last
+ * fragment, marked as the end of the stream, with nothing after it. Every other end drops that segment, a held one with it, and every other end the
+ * recorder makes itself, one the stream caused that finds no segment to send among them, yields the end marker after a media segment, and before any,
+ * whatever the supply, a close naming a reason.
  *
  * Every listener hears a recording's start before its end. An end decided while `recording-started` is told, a stop or a factory reset made in one of
  * its listeners among them, keeps that moment for its debug event and any problem, and its `recording-ended` is told as the event returns, before
@@ -1997,8 +2016,8 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       prebuffer,
       routes: {
         capped: () => this.capped(served),
-        end: (outcome) => {
-          this.end(recording, outcome, true)
+        end: (outcome, marked = true) => {
+          this.end(recording, outcome, marked)
         },
       },
       sound: () => policy.recordingAudioActive,
@@ -2144,11 +2163,12 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
   }
 
   /**
-   * Ends a recording that has opened at the long gap, after its segment in progress closed as it stands, which the served tier's keeper alone tells of
-   * once the long-gap time passes since the last picture it read from the tier's buffer, while the buffer still holds the run. That order rests on the
-   * keeper reading each picture first, inside the buffer's take and before the tier's demand moves its own clock on, and on a reconnect telling each keeper
-   * before each tier table: at the deadline the keeper's clock and the demand's share, the gap is told before the demand's end empties the buffer. A
-   * recording that still waits is left waiting, since it has sent no video a gap could describe, and its failsafe ends it at its own time.
+   * Ends a recording that has opened at the long gap, after its segment in progress closed as it stands and sent as its last fragment, which the served
+   * tier's keeper alone tells of once the long-gap time passes since the last picture it read from the tier's buffer, while the buffer still holds the
+   * run. That order rests on the keeper reading each picture first, inside the buffer's take and before the tier's demand moves its own clock on, and on a
+   * reconnect telling each keeper before each tier table: at the deadline the keeper's clock and the demand's share, the gap is told before the demand's
+   * end empties the buffer. A recording that still waits is left waiting, since it has sent no video a gap could describe, and its failsafe ends it at its
+   * own time.
    */
   lapsed(): void {
     const { recording } = this
@@ -2157,8 +2177,9 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       return
     }
 
-    this.closeSegment()
-    this.end(recording, 'gap', true)
+    const last = this.closeSegment()
+
+    this.end(recording, 'gap', !last)
   }
 
   /**
@@ -2189,37 +2210,41 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
   }
 
   /* Recording is no longer allowed or the camera went out of service, or the camera resets or is removed: the stop is counted and an open recording ends
-   * as cancelled, after its segment in progress closed as it stands where the camera's source alone took the camera out of service, and without it at
-   * every other stop. The caller releases the keepers' recording reason after the stop: the buffer still holds the run as the segment closes.
+   * as cancelled, after its segment in progress closed as it stands and sent as its last fragment where the camera's source alone took the camera out of
+   * service, and without it at every other stop. The caller releases the keepers' recording reason after the stop: the buffer still holds the run as the
+   * segment closes.
    */
   private stop(sourceAway = false): void {
     this.stops++
 
-    if (sourceAway) {
-      this.closeSegment()
-    }
+    const last = sourceAway && this.closeSegment()
 
-    this.end(this.recording, 'cancelled', true)
+    this.end(this.recording, 'cancelled', !last)
   }
 
-  /* Closes the open recording's segment in progress as it stands, and does nothing where no recording is open. An end the stream caused, the camera's
-   * source stated away, a long gap or a changed description, serves the segment in progress before the end marker, which means the recording keeps the event's
-   * last seconds. An end the user or HomeKit asked for drops that segment. The source's close and the gap's run here, through the reporter's guard as the
-   * library's failure, since the keeper calls the gap's end from a timer with no guard of its own and the stop runs inside the recompute a statement of
-   * the source makes: a throw raises one library-failure problem, and the caller goes on to end the recording with its marker, without that segment. A
-   * changed description's close runs inside the buffer's own guarded step.
+  /* Closes the open recording's segment in progress as it stands and sends it as the recording's last fragment, marked as the end of the stream, and
+   * answers whether it sent one, sending nothing where no recording is open. An end the stream caused, the camera's source stated away, a long gap or a
+   * changed description, sends that segment, which means the recording keeps the event's last seconds and a hub judges the fragment it ends on, and the
+   * end that follows is marked only where nothing was sent. An end the user or HomeKit asked for drops that segment. The source's close and the gap's
+   * run here, through the reporter's guard as the library's failure, since the keeper calls the gap's end from a timer with no guard of its own and the
+   * stop runs inside the recompute a statement of the source makes: a throw raises one library-failure problem and sends nothing, and the caller goes on
+   * to end the recording with its marker, without that segment. A changed description's close runs inside the buffer's own guarded step.
    */
-  private closeSegment(): void {
+  private closeSegment(): boolean {
     const { recording } = this
 
     if (recording === undefined) {
-      return
+      return false
     }
 
     const { reporter, sensorUUID, served } = this.options
+    let last = false
 
-    reporter.guard('library-failure', () => recording.closeAsItStands(),
-      `The recording of ${this.servedName} failed to close its segment in progress and ends without that segment`, { sensorUUID, tierId: served })
+    reporter.guard('library-failure', () => {
+      last = recording.closeAsItStands(true)
+    }, `The recording of ${this.servedName} failed to close its segment in progress and ends without that segment`, { sensorUUID, tierId: served })
+
+    return last
   }
 
   // Releases the recording reason of each keeper given, in the order of its list.
