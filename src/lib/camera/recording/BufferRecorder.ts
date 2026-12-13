@@ -109,8 +109,8 @@ export interface BufferRecorderOptions {
    */
   readonly motion: () => boolean
   /**
-   * The camera's operating-mode policy, whose recording state and in-service fact the keepers' recording reason follows, and whose in-service fact and
-   * Recording Audio Active an open reads.
+   * The camera's operating-mode policy, whose recording state and in-service fact the keepers' recording reason follows, whose in-service fact an open
+   * reads, and whose Recording Audio Active each recording reads as it opens, a turn off during it ending its sound for the rest of it.
    */
   readonly policy: OperatingModePolicy
   /**
@@ -304,8 +304,9 @@ function matches(carried: Mp4StreamTrack, track: Mp4StreamTrack | undefined): bo
     : (right !== undefined) && left.equals(right)
 }
 
-// What a recording opened on, set once at its opening: its picture's description, its sound, absent for a recording without sound, and the longest a
-// segment closed as it stands spans, in the picture's ticks rounded down: the camera buffer's longest reach at the recording's prebuffer.
+// What a recording opened on, set at its opening: its picture's description, its sound, absent for a recording without sound and taken off for good where
+// Recording Audio Active turns off during it, and the longest a segment closed as it stands spans, in the picture's ticks rounded down: the camera buffer's
+// longest reach at the recording's prebuffer.
 interface OpenedTracks {
   readonly audio?: Mp4StreamAudioTrack
   readonly longest: bigint
@@ -1058,7 +1059,9 @@ class LevelWriter implements BufferPlace {
  * buffer not yet ready, at the first keyframe the buffer opens on while it is ready, a keyframe whose units and description hold HEVC's parameter sets. Until
  * then it waits: its place holds no keyframe, a new description is its first and ends nothing, a keyframe a decoder cannot read is passed over, and its
  * length reads 0. A recording its serve leaves waiting holds the failsafe, one timer that ends it as failed `DELEGATE_CALL_TIMEOUT` after the hub's open
- * whatever its stream does, cleared at its opening and at its finish, which every end of a recording passes through.
+ * whatever its stream does, cleared at its opening and at its finish, which every end of a recording passes through. It carries the stream's sound where
+ * Recording Audio Active reads on as it opens, and the setting's turn off ends that sound for the rest of the recording: each segment written from then
+ * on, the one in progress among them, carries none, and the initialization segment already sent still declares the track.
  *
  * It cuts each segment at a keyframe, from the place on: at the first keyframe at or past the segment target from the opening one, or earlier at the last
  * keyframe once the segment would reach the cap, and a stretch between two keyframes that alone reaches the cap at the keyframe that closes it, with one
@@ -1102,8 +1105,8 @@ class OpenRecording implements BufferPlace {
   // The media segments sent, which the recording's end reports.
   segments = 0
   private readonly buffer: TierBuffer
-  // Whether the recording carries the stream's sound, as Recording Audio Active read at the hub's open.
-  private readonly sound: boolean
+  // Reads Recording Audio Active as it stands, which decides at the recording's open whether it carries the stream's sound.
+  private readonly sound: () => boolean
   private readonly prebuffer: number
   // What the recording opened on, absent while it waits.
   private opened?: OpenedTracks
@@ -1141,7 +1144,7 @@ class OpenRecording implements BufferPlace {
     readonly levels: readonly { readonly buffer: TierBuffer, readonly prebuffer: number, readonly routes: LevelRoutes }[]
     readonly prebuffer: number
     readonly routes: RecordingRoutes
-    readonly sound: boolean
+    readonly sound: () => boolean
     readonly streamId: number
   }) {
     this.timeline = new ServedTimeline(buffer)
@@ -1164,14 +1167,15 @@ class OpenRecording implements BufferPlace {
 
   /* Opens the recording at a keyframe the buffer opens on, its initialization segment queued first and written from that keyframe, which carries the
    * parameter sets of a stream whose header holds none, as the buffer's readiness found in its head. The recording carries the stream's sound where
-   * Recording Audio Active read on at the open and the stream describes a sound track.
+   * Recording Audio Active reads on as it opens, at the hub's open where the buffer is ready and otherwise at the keyframe it waits for, and the stream
+   * describes a sound track.
    */
   open(head: BufferedSample, video: Mp4StreamVideoTrack): void {
     // The one place a waiting recording stops waiting, which is why the failsafe is cleared here: its fire carries no check of its own, and a timer left
     // standing would end a recording that has opened.
     clearTimeout(this.failsafe)
 
-    const audio = this.sound
+    const audio = this.sound()
       ? this.buffer.tracks?.audio
       : undefined
 
@@ -1193,6 +1197,16 @@ class OpenRecording implements BufferPlace {
   // Sends the segments the buffer already holds whole, once the recording has begun.
   begin(): void {
     this.cut()
+  }
+
+  /* Ends the recording's sound at Recording Audio Active's turn off, for the rest of the recording whatever the setting reads later. Every step that cuts,
+   * holds, closes or sends a segment reads the sound track the recording opened on, and with that track gone each segment written from then on, the one
+   * in progress among them, carries no sound run and waits for none. A waiting recording is left to its open, which reads the setting as it stands then.
+   */
+  endSound(): void {
+    if (this.opened?.audio !== undefined) {
+      this.opened = { ...this.opened, audio: undefined }
+    }
   }
 
   /* Arms the failsafe of a recording its serve leaves waiting, on one unreferenced timer: the start the open asked for is cut at the same delegate bound
@@ -1718,13 +1732,15 @@ class OpenRecording implements BufferPlace {
  * declines is refused with no problem, as is one whose call stopped the recorder whatever it answered: the camera left service, even for a moment,
  * recording was turned off, the camera was switched off or manually disabled, or the camera was reset or removed. An open it admits begins a recording
  * once it is answered, told of through `recording-started` with that same start, which yields an initialization segment of the picture and, unless
- * Recording Audio Active reads off at the open, the sound, and then segments, those the buffer holds whole at once and each later one at the end of a
+ * Recording Audio Active reads off as the recording opens, the sound, and then segments, those the buffer holds whole at once and each later one at the end of a
  * fragment, once the fragment holding its closing keyframe has ended and the sound timed inside the segment has arrived, or its newest picture stands
  * `SOUND_WAIT` past that keyframe, the bound on how long a stream whose sound has stopped holds a segment back, or within `SOUND_WAIT` of the buffer's
  * longest reach, read at each picture too, which keeps a held segment's place out of the buffer's trim whatever a fragment's length. A recording served
  * from a tier on demand on a buffer that is not ready waits through every failure of its stream for the stream's first decodable keyframe, its lead-up's
  * where the stream brings one, and opens on it, and the failsafe ends a recording still waiting `DELEGATE_CALL_TIMEOUT` after the hub's open, whatever
- * its stream does. A recording served from a buffered tier opens at once and never waits, which is why no failsafe is armed for it.
+ * its stream does. A recording served from a buffered tier opens at once and never waits, which is why no failsafe is armed for it. Recording Audio
+ * Active turned off during a recording ends its sound at once and for the rest of it, even where the setting turns on again, each segment written from
+ * then on carrying none, and turned on it takes effect at the next recording.
  *
  * An admitted recording writes each recorded tier but the served one beside it as a video level from that tier's own buffer, video only and never sent to
  * a hub, which the recording stream hands to the served recording: a level begins at its first keyframe dated at or after the served run's opening
@@ -1785,7 +1801,8 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
    * recording's end, and every other move drops it. A keeper's raise calls the plugin's tierDemandStarted in the same turn, and a release calls what a
    * start registered, which means plugin code inside either can move `recordingInService`: each keeper is raised only while it reads true and released
    * only while it reads false, read at that keeper rather than once before the loop, which means a start that states the source away has no later keeper
-   * raised, and a listener of the recording's end that turns recording on again inside the stop has none released.
+   * raised, and a listener of the recording's end that turns recording on again inside the stop has none released. It subscribes Recording Audio Active
+   * too, whose turn off ends the open recording's sound at once.
    */
   configure(): void {
     const { keepers, policy } = this.options
@@ -1808,6 +1825,14 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
             keeper.release('recording')
           }
         }
+      }
+    })
+
+    // The setting turned off ends the open recording's sound for the rest of it, and turned on it takes effect at the next recording's open, which reads
+    // it then. This listener lives on the policy, as the derivation's does, and goes with it when a removal disposes the policy.
+    policy.subscribe('recordingAudioActive', (on) => {
+      if (!on) {
+        this.recording?.endSound()
       }
     })
 
@@ -1961,7 +1986,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
           this.end(recording, outcome, true)
         },
       },
-      sound: policy.recordingAudioActive,
+      sound: () => policy.recordingAudioActive,
       streamId,
     })
 

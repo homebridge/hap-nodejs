@@ -100,7 +100,7 @@ describe('global operating mode', () => {
     expect(legacyIndicator.props.adminOnlyAccess).toEqual([Access.WRITE])
   })
 
-  it('marks the legacy operating-mode fields admin-only on a recording camera and leaves recording audio unmarked', () => {
+  it('marks the legacy operating-mode fields and recording audio admin-only on a recording camera', () => {
     const { camera } = configured(legacyOptions())
     const { operatingModeService, recordingManagementService } = camera.recordingManagement!
 
@@ -108,7 +108,7 @@ describe('global operating mode', () => {
     expect(operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).props.adminOnlyAccess).toEqual([Access.WRITE])
     expect(operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).props.adminOnlyAccess).toEqual([Access.WRITE])
     expect(recordingManagementService.getCharacteristic(Characteristic.Active).props.adminOnlyAccess).toEqual([Access.WRITE])
-    expect(recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).props.adminOnlyAccess).toBeUndefined()
+    expect(recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).props.adminOnlyAccess).toEqual([Access.WRITE])
   })
 
   it('adopts a saved service with its cached values and reports no change', () => {
