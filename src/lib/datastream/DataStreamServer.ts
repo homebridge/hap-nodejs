@@ -16,6 +16,7 @@ import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as hapCrypto from '../util/hapCrypto.js'
+import { onAbort } from '../util/onAbort.js'
 import { callDelegate, callListeners, logDelegateFailure } from '../util/promise-utils.js'
 import { DataStreamParser, DataStreamReader, DataStreamWriter, Int64 } from './DataStreamParser.js'
 
@@ -1017,18 +1018,20 @@ export class DataStreamConnection extends EventEmitter {
     }
 
     return new Promise((resolve) => {
+      let registration: Disposable | undefined
+
       // Safe to run more than once: a close the socket is already emitting can still reach its listener here once an earlier listener of that close
       // aborted the signal and took it off.
       const end = (): void => {
         this.socket.off('drain', end)
         this.socket.off('close', end)
-        signal.removeEventListener('abort', end)
+        registration?.[Symbol.dispose]()
         resolve()
       }
 
       this.socket.once('drain', end)
       this.socket.once('close', end)
-      signal.addEventListener('abort', end, { once: true })
+      registration = onAbort(signal, end)
     })
   }
 

@@ -2,9 +2,10 @@ import type { TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 import type { CameraProblem } from '../diagnostics/problems.js'
 import type { Mp4TrackFragment } from '../mp4/mp4Boxes.js'
 import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
-import type { ServedFragment, ServedReader, ServedRecording } from './ServedRecording.js'
+import type { ServedFragment, ServedRecording } from './ServedRecording.js'
 
 import { Buffer } from 'node:buffer'
+import { getEventListeners } from 'node:events'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -14,7 +15,7 @@ import { detachedReporter, problemsOf } from '../../../test-utils/reporterFixtur
 import { settle } from '../../../test-utils/settle.js'
 import * as uuid from '../../util/uuid.js'
 import { ProducerReferenceTimeWriter } from './ProducerReferenceTimeWriter.js'
-import { SERVED_RECORDING_GRACE, SERVED_RECORDINGS_CEILING, ServedRecordings } from './ServedRecording.js'
+import { SERVED_RECORDING_GRACE, SERVED_RECORDINGS_CEILING, ServedReader, ServedRecordings } from './ServedRecording.js'
 
 const VIDEO: TrackFixture = { handler: 'vide', id: 1, timescale: 90000 }
 const WALL_CLOCK = Date.parse('2026-11-12T00:00:00.000Z')
@@ -377,6 +378,18 @@ describe('servedRecording', () => {
       expect(yielded[1]).toBe(recording.fragment(2))
       expect(yielded[1].bytes).toBeUndefined()
       first.end()
+    })
+
+    it('ends a reader made with a signal that has aborted already as it is made, leaving no listener on the signal, and opens one ended through the '
+      + 'recording', async () => {
+      const recording = recorded(stream(2))
+      const signal = AbortSignal.abort()
+      const made = new ServedReader(recording, 0, signal)
+      const opened = recording.read(0, signal)
+
+      expect([made.done, opened.done, getEventListeners(signal, 'abort').length]).toEqual([true, true, 0])
+      await expect(drain(made)).resolves.toEqual([])
+      await expect(drain(opened)).resolves.toEqual([])
     })
 
     it('keeps for a reader bounded at a fragment every one through it not reported sent and none past it, releasing those past it as the bound moves, '

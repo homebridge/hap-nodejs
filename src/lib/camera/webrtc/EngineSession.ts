@@ -14,6 +14,7 @@ import type { Werift } from './werift.js'
 import { Buffer } from 'node:buffer'
 
 import { AsyncDisposableStack } from '../../util/asyncDisposableStack.js'
+import { onAbort } from '../../util/onAbort.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
 import { firstSequence, marksPacket, nextSequence, RTP_HEADER_LENGTH, wireTimestamp } from '../rtp/packetRules.js'
 import { settleWithin } from '../session/settleWithin.js'
@@ -369,8 +370,8 @@ export class EngineSession {
   // Whether the session has written a debug event of a viewer's pause and resume feedback, set at the first such packet and never cleared, which means a viewer
   // that sends it every half second writes one event a session.
   private pauseMark = false
-  // The connect bound's timeout and its one listener, while the bound stands.
-  private connectBound?: { readonly expire: () => void, readonly signal: AbortSignal }
+  // The registration on the connect bound's timeout, while the bound stands.
+  private connectBound?: Disposable
 
   /**
    * Makes a session from its offer request, reading its form from the request's HAP connection.
@@ -454,10 +455,7 @@ export class EngineSession {
       return
     }
 
-    const signal = AbortSignal.timeout(CONNECT_TIMEOUT)
-
-    signal.addEventListener('abort', expire, { once: true })
-    this.connectBound = { expire, signal }
+    this.connectBound = onAbort(AbortSignal.timeout(CONNECT_TIMEOUT), expire)
     this.stack.defer(() => this.liftConnectBound())
   }
 
@@ -524,6 +522,6 @@ export class EngineSession {
     const bound = this.connectBound
 
     this.connectBound = undefined
-    bound?.signal.removeEventListener('abort', bound.expire)
+    bound?.[Symbol.dispose]()
   }
 }

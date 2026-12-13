@@ -22,6 +22,7 @@ import type {
 
 import { Buffer } from 'node:buffer'
 import { generateKeyPairSync } from 'node:crypto'
+import { getEventListeners } from 'node:events'
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
@@ -5707,6 +5708,35 @@ describe('CameraController', () => {
 
         expect(warn).not.toHaveBeenCalled()
         expect(snapshot.mock.calls.map(([, signal]) => signal.aborted)).toEqual([true, true])
+      })
+
+      it('hands the snapshot function a signal that reads aborted where its asker\'s signal has aborted already, failing the snapshot at once and '
+        + 'leaving no listener on the asker\'s signal', async () => {
+        const { camera: made, snapshot } = snapshotting()
+        const asker = new AbortController()
+        const handed: boolean[] = []
+
+        snapshot.mockImplementationOnce(async (_request, signal) => {
+          handed.push(signal.aborted)
+
+          return await deferred<Buffer>().promise
+        })
+        asker.abort()
+
+        const outcome: unknown[] = []
+
+        made.handleSnapshotRequest(360, 640, 'Front Door', undefined, asker.signal).then(() => outcome.push('answered'), (status: unknown) => outcome.push(status))
+        await settle()
+
+        expect([
+          handed,
+          outcome,
+          getEventListeners(asker.signal, 'abort'),
+        ]).toEqual([
+          [true],
+          [HAPStatus.SERVICE_COMMUNICATION_FAILURE],
+          [],
+        ])
       })
 
       it('keeps the signal of a call that answered unaborted when its asker goes and when the camera is removed after the answer', async () => {

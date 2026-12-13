@@ -6,6 +6,7 @@ import type { RecorderLevel } from './BufferRecorder.js'
 import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
 
 import { distance, ntpSpan } from '../../util/ntp.js'
+import { onAbort } from '../../util/onAbort.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
 
 const SERVED_RECORDING_DEBUG = debugChannel('HAP-NodeJS:Camera:ServedRecording')
@@ -195,6 +196,9 @@ export class ServedReader implements AsyncIterable<ServedFragment>, Disposable {
 
   private readonly signal?: AbortSignal
 
+  // The reader's registration on its signal, which comes off at its end. A signal that has aborted already ends the reader as it is made.
+  private readonly registration?: Disposable
+
   private readonly reported = new Set<number>()
 
   // The last index the reader's clip still needs, its stop as the clip last bounded it, none while the clip has bounded nothing.
@@ -206,7 +210,9 @@ export class ServedReader implements AsyncIterable<ServedFragment>, Disposable {
     this.recording = recording
     this.from = from
     this.signal = signal
-    signal?.addEventListener('abort', this.end, { once: true })
+    this.registration = (signal === undefined)
+      ? undefined
+      : onAbort(signal, this.end)
   }
 
   /**
@@ -262,7 +268,7 @@ export class ServedReader implements AsyncIterable<ServedFragment>, Disposable {
     }
 
     this.ended = true
-    this.signal?.removeEventListener('abort', this.end)
+    this.registration?.[Symbol.dispose]()
     this.recording.readerEnded(this)
   }
 
@@ -578,14 +584,18 @@ export class ServedRecording {
     }
 
     await new Promise<void>((resolve) => {
+      let registration: Disposable | undefined
+
       const wake = (): void => {
         this.waiters.delete(wake)
-        signal?.removeEventListener('abort', wake)
+        registration?.[Symbol.dispose]()
         resolve()
       }
 
       this.waiters.add(wake)
-      signal?.addEventListener('abort', wake, { once: true })
+      registration = (signal === undefined)
+        ? undefined
+        : onAbort(signal, wake)
     })
   }
 

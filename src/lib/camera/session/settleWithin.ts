@@ -1,3 +1,5 @@
+import { onAbort } from '../../util/onAbort.js'
+
 /**
  * The bound an awaited delegate call is cut at. A service runs its commands one at a time: a call that never settles would hold every later write behind
  * it.
@@ -18,17 +20,13 @@ export async function settleWithin<T>(pending: Promise<T>, signal: AbortSignal):
   let abort!: () => void
   const aborted = new Promise<undefined>((resolve) => {
     abort = () => resolve(undefined)
-    signal.addEventListener('abort', abort, { once: true })
   })
+  using registration = onAbort(signal, abort)
 
-  try {
-    return await Promise.race([
-      pending.then(value => ({ value }), () => undefined),
-      aborted,
-    ])
-  } finally {
-    signal.removeEventListener('abort', abort)
-  }
+  return await Promise.race([
+    pending.then(value => ({ value }), () => undefined),
+    aborted,
+  ])
 }
 
 /**

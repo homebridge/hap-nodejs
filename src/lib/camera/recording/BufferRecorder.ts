@@ -21,6 +21,7 @@ import { Buffer } from 'node:buffer'
 
 import { HDSProtocolError, HDSProtocolSpecificErrorReason } from '../../datastream/DataStreamServer.js'
 import { counted } from '../../util/counted.js'
+import { onAbort } from '../../util/onAbort.js'
 import { longestReach } from '../buffer/CameraBuffer.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
 import { readSampleEntryBoxes } from '../mp4/mp4Boxes.js'
@@ -1426,7 +1427,10 @@ class OpenRecording implements BufferPlace {
    * @throws HDSProtocolError naming the close's reason, once the queue is read, for an end the recorder made before any media segment went.
    */
   async* packets(signal?: AbortSignal): AsyncGenerator<RecorderPacket> {
-    signal?.addEventListener('abort', () => this.wake?.(), { once: true })
+    // The registration comes off as the iterable ends, however it ends, and a signal that has aborted already wakes nothing, the loop returning first.
+    using registration = (signal === undefined)
+      ? undefined
+      : onAbort(signal, () => this.wake?.())
 
     for (;;) {
       if (signal?.aborted === true) {
