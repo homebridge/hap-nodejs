@@ -72,9 +72,10 @@ export default antfu(
           variables: true,
         },
       ],
+      // A `using` binding that nothing reads after its declaration is still used: its scope's end disposes what it holds.
       'unused-imports/no-unused-vars': [
         'error',
-        { caughtErrors: 'none' },
+        { caughtErrors: 'none', ignoreUsingDeclarations: true },
       ],
     },
     typescript: true,

@@ -8,6 +8,7 @@ import { X509Certificate } from 'node:crypto'
 import http2 from 'node:http2'
 
 import { AsyncDisposableStack } from '../../util/asyncDisposableStack.js'
+import { onAbort } from '../../util/onAbort.js'
 import { CMAFError } from '../capabilities/cameraBuffer.js'
 import { debugChannel } from '../diagnostics/debugChannels.js'
 import { settleWithin } from '../session/settleWithin.js'
@@ -276,10 +277,12 @@ export function parsePublishingPointURL(url: string): URL {
  */
 async function connected(session: ClientHttp2Session, signal: AbortSignal, bound: AbortSignal): Promise<{ cause?: unknown, observation: Observation } | undefined> {
   return new Promise((resolve) => {
+    let registration: Disposable | undefined
+
     function end(outcome?: { cause?: unknown, observation: Observation }): void {
       session.off('connect', onConnect)
       session.off('close', onClose)
-      signal.removeEventListener('abort', onAbort)
+      registration?.[Symbol.dispose]()
       resolve(outcome)
     }
 
@@ -304,7 +307,7 @@ async function connected(session: ClientHttp2Session, signal: AbortSignal, bound
     }
 
     // A caller's own AbortSignal.timeout aborts with the same reason name as the connect bound, which is why the bound's own signal tells the two apart.
-    function onAbort(): void {
+    function onSignalAbort(): void {
       end({
         observation: {
           kind: bound.aborted ? 'connectTimeout' : 'canceled',
@@ -315,7 +318,7 @@ async function connected(session: ClientHttp2Session, signal: AbortSignal, bound
     session.once('connect', onConnect)
     session.on('error', onError)
     session.once('close', onClose)
-    signal.addEventListener('abort', onAbort, { once: true })
+    registration = onAbort(signal, onSignalAbort)
   })
 }
 
@@ -414,20 +417,9 @@ export class IngestSession implements AsyncDisposable {
 
     this.stack.adopt(session, session => closeSession(session, reporter))
 
-    if (signal === undefined) {
-      return
+    if (signal !== undefined) {
+      this.stack.use(onAbort(signal, () => this.fail(failureOf({ kind: 'canceled' }))))
     }
-
-    const onAbort = (): void => this.fail(failureOf({ kind: 'canceled' }))
-
-    if (signal.aborted) {
-      onAbort()
-
-      return
-    }
-
-    signal.addEventListener('abort', onAbort, { once: true })
-    this.stack.defer(() => signal.removeEventListener('abort', onAbort))
   }
 
   /**

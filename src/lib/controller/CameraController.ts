@@ -86,6 +86,7 @@ import { Service } from '../Service.js'
 import { counted } from '../util/counted.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { HapStatusError } from '../util/hapStatusError.js'
+import { onAbort } from '../util/onAbort.js'
 import { isThenable, logDelegateFailure } from '../util/promise-utils.js'
 import { guardValues } from '../util/valueGuard.js'
 import { DefaultControllerType } from './Controller.js'
@@ -3327,12 +3328,12 @@ export class CameraController extends EventEmitter implements SerializableContro
   }
 
   /* The fetch of one picture from the block's snapshot function, for the camera's first video sensor, handed the newest keyframe the library holds of it
-   * and a signal of the call's own, which the bound's expiry, the asker's signal, through one listener, and the controller's removal abort, and nothing
-   * else does. The call's settlement, its answer or its error, is awaited through settleWithin over that signal: the fetch settles at the first of the
-   * answer, the error and the abort, and an outcome of `undefined` is the abort alone. A rejection is a `plugin-failure` problem of the camera's unless the
-   * call's signal was aborted first.
-   * Every settle releases the bound, the listener on the asker's signal and the call's place among the pending calls, which means nothing aborts the function's
-   * signal once the fetch has settled.
+   * and a signal of the call's own, which the bound's expiry, the asker's signal, through one registration and before the function is called where it
+   * has aborted already, and the controller's removal abort, and nothing else does. The call's settlement, its answer or its error, is awaited through
+   * settleWithin over that signal: the fetch settles at the first of the answer, the error and the abort, and an outcome of `undefined` is the abort alone.
+   * A rejection is a `plugin-failure` problem of the camera's unless the call's signal was aborted first.
+   * Every settle releases the bound, the registration on the asker's signal and the call's place among the pending calls, which means nothing aborts the
+   * function's signal once the fetch has settled.
    */
   private async fetchFromFunction(
     snapshot: (request: CameraSnapshotRequest, signal: AbortSignal) => Promise<Buffer>,
@@ -3359,9 +3360,10 @@ export class CameraController extends EventEmitter implements SerializableContro
       expired = true
       call.abort()
     })
-    const abandon = (): void => call.abort()
+    using asker = (signal === undefined)
+      ? undefined
+      : onAbort(signal, () => call.abort())
 
-    signal?.addEventListener('abort', abandon, { once: true })
     this.snapshotCalls.add(call)
 
     try {
@@ -3399,7 +3401,6 @@ export class CameraController extends EventEmitter implements SerializableContro
       return answer
     } finally {
       release()
-      signal?.removeEventListener('abort', abandon)
       this.snapshotCalls.delete(call)
     }
   }
