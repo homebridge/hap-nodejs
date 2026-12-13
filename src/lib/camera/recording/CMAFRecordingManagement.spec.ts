@@ -3,7 +3,7 @@ import type { MockInstance } from 'vitest'
 import type { MockIngestAnswer, MockIngestRequest, MockIngestServerOptions } from '../../../test-utils/MockIngestServer.js'
 import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 import type { Characteristic as CharacteristicType } from '../../Characteristic.js'
-import type { CameraBufferRecordingOptions, CameraRecordingTierIds, ControllerAccessoryContext } from '../../controller/index.js'
+import type { CameraRecordingTierIds, ControllerAccessoryContext } from '../../controller/index.js'
 import type { AccessoryInformation, CameraOperatingMode, CameraRecordingManagement } from '../../definitions/index.js'
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { BufferUploadCommandRequest, CameraBufferEvent, CameraRecordingPublishingPointPayload } from '../capabilities/cameraBuffer.js'
@@ -31,13 +31,15 @@ import {
   createCameraControllerOptions,
   frames,
   handPublishedContext,
+  keptRunning,
   MockDelegate,
   mockRecordingOptions,
   mockStreamingOptions,
   motionZonesFunction,
+  recordedAlone,
+  recordingUses,
   savedMapOf,
   streamsOf,
-  tiersOf,
   twoSensorCameraOptions,
 } from '../../../test-utils/cameraFixtures.js'
 import { CertificateAuthority, signingRequestKey } from '../../../test-utils/certificateAuthority.js'
@@ -8520,23 +8522,13 @@ describe('cMAFRecordingManagement', () => {
      * Beside it, the stream its recorded tier's demand handed out, which a row writes as fragmented MP4.
      */
     function wiredCamera(prebuffer?: number): { camera: CameraController, tier: () => TierStream } {
-      const { options, stream } = bufferCamera((prebuffer === undefined)
-        ? {
-            prebuffer: false,
-            tiers: [
-              { id: 1 },
-            ],
-          }
-        : {
-            prebuffer,
-            tiers: [
-              { id: 1 },
-            ],
-          })
+      const { options, stream } = bufferCamera({ prebuffer: prebuffer ?? false })
       const [recordedSensor] = options.cameraCapabilities.videoSensors
 
+      recordedSensor.tiers = recordingUses([1])
+
       if (prebuffer === undefined) {
-        recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))
+        recordedSensor.tiers = recordedSensor.tiers.map(tier => keptRunning(tier, tier.id === 1))
       }
 
       const camera = new CameraController(options)
@@ -8748,8 +8740,14 @@ describe('cMAFRecordingManagement', () => {
 
     it('makes its management\'s target duration from the camera\'s prebuffer where it records a tier on demand beside a buffered one, and 10 seconds '
       + 'where every tier it records is on demand whatever prebuffer it states', () => {
-      const targetOf = (recording: CameraBufferRecordingOptions): number => {
-        const camera = new CameraController(bufferCamera(recording).options)
+      // The target of a camera buffering at 5000 milliseconds and recording tiers 1 and 2 alone, those given on demand.
+      const targetOf = (onDemand: readonly number[]): number => {
+        const { options } = bufferCamera({ prebuffer: 5000 })
+        const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+        recordedSensor.tiers = recordingUses([1, 2], onDemand)
+
+        const camera = new CameraController(options)
 
         cameras.push(camera)
         camera.constructServices()
@@ -8759,27 +8757,9 @@ describe('cMAFRecordingManagement', () => {
       }
 
       expect([
-        targetOf({
-          prebuffer: 5000,
-          tiers: [
-            { id: 1 },
-            { id: 2, onDemand: true },
-          ],
-        }),
-        targetOf({
-          prebuffer: 5000,
-          tiers: [
-            { id: 1, onDemand: true },
-            { id: 2 },
-          ],
-        }),
-        targetOf({
-          prebuffer: 5000,
-          tiers: [
-            { id: 1, onDemand: true },
-            { id: 2, onDemand: true },
-          ],
-        }),
+        targetOf([2]),
+        targetOf([1]),
+        targetOf([1, 2]),
       ]).toEqual([15, 15, 10])
     })
 
@@ -9304,17 +9284,10 @@ describe('cMAFRecordingManagement', () => {
 
     it('sends the hub the served fragments alone from a camera recording three tiers with sound, each one prft, one moof of both tracks\' runs and one '
       + 'mdat, and keeps each level\'s runs on the served recording', async () => {
-      const { delegate, options } = bufferCamera({
-        prebuffer: false,
-        tiers: [
-          { id: 1 },
-          { id: 2 },
-          { id: 3 },
-        ],
-      })
+      const { delegate, options } = bufferCamera({ prebuffer: false })
       const [recordedSensor] = options.cameraCapabilities.videoSensors
 
-      recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))
+      recordedSensor.tiers = recordedSensor.tiers.map(tier => keptRunning(tier, tier.id === 1))
 
       const camera = new CameraController(options)
 
@@ -9375,13 +9348,10 @@ describe('cMAFRecordingManagement', () => {
     async function wiredTiers(tierIds: CameraRecordingTierIds): Promise<Pick<ClipCamera, 'connection' | 'management' | 'mock' | 'recording'> & AsyncDisposable & {
       readonly tier: (tierId: number) => TierStream
     }> {
-      const { delegate, options } = bufferCamera({
-        prebuffer: false,
-        tiers: tiersOf(tierIds),
-      })
+      const { delegate, options } = bufferCamera({ prebuffer: false })
       const [recordedSensor] = options.cameraCapabilities.videoSensors
 
-      recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === tierIds[0] }))
+      recordedSensor.tiers = recordingUses(tierIds).map(tier => keptRunning(tier, tier.id === tierIds[0]))
 
       const camera = new CameraController(options)
 
@@ -9535,16 +9505,10 @@ describe('cMAFRecordingManagement', () => {
 
     it('uploads a camera\'s recorded tiers end to end with sound, its served Medium tier as mid and its Low tier as low, each stream line stating the bit '
       + 'rates its tier states with its sound\'s added', async () => {
-      const { delegate, options } = bufferCamera({
-        prebuffer: false,
-        tiers: [
-          { id: 2 },
-          { id: 3 },
-        ],
-      })
+      const { delegate, options } = bufferCamera({ prebuffer: false })
       const [recordedSensor] = options.cameraCapabilities.videoSensors
 
-      recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 2 }))
+      recordedSensor.tiers = recordingUses([2, 3]).map(tier => keptRunning(tier, tier.id === 2))
 
       const camera = new CameraController(options)
 
@@ -9615,6 +9579,98 @@ describe('cMAFRecordingManagement', () => {
       expect(lines.filter(line => line.startsWith('#EXT-X-STREAM-INF:')).map(line => /^#EXT-X-STREAM-INF:(BANDWIDTH=\d+,AVERAGE-BANDWIDTH=\d+),/.exec(line)![1]))
         .toEqual(['BANDWIDTH=824000,AVERAGE-BANDWIDTH=792000', 'BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000'])
       expect(lines.filter(line => line.endsWith('/index.m3u8'))).toEqual(['mid/index.m3u8', 'low/index.m3u8'])
+    })
+
+    it('uploads a tier no viewer is offered as a level of its clip under its quality, the form\'s example recording its 4K tier and its Low tier on demand '
+      + 'beside its buffered Medium tier, which it serves', async () => {
+      const { delegate, options } = bufferCamera({ prebuffer: 1 })
+      const [recordedSensor] = options.cameraCapabilities.videoSensors
+
+      // The form's example, its tier 4 on demand: tier 1 viewed alone, tier 2 recorded buffered, the served tier, and marked keepRunning, which means its
+      // buffer holds a keyframe as the hub opens, tier 3 recorded on demand and the 4K tier 4 recorded alone on demand.
+      recordedSensor.tiers = [
+        ...recordingUses([2, 3], [3]),
+        recordedAlone(true),
+      ].map(tier => keptRunning(tier, tier.id === 2))
+
+      const camera = new CameraController(options)
+
+      cameras.push(camera)
+      await publishedWith(camera)
+
+      const management = managementOf(camera)
+      const connection = buildEmitterConnection()
+
+      await using mock = await MockIngestServer.start({ clientCAs: authority.pem })
+
+      await writeCertificate(management, await certify(management, connection), connection)
+      await writeKey(management, CAMERA_KEY, connection)
+      await writePoint(management, {
+        serverCACertificates: [
+          {
+            certificate: new X509Certificate(INGEST_CERTIFICATES.serverCA).raw,
+          },
+        ],
+        url: mock.url,
+      }, connection)
+
+      const begin = vi.spyOn(feedOf(camera), 'begin')
+      // Each recorded tier's stream states its picture's decode time zero at one synthetic wall clock, which lines each level's keyframes up with the served
+      // tier's.
+      const clock = ntpTime(Date.parse('2026-12-01T00:00:00.000Z'))
+      const [served] = streamsOf(delegate, 2)
+
+      served.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: false }))
+      frames(served, 0, 2, { clock, sound: false })
+
+      await pull(camera)
+
+      const recording = begin.mock.results[0].value as ServedRecording
+      const clip = {
+        connection,
+        management,
+        mock,
+        recording,
+      }
+
+      // Each stream the open started, one for each tier the camera records on demand, written from the served tier's first keyframe on.
+      for (const stream of streamsOf(delegate).filter(started => started !== served)) {
+        stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: false }))
+        frames(stream, 0, 2 * SEGMENT_FRAMES + 1, { clock, sound: false })
+      }
+
+      frames(served, 2, 2 * SEGMENT_FRAMES + 1, { clock, sound: false })
+      await eventually(() => expect([3, 4].map(tierId => recording.levels.get(tierId)?.at(-1)?.fragments.length)).toEqual([2, 2]))
+      await judge(clip, 0)
+
+      const clipID = await startAt(clip, placeOf(clip, 0))
+
+      await judge(clip, 1)
+      await stopAt(clip, endOf(clip, 1))
+
+      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+
+      const lines = body(clip, 'session_1/index.m3u8').toString().split('\n')
+
+      expect([
+        lines.filter(line => line.endsWith('/index.m3u8')),
+        lines.filter(line => line.startsWith('#EXT-X-STREAM-INF:')).map(line => /^#EXT-X-STREAM-INF:(BANDWIDTH=\d+,AVERAGE-BANDWIDTH=\d+),/.exec(line)![1]),
+        foldersOf(paths(clip).filter(path => !path.endsWith('.m3u8'))),
+      ]).toEqual([
+        ['mid/index.m3u8', 'high/index.m3u8', 'low/index.m3u8'],
+        ['BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000', 'BANDWIDTH=5000000,AVERAGE-BANDWIDTH=4500000', 'BANDWIDTH=190000,AVERAGE-BANDWIDTH=180000'],
+        foldersOf([
+          'session_1/mid/mid.init',
+          'session_1/high/high.init',
+          'session_1/low/low.init',
+          'session_1/mid/segment_1001.m4s',
+          'session_1/high/segment_1001.m4s',
+          'session_1/low/segment_1001.m4s',
+          'session_1/mid/segment_1002.m4s',
+          'session_1/high/segment_1002.m4s',
+          'session_1/low/segment_1002.m4s',
+        ]),
+      ])
     })
 
     it('resumes a paused clip on a later recording its recorder serves, sending that recording\'s initialization segment after a discontinuity', async () => {

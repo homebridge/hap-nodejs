@@ -18,8 +18,11 @@ import {
   endsOf,
   FIRST_VIDEO_SENSOR,
   frames,
+  idleStreaming,
   openingStamp,
   pendingStart,
+  recordedAlone,
+  recordingUses,
   scriptedTierDelegate,
   signalOf,
   streamsOf,
@@ -42,7 +45,7 @@ import { TierBuffer } from './buffer/CameraBuffer.js'
 import { Mp4StreamReader } from './mp4/Mp4StreamReader.js'
 import { ClockRun } from './rtp/RTPClock.js'
 import { DELEGATE_CALL_TIMEOUT } from './session/settleWithin.js'
-import { bestStreamTier } from './StreamingOptions.js'
+import { bestStreamTier, validateVideoSensors } from './StreamingOptions.js'
 import { TierPacer } from './TierPacer.js'
 import { DemandHalf, TierTable } from './TierTable.js'
 
@@ -1604,6 +1607,32 @@ describe('tierPacer', () => {
 
       expect(problems).toEqual([])
     })
+  })
+
+  it('reads no sound from the stream of a tier whose use is \'record\' and which is not served under a sensor whose audio states \'tier\', its buffer '
+    + 'describing none, and reads the served tier\'s own', async () => {
+    // The form's example, its tier 4 on demand: the camera serves its buffered tier 2, and nothing reads the sound of its tier 4, which no viewer is offered.
+    const { at, delegate, table } = rig(scriptedTierDelegate(), validateVideoSensors([
+      {
+        ...FIRST_VIDEO_SENSOR,
+        tiers: [
+          ...recordingUses([2, 3], [3]),
+          recordedAlone(true),
+        ],
+      },
+    ], idleStreaming(), false, { prebuffer: true }).tierSets[0])
+
+    for (const tierId of [2, 4]) {
+      table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording')
+    }
+
+    await at(0)
+
+    for (const tierId of [2, 4]) {
+      streamsOf(delegate, tierId)[0].write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: true }))
+    }
+
+    expect([2, 4].map(tierId => table.videoTiers.get(tierId)!.buffer.tracks?.audio === undefined)).toEqual([false, true])
   })
 
   describe('a view opening from the buffer', () => {
@@ -3966,7 +3995,8 @@ describe('tierPacer', () => {
 
   describe('the silence bounds', () => {
     // The sentence of the stream-failed problem a silence of the fixture's video tier 1 raises, by its case.
-    const silenceOf = (silence: string): string => `The library ended the stream of the video tier 1 of the video sensor "${TIERS.sensorUUID.toLowerCase()}" `
+    const silenceOf = (silence: string, tierId = 1): string => `The library ended the stream of the video tier ${tierId} of the video sensor `
+      + `"${TIERS.sensorUUID.toLowerCase()}" `
       + `(${silence}), and every session on the tier ends.`
     const LONG_GAP = silenceOf('no picture for 10 seconds')
     const FIRST_PICTURE = silenceOf('no picture within 30 seconds of its start\'s settling')
@@ -4105,6 +4135,67 @@ describe('tierPacer', () => {
         1,
       ])
     })
+
+    it('withdraws the pending start of a tier no viewer is offered at a reset and holds its running stream through a stated reconnect, as any tier\'s',
+      async () => {
+        const { problems, reporter } = problemsOf()
+        const tiers = tierSetOf({
+          ...FIRST_VIDEO_SENSOR,
+          tiers: [
+            ...recordingUses([2, 3]),
+            recordedAlone(),
+          ],
+        })
+        const { at, delegate, table } = rig(scriptedTierDelegate(), tiers, reporter)
+        const recorded = table.videoTiers.get(4)!
+        const pending = pendingStart(delegate)
+        const withdrawn = table.hold(recorded, scriptedHolder(), 'recording')
+        const signal = signalOf(delegate, streamsOf(delegate, 4)[0])
+
+        table.withdraw(WITHDRAWAL)
+        pending.resolve()
+        withdrawn.release()
+        await at(0)
+
+        const holder = scriptedHolder()
+
+        table.hold(recorded, holder, 'recording')
+        await at(0)
+
+        const stream = streamsOf(delegate, 4)[1]
+
+        stream.write(tierStreamInitialization())
+        stream.write(fragment({
+          keyframe: true,
+          pictures: [100 / 3],
+        }))
+        await at(5000)
+        table.sourceRecovering()
+        await at(34999)
+
+        const held = holder.tierFailed.mock.calls.length
+
+        await at(35000)
+
+        expect([
+          signal.aborted,
+          table.offeredTiers.has(4),
+          held,
+          told(problems),
+          holder.tierFailed.mock.calls.length,
+        ]).toEqual([
+          true,
+          false,
+          0,
+          [
+            [
+              'stream-failed',
+              silenceOf('no picture within 30 seconds of its source being stated reconnecting', 4),
+            ],
+          ],
+          1,
+        ])
+      })
 
     it('counts the long-gap time again from the first picture after a reconnect\'s statement', async () => {
       const { problems, reporter } = problemsOf()
@@ -4751,7 +4842,7 @@ describe('tierPacer', () => {
 
         const lesser = startStream(streamsOf(delegate, 2)[0], 120)
 
-        expect(bestStreamTier(table.streamTiers.videoStreamTiers.tiers)).toBe(best.advertised)
+        expect(bestStreamTier(table.streamTiers.videoStreamTiers.tiers)).toBe(best.encoding)
         expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(lesser)
         expect(best.demand).toBeUndefined()
         expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(1)
@@ -4763,6 +4854,27 @@ describe('tierPacer', () => {
 
         expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(bestKeyframe)
       })
+
+    it('answers the newest keyframe of a tier no viewer is offered where it is the best tier that serves', async () => {
+      const { at, delegate, table } = rig(scriptedTierDelegate(), tierSetOf({
+        ...FIRST_VIDEO_SENSOR,
+        tiers: [
+          ...recordingUses([2, 3]),
+          recordedAlone(),
+        ],
+      }))
+
+      for (const tierId of [2, 4]) {
+        table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording')
+      }
+
+      await at(0)
+      startStream(streamsOf(delegate, 2)[0], 120)
+
+      const recorded = startStream(streamsOf(delegate, 4)[0], 140)
+
+      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(recorded)
+    })
 
     it('passes over a tier whose stream failed for the next tier that serves, and answers nothing and starts nothing while no tier runs', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)

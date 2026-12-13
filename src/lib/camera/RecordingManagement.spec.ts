@@ -21,6 +21,7 @@ import {
   FIRST_VIDEO_SENSOR,
   frames,
   handPublishedContext,
+  keptRunning,
   MockDelegate,
   mockRecordingOptions,
   mockStreamingOptions,
@@ -2646,7 +2647,7 @@ describe('RecordingManagement', () => {
       const buffered = bufferCamera({ prebuffer: false })
       const [recordedSensor] = buffered.options.cameraCapabilities.videoSensors
 
-      recordedSensor.tiers = recordedSensor.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 1 }))
+      recordedSensor.tiers = recordedSensor.tiers.map(tier => keptRunning(tier, tier.id === 1))
 
       const camera = new CameraController(capabilities
         ? {

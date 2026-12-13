@@ -2509,9 +2509,12 @@ describe('webRTCStreamManagement', () => {
         hap.MotionZonesOptions,
         // @ts-expect-error: not exported from the package root.
         hap.MotionZonesDelegate,
+        // @ts-expect-error: not exported from the package root.
+        hap.CameraRecordingTier,
       ]
       const removed: Removed | undefined = undefined
-      const tier: hap.CameraVideoTier = {
+      const use: hap.CameraTierUse = 'both'
+      const options: hap.CameraVideoTierOptions = {
         bitrate: 768,
         frameRate: 30,
         height: 720,
@@ -2519,6 +2522,7 @@ describe('webRTCStreamManagement', () => {
         quality: hap.CameraVideoQuality.MEDIUM,
         width: 1280,
       }
+      const tier: hap.CameraVideoTier = { ...options, use }
       const audio: hap.CameraAudioTier = { bitrate: 24 }
       const dimensions: hap.SensorDimensions = { height: 720, width: 1280 }
       const sensor: hap.CameraVideoSensor = {

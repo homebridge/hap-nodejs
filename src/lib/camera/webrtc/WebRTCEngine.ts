@@ -178,23 +178,23 @@ function lowBitsDiffer(transceivers: readonly TierTransceiver[]): boolean {
   return new Set(transceivers.map(({ transceiver }) => transceiver.sender.ssrc & SSRC_LOW_BITS)).size === transceivers.length
 }
 
-/* Builds a session's connection: a send-only video transceiver for each tier in the advertised order, the tier's rid its place from 1 and its one simulcast
- * layer with no send encoding, which means werift writes the section's rid and simulcast lines and puts no stream ID on a packet. After the video
- * transceivers comes an audio transceiver for the sound of the sensor's sound tier, under the audio tier's payload type: two-way for a plain session whose
- * viewer's voice it reads, since a browser sends only on a section its answer takes to send, and an answer can take to send only a section its offer would
- * receive on; and send-only for every other session, since a HomeKit viewer sends its voice on streams no section names. While a sender's SSRC shares its
- * low sixteen bits with another's, the connection is closed and the transceivers built again on a fresh one, configured for the session's form and with its
- * audio's direction as the first was. werift draws each SSRC as it makes the sender and binds no socket before the gather: a connection discarded here
- * opened nothing, and the engine never writes an SSRC itself.
+/* Builds a session's connection: a send-only video transceiver for each offered tier, in the order the sensor's services advertise them, the tier's rid
+ * its place from 1 and its one simulcast layer with no send encoding, which means werift writes the section's rid and simulcast lines and puts no stream
+ * ID on a packet. A tier no viewer is offered has no transceiver. After the video transceivers comes an audio transceiver for the sound of the sensor's
+ * sound tier, under the audio tier's payload type: two-way for a plain session whose viewer's voice it reads, since a browser sends only on a section its
+ * answer takes to send, and an answer can take to send only a section its offer would receive on; and send-only for every other session, since a HomeKit
+ * viewer sends its voice on streams no section names. While a sender's SSRC shares its low sixteen bits with another's, the connection is closed and the
+ * transceivers built again on a fresh one, configured for the session's form and with its audio's direction as the first was. werift draws each SSRC as
+ * it makes the sender and binds no socket before the gather: a connection discarded here opened nothing, and the engine never writes an SSRC itself.
  */
 function build(werift: Werift, table: TierTable, form: EngineSessionForm, hearsViewer: boolean, sessionIdentifier: string, reporter: CameraReporter): SessionBuild {
   for (let built = 1; built <= SSRC_BUILDS; built++) {
     const peerConnection = new werift.RTCPeerConnection(configuration(werift, table, form))
     const layers = new Map<string, VideoStreamTier>()
-    const transceivers: TierTransceiver[] = Array.from(table.videoTiers.values(), (tier, index) => {
+    const transceivers: TierTransceiver[] = Array.from(table.offeredTiers.values(), (tier, index) => {
       const rid = String(index + 1)
 
-      layers.set(rid, tier.advertised)
+      layers.set(rid, tier.encoding)
 
       return {
         medium: 'video',

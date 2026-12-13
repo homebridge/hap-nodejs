@@ -7,7 +7,7 @@ import type { LoopbackConnections } from '../../../test-utils/webRTCEngineFixtur
 import type { ControllerAccessoryContext } from '../../controller/Controller.js'
 import type { CameraProblem } from '../diagnostics/problems.js'
 import type * as packetRules from '../rtp/packetRules.js'
-import type { CameraVideoSensor, MultiTierStreamingDelegate, SensorStreamTiers, Talker, TierStream } from '../StreamingOptions.js'
+import type { CameraTierUse, CameraVideoSensor, CameraVideoTier, MultiTierStreamingDelegate, SensorStreamTiers, Talker, TierStream } from '../StreamingOptions.js'
 import type { TierHolder } from '../TierTable.js'
 import type { WebRTCOffer, WebRTCOfferRequest } from '../WebRTCStreamManagement.js'
 import type * as sframe from './sframe.js'
@@ -23,7 +23,7 @@ import { format } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { RtcpPacketConverter, RtpHeader, RtpPacket } from 'werift'
 
-import { advanceAsync, keepStreaming, streamsOf } from '../../../test-utils/cameraFixtures.js'
+import { advanceAsync, keepStreaming, recordedAlone, streamsOf } from '../../../test-utils/cameraFixtures.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { captureDebug, captureDebugEvents } from '../../../test-utils/engineDebug.js'
 import { pictureSample, soundSample, tierStreamFragment, tierStreamInitialization, withParameterSets, writeTierFrame } from '../../../test-utils/mp4Fixtures.js'
@@ -458,21 +458,27 @@ function streamOf(delegate: ScriptedDelegate, tierId: number): TierStream {
   return call[0]
 }
 
-// The fixture's sensor with its audio shared, recorded on the tier of the identifier given through the recording option, its tier set built by the
-// options boundary, which chooses its sound tier.
-function sharedTiers(recordedTierId: number): SensorStreamTiers {
+// The fixture's tiers, each stating the use the row gives it by its identifier.
+function usedTiers(use: (tierId: number) => CameraTierUse): CameraVideoTier[] {
+  return STREAM_TIERS.videoStreamTiers.tiers.map(({ frameRate, height, identifier, quality, targetAverageBitrate, width }) => ({
+    bitrate: targetAverageBitrate,
+    frameRate,
+    height,
+    id: identifier,
+    quality,
+    use: use(identifier),
+    width,
+  }))
+}
+
+// The fixture's sensor with its audio shared and the tiers given, recorded on every tier whose use is not 'view', its tier set built by the options
+// boundary, which chooses its sound tier.
+function sharedSet(tiers: CameraVideoTier[]): SensorStreamTiers {
   const sensor: CameraVideoSensor = {
     audio: { bitrate: 32, source: 'shared' },
     dimensions: { height: 1080, width: 1920 },
     intent: CameraSensorIntent.MAIN,
-    tiers: STREAM_TIERS.videoStreamTiers.tiers.map(({ frameRate, height, identifier, quality, targetAverageBitrate, width }) => ({
-      bitrate: targetAverageBitrate,
-      frameRate,
-      height,
-      id: identifier,
-      quality,
-      width,
-    })),
+    tiers,
     uuid: SENSOR_UUID,
   }
 
@@ -482,11 +488,22 @@ function sharedTiers(recordedTierId: number): SensorStreamTiers {
     },
   }
 
-  return validateVideoSensors([sensor], streaming, false, {
-    tiers: [
-      { id: recordedTierId },
-    ],
-  }).tierSets[0]
+  return validateVideoSensors([sensor], streaming, false).tierSets[0]
+}
+
+// The fixture's sensor with its audio shared, recorded on the tier of the identifier given, every other tier viewed alone.
+function sharedTiers(recordedTierId: number): SensorStreamTiers {
+  return sharedSet(usedTiers(tierId => (tierId === recordedTierId)
+    ? 'both'
+    : 'view'))
+}
+
+// The fixture's sensor with its audio shared, each of its tiers viewed alone beside a 4K tier 4 recorded alone, its served tier and its sound tier.
+function recordedAloneTiers(): SensorStreamTiers {
+  return sharedSet([
+    ...usedTiers(() => 'view'),
+    recordedAlone(),
+  ])
 }
 
 // Each frame the picture stream of a video tier was handed, in the order handed: its time in milliseconds and the timestamp it was handed at, whole, read
@@ -756,6 +773,29 @@ describe('webRTCEngine', () => {
 
       await end(offerRequest)
     })
+
+    it('offers no section for a tier whose use is \'record\', a video section for each offered tier in the advertised order, its rid its place among them',
+      async () => {
+        const tiers = recordedAloneTiers()
+        const { end, engine, request } = signaling({ tiers })
+        const offerRequest = request()
+        const offer = await engine.createOffer(offerRequest)
+        const sections = sectionsOf(offer.sdpOffer)
+
+        expect(sections.map(section => section[0])).toEqual([
+          'm=video 9 UDP/TLS/RTP/SAVPF 99',
+          'm=video 9 UDP/TLS/RTP/SAVPF 99',
+          'm=video 9 UDP/TLS/RTP/SAVPF 99',
+          'm=audio 9 UDP/TLS/RTP/SAVPF 110',
+        ])
+        expect(sections.slice(0, 3).map(section => section.find(line => line.startsWith('a=rid:')))).toEqual(tiers.videoStreamTiers.tiers.map((
+          { frameRate, height, targetAverageBitrate, width },
+          index,
+        ) => `a=rid:${index + 1} send max-width=${width};max-height=${height};max-fps=${frameRate};max-br=${targetAverageBitrate * 1000}`))
+        expect(tiers.videoStreamTiers.tiers.map(({ identifier }) => identifier)).toEqual([1, 2, 3])
+
+        await end(offerRequest)
+      })
 
     it('builds the transceivers again on a fresh connection while two SSRCs share their low sixteen bits, keying each stream by the final SSRCs', async () => {
       const prototype = await weriftPrototype()
@@ -1592,6 +1632,14 @@ describe('webRTCEngine', () => {
       await vi.advanceTimersByTimeAsync(0)
 
       expect(table.soundTier.tierId).toBe(3)
+      expect(Array.from(table.offeredTiers.values()).map((tier, index) => [
+        tier.encoding === LATER_BEST_TIERS.videoStreamTiers.tiers[index],
+        tier.encoding === LATER_BEST_TIERS.encodings.get(tier.tierId),
+      ])).toEqual([
+        [true, true],
+        [true, true],
+        [true, true],
+      ])
       expect(sent.map(({ ssrc }) => ssrc)).toEqual([ssrcs[3]])
       expect(sent.map(({ packet }) => packet.header.payloadType)).toEqual([110])
       expect(sent.map(({ sentPayload }) => sentPayload[0])).toEqual([0xC0])
@@ -1644,6 +1692,49 @@ describe('webRTCEngine', () => {
         tagLength: 4,
       }))).toEqual([
         Buffer.alloc(60, 2),
+      ])
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
+
+    it('takes a view\'s sound from a shared sensor\'s tier no viewer is offered where it is the served tier, its demand raised for the view, and offers no '
+      + 'layer of it', async () => {
+      const tiers = recordedAloneTiers()
+      const { delegate, end, offer, offerRequest, peer, sent, ssrcs, table } = await sending({ tiers })
+
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const key = Buffer.from(offer.sframeConfiguration?.key ?? Buffer.alloc(0))
+
+      peer.connectionStateChange.execute('connected')
+      await settle()
+
+      writeTierFrame(streamOf(delegate, 4), 'audio', {
+        data: Buffer.alloc(60, 4),
+        time: 0,
+      })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect([
+        table.soundTier.tierId,
+        table.offeredTiers.has(4),
+        streamsOf(delegate, 4).map(({ reason }) => reason),
+      ]).toEqual([
+        4,
+        false,
+        ['view'],
+      ])
+      expect(sent.map(packet => openSFrameReference({
+        ciphertext: ciphertextOf([packet]),
+        sessionKey: key,
+        ssrc: ssrcs[3],
+        suite: 8,
+        tagLength: 4,
+      }))).toEqual([
+        Buffer.alloc(60, 4),
       ])
 
       vi.useRealTimers()
