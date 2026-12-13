@@ -96,7 +96,7 @@ export interface RecordedKeepers {
  */
 export interface BufferRecorderOptions {
   /**
-   * Tells of a recording's end, as it is decided.
+   * Tells of a recording's end as it is decided, and of one decided while its start is told once that telling returns, a removal's alone told at once.
    */
   readonly ended: (end: CameraRecordingEnd) => void
   /**
@@ -1761,10 +1761,20 @@ class OpenRecording implements BufferPlace {
  * the stream caused, the camera's source stated away while recording is still allowed and the accessory published, a long gap or a change of a carried
  * track's description, comes after the segment in progress closed as it stands, as a run's end closes it, a segment held for its sound with what
  * follows it, and every other end, a hub's among them, drops that segment, a held one with it.
+ *
+ * Every listener hears a recording's start before its end. An end decided while `recording-started` is told, a stop or a factory reset made in one of
+ * its listeners among them, keeps that moment for its debug event and any problem, and its `recording-ended` is told as the event returns, before
+ * anything after it. A removal's end alone is told at once, since the controller drops its listeners before the event returns: the listeners of the
+ * start after the one that removes the camera hear the end first.
  */
 export class BufferRecorder implements CameraRecordingDelegate, Disposable {
   private readonly options: BufferRecorderOptions
   private recording?: OpenRecording
+  /* The hold over the telling of a recording's start, set as `recording-started` is told and cleared as that telling returns: each end made meanwhile
+   * leaves its `recording-ended` here, told in the order the ends were decided as the telling returns. One hold serves a telling begun inside another, a
+   * recording served from a listener of the start, and the outermost telling tells what it kept.
+   */
+  private hold?: CameraRecordingEnd[]
   // Whether the plugin's shouldRecord has answered with neither true nor false, which is reported as a plugin-failure problem once for the recorder.
   private answeredOtherwise = false
   /* How many times the recorder has stopped: at each move of the policy's `recordingInService` to false, which the camera leaving service, recording
@@ -1955,16 +1965,17 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
    * on the tier, is told of, raises each keeper of a tier on demand and begins. Where the served tier is on demand, and so is every recorded tier, it opens
    * at once at the head of a ready buffer, its stream running for a viewer or under keepRunning, and otherwise waits; it takes its place and is told of,
    * and only where it is still the open one once the event returns does it raise each keeper of a tier on demand, begin, and arm its failsafe where it
-   * still waits. Each raise asks for the tier's stream at once, the served tier's first where it is on demand and then in the sensor's order, and comes
-   * after the event: a listener of the event runs in the same turn and may stop the recorder, turning recording off or stating the source away, which
-   * would otherwise leave the tiers held out of service, and a keeper's raise calls the plugin's tierDemandStarted in the same turn, which may end the
-   * recording as well. The open recording is read at each keeper, and none is raised once the recording is no longer the open one. A buffered served
-   * tier's begin is read at no keeper: a recording ended before it sends nothing. Each recorded tier but the served one is written beside the recording as
-   * a video level from its own buffer, reaching by its own tier's prebuffer, each level's place taken with the recording's, which it begins once the
-   * recording has opened.
+   * still waits. The event is told under the hold: an end a listener makes has its `recording-ended` told as the event returns, before anything after
+   * it, and a removal's alone is told at once. Each raise asks for the tier's stream at once, the served tier's first where it is on demand and then in
+   * the sensor's order, and comes after the event: a listener of the event runs in the same turn and may stop the recorder, turning recording off or
+   * stating the source away, which would otherwise leave the tiers held out of service, and a keeper's raise calls the plugin's tierDemandStarted in the
+   * same turn, which may end the recording as well. The open recording is read at each keeper, and none is raised once the recording is no longer the open
+   * one. A buffered served tier's begin is read at no keeper: a recording ended before it sends nothing. Each recorded tier but the served one is written
+   * beside the recording as a video level from its own buffer, reaching by its own tier's prebuffer, each level's place taken with the recording's, which
+   * it begins once the recording has opened.
    */
   private serve({ opening, start, tier }: AdmittedRecording): OpenRecording {
-    const { policy, prebuffer, prebuffers, sensorUUID, served, started, tierIds, tierTable } = this.options
+    const { policy, prebuffer, prebuffers, sensorUUID, served, tierIds, tierTable } = this.options
     const { streamId } = start
     const table = tierTable(sensorUUID)
     const levels: { buffer: TierBuffer, prebuffer: number, routes: LevelRoutes }[] = []
@@ -1998,7 +2009,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       recording.open(opening.head, opening.video)
       this.recording = recording
       this.takePlaces(tier, recording)
-      started(start)
+      this.tellStarted(start)
       this.raiseOnDemand(recording)
       recording.begin()
 
@@ -2014,7 +2025,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
 
     this.recording = recording
     this.takePlaces(tier, recording)
-    started(start)
+    this.tellStarted(start)
 
     if (this.recording === recording) {
       this.raiseOnDemand(recording)
@@ -2027,6 +2038,30 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
     }
 
     return recording
+  }
+
+  // Tells of a recording's start under the hold, and then of each end the hold kept, where this telling opened the hold: a telling begun inside another
+  // leaves the ends to the outermost. The dispatch throws nothing, each listener's throw caught in it.
+  private tellStarted(start: CameraRecordingStart): void {
+    const outermost = this.hold === undefined
+
+    this.hold ??= []
+    this.options.started(start)
+
+    if (outermost) {
+      this.tellHeld()
+    }
+  }
+
+  // Clears the hold and tells of each end it kept, in the order the ends were decided.
+  private tellHeld(): void {
+    const ends = this.hold ?? []
+
+    this.hold = undefined
+
+    for (const end of ends) {
+      this.options.ended(end)
+    }
   }
 
   // Raises the recording reason of each keeper of a tier on demand, asking for its stream at once, while the recording given is still the open one, read
@@ -2146,9 +2181,11 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
     this.release(this.options.keepers.every)
   }
 
-  // A removal ends the recorder as a factory reset does.
+  // A removal ends the recorder as a factory reset does, and tells at once of an end the hold keeps: the controller drops its listeners before the
+  // telling of the start returns, which means the listeners of that start after the one that removes the camera hear the end first.
   [Symbol.dispose](): void {
     this.reset()
+    this.tellHeld()
   }
 
   /* Recording is no longer allowed or the camera went out of service, or the camera resets or is removed: the stop is counted and an open recording ends
@@ -2201,9 +2238,10 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
     }
   }
 
-  /* Ends a recording once, while it is the open one: its packets finish, its place is given up in the same turn, and its end is told as it is decided. The
-   * reason a hub's own close named is carried on the debug event and the event alike, and every other end carries no reason. A hub's close with the reason
-   * TIMEOUT raises one recording-timed-out problem before the end is told, and a close of a recording already ended raises none, since it ends nothing.
+  /* Ends a recording once, while it is the open one: its packets finish, its place is given up in the same turn, and its end is told as it is decided,
+   * but for an end made while its start is told, whose telling alone the hold keeps, everything else running at once. The reason a hub's own close
+   * named is carried on the debug event and the event alike, and every other end carries no reason. A hub's close with the reason TIMEOUT raises one
+   * recording-timed-out problem before the end is told, and a close of a recording already ended raises none, since it ends nothing.
    */
   private end(recording: OpenRecording | undefined, outcome: CameraRecordingOutcome, marked: boolean, reason?: HDSProtocolSpecificErrorReason): void {
     if ((recording === undefined) || (recording !== this.recording)) {
@@ -2247,14 +2285,20 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       })
     }
 
-    ended({
+    const told: CameraRecordingEnd = {
       outcome,
       ...named,
       segments,
       sensorUUID,
       streamId,
       tierIds,
-    })
+    }
+
+    if (this.hold === undefined) {
+      ended(told)
+    } else {
+      this.hold.push(told)
+    }
 
     /* Where the camera records a tier on demand, the end releases the recording reason of each keeper of such a tier in a later turn, where no recording
      * is open and Motion Detected does not read raised then, as the keeper releases a failed join, and every buffered keeper keeps its reason, its
