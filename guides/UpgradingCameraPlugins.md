@@ -113,7 +113,7 @@ const camera = new hap.CameraController({
       intent: hap.CameraSensorIntent.MAIN,
       tiers: [
         { bitrate: 4500, frameRate: 30, height: 2160, id: 1, quality: hap.CameraVideoQuality.HIGH, width: 3840 },
-        { bitrate: 768, frameRate: 30, height: 720, id: 2, quality: hap.CameraVideoQuality.MEDIUM, width: 1280 },
+        { bitrate: 1700, frameRate: 30, height: 1080, id: 2, quality: hap.CameraVideoQuality.MEDIUM, width: 1920 },
         { bitrate: 180, frameRate: 15, height: 360, id: 3, quality: hap.CameraVideoQuality.LOW, width: 640 },
       ],
       uuid: hap.uuid.generate(device.mac),
@@ -124,7 +124,7 @@ const camera = new hap.CameraController({
 ```
 
 - **A sensor's `uuid`** must be a UUID and must stay the same across restarts. Derive it from something that identifies the device.
-- **A tier** is one encoding of the sensor's picture: `id`, `width`, `height`, `frameRate`, `bitrate` in kbps and `quality`. Apple's guide asks for three, and its highest bitrates are 5000 kbps for 4K, 3000 for 2K, 1800 for 1080p, 800 for 720p and 190 for 360p and 240p. `peakBitrate` defaults to that maximum, or to the tier's `bitrate` when the tier is above it or its size isn't listed.
+- **A tier** is one encoding of the sensor's picture: `id`, `width`, `height`, `frameRate`, `bitrate` in kbps and `quality`. Apple's guide asks for three, and its highest bitrates are 5000 kbps for 4K, 3000 for 2K, 1800 for 1080p, 800 for 720p and 190 for 360p and 240p. An Apple Watch viewing from away showed nothing where a camera's lowest tier stated 310 kbps, played the same stream stated at 180, and played lowest tiers stating 225 kbps or less: the stated number decided it, not the stream's bitrate. `peakBitrate` defaults to its size's maximum, or to the tier's `bitrate` when the tier is above it or its size isn't listed. Apple states that the gap between a tier's maximum and average bitrates should be 10% or less of the peak. A tier stated well under its size's maximum keeps a wider gap at that default, and a `peakBitrate` of your own closes it.
 - **The recorded tiers** are the ones `recording` names by its `sensorUUID` and `tiers`. Leave `sensorUUID` out and it's the first sensor. Leave `tiers` out
   and it's every tier of that sensor. A hub's recording is pulled from one of them alone, the **served tier**: the best tier the camera buffers, or the best
   tier it records where it buffers none, the best being the one with the most pixels and, between two of one size, the higher bitrate. Nothing another
@@ -354,7 +354,7 @@ In the modern form you build no recording and no clip. The library holds each ti
 
 - **Report motion with `camera.updateMotionDetected(detected, sensorUUIDs)`.** The second argument says which sensors saw it, and may be left out.
 - **The user's Motion Enabled setting is honored for you.** While it's off, motion you report is held back: it's never stored and never sent to a hub. Clearing motion always goes through, and the library clears any standing motion itself when the setting turns off.
-- **Motion zones are opt-in.** Give a sensor a `motionZones(zones, reason, signal)` function and the library publishes that sensor's zones service. You're handed the zones a user draws, and handed them again when the camera restores its saved state and when it's reset.
+- **Motion zones are opt-in.** Give a sensor a `motionZones(zones, reason, signal)` function and the library publishes that sensor's zones service. You're handed the zones a user draws, and handed them again when the camera restores its saved state and when it's reset. Apply them to your own detection: Apple states that motion is reported only inside the zones, and the library reports whatever motion you hand it.
 - **The camera owns the sensor links on its recording service.** At every start the library links the motion and occupancy sensors you state in `sensors` and unlinks any other motion or occupancy sensor from the recording service, one you linked by hand among them. A sensor of your own stays on your accessory once unlinked. If a motion sensor should start recordings, state it in `sensors`.
 
 ### Tell The Library When The Camera Goes Away
@@ -368,7 +368,9 @@ In the modern form you build no recording and no clip. The library holds each ti
 ### Hear From The Library
 
 - **Events** on the controller: `operating-mode-change`, `streaming-enabled-change`, `recording-started`, `recording-ended`, `live-view-started`, `live-view-ended` and `snapshot-refused`, beside the two mute events. `operating-mode-change` carries each of the user's camera settings as it changes, with the field, its value and why it changed, and it's the event to read the camera's whole state at, typed `OperatingModeState`. A listener that throws is reported and doesn't stop the next.
-- **Manually Disabled.** If you add Manually Disabled to a modern camera, a hub can now switch it with a timed write. While it's set, nothing streams or records, and `operating-mode-change` reports the field `manuallyDisabled`.
+- **The status light is yours.** Camera Operating Mode Indicator is the user's switch for the camera's status light. The library keeps it and reports it on `operating-mode-change` as `operatingModeIndicator`, and lights nothing itself: drive your camera's light from it.
+- **Night Vision, Third Party Camera Active and Manually Disabled are yours to add.** Add each your camera has to its Camera Global Operating Mode service, which `accessory.getService(hap.Service.CameraGlobalOperatingMode)` answers once the controller is configured, and the library binds it as you add it and reports it on `operating-mode-change` as `nightVision`, `thirdPartyCameraActive` or `manuallyDisabled`. Manually Disabled can go on the Camera Capabilities service as well. While it's set, nothing streams or records, and a hub can switch it with a timed write.
+- **Add first, then set.** Give one of these characteristics its value after you add it to a service. As you add it, the library gives it the value the camera already holds for that setting, a saved one or the one another service shows, and where it holds one, a value you set before the add is lost. A value you set after the add is kept and shown on every service that carries the setting.
 - **Problems.** `hap.onCameraProblem(accessoryUUID, listener)` hands you every problem a camera raises, each with a `kind`, a `level` and a `sentence`: a failed tier, a stalled stream, a failed upload, and a failure in your own code among them. It answers a disposable. A `stream-failed`, `recording-declined` or `recording-timed-out` problem also carries a `cause` you can branch on once you've narrowed it by `kind`, while the `sentence` stays words for a person to read. While nothing is subscribed, the library prints each problem itself. Subscribe, and you decide how they're logged. Subscribe before you configure the controller, or you'll miss a problem raised while the camera restores its saved state.
 - **Debug output** is under names that begin `HAP-NodeJS:Camera:`, plus `HAP-NodeJS:RecordingProvisioning` and `HAP-NodeJS:HKSV`, read from `DEBUG` when the library loads.
 

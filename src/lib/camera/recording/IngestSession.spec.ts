@@ -753,4 +753,19 @@ describe('ingestSession', () => {
       expect(performance.now() - started).toBeLessThan(1000)
     })
   })
+
+  describe('the mock publishing point', () => {
+    it('holds its port on both loopback addresses, which leaves no other listener to answer a session in its place', async () => {
+      await using mock = await MockIngestServer.start()
+      const stranger = net.createServer()
+
+      const refusal = await new Promise<string | undefined>((resolve) => {
+        stranger.once('error', (error: { code?: string }) => resolve(error.code))
+        stranger.listen(Number(new URL(mock.url).port), '::1', () => stranger.close(() => resolve(undefined)))
+      })
+
+      // A host with no IPv6 loopback refuses the address itself, and there no listener can hold it.
+      expect(['EADDRINUSE', 'EADDRNOTAVAIL']).toContain(refusal)
+    })
+  })
 })
