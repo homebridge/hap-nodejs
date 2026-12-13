@@ -3033,8 +3033,9 @@ describe('multiTierStreamManagement', () => {
         writeTierFrame(stream, 'video', burstFrame(packets, (index + 1) * 66667))
       }
 
-      // Written in one turn, each frame leaves at its time's distance from the first, with no send completing between them.
-      await vi.advanceTimersByTimeAsync(200)
+      // Written in one turn, each frame leaves at its time's distance from the first, with no send completing between them, the last 200.001 ms after it
+      // and so at the pacer's turn of the next whole millisecond.
+      await vi.advanceTimersByTimeAsync(201)
       sent.push(...held.map(send => send.sent))
 
       expect(complete(held)).toBe(1000 - frames[0])

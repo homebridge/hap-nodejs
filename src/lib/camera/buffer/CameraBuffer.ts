@@ -114,14 +114,21 @@ export interface BufferWalk {
 }
 
 /**
- * A reader's place in a tier's buffer: the keyframe it stands at, which the span rule never moves the head past, and what the reader is told of the
- * buffer's steps, each call made inside the step, but for a displacement, told once the step has finished. A reader hears only the calls it implements.
+ * A reader's place in a tier's buffer: the keyframe it stands at, which the span rule never moves the head past, where the pictures it holds back from its
+ * readers begin, which the buffer asks at a fragment's end, and what the reader is told of the buffer's steps, each call
+ * made inside the step, but for a displacement, told once the step has finished. A reader hears only the calls it implements.
  */
 export interface BufferPlace {
   /**
    * The keyframe the place stands at, absent for a place that holds no keyframe, which holds no head and which no trim displaces.
    */
   readonly keyframe?: BufferedSample
+  /**
+   * The place in the delivery order of the first picture whose release has not fallen due, `Infinity` while every picture the place was told has fallen
+   * due. The buffer keeps the pictures its span rule drops from the latest keyframe before that place on while the head's keyframe stands at or past it.
+   * @returns The picture's order, or `Infinity`.
+   */
+  heldFrom?(): number
   /**
    * Takes each sample the buffer read, once it kept or passed over it.
    * @param sample - The sample.
@@ -193,10 +200,12 @@ interface RunClock {
  * timed before that keyframe, which means it always opens on a keyframe. It fills from a keyframe: a picture that arrives while it holds none is passed over,
  * and sound that arrives then is kept only until its fragment ends, for the keyframe that fragment may still hold.
  *
- * Its span is nothing until the tier's keeper sets one, and a tier only viewers hold keeps the samples since its latest keyframe. Its ceilings bound a source
- * that misbehaves: the buffer never reaches back further than its span and the keyframe allowance, and never holds more octets than that reach at the
- * segment rate. Past a ceiling it drops from its head to its next keyframe, or drops everything when it holds no later one, and tells each place of the trim
- * once for the episode, which ends once the buffer holds its span again inside its ceilings with nothing dropped, or as its tier's demand leaves.
+ * Its span is nothing until the tier's keeper sets one, and a tier only viewers hold keeps the samples since its latest keyframe, beside the pictures
+ * before its head that the rule below keeps apart. Its ceilings bound a source that misbehaves: the buffer never reaches back further than
+ * its span and the keyframe allowance, and never holds more octets than that reach at the segment rate, the pictures before its head counted. Past a
+ * ceiling it lets those pictures go first, every one, which is no trim, and then drops from its head to its next keyframe, or drops everything when it
+ * holds no later one, and tells each place of the trim once for the episode, which ends once the buffer holds its span again inside its ceilings with
+ * nothing dropped, or as its tier's demand leaves.
  *
  * The buffer empties at a new initialization segment, at the end of a run, and as its tier's demand leaves the tier. A run ends at a restart its demand
  * marks, read at the next sample the buffer takes, of whichever track, while it holds a run of some track, and at a leap ahead in a track's times on a
@@ -217,8 +226,25 @@ interface RunClock {
  * is told it is displaced once the buffer's step has finished, never inside it: a reader that acts on being told cannot re-enter the step. A place
  * given up lets the buffer fall back to its span at once.
  *
+ * The pictures before the head are a rule of their own, kept apart from everything a recording reads, for a place that holds pictures back from its
+ * readers, as a tier's pacer holds back what has not fallen due. As the span rule moves the head, the pictures it drops, from the keyframe it moved from
+ * on, are kept apart in the order the stream delivered them, and none of the sound with them, while a ceiling's drop and the drop of sound before a first
+ * keyframe keep nothing. At each fragment's end, the moment a place that holds pictures back schedules them, once every place has heard of that end
+ * and before any place is told it is displaced, the buffer asks each place where the pictures it holds back begin and reads the lowest answer: every
+ * picture before the head goes where the head's keyframe stands before that answer, and otherwise those before the latest keyframe
+ * among them that stands before it go, all of them staying where none does. The question goes through the buffer's one guarded call of its places,
+ * which means a place whose answer throws is taken off as any other throwing place is, and counts as holding nothing back. A fragment's end that finds
+ * no picture before the head asks no place, and a sample taken, the span's setter and a place given up ask nothing: the next fragment's end reads what
+ * their moves kept, one question a fragment and none on the path every sample takes. From the moment the release of a run's first keyframe falls due,
+ * the buffer therefore keeps a keyframe whose release has fallen due until the run ends, its tier's demand leaves or a ceiling is passed, however long a
+ * newer keyframe is held back, which means a view opens at once. The
+ * head, the samples, their octets, the span, readiness, the reach and every trim read the buffer's own samples alone; the keyframe lookup reads the
+ * pictures before the head after the buffer's own keyframes, the keep check reads them as the start of what the buffer keeps, a walk from a keyframe
+ * among them reads on from it into the buffer's own pictures, and every emptying lets them go with the rest.
+ *
  * The buffer offers one walk from a keyframe on, which a recording's segments read and a view's opening reads. A view's opening holds no place: it reads
- * the walk from its keyframe while the buffer keeps that keyframe, and once the buffer lets it go reads the buffer's keyframes again.
+ * the walk from its keyframe while the buffer keeps that keyframe, one before the head among them, and once the buffer lets it go reads the buffer's
+ * keyframes again.
  *
  * A sample its tier's demand hands over as a recording's lead-up is kept with that mark, and the buffer treats it as any other sample in every rule
  * above. The recorder reads it, while its keyframe lookup answers no keyframe that is lead-up, which means no view opens on one.
@@ -244,6 +270,11 @@ export class TierBuffer {
   private kept: KeptSample[] = []
   // The picture keyframes kept, oldest first, the first the buffer's head.
   private keyframes: KeptSample[] = []
+  // The pictures the span rule dropped from before the head, in delivery order, and their octets. The pictures are held as stretches, each a keyframe and
+  // the pictures after it up to the next keyframe: every let-go takes whole stretches, and the keyframe lookup, the keep check and the question at a
+  // fragment's end read a stretch's first picture.
+  private beforeHead: KeptSample[][] = []
+  private beforeHeadOctets = 0
   private newest?: KeptSample
   private octetCount = 0
   private described?: Mp4StreamTracks
@@ -290,21 +321,22 @@ export class TierBuffer {
   }
 
   /**
-   * The samples the buffer keeps, in the order the stream delivered them.
+   * The samples the buffer keeps from its head on, in the order the stream delivered them, none of the pictures it keeps before its head among them.
    */
   get samples(): readonly BufferedSample[] {
     return this.kept
   }
 
   /**
-   * The octets of every sample the buffer keeps.
+   * The octets of every sample the buffer keeps from its head on, the pictures it keeps before its head left out.
    */
   get octets(): number {
     return this.octetCount
   }
 
   /**
-   * The keyframe the buffer opens on, absent while it holds none.
+   * The keyframe the buffer opens on, which its samples begin at, absent while it holds none. The pictures it keeps before its head stand outside what it
+   * opens on.
    */
   get head(): BufferedSample | undefined {
     return this.keyframes[0]
@@ -386,6 +418,7 @@ export class TierBuffer {
 
     this.fragmentCount++
     this.tell(place => place.fragmentEnd?.())
+    this.askHeldFrom()
     this.displace()
   }
 
@@ -429,13 +462,22 @@ export class TierBuffer {
   /**
    * Walks the buffer from a keyframe on, the one walk that a recording's segments read and a view's opening reads: the pictures from the keyframe on in the
    * order the stream delivered them, and every sound the buffer keeps timed at or after the keyframe, wherever it stands, since the buffer keeps such a
-   * sound that arrived ahead of its keyframe.
+   * sound that arrived ahead of its keyframe. A walk from a keyframe before the head, which a view's opening alone reads, reads the pictures before the
+   * head from it on and then every picture from the head on, and every sound the buffer keeps.
    * @param keyframe - The keyframe, one the buffer keeps.
    * @returns The walk's pictures and sounds.
    */
   walk(keyframe: BufferedSample): BufferWalk {
     const pictures: BufferedSample[] = []
     const sounds: BufferedSample[] = []
+
+    for (const stretch of this.beforeHead) {
+      for (const sample of stretch) {
+        if ((pictures.length > 0) || (sample === keyframe)) {
+          pictures.push(sample)
+        }
+      }
+    }
 
     for (const sample of this.kept) {
       if (sample.track.medium === 'video') {
@@ -451,14 +493,15 @@ export class TierBuffer {
   }
 
   /**
-   * The latest keyframe the buffer keeps that the stream delivered before a place in its delivery order, and none where that keyframe is a recording's
-   * lead-up: a demand's lead-up video comes ahead of all its live video, which means no live keyframe stands before the place then. Every view's opening,
-   * every answer to a viewer's keyframe request and every snapshot reads its keyframe here.
+   * The latest keyframe the buffer keeps that the stream delivered before a place in its delivery order, read among its own keyframes and, with none
+   * there, among the pictures it keeps before its head, and none where that keyframe is a recording's lead-up: a demand's lead-up video comes ahead of all
+   * its live video, which means no live keyframe stands before the place then. Every view's opening, every answer to a viewer's keyframe request and every
+   * snapshot reads its keyframe here.
    * @param before - The place, a sample's order, which the keyframe stands before.
    * @returns The keyframe, or `undefined` when the buffer keeps none before that place or the latest it keeps there is a recording's lead-up.
    */
   keyframeBefore(before: number): BufferedSample | undefined {
-    const keyframe = this.keyframes.findLast(kept => kept.order < before)
+    const keyframe = this.keyframes.findLast(kept => kept.order < before) ?? this.beforeHead.findLast(stretch => stretch[0].order < before)?.[0]
 
     return (keyframe?.leadUp === true)
       ? undefined
@@ -466,15 +509,15 @@ export class TierBuffer {
   }
 
   /**
-   * Whether the buffer still keeps a keyframe it kept, and with it everything a walk from that keyframe reads, since the buffer lets samples go only from
-   * its head or all at once.
+   * Whether the buffer still keeps a keyframe it kept, and with it everything a walk from that keyframe reads, since the buffer lets its pictures go only
+   * from the oldest it keeps, those before its head first, or all at once.
    * @param keyframe - The keyframe.
    * @returns Whether the buffer keeps it.
    */
   keeps(keyframe: BufferedSample): boolean {
-    const head = this.keyframes[0]
+    const first = this.beforeHead.at(0)?.[0] ?? this.keyframes.at(0)
 
-    return (head !== undefined) && (head.order <= keyframe.order)
+    return (first !== undefined) && (first.order <= keyframe.order)
   }
 
   /**
@@ -613,7 +656,7 @@ export class TierBuffer {
   }
 
   // Moves the head to the latest keyframe at or before the newest picture's time less the span, and no further than the earliest keyframe a place stands
-  // at, dropping what stands before it.
+  // at, setting the pictures before it apart and dropping the sound timed before it.
   private advance(): void {
     if (this.newest === undefined) {
       return
@@ -628,8 +671,46 @@ export class TierBuffer {
 
     if (head > 0) {
       this.keyframes.splice(0, head)
-      this.dropBefore(this.keyframes[0])
+      this.dropBefore(this.keyframes[0], true)
     }
+  }
+
+  /* Asks each place, at a fragment's end, where the pictures it holds back begin, and keeps of the pictures before the head
+   * only those a reader may still open from: every one goes where the head's keyframe stands before the lowest answer, and otherwise
+   * those before the latest keyframe among them that stands before it, all of them staying where none does.
+   */
+  private askHeldFrom(): void {
+    if (this.beforeHead.length === 0) {
+      return
+    }
+
+    let heldFrom = Number.POSITIVE_INFINITY
+
+    this.tell((place) => {
+      heldFrom = Math.min(heldFrom, place.heldFrom?.() ?? Number.POSITIVE_INFINITY)
+    })
+
+    if (this.keyframes[0].order < heldFrom) {
+      this.letGoBeforeHead()
+
+      return
+    }
+
+    const from = this.beforeHead.findLastIndex(stretch => stretch[0].order < heldFrom)
+
+    if (from > 0) {
+      for (const stretch of this.beforeHead.splice(0, from)) {
+        for (const sample of stretch) {
+          this.beforeHeadOctets -= sample.data.length
+        }
+      }
+    }
+  }
+
+  // Lets every picture kept before the head go.
+  private letGoBeforeHead(): void {
+    this.beforeHead = []
+    this.beforeHeadOctets = 0
   }
 
   // Whether a place stands at a keyframe.
@@ -657,9 +738,11 @@ export class TierBuffer {
   }
 
   /* Drops from the head to the next keyframe while the buffer passes a ceiling, and everything once it holds no later keyframe, telling each place of the
-   * trim once for an episode, named by the first ceiling it passed. An episode ends at a sample that drops nothing while the buffer holds its span. A drop
-   * of a place's keyframe takes the place off before the places are told, and the place is told it is displaced once the step has finished. The sentence
-   * says the buffer holds less than its prebuffer only for a span that has one.
+   * trim once for an episode, named by the first ceiling it passed. The pictures before the head count toward the octet ceiling, and a ceiling passed
+   * while the buffer keeps any lets every one of them go first, a drop that is no trim: it tells no place, opens no episode and takes no place off, since
+   * no place stands among them, and the ceilings are then read again. An episode ends at a sample that drops nothing from the head while the buffer holds
+   * its span. A drop of a place's keyframe takes the place off before the places are told, and the place is told it is displaced once the step has
+   * finished. The sentence says the buffer holds less than its prebuffer only for a span that has one.
    */
   private bound(): void {
     const longest = longestReach(this.spanTime)
@@ -670,12 +753,17 @@ export class TierBuffer {
     for (;;) {
       const over = this.reach > reachLimit
         ? 'reach'
-        : this.octetCount > octetLimit
+        : this.octetCount + this.beforeHeadOctets > octetLimit
           ? 'octets'
           : undefined
 
       if (over === undefined) {
         break
+      }
+
+      if (this.beforeHead.length > 0) {
+        this.letGoBeforeHead()
+        continue
       }
 
       passed ??= over
@@ -770,8 +858,9 @@ export class TierBuffer {
     }
   }
 
-  // Keeps the pictures from a keyframe on, in their order, and the sound timed at or after it, recounting the octets kept.
-  private dropBefore(head: KeptSample): void {
+  // Keeps the pictures from a keyframe on, in their order, and the sound timed at or after it, recounting the octets kept, and where the span rule moved
+  // the head, sets the pictures before it apart behind those already set apart, each keyframe among them opening a stretch the pictures after it join.
+  private dropBefore(head: KeptSample, setApart = false): void {
     const kept: KeptSample[] = []
     let reached = false
     let octets = 0
@@ -779,13 +868,24 @@ export class TierBuffer {
     for (const sample of this.kept) {
       reached ||= sample === head
 
-      const keep = sample.track.medium === 'video'
+      const picture = sample.track.medium === 'video'
+      const keep = picture
         ? reached
         : sample.time >= head.time
 
       if (keep) {
         kept.push(sample)
         octets += sample.data.length
+      } else if (setApart && picture) {
+        // A stretch is always open for a picture that is no keyframe: the buffer passes over such a picture while it holds no keyframe and keeps the
+        // pictures from its head on, which means the first picture a move sets apart is the head it moves from, a keyframe.
+        if (sample.sync) {
+          this.beforeHead.push([sample])
+        } else {
+          this.beforeHead.at(-1)!.push(sample)
+        }
+
+        this.beforeHeadOctets += sample.data.length
       }
     }
 
@@ -802,10 +902,11 @@ export class TierBuffer {
     this.clear()
   }
 
-  // Drops every sample, the run's reading of each track staying.
+  // Drops every sample, the pictures before the head among them, the run's reading of each track staying.
   private clear(): void {
     this.kept = []
     this.keyframes = []
+    this.letGoBeforeHead()
     this.newest = undefined
     this.octetCount = 0
   }

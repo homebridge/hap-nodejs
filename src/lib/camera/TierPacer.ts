@@ -1,17 +1,20 @@
 import type { BufferedSample, BufferPlace, TierBuffer } from './buffer/CameraBuffer.js'
 import type { StreamTierMedium } from './StreamingOptions.js'
 
-/* The pacing rule's figures, those of homebridge-plugin-utils' Mp4FrameFeed, whose rule a viewer's eye passed on a camera's own fragments.
+/* The pacing rule's figures. The rule, its floor's window and its rate of fall are those of homebridge-plugin-utils' Mp4FrameFeed, whose rule a viewer's
+ * eye passed on a camera's own fragments, and the ceiling is the library's own.
  *
  * The floor is the smallest lateness of the arrivals that came within its window, the one in hand included, and the target stands no higher than the
  * ceiling above it. A longer window keeps the ceiling on the lateness a stream had before a stall through a longer stall, and a shorter one lets the ceiling
  * follow a stream whose every arrival grew later sooner. The target falls slowly while fragments arrive earlier than it: first pictures stay held to a
  * late arrival's lateness through the jitter that recurs after it, giving that delay back gradually. The ceiling is the most delay the pacer adds to a
- * fragment's first picture, which bounds how long a stall's catch-up holds a stream back.
+ * fragment's first picture: how far video arriving faster than it plays may run ahead of its own pace and still be sent at that pace, the whole length of
+ * a stretch that arrives at once, as a camera's start brings its first, and the furthest behind its arrivals a stall or such a start leaves a stream, which
+ * the fall then gives back.
  */
 const FLOOR_WINDOW = 2000
 const TARGET_FALL_PER_SECOND = 2
-const ADDED_DELAY_CEILING = 200
+const ADDED_DELAY_CEILING = 1000
 
 /**
  * What a pacer releases to: its tier's demand, which hands each sample it is given to the half of its medium.
@@ -102,7 +105,9 @@ function joinFloor(window: Arrival[], at: number, lateness: number): number {
  *
  * It hears the tier's buffer through a place that holds no keyframe, which is why it holds no head and no trim displaces it: it is told each sample the buffer
  * takes, kept or passed over, each fragment's end and each run's end, and keeps none of a recording's lead-up, which no viewer is sent and which opens no
- * run. It keeps the samples it was told and has not released by reference, never by copy:
+ * run. The place answers the buffer where the pictures it holds back begin, its first picture whose release has not fallen due, which has the buffer keep
+ * the pictures its span rule drops from the latest keyframe released on: a viewer that joins while the pacer holds the tier's newest keyframe back opens
+ * at once from that released one. It keeps the samples it was told and has not released by reference, never by copy:
  * a run's end, which empties the buffer inside the plugin's call, loses none of them. It releases each to its demand on its one timer, in a turn of
  * its own and never inside a plugin's call of the stream. A sample is released once its due moment passes, sent where a consumer is joined and let go
  * where none is.
@@ -236,6 +241,12 @@ export class TierPacer implements BufferPlace {
   displaced(): void {
     this.halt()
     this.demand.failed()
+  }
+
+  // The pictures the pacer holds back begin at its first picture whose release has not fallen due, read from what it waits on at the buffer's question, which
+  // is why it keeps nothing of its own for it and a halted pacer, waiting on nothing, holds nothing back.
+  heldFrom(): number {
+    return this.waitingFrom('video', performance.now())
   }
 
   /**

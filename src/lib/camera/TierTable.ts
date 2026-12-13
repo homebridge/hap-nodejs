@@ -92,8 +92,8 @@ type SilenceClock = keyof typeof SILENCE_CLOCKS
 type StreamFailedCause = Extract<CameraProblem, { readonly kind: 'stream-failed' }>['cause']
 
 /* The movie of each keyframe a lookup answered, kept against the buffer's own sample. A keyframe's movie is written once and handed again while that
- * keyframe is the newest, and nothing has to forget it: a kept movie goes when the buffer lets its sample go, as the buffer's span passes the sample, as
- * the buffer empties, at a reset and at a removal.
+ * keyframe is the newest, and nothing has to forget it: a kept movie goes when the buffer lets its sample go, once the buffer's span has passed the sample
+ * and a later keyframe's release has fallen due, at a ceiling, as the buffer empties, at a reset and at a removal.
  */
 const keyframeMovies = new WeakMap<BufferedSample, Buffer>()
 
@@ -450,11 +450,11 @@ export class DemandHalf {
    * fit is refused and the turn after yields to the event loop, whose completions free its room. A frame consumer is handed each picture the edge has
    * reached. A frame of more packets than the packet consumer takes with nothing in flight never fits its room, and it is sent at once as a live release
    * sends it, each packet the consumer refuses dropped and counted, and the opening goes on to the next picture. Where the buffer has let the opening's
-   * keyframe go, at a run's end, as its head moved or at a ceiling's drop, the opening reads its cases again, whatever it has been handed: it carries on
-   * from the latest keyframe the buffer keeps whose release has fallen due, its timestamps starting afresh, and otherwise waits, sent nothing, and opens
-   * from the next keyframe in the turn that releases it. No consumer joins the live releases before it has been handed every released picture from a
-   * keyframe on. Each turn reads the consumers still in an opening, and every send goes through the catch a release's does: none is sent anything once
-   * it has left and nothing is thrown out of the turn.
+   * keyframe go, at a run's end, as it moved past it to a later keyframe whose release has fallen due or at a ceiling's drop, the opening reads its cases
+   * again, whatever it has been handed: it carries on from the latest keyframe the buffer keeps whose release has fallen due, its timestamps starting
+   * afresh, and otherwise waits, sent nothing, and opens from the next keyframe in the turn that releases it. No consumer joins the live releases before
+   * it has been handed every released picture from a keyframe on. Each turn reads the consumers still in an opening, and every send goes through the
+   * catch a release's does: none is sent anything once it has left and nothing is thrown out of the turn.
    */
   open(now: number): void {
     for (const opening of [...this.openings]) {

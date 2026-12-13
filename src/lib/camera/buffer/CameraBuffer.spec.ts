@@ -141,15 +141,25 @@ function keyframeTimes(buffer: TierBuffer): number[] {
 // A place a row takes, which records each call it is told in a log the row's places share.
 interface ScriptedPlace {
   keyframe?: BufferedSample
+  heldFrom?: () => number
   taken: (sample: BufferedSample) => void
   trimmed: () => void
   displaced: () => void
 }
 
 /* A place named in the shared log, which writes each sample it is told by its medium and its time in seconds, stands at the keyframe of the time given
- * once the buffer tells it of that keyframe, and throws from its call of the sample of the time given.
+ * once the buffer tells it of that keyframe, and throws from its call of the sample of the time given. Given which pictures it holds back from its readers,
+ * it answers the buffer's question, writing each ask in the log, with the order of the first picture it was told that it holds back, or `Infinity` with
+ * none, and throws from the ask of the count given.
  */
-function scriptedPlace(log: string[], name: string, { standsAt, throwsAt }: { standsAt?: number, throwsAt?: number } = {}): ScriptedPlace {
+function scriptedPlace(log: string[], name: string, { holds, standsAt, throwsAt, throwsAtAsk }: {
+  holds?: (picture: BufferedSample) => boolean
+  standsAt?: number
+  throwsAt?: number
+  throwsAtAsk?: number
+} = {}): ScriptedPlace {
+  const pictures: BufferedSample[] = []
+  let asks = 0
   const place: ScriptedPlace = {
     displaced: () => {
       log.push(`${name}: displaced`)
@@ -158,6 +168,10 @@ function scriptedPlace(log: string[], name: string, { standsAt, throwsAt }: { st
       const seconds = sample.time / 1000000
 
       log.push(`${name}: ${sample.track.medium} ${seconds}`)
+
+      if (sample.track.medium === 'video') {
+        pictures.push(sample)
+      }
 
       if (sample.sync && (seconds === standsAt)) {
         place.keyframe = sample
@@ -170,6 +184,18 @@ function scriptedPlace(log: string[], name: string, { standsAt, throwsAt }: { st
     trimmed: () => {
       log.push(`${name}: trimmed`)
     },
+  }
+
+  if (holds !== undefined) {
+    place.heldFrom = () => {
+      log.push(`${name}: asked`)
+
+      if (++asks === throwsAtAsk) {
+        throw new Error('The reader failed to answer.')
+      }
+
+      return pictures.find(holds)?.order ?? Number.POSITIVE_INFINITY
+    }
   }
 
   return place
@@ -774,6 +800,651 @@ describe('cameraBuffer', () => {
         'other: trimmed',
         'other: video 11',
         'standing: displaced',
+      ])
+    })
+  })
+
+  describe('the pictures before the head', () => {
+    // Each sample given as its medium and its time in seconds, in the order given.
+    function media(samples: readonly BufferedSample[]): string[] {
+      return samples.map(({ time, track }) => `${track.medium} ${time / 1000000}`)
+    }
+
+    /* The times in seconds of the pictures the buffer keeps before its head: the keyframe lookup read back from the head to the earliest keyframe it
+     * answers there, and a walk from that keyframe up to the head.
+     */
+    function beforeHead(buffer: TierBuffer): number[] {
+      const { head } = buffer
+      let earliest: BufferedSample | undefined
+
+      for (let keyframe = head && buffer.keyframeBefore(head.order); keyframe !== undefined; keyframe = buffer.keyframeBefore(keyframe.order)) {
+        earliest = keyframe
+      }
+
+      return (earliest === undefined)
+        ? []
+        : buffer.walk(earliest).pictures.filter(({ order }) => order < head!.order).map(({ time }) => time / 1000000)
+    }
+
+    // A place's hold of every picture timed at or after the seconds given.
+    const from = (seconds: number) => ({ time }: BufferedSample): boolean => time >= seconds * 1000000
+
+    it('keeps the pictures its span rule drops while a place holds the head\'s keyframe back, and none of the sound, its head, samples, octets and '
+      + 'readiness reading as with no such place, its keyframe lookup and keep check reading them, and a walk from a keyframe among them reading them '
+      + 'from it on, then its own pictures and every sound it keeps', () => {
+      const held = rig(0)
+      const plain = rig(0)
+
+      held.buffer.takePlace(scriptedPlace([], 'holding', {
+        holds: from(1),
+      }))
+
+      for (const { at } of [held, plain]) {
+        for (const seconds of halves(0, 2)) {
+          at(seconds, {
+            keyframe: [0, 1].includes(seconds),
+            sound: true,
+          })
+        }
+      }
+
+      const reading = ({ buffer }: Rig): object => ({
+        head: buffer.head!.time / 1000000,
+        octets: buffer.octets,
+        ready: buffer.ready,
+        samples: delivered(buffer),
+      })
+      const { buffer } = held
+      const earliest = buffer.keyframeBefore(buffer.head!.order)!
+      const walked = buffer.walk(earliest)
+
+      // The head moved to the keyframe at a second, which the place holds back: the pictures before it stay apart from the buffer's samples, three
+      // pictures of 100 octets and three sounds of 40 kept from the head on, and the sound before the head goes.
+      expect(reading(held)).toEqual(reading(plain))
+      expect(reading(held)).toEqual({
+        head: 1,
+        octets: 3 * 100 + 3 * 40,
+        ready: true,
+        samples: [
+          'video 1',
+          'audio 1',
+          'video 1.5',
+          'audio 1.5',
+          'video 2',
+          'audio 2',
+        ],
+      })
+      expect([
+        earliest.time,
+        buffer.keeps(earliest),
+        beforeHead(buffer),
+        plain.buffer.keyframeBefore(plain.buffer.head!.order),
+      ]).toEqual([
+        0,
+        true,
+        [0, 0.5],
+        undefined,
+      ])
+      expect([
+        media(walked.pictures),
+        media(walked.sounds),
+      ]).toEqual([
+        [
+          'video 0',
+          'video 0.5',
+          'video 1',
+          'video 1.5',
+          'video 2',
+        ],
+        ['audio 1', 'audio 1.5', 'audio 2'],
+      ])
+      expect(media(buffer.walk(buffer.head!).pictures)).toEqual(media(plain.buffer.walk(plain.buffer.head!).pictures))
+    })
+
+    it('lets every picture before the head go at the first fragment\'s end once no place holds the head\'s keyframe back, a sample\'s step asking '
+      + 'nothing, and with several keyframes held back lets go those before the latest keyframe among them no place holds back, keeping every one '
+      + 'while each is held back', () => {
+      const sample = rig(0)
+      const sampleLog: string[] = []
+      let sampleHold = 1
+
+      sample.buffer.takePlace(scriptedPlace(sampleLog, 'holding', {
+        holds: ({ time }) => time >= sampleHold * 1000000,
+      }))
+
+      for (const seconds of halves(0, 1.5)) {
+        sample.at(seconds, {
+          keyframe: [0, 1].includes(seconds),
+        })
+      }
+
+      // The place stops holding the head's keyframe back between steps, and the pictures before the head stay through the next fragment's picture and
+      // its sound, neither step asking, until that fragment's end asks.
+      sampleHold = Number.POSITIVE_INFINITY
+
+      const kept = beforeHead(sample.buffer)
+      const asked = sampleLog.length
+
+      sample.at(2, { sound: true })
+
+      expect([
+        kept,
+        beforeHead(sample.buffer),
+        sampleLog.slice(asked),
+      ]).toEqual([
+        [0, 0.5],
+        [],
+        ['holding: video 2', 'holding: audio 2', 'holding: asked'],
+      ])
+
+      // A place that holds back the pictures of a fragment until the fragment ends, as a tier's pacer holds what it has not scheduled: the keyframe's
+      // fragment's end is the first ask, which finds the keyframe held no longer and lets the pictures before it go.
+      const fragment = rig(0)
+      const fragmentLog: string[] = []
+
+      fragment.buffer.takePlace(scriptedPlace(fragmentLog, 'holding', {
+        holds: picture => picture.fragment >= fragment.buffer.fragments,
+      }))
+
+      for (const seconds of halves(0, 1.5)) {
+        fragment.at(seconds, {
+          keyframe: [0, 1].includes(seconds),
+        })
+      }
+
+      expect([
+        beforeHead(fragment.buffer),
+        fragmentLog,
+      ]).toEqual([
+        [],
+        [
+          'holding: video 0',
+          'holding: video 0.5',
+          'holding: video 1',
+          'holding: asked',
+          'holding: video 1.5',
+        ],
+      ])
+
+      // Every keyframe before the head held back keeps every picture there, and once the place releases the keyframe at a second the next fragment's
+      // end lets go the pictures before it.
+      const several = rig(0)
+      let severalHold = 0
+
+      several.buffer.takePlace(scriptedPlace([], 'holding', {
+        holds: ({ time }) => time >= severalHold * 1000000,
+      }))
+
+      for (const seconds of halves(0, 2.5)) {
+        several.at(seconds, {
+          keyframe: [0, 1, 2].includes(seconds),
+        })
+      }
+
+      const everyOne = beforeHead(several.buffer)
+
+      // With the keyframe at 0 released and the one at a second still held, the pictures are kept from the released keyframe on: a keyframe before the
+      // head that is itself held back is not the one the buffer keeps from.
+      severalHold = 1
+      several.at(3)
+
+      const fromReleased = beforeHead(several.buffer)
+
+      severalHold = 2
+      several.at(3.5)
+
+      expect([
+        everyOne,
+        fromReleased,
+        beforeHead(several.buffer),
+      ]).toEqual([
+        [0, 0.5, 1, 1.5],
+        [0, 0.5, 1, 1.5],
+        [1, 1.5],
+      ])
+    })
+
+    it('lets them go at the first fragment\'s end once the place holding them back is given up, keeps what the span\'s setter drops until that '
+      + 'end too, lets them go at a new initialization segment, a marked restart, a jump and its tier\'s demand leaving, and at the end of the '
+      + 'fragment in which a throw takes the place off', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const written = (span: number, place?: ScriptedPlace): Rig => {
+        const made = rig(span)
+
+        if (place !== undefined) {
+          made.buffer.takePlace(place)
+        }
+
+        for (const seconds of halves(0, 1.5)) {
+          made.at(seconds, {
+            keyframe: [0, 1].includes(seconds),
+          })
+        }
+
+        return made
+      }
+
+      // A place given up asks nothing: the pictures before the head wait for the next fragment's end, which no place answers.
+      const holding = scriptedPlace([], 'holding', {
+        holds: from(1),
+      })
+      const givenUp = written(0, holding)
+
+      givenUp.buffer.givePlaceUp(holding)
+
+      const afterGivingUp = beforeHead(givenUp.buffer)
+
+      givenUp.at(2)
+
+      expect([
+        afterGivingUp,
+        beforeHead(givenUp.buffer),
+      ]).toEqual([
+        [0, 0.5],
+        [],
+      ])
+
+      // The span's setter moves the head and asks nothing either.
+      const spanned = written(30000)
+
+      spanned.buffer.span = 0
+
+      const afterSetting = beforeHead(spanned.buffer)
+
+      spanned.at(2)
+
+      expect([
+        afterSetting,
+        beforeHead(spanned.buffer),
+      ]).toEqual([
+        [0, 0.5],
+        [],
+      ])
+
+      // Every emptying lets them go with the rest, the place still holding back every picture from a second on.
+      const emptyings: Record<string, (made: Rig) => void> = {
+        'a jump': ({ at }) => at(5, { keyframe: true, moment: 1600 }),
+        'a marked restart': ({ at, discontinuity }) => {
+          discontinuity()
+          at(2, { keyframe: true })
+        },
+        'a new initialization segment': ({ write }) => write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }), 1600),
+        'its tier\'s demand leaving': ({ buffer }) => buffer.empty(),
+      }
+
+      for (const [emptying, empty] of Object.entries(emptyings)) {
+        const made = written(0, scriptedPlace([], 'holding', {
+          holds: from(1),
+        }))
+        const earliest = made.buffer.keyframeBefore(made.buffer.head!.order)!
+
+        empty(made)
+
+        expect({
+          emptying,
+          kept: [
+            made.buffer.keeps(earliest),
+            beforeHead(made.buffer),
+          ],
+        }).toEqual({
+          emptying,
+          kept: [false, []],
+        })
+      }
+
+      // A place whose call of the sample at two seconds throws is off the buffer by that fragment's end, which no place answers.
+      const log: string[] = []
+      const thrown = written(0, scriptedPlace(log, 'holding', {
+        holds: from(1),
+        throwsAt: 2,
+      }))
+
+      thrown.at(2)
+
+      expect([
+        beforeHead(thrown.buffer),
+        log.slice(log.indexOf('holding: video 2')),
+      ]).toEqual([
+        [],
+        ['holding: video 2', 'holding: displaced'],
+      ])
+      expect(error).toHaveBeenCalledOnce()
+    })
+
+    it('counts their octets toward its octet ceiling and lets them go first, telling no trim and taking no place off, its own first trim after it told, '
+      + 'and lets them go ahead of a trim at its reach ceiling', () => {
+      // Pictures of 8,000,000 octets against the 25,000,000 octets of a span of nothing: the sample at a second and a half holds 16,000,000 octets from
+      // the head on beside the 16,000,000 kept before it, and the sample at two and a half seconds holds 32,000,000 from the head on alone.
+      const octets = rig(0)
+      const octetsLog: string[] = []
+      const large = 8000000
+
+      octets.buffer.takePlace(scriptedPlace(octetsLog, 'holding', {
+        holds: from(1),
+      }))
+      octets.buffer.takePlace(scriptedPlace(octetsLog, 'standing', { standsAt: 1 }))
+
+      for (const seconds of halves(0, 1)) {
+        octets.at(seconds, {
+          keyframe: [0, 1].includes(seconds),
+          octets: large,
+        })
+      }
+
+      const beforePassing = beforeHead(octets.buffer)
+
+      octets.at(1.5, { octets: large })
+
+      const passed = [
+        beforeHead(octets.buffer),
+        times(octets.buffer, 'video'),
+        octets.buffer.octets,
+        [...octets.trims],
+      ]
+
+      octets.at(2, { octets: large })
+      octets.at(2.5, { octets: large })
+
+      // Nothing was taken off or told of a trim as the pictures before the head went: the one trim and the one displacement are the buffer's own first
+      // trim's, which drops every sample and takes off the place standing at the head.
+      expect(beforePassing).toEqual([0, 0.5])
+      expect(passed).toEqual([
+        [],
+        [1, 1.5],
+        2 * large,
+        [],
+      ])
+      expect(octetsLog.filter(line => ['displaced', 'trimmed'].some(call => line.endsWith(call)))).toEqual(['holding: trimmed', 'standing: displaced'])
+      expect([octets.buffer.samples, octets.trims]).toEqual([
+        [],
+        [
+          `The camera buffer of the video tier 1 of the video sensor "${SENSOR_UUID}" held more than its ceiling of 25000000 octets: it dropped its `
+          + 'oldest samples up to a later keyframe, or every sample without one.',
+        ],
+      ])
+
+      // A place standing at the keyframe at a second holds the head there past the keyframe at two seconds, and the picture at eleven and a half seconds
+      // reaches back past the 10-second keyframe allowance.
+      const reach = rig(0)
+      const reachLog: string[] = []
+
+      reach.buffer.takePlace(scriptedPlace(reachLog, 'holding', {
+        holds: from(1),
+      }))
+      reach.buffer.takePlace(scriptedPlace(reachLog, 'standing', { standsAt: 1 }))
+
+      for (const seconds of [
+        0,
+        0.5,
+        1,
+        1.5,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+      ]) {
+        reach.at(seconds, {
+          keyframe: [0, 1, 2].includes(seconds),
+        })
+      }
+
+      const earliest = reach.buffer.keyframeBefore(reach.buffer.head!.order)!
+      const reaching = [
+        earliest.time / 1000000,
+        beforeHead(reach.buffer),
+        reach.trims.length,
+      ]
+
+      reach.at(11.5)
+
+      // The trim drops the head to the keyframe at two seconds, the pictures before the head gone first, which leaves no keyframe kept before a gap.
+      expect(reaching).toEqual([
+        0,
+        [0, 0.5],
+        0,
+      ])
+      expect([
+        reach.buffer.keeps(earliest),
+        keyframeTimes(reach.buffer),
+        beforeHead(reach.buffer),
+        reachLog.filter(line => ['displaced', 'trimmed'].some(call => line.endsWith(call))),
+        reach.trims,
+      ]).toEqual([
+        false,
+        [2],
+        [],
+        ['holding: trimmed', 'standing: displaced'],
+        [
+          `The camera buffer of the video tier 1 of the video sensor "${SENSOR_UUID}" reached back more than the 10-second keyframe allowance between the `
+          + 'stream\'s keyframes: it dropped its oldest samples up to a later keyframe, or every sample without one.',
+        ],
+      ])
+    })
+
+    it('takes off its octet count the pictures before the head that a fragment\'s end lets go while it keeps a later keyframe\'s, the samples after it '
+      + 'keeping that keyframe\'s pictures under its octet ceiling and telling no trim', () => {
+      // Pictures of 4,000,000 octets against the 25,000,000 octets of a span of nothing, a keyframe each second: with its head at two seconds the buffer
+      // keeps two stretches before it, each a keyframe and the picture after it, 16,000,000 octets beside its own, and its keep check reads the keyframe
+      // at 0 as kept. Once the place holds back the pictures from two seconds on, the end of the fragment at two and a half seconds lets the stretch at 0
+      // go and keeps the one at a second, and the pictures at three and three and a half seconds bring the octets the buffer counts against its ceiling
+      // to 24,000,000, under it, where either picture of the stretch let go still counted would bring them to 28,000,000, past it.
+      const { at, buffer, trims } = rig(0)
+      const large = 4000000
+      let hold = 0
+
+      buffer.takePlace(scriptedPlace([], 'holding', {
+        holds: ({ time }) => time >= hold * 1000000,
+      }))
+
+      for (const seconds of halves(0, 2)) {
+        at(seconds, {
+          keyframe: [0, 1, 2].includes(seconds),
+          octets: large,
+        })
+      }
+
+      const bothKept = beforeHead(buffer)
+      const earliest = buffer.keyframeBefore(buffer.keyframeBefore(buffer.head!.order)!.order)!
+      const earliestKept = buffer.keeps(earliest)
+
+      hold = 2
+      at(2.5, { octets: large })
+
+      const letGo = beforeHead(buffer)
+
+      at(3, { octets: large })
+      at(3.5, { octets: large })
+
+      expect([
+        bothKept,
+        earliestKept,
+        letGo,
+        buffer.keeps(earliest),
+      ]).toEqual([
+        [0, 0.5, 1, 1.5],
+        true,
+        [1, 1.5],
+        false,
+      ])
+      expect([
+        beforeHead(buffer),
+        times(buffer, 'video'),
+        buffer.octets,
+        trims,
+      ]).toEqual([
+        [1, 1.5],
+        [2, 2.5, 3, 3.5],
+        4 * large,
+        [],
+      ])
+    })
+
+    it('keeps none where its places answer that they hold nothing back, and asks no place while it keeps none', () => {
+      const { at, buffer } = rig(0)
+      const log: string[] = []
+
+      buffer.takePlace(scriptedPlace(log, 'free', {
+        holds: () => false,
+      }))
+
+      const kept: number[][] = []
+
+      for (const seconds of halves(0, 2.5)) {
+        at(seconds, {
+          keyframe: [0, 1, 2].includes(seconds),
+        })
+        kept.push(beforeHead(buffer))
+      }
+
+      // Each move of the head sets two pictures apart, and the end of that keyframe's fragment asks once and lets them go.
+      expect(kept).toEqual([[], [], [], [], [], []])
+      expect(log).toEqual([
+        'free: video 0',
+        'free: video 0.5',
+        'free: video 1',
+        'free: asked',
+        'free: video 1.5',
+        'free: video 2',
+        'free: asked',
+        'free: video 2.5',
+      ])
+    })
+
+    it('takes off a place whose answer throws, reports it once as a library failure of its tier, tells it it is displaced as the step finishes and lets '
+      + 'go what it held back, the fragment\'s end returning as with no throw, and keeps a recording\'s lead-up among the pictures before the head '
+      + 'while its keyframe lookup answers no lead-up keyframe there', () => {
+      // The place holds back the pictures of a fragment until the fragment ends: its first ask comes at the end of the fragment of the keyframe at a
+      // second, which lets the pictures before that keyframe go, and its second at the end of the fragment of the keyframe at two seconds. The row
+      // reads its log right after the write whose fragment's end throws, before any later write, whose own step would tell a place taken off of its
+      // displacement.
+      for (const ask of [1, 2]) {
+        const { problems, reporter } = problemsOf()
+        const { at, buffer } = rig(0, { reporter })
+        const log: string[] = []
+
+        buffer.takePlace(scriptedPlace(log, 'throwing', {
+          holds: picture => picture.fragment >= buffer.fragments,
+          throwsAtAsk: ask,
+        }))
+        at(0, { keyframe: true })
+        at(0.5)
+
+        expect(() => {
+          at(1, { keyframe: true })
+
+          if (ask === 2) {
+            at(1.5)
+            at(2, { keyframe: true })
+          }
+        }).not.toThrow()
+
+        expect({
+          ask,
+          before: beforeHead(buffer),
+          told: log.slice(log.indexOf('throwing: video 1')),
+          problems: problems.map(problem => ({ ...problem, sentence: problem.sentence.split('\n')[0] })),
+        }).toEqual({
+          ask,
+          before: [],
+          told: ask === 1
+            ? ['throwing: video 1', 'throwing: asked', 'throwing: displaced']
+            : [
+                'throwing: video 1',
+                'throwing: asked',
+                'throwing: video 1.5',
+                'throwing: video 2',
+                'throwing: asked',
+                'throwing: displaced',
+              ],
+          problems: [
+            {
+              accessoryUUID: REPORTER_ACCESSORY_UUID,
+              error: new Error('The reader failed to answer.'),
+              kind: 'library-failure',
+              level: 'error',
+              sensorUUID: SENSOR_UUID,
+              sentence: `A reader of the camera buffer of the video tier 1 of the video sensor "${SENSOR_UUID}" failed to take the buffer's step, and its `
+                + 'place is taken off: Error: The reader failed to answer.',
+              tierId: 1,
+            },
+          ],
+        })
+      }
+
+      // The rig's reader hands each sample with the mark the row sets, as a recording's demand marks its lead-up, and a place of the row's keeps each
+      // sample it is told.
+      const { at, buffer } = rig(0)
+      const take = buffer.take.bind(buffer)
+      const told: BufferedSample[] = []
+      let leadUp = true
+
+      vi.spyOn(buffer, 'take').mockImplementation((sample, moment) => take(sample, moment, leadUp))
+      buffer.takePlace(scriptedPlace([], 'holding', {
+        holds: from(1),
+      }))
+      buffer.takePlace({
+        displaced: () => undefined,
+        taken: (sample) => {
+          told.push(sample)
+        },
+      })
+      at(0, { keyframe: true })
+      at(0.5)
+      leadUp = false
+      at(1, { keyframe: true })
+
+      const [first] = told
+
+      expect([
+        buffer.keeps(first),
+        buffer.walk(first).pictures.map(({ leadUp: marked, time }) => [time / 1000000, marked === true]),
+        buffer.keyframeBefore(buffer.head!.order),
+      ]).toEqual([
+        true,
+        [
+          [0, true],
+          [0.5, true],
+          [1, false],
+        ],
+        undefined,
+      ])
+    })
+
+    it('lets the pictures before the head go and tells no trim on a stream whose keyframes stand the keyframe allowance apart, the head\'s keyframe held '
+      + 'back, with pictures heavy enough that those pictures and its own pass its octet ceiling together while its own do not', () => {
+      const { at, buffer, trims } = rig(0)
+      // Ten pictures of 2,500,000 octets hold the 25,000,000 octets of a span of nothing exactly, and the keyframe at ten seconds sets them apart.
+      const heavy = 2500000
+
+      buffer.takePlace(scriptedPlace([], 'holding', {
+        holds: from(10),
+      }))
+
+      for (let seconds = 0; seconds < 10; seconds++) {
+        at(seconds, { keyframe: seconds === 0, octets: heavy })
+      }
+
+      const atCeiling = [buffer.octets, trims.length]
+
+      at(10, { keyframe: true, octets: heavy })
+
+      expect(atCeiling).toEqual([10 * heavy, 0])
+      expect([
+        beforeHead(buffer),
+        times(buffer, 'video'),
+        buffer.octets,
+        trims,
+      ]).toEqual([
+        [],
+        [10],
+        heavy,
+        [],
       ])
     })
   })
