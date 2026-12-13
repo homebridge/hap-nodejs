@@ -1008,9 +1008,12 @@ export enum CameraControllerEvents {
    */
   RECORDING_STARTED = 'recording-started',
   /**
-   * Emitted once with a {@link CameraRecordingEnd} for each recording a `recording-started` event told of, as its end is decided: the end of a removal
-   * reaches its listeners before the controller drops them. Each listener is called in turn and the library waits on none: a throw or a rejection is a
-   * `plugin-failure` problem on the camera's channel and the next listener is still called.
+   * Emitted once with a {@link CameraRecordingEnd} for each recording a `recording-started` event told of, as its end is decided and after that event
+   * has reached every listener: an end decided inside a `recording-started` listener, a stop or a factory reset made there among them, is emitted as that
+   * event returns. The end of a removal reaches its listeners before the controller drops them, which means one made inside a `recording-started`
+   * listener is emitted at once, and the listeners of that event after the one that removes the camera hear the end first. Each listener is called in
+   * turn and the library waits on none: a throw or a rejection is a `plugin-failure` problem on the camera's channel and the next listener is still
+   * called.
    */
   RECORDING_ENDED = 'recording-ended',
   /**

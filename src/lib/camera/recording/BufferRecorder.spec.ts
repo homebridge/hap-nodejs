@@ -2561,6 +2561,97 @@ describe('bufferRecorder', () => {
       expect([whileRead, reading.done, getEventListeners(stream.signal, 'abort').length]).toEqual([1, true, 0])
     })
 
+    it.each([
+      {
+        end: ({ allow }: Rig): void => allow(false),
+        ending: 'stops the recorder',
+      },
+      {
+        end: ({ camera }: Rig): void => camera.handleFactoryReset(),
+        ending: 'resets the camera',
+      },
+    ])('tells a recording-started listener after one that $ending the start and then the end, the end\'s debug event published as the end is '
+      + 'decided', async ({ end }) => {
+      const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+      const opened = ready()
+      const told: string[] = []
+      const debugEnds = (): number => events.filter(({ kind }) => kind === 'recording-ended').length
+
+      opened.camera.on('recording-started', () => end(opened))
+      opened.camera.on('recording-started', () => told.push(`started after ${debugEnds()} debug end`))
+      opened.camera.on('recording-ended', ({ outcome }) => told.push(`ended ${outcome}`))
+
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
+
+      await settle()
+
+      expect([told, opened.ends.length, reading.done]).toEqual([
+        ['started after 1 debug end', 'ended cancelled'],
+        1,
+        true,
+      ])
+    })
+
+    it('tells of the end of a recording a recording-started listener closes and of the one it then serves and closes inside the same telling, each after '
+      + 'both starts', async () => {
+      const opened = ready()
+      const told: string[] = []
+      let nested: Reading | undefined
+
+      opened.camera.on('recording-started', ({ streamId }) => {
+        told.push(`started ${streamId}`)
+
+        if (streamId === 1) {
+          opened.recorder.closeRecordingStream(1, HDSProtocolSpecificErrorReason.NORMAL)
+          nested = read(opened.recorder.handleRecordingStreamRequest(2))
+          opened.recorder.closeRecordingStream(2, HDSProtocolSpecificErrorReason.NORMAL)
+        }
+      })
+      opened.camera.on('recording-ended', ({ streamId }) => told.push(`ended ${streamId}`))
+
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+
+      expect([told, reading.done, nested?.done]).toEqual([
+        [
+          'started 1',
+          'started 2',
+          'ended 1',
+          'ended 2',
+        ],
+        true,
+        true,
+      ])
+    })
+
+    it('tells every recording-ended listener once of a removal\'s end made inside a recording-started listener, at once and before the controller drops '
+      + 'its listeners', async () => {
+      const opened = ready()
+      const told: string[] = []
+
+      opened.camera.on('recording-started', () => opened.camera.handleControllerRemoved())
+      opened.camera.on('recording-started', () => told.push('started'))
+      opened.camera.on('recording-ended', ({ outcome }) => told.push(`ended ${outcome}`))
+
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
+
+      await settle()
+
+      // The listeners of the start after the one that removes the camera hear the end first, the one order the hold cannot keep.
+      expect([
+        opened.ends.map(({ outcome }) => outcome),
+        told,
+        reading.done,
+      ]).toEqual([
+        ['cancelled'],
+        ['ended cancelled', 'started'],
+        true,
+      ])
+    })
+
     it('ends once at a hub\'s close with the reason TIMEOUT, as failed, carrying the reason on its end and its debug event and raising one '
       + 'recording-timed-out warning', async () => {
       const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
