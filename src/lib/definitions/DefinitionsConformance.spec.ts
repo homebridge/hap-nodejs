@@ -450,7 +450,7 @@ describe('definitionsConformance', () => {
         .sort()
     }
 
-    it('marks exactly the write response control points, Setup Endpoints, Camera Key and Camera Client Certificate transient', () => {
+    it('marks exactly the write response control points, Setup Data Stream Transport, Setup Endpoints, Camera Key and Camera Client Certificate transient', () => {
       expect(flagged('transient')).toEqual([
         'AccessCodeControlPoint',
         'BufferEventCommand',
@@ -460,6 +460,7 @@ describe('definitionsConformance', () => {
         'CameraKey',
         'NFCAccessControlPoint',
         'RTPStreamingControl',
+        'SetupDataStreamTransport',
         'SetupEndpoints',
         'WebRTCProvideAnswer',
         'WebRTCReoffer',
