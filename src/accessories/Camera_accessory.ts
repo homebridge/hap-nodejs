@@ -406,7 +406,7 @@ class ExampleCamera implements CameraStreamingDelegate, CameraRecordingDelegate 
         throw new Error(`Unsupported audio samplerate: ${this.configuration.audioCodec.samplerate}`)
     }
 
-    const audioArgs: Array<string> = this.controller?.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive)
+    const audioArgs: Array<string> = this.controller?.recordingManagement?.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value
       ? [
           '-acodec',
           'libfdk_aac',
