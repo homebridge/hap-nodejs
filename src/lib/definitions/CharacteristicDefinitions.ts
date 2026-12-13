@@ -1023,6 +1023,7 @@ export class CryptoHash extends Characteristic {
     super('Crypto Hash', CryptoHash.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -2512,6 +2513,7 @@ export class NetworkAccessViolationControl extends Characteristic {
         Perms.TIMED_WRITE,
         Perms.WRITE_RESPONSE,
       ],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -2534,6 +2536,8 @@ export class NetworkClientProfileControl extends Characteristic {
         Perms.TIMED_WRITE,
         Perms.WRITE_RESPONSE,
       ],
+      transient: true,
+      sensitive: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -2550,6 +2554,7 @@ export class NetworkClientStatusControl extends Characteristic {
     super('Network Client Status Control', NetworkClientStatusControl.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -3782,6 +3787,7 @@ export class SetupTransferTransport extends Characteristic {
     super('Setup Transfer Transport', SetupTransferTransport.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
