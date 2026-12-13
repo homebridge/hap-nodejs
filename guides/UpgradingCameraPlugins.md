@@ -312,6 +312,7 @@ In the modern form you build no recording and no clip. The library holds each ti
   keyframe 30 seconds after the hub's request, and a hub gives up sooner.
 - **Each recording is dated by when its video was taken**, on its stream's clock: the times your stream states, or without them the earliest its pictures arrived against their place in the stream. Its clip stands there in the Home app's timeline with its lead-up, a buffered served tier's prebuffer or the lead-up a stream on demand brings, however long the upload takes.
 - **`shouldRecord(start)`** lets you decline a recording. It's asked once, and must answer `true` or `false` on the spot. It's asked before any tier on demand has its stream started, and a declined recording wakes none of them.
+- **Record Audio turned off takes effect at once.** Turned off during a recording, it ends that recording's sound in every segment written from then on, even where it's turned on again. Turned on, it takes effect at the next recording. A recording on demand still waiting for its first picture takes the setting as it reads then.
 - **Every recorded tier's stream is uploaded.** Each has to be what Apple's guide accepts: HEVC at up to 3840 by 2160 and 24 or 30 frames per second, with Opus
   audio. The guide asks for recorded sound captured at 16 or 24 kHz. Opus counts time at 48 kHz whatever rate the sound was captured at, and that's what the
   library advertises. Keep each stream within the guide's bitrates. Apple's service refuses a segment that's too large, and in testing the cap was 10 MB. The

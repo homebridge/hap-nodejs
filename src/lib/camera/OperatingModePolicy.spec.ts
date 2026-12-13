@@ -896,7 +896,7 @@ describe('operating-mode policy', () => {
     const adminOnly = (service: Service, type: WithUUID<{ new (): Characteristic }>): unknown => service.getCharacteristic(type).props.adminOnlyAccess
 
     expect(adminOnly(recordingManagement, Characteristic.Active)).toEqual([Access.WRITE])
-    expect(adminOnly(recordingManagement, Characteristic.RecordingAudioActive)).toBeUndefined()
+    expect(adminOnly(recordingManagement, Characteristic.RecordingAudioActive)).toEqual([Access.WRITE])
     expect(adminOnly(operatingMode, Characteristic.EventSnapshotsActive)).toEqual([Access.WRITE])
     expect(adminOnly(operatingMode, Characteristic.PeriodicSnapshotsActive)).toEqual([Access.WRITE])
     for (const service of [operatingMode, global]) {
