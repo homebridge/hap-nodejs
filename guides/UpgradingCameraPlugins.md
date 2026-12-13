@@ -316,7 +316,9 @@ In the modern form you build no recording and no clip. The library holds each ti
   live picture if it's handed over within 10 seconds of the stream's first bytes. A recording takes no sound from a fragment before the one that brings
   the stream's first keyframe, nor any sound timed before that keyframe. Write the lead-up and the live video as one stream whose decode
   times rise from one into the other with no step past a second. Hand the whole lead-up over within 10 seconds of the stream's first bytes. A recording
-  that opens on a tier that's already running takes no lead-up. Lead-up written at any other start is shown to that start's viewers.
+  that opens on a tier that's already running takes no lead-up. When the library asks for your stream again inside an open recording, hand over only
+  video newer than what you already wrote, because lead-up handed over a second time is recorded a second time and shows in the clip as a repeat.
+  Lead-up written at any other start is shown to that start's viewers.
 - **A camera whose served tier is on demand has about 11 seconds from a hub's open to that tier's first picture**, as [HomeKit Cameras in iOS 27](HKSV3Protocol.md)
   explains. A start that can't bring its first picture in that time should fail rather than stay pending, because the library asks for the stream again a second after
   a failed start, and holds a start that hasn't settled for 30 seconds without asking for anything new. The library gives up a recording still waiting for its first
