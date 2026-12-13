@@ -1422,8 +1422,10 @@ describe('DataStreamServer', () => {
       const maxListeners = hapConnection.getMaxListeners()
       const client = await DataStreamClient.connect(new DataStreamManagement(), hapConnection)
 
-      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners + 1)
-      expect(hapConnection.getMaxListeners()).toBe(maxListeners + 1)
+      // After a connect through the management the HAP connection carries one close listener and one listener allowance for each holder: the data stream
+      // connection, and the answer Setup Data Stream Transport holds for its writer, which the HAP connection's close releases.
+      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners + 2)
+      expect(hapConnection.getMaxListeners()).toBe(maxListeners + 2)
 
       hapConnection.emit(HAPConnectionEvent.CLOSED)
       expect(client.socket.end).toHaveBeenCalledTimes(1)

@@ -2,14 +2,16 @@ import type { SetupWrite } from '../../test-utils/dataStreamClient.js'
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
+import net from 'node:net'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { DataStreamClient, FAKE_SERVER_PORT, setupAnswer, setupWrite, verifiedConnection } from '../../test-utils/dataStreamClient.js'
+import { DataStreamClient, FAKE_SERVER_PORT, FakeServer, setupAnswer, setupWrite, verifiedConnection } from '../../test-utils/dataStreamClient.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { Accessory } from '../Accessory.js'
-import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
+import { Characteristic, CharacteristicEventTypes, Formats, Perms } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
+import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
 import { DataStreamManagement } from './DataStreamManagement.js'
@@ -33,18 +35,21 @@ describe('DataStreamManagement', () => {
     vi.restoreAllMocks()
   })
 
-  it('answers a Setup Data Stream Transport write with its status, port and salt, and a read with the same without the salt', async () => {
+  it('answers a write with its status, port and salt, and that answer to its writer\'s read alone, never to another reader, the value or the cache', async () => {
     const management = new DataStreamManagement()
     const client = await DataStreamClient.connect(management)
+    const characteristic = setupCharacteristic(management)
 
     expect(client.setup.status).toBe(0)
     expect(client.setup.port).toBe(FAKE_SERVER_PORT)
     expect(client.setup.salt).toHaveLength(32)
-    expect(setupAnswer(await setupCharacteristic(management).handleGetRequest() as string)).toEqual({
-      port: FAKE_SERVER_PORT,
-      salt: undefined,
-      status: 0,
-    })
+    expect(setupAnswer(await characteristic.handleGetRequest(client.hapConnection) as string)).toEqual(client.setup)
+    expect(await characteristic.handleGetRequest(verifiedConnection())).toBe('')
+    expect(await characteristic.handleGetRequest()).toBe('')
+    expect(characteristic.value).toBe('')
+    expect(Characteristic.serialize(characteristic).value).toBeNull()
+    expect(characteristic.props.transient).toBe(true)
+    expect(characteristic.props.sensitive).toBeUndefined()
   })
 
   it.each<[string, Partial<SetupWrite>]>([
@@ -100,19 +105,25 @@ describe('DataStreamManagement', () => {
     }))).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
   })
 
-  it('removes its read handler and write listeners and forgets its answer at destroy, and a second destroy throws nothing', async () => {
+  it('leaves no read handler, no write listener and no answer at destroy, its writer\'s connection as it found it, and a second destroy throws nothing', async () => {
     const management = new DataStreamManagement()
-
-    await DataStreamClient.connect(management)
-    management.destroy()
-
+    const connection = verifiedConnection()
+    // What the connection holds before its session, and holds again once the session is dropped and its answer released.
+    const listeners = connection.listenerCount(HAPConnectionEvent.CLOSED)
+    const maxListeners = connection.getMaxListeners()
+    const client = await DataStreamClient.connect(management, connection)
     const characteristic = setupCharacteristic(management)
+
+    management.destroy()
+    // The controller closes its side of the session the destroy half-closed, which drops the session and the listener it keeps on the connection.
+    client.closeSocket()
 
     // @ts-expect-error: private access
     expect(characteristic.getHandler).toBeUndefined()
     expect(characteristic.listenerCount(CharacteristicEventTypes.SET)).toBe(0)
-    // @ts-expect-error: private access
-    expect(management.lastSetupDataStreamTransportResponse).toBe('')
+    expect(await characteristic.handleGetRequest(connection)).toBe('')
+    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners)
+    expect(connection.getMaxListeners()).toBe(maxListeners)
     expect(() => management.destroy()).not.toThrow()
   })
 
@@ -127,6 +138,48 @@ describe('DataStreamManagement', () => {
     }), verifiedConnection()))
       .rejects
       .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+  })
+
+  it('refuses a write still waiting for the TCP server at destroy as a communication failure, leaving its writer nothing to read', async () => {
+    vi.spyOn(net, 'createServer').mockImplementation(() => new FakeServer() as unknown as net.Server)
+
+    const management = new DataStreamManagement()
+    const connection = verifiedConnection()
+    const characteristic = setupCharacteristic(management)
+    const writing = characteristic.handleSetRequest(setupWrite({
+      salt: crypto.randomBytes(32),
+    }), connection)
+
+    // The fake server never reports listening, which leaves the write waiting for its port.
+    // @ts-expect-error: private access
+    expect(management.dataStreamServer.pendingBinds).toHaveLength(1)
+
+    management.destroy()
+
+    await expect(writing).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    expect(await characteristic.handleGetRequest(connection)).toBe('')
+  })
+
+  it('comes back transient with an empty value from a cache entry saved before it was transient, its value a write\'s answer with its salt', () => {
+    const answer = Buffer.concat([
+      tlv.encode(0x01, 0x00),
+      tlv.encode(0x02, tlv.encode(0x01, tlv.writeUInt16(FAKE_SERVER_PORT))),
+      tlv.encode(0x03, crypto.randomBytes(32)),
+    ]).toString('base64')
+    const restored = Characteristic.deserialize({
+      displayName: 'Setup Data Stream Transport',
+      UUID: Characteristic.SetupDataStreamTransport.UUID,
+      eventOnlyCharacteristic: false,
+      constructorName: 'SetupDataStreamTransport',
+      value: answer,
+      props: {
+        format: Formats.TLV8,
+        perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      },
+    })
+
+    expect(restored.props.transient).toBe(true)
+    expect(restored.value).toBe('')
   })
 
   it('should reject a setup write which is not a string as an invalid value', () => {

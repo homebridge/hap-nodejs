@@ -3746,6 +3746,7 @@ export class SetupDataStreamTransport extends Characteristic {
     super('Setup Data Stream Transport', SetupDataStreamTransport.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }

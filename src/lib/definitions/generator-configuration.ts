@@ -234,6 +234,9 @@ export const CharacteristicOverriding: Map<string, (generated: GeneratedCharacte
     'setup-data-stream-transport',
     (generated) => {
       generated.properties |= PropertyId.WRITE_RESPONSE
+      // The answer to a Start Session carries the accessory's key salt for that one session, which is why no answer may stay behind as the value for every
+      // controller to read and for the accessory cache to save.
+      generated.transient = true
     },
   ],
   [

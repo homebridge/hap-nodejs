@@ -77,10 +77,9 @@ export class DataStreamManagement {
   private readonly dataStreamTransportManagementService: DataStreamTransportManagement
 
   private readonly supportedDataStreamTransportConfiguration: string
-  private lastSetupDataStreamTransportResponse = '' // stripped. excludes ACCESSORY_KEY_SALT
 
-  // What destroy releases: the data stream server, adopted last so it is destroyed first, then the Setup Data Stream Transport read handler and every
-  // write listener.
+  // What destroy releases: the data stream server, adopted last so it is destroyed first and refuses every write still waiting for its port, then every
+  // Setup Data Stream Transport write listener and every answer the characteristic holds for its writers.
   private readonly stack = new DisposableStack()
 
   constructor(service?: DataStreamTransportManagement) {
@@ -94,7 +93,6 @@ export class DataStreamManagement {
 
   public destroy(): void {
     this.stack.dispose()
-    this.lastSetupDataStreamTransportResponse = ''
   }
 
   /**
@@ -215,14 +213,9 @@ export class DataStreamManagement {
 
         const listeningPort = tlv.encode(TransportSessionConfiguration.TCP_LISTENING_PORT, tlv.writeUInt16(preparedSession.port))
 
-        let response: Buffer = Buffer.concat([
+        const response = Buffer.concat([
           tlv.encode(SetupDataStreamWriteResponseTypes.STATUS, DataStreamStatus.SUCCESS),
           tlv.encode(SetupDataStreamWriteResponseTypes.TRANSPORT_TYPE_SESSION_PARAMETERS, listeningPort),
-        ])
-        this.lastSetupDataStreamTransportResponse = response.toString('base64') // save last response without accessory key salt
-
-        response = Buffer.concat([
-          response,
           tlv.encode(SetupDataStreamWriteResponseTypes.ACCESSORY_KEY_SALT, preparedSession.accessoryKeySalt),
         ])
         callback(null, response.toString('base64'))
@@ -256,9 +249,8 @@ export class DataStreamManagement {
   private setupServiceHandlers() {
     const setupDataStreamTransport = this.dataStreamTransportManagementService.getCharacteristic(Characteristic.SetupDataStreamTransport)
 
-    this.stack.defer(() => setupDataStreamTransport.removeOnGet().removeAllListeners(CharacteristicEventTypes.SET))
+    this.stack.defer(() => setupDataStreamTransport.removeAllListeners(CharacteristicEventTypes.SET).releaseTransientAnswers())
     setupDataStreamTransport
-      .onGet(() => this.lastSetupDataStreamTransportResponse)
       .on(CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
         if (!connection) {
           debug('Set event handler for SetupDataStreamTransport cannot be called from plugin! Connection undefined!')
@@ -267,6 +259,5 @@ export class DataStreamManagement {
         }
         this.handleSetupDataStreamTransportWrite(value, callback, connection)
       })
-      .updateValue(this.lastSetupDataStreamTransportResponse)
   }
 }
