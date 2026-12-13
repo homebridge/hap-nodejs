@@ -191,6 +191,36 @@ async function delaysOver(arrivals: readonly (readonly [number, number] | null)[
   return releases.map(({ at: released }, index) => released - arrived[index])
 }
 
+/* The moments a viewer's pictures are released at over a pile of the length given, handed over as a live stream hands a pile: pictures 100 ms long from a
+ * keyframe, each written a millisecond after the one before, and a picture written 100 ms after the pile's last, each moment in milliseconds of the row's
+ * own timeline. The writes fall on whole milliseconds because the mock clock runs a timer at a whole millisecond and carries a tick's fraction into the
+ * moment a release reads, which would put that fraction in every reading.
+ */
+async function releasesOverPile(pile: number): Promise<number[]> {
+  const { at, stream, view } = rig()
+  const { releases } = view()
+
+  stream().write(tierStreamInitialization())
+
+  for (let index = 0; index < pile; index++) {
+    await at(index)
+    stream().write(fragment({
+      keyframe: index === 0,
+      pictureAt: index * 100,
+      pictures: [100],
+    }))
+  }
+
+  await at(pile + 99)
+  stream().write(fragment({
+    pictureAt: pile * 100,
+    pictures: [100],
+  }))
+  await at(pile + 2000)
+
+  return releases.map(({ at: released }) => released)
+}
+
 // A session at home as the table sees it, one packet consumer of a medium joined through a holder of its own: its consumer, whose room a row sets and each
 // packet sent takes one of, and the timestamp of each packet it was sent.
 interface Session {
@@ -321,50 +351,50 @@ describe('tierPacer', () => {
       ])).toEqual([0, 98, 96, 0, 93])
     })
 
-    it('holds no picture of a stall past the ceiling, and holds the next to the ceiling, 200 ms above the floor, less a second\'s fall', async () => {
+    it('holds no picture of a stall past the ceiling, and holds the next to the ceiling, a second above the floor, less a second\'s fall', async () => {
       expect(await delaysOver([
-        [0, 1000],
-        [1500, 1500],
-        [2500, 1000],
-      ])).toEqual([0, 0, 198])
+        [0, 500],
+        [1700, 1900],
+        [2700, 1000],
+      ])).toEqual([0, 0, 698])
     })
 
     it('fades a target the ceiling holds back to the arrivals\' own lateness at its rate of fall', async () => {
       const delays = await delaysOver([
-        [0, 1000],
-        [1200, 1200],
-        ...Array.from({ length: 100 }, (_, second): [number, number] => [2200 + 1000 * second, 1000]),
+        [0, 500],
+        [1700, 1900],
+        ...Array.from({ length: 351 }, (_, second): [number, number] => [2700 + 1000 * second, 1000]),
       ])
 
       expect(delays).toEqual([
         0,
         0,
-        ...Array.from({ length: 100 }, (_, second) => 198 - 2 * second),
+        ...Array.from({ length: 351 }, (_, second) => Math.max(698 - 2 * second, 0)),
       ])
     })
 
     it.each([
-      { counted: 'still sets the floor', delay: 50, gap: 1999 },
-      { counted: 'has left the floor\'s window', delay: 149, gap: 2000 },
+      { counted: 'still sets the floor', delay: 100, gap: 1999 },
+      { counted: 'has left the floor\'s window', delay: 399, gap: 2000 },
     ])('reads an arrival $gap ms before the newest as one that $counted', async ({ delay, gap }) => {
-      // A picture on its own time, then a stall the gap after it, 299 ms late at 1999 ms and 300 ms late at 2000 ms, and half a second on a picture 149 or
-      // 150 ms late, held to the target the stall left less half a second's fall.
+      // A picture on its own time, then a stall the gap after it, 1299 ms late at 1999 ms and 1300 ms late at 2000 ms, and half a second on a picture 899 or
+      // 900 ms late, held to the target the stall left less half a second's fall.
       expect(await delaysOver([
-        [0, 1700],
-        [gap, 650],
+        [0, 700],
+        [gap, 900],
         [gap + 500, 500],
       ])).toEqual([0, 0, delay])
     })
 
     it('starts the target, the floor and the run\'s first decode time afresh at an initialization segment', async () => {
-      // A second-long picture on its own time; half a second later a new initialization segment and a picture 500 ms late on the new stream's time; and a
-      // second after it a picture 50 ms less late, held to the first one's lateness less a second's fall. A rule kept across the segment would hold the
+      // A second-long picture on its own time and a new initialization segment after it; 1200 ms later a picture 1200 ms late on the new stream's time; and
+      // a second after it a picture 50 ms less late, held to that picture's lateness less a second's fall. A rule kept across the segment would hold the
       // target to the ceiling above the first arrival, and the last picture would be held to nothing.
       expect(await delaysOver([
         [0, 1000],
         null,
-        [500, 1050],
-        [1500, 1000],
+        [1200, 1050],
+        [2200, 1000],
       ])).toEqual([0, 0, 48])
     })
 
@@ -377,18 +407,46 @@ describe('tierPacer', () => {
       ])).toEqual([0, 0, 49])
     })
 
-    it('reads every fragment the plugin\'s stream delivers into the target and the floor, a hold of 99.5 ms read at the next whole millisecond', async () => {
-      // The third picture arrives 400 ms early, which puts that lateness in the floor and holds the target to the ceiling 200 ms above it. A second later
-      // the fourth, 300 ms early, is held to that target less a second's fall. The fifth arrives past the ceiling. The sixth, 300 ms early again, is
-      // held to the ceiling the third's lateness still sets, less a quarter second's fall.
+    it('reads every fragment the plugin\'s stream delivers into the target and the floor, a hold of 299.5 ms read at the next whole millisecond', async () => {
+      // The second picture arrives 100 ms late, and half a second on the third, 600 ms early, is held to that lateness less half a second's fall. Half a
+      // second later the fourth, 1400 ms early, puts that lateness in the floor and holds the target to the ceiling a second above it, 400 ms early, which
+      // holds the picture the whole second. Half a second on the fifth, 1100 ms early, is held to that target less half a second's fall. The sixth, 350 ms
+      // early, arrives past the ceiling. The seventh, 700 ms early a quarter second on, is held to the ceiling the fourth's lateness still sets, less a
+      // quarter second's fall.
       expect(await delaysOver([
         [0, 1000],
-        [1100, 1000],
-        [1600, 900],
-        [2600, 200],
-        [3100, 550],
-        [3350, 500],
-      ])).toEqual([0, 0, 200, 98, 0, 100])
+        [1100, 1200],
+        [1600, 1300],
+        [2100, 200],
+        [2600, 100],
+        [3450, 600],
+        [3700, 500],
+      ])).toEqual([0, 0, 699, 1000, 699, 0, 300])
+    })
+
+    it('paces a pile within the ceiling whole, and holds the stream after it that far behind', async () => {
+      expect(await releasesOverPile(7)).toEqual([0, 100, 200, 300, 400, 500, 600, 700])
+    })
+
+    it('paces a pile past the ceiling for its first second, and sends each picture past it a second after it arrived', async () => {
+      expect(await releasesOverPile(15)).toEqual([
+        0,
+        100,
+        200,
+        300,
+        400,
+        500,
+        600,
+        700,
+        800,
+        900,
+        1000,
+        1011,
+        1012,
+        1013,
+        1014,
+        1114,
+      ])
     })
   })
 
@@ -399,9 +457,9 @@ describe('tierPacer', () => {
       const pictures = view('video').releases
       const sounds = view('audio').releases
 
-      // A keyframe with its sound on their own time. A second later, 900 ms late, a fragment of pictures a frame apart from 1.1 s with sound from 1.08 s, the
-      // first sound timed before the fragment's first picture; and 50 ms after it, the next fragment, whose start falls before the last of those pictures is
-      // due.
+      // A keyframe with its sound on their own time. At 1.9 s, 1800 ms late and past the ceiling, a fragment of pictures a frame apart from 1.1 s with sound
+      // from 1.08 s, the first sound timed before the fragment's first picture; and 50 ms after it, the next fragment, whose start falls before the last of
+      // those pictures is due.
       stream().write(tierStreamInitialization())
       stream().write(fragment({
         keyframe: true,
@@ -410,33 +468,33 @@ describe('tierPacer', () => {
         soundAt: 1000,
         sounds: 1,
       }))
-      await at(1000)
+      await at(1900)
       stream().write(fragment({
         pictureAt: 1100,
         pictures: [100 / 3, 100 / 3, 100 / 3],
         soundAt: 1080,
         sounds: 4,
       }))
-      await at(1050)
+      await at(1950)
       stream().write(fragment({
         pictureAt: 1200,
         pictures: [100],
       }))
-      await at(2000)
+      await at(2900)
 
       expect(pictures.map(({ at: released, time }) => [time, released])).toEqual([
         [1000, 0],
-        [1100, 1000],
-        [1133, 1034],
-        [1167, 1050],
-        [1200, 1050],
+        [1100, 1900],
+        [1133, 1934],
+        [1167, 1950],
+        [1200, 1950],
       ])
       expect(sounds.map(({ at: released, time }) => [time, released])).toEqual([
         [1000, 0],
-        [1080, 1000],
-        [1100, 1000],
-        [1120, 1020],
-        [1140, 1040],
+        [1080, 1900],
+        [1100, 1900],
+        [1120, 1920],
+        [1140, 1940],
       ])
     })
 
@@ -508,13 +566,15 @@ describe('tierPacer', () => {
         stream().write(tierStreamInitialization())
       }
 
-      // The new run opens with a keyframe 500 ms late on its own time, and a second later a picture 50 ms less late is held to that lateness less a second's
-      // fall.
+      // The new run opens with a keyframe 1200 ms late on its own time, and a second later a picture 50 ms less late is held to that lateness less a
+      // second's fall. A rule kept across the run's end would hold the target to the ceiling above the ended run's first arrival, and the last picture
+      // would be held to nothing.
+      await at(1200)
       stream().write(fragment({
         keyframe: true,
         pictures: [1050],
       }))
-      await at(1500)
+      await at(2200)
       stream().write(fragment({
         pictureAt: 1050,
         pictures: [1000],
@@ -530,8 +590,8 @@ describe('tierPacer', () => {
               [1000, 500, false],
             ]
           : []),
-        [0, 500, true],
-        [1050, 1548, false],
+        [0, 1200, true],
+        [1050, 2248, false],
       ])
     })
 
@@ -679,6 +739,58 @@ describe('tierPacer', () => {
         [1000, 100, true],
       ])
     })
+
+    it('answers the buffer where the pictures it holds back begin, its first picture not yet due, and Infinity where it waits on nothing and once halted',
+      async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const { at, stream, tier, view } = rig()
+
+        view()
+
+        const pacer = tier.demand!.pacer
+        const answers = [
+          pacer.heldFrom(),
+        ]
+
+        // A fragment of three pictures written at once falls due at its pictures' decode times from its arrival: the picture at 100 ms waits at the write,
+        // the one at 200 ms at 150 ms, and none at 300 ms.
+        stream().write(tierStreamInitialization())
+        stream().write(fragment({
+          keyframe: true,
+          pictures: [100, 100, 100],
+        }))
+
+        const orders = tier.buffer.samples.map(({ order }) => order)
+
+        answers.push(pacer.heldFrom())
+        await at(150)
+        answers.push(pacer.heldFrom())
+        await at(300)
+        answers.push(pacer.heldFrom())
+
+        // A fragment written at 300 ms falls due from its arrival, its keyframe at once and its picture at 400 ms waiting, and the demand's failure halts the
+        // pacer, which lets go what waits.
+        stream().write(fragment({
+          keyframe: true,
+          pictureAt: 300,
+          pictures: [100, 100],
+        }))
+
+        const later = tier.buffer.samples.map(({ order }) => order)
+
+        answers.push(pacer.heldFrom())
+        stream().fail('a synthetic failure')
+        answers.push(pacer.heldFrom())
+
+        expect(answers).toEqual([
+          Number.POSITIVE_INFINITY,
+          orders[1],
+          orders[2],
+          Number.POSITIVE_INFINITY,
+          later[1],
+          Number.POSITIVE_INFINITY,
+        ])
+      })
   })
 
   describe('a restart the plugin marks', () => {
@@ -1768,8 +1880,8 @@ describe('tierPacer', () => {
       expect(behind.stamps).toEqual([200 / 3, 100].map(time => openingStamp(stampOf(placed, 67), time - 200 / 3) % 0x100000000))
     })
 
-    it('keeps a session behind the live releases as the head moves past its keyframe to one not yet released, sending it nothing until that keyframe\'s '
-      + 'release, and opens it from that keyframe given room before it', async () => {
+    it('keeps a session behind the live releases on its keyframe as the head moves past it to one not yet released, and given room before that '
+      + 'keyframe\'s release hands it its own stretch through that keyframe on its own timestamps at the release', async () => {
       const { at, stream, table, tier } = rig()
       const placed = placements(table, tier)
 
@@ -1785,7 +1897,9 @@ describe('tierPacer', () => {
       await at(50)
 
       // A session with no room stays behind, and a keyframe timed ahead of its arrival moves the head past the session's keyframe before it falls due at
-      // 67 ms.
+      // 67 ms. The pacer holds that keyframe back at its fragment's end, which keeps the session's keyframe and the picture at 33 ms apart before the
+      // head, and the opening stays on its keyframe: its start stands a step past the picture at 33 ms, which the live edge has not passed, and the room
+      // given at 60 ms finds nothing it has reached.
       const behind = session(table, tier, 0)
 
       await at(55)
@@ -1800,8 +1914,9 @@ describe('tierPacer', () => {
 
       expect(behind.stamps).toEqual([])
 
-      // The opening takes its start afresh past the new keyframe in the turn of its release: the picture written after it moves the live edge past the
-      // keyframe and itself.
+      // The new keyframe's release at 67 ms moves the live edge past the whole stretch, which the walk from the session's keyframe reads through that new
+      // keyframe: the opening is handed the three pictures on its own timestamps and is level, and the picture written after it is sent among the live
+      // releases. The pictures before the head go at the end of that picture's fragment, the first to end after the release.
       await at(100)
       stream().write(fragment({
         pictureAt: 100,
@@ -1809,11 +1924,14 @@ describe('tierPacer', () => {
       }))
       await at(110)
 
-      expect(behind.stamps).toEqual([200 / 3, 100].map(time => openingStamp(stampOf(placed, 67), time - 200 / 3) % 0x100000000))
+      expect(behind.stamps).toEqual([
+        ...[0, 100 / 3, 200 / 3].map(time => openingStamp(stampOf(placed, 33), time) % 0x100000000),
+        stampOf(placed, 100),
+      ])
     })
 
-    it('sends a session of both media handed its keyframe alone no later picture of the stretch it opened on once the head moves to a keyframe not yet '
-      + 'released, its sound joining the live releases, and opens its picture from that keyframe at its release', async () => {
+    it('hands a session of both media handed its keyframe alone the rest of the stretch it opened on once given room, the head having moved to a keyframe '
+      + 'not yet released, its sound joining the live releases, and sends its picture that keyframe among the live releases', async () => {
       const { at, stream, table, tier } = rig()
       const pictures = placements(table, tier)
       const sounds = placements(table, tier, 'audio')
@@ -1833,8 +1951,10 @@ describe('tierPacer', () => {
       await at(45)
 
       // The session's picture has room for its keyframe alone and its sound for nothing, which a live release sends all the same. A picture of the stretch
-      // timed ahead of its arrival falls due at 67 ms with a sound at 80 ms and moves the live edge to the keyframe alone, and a keyframe timed ahead of its
-      // arrival moves the head past the session's keyframe and falls due at 100 ms with its sounds.
+      // timed ahead of its arrival falls due at 67 ms with a sound at 80 ms, and its release reaches the whole stretch, of which the session's room takes
+      // the keyframe alone before it stops the opening at the picture at 33 ms. A keyframe timed ahead of its arrival moves the head past the session's
+      // keyframe at 70 ms and falls due at 100 ms with its sounds, and the pacer holds it back at its fragment's end, which keeps the session's stretch
+      // apart before the head and the opening on its keyframe.
       const behind = sessionOfBoth(table, tier, { audio: 0, video: 1 })
 
       await at(50)
@@ -1856,7 +1976,9 @@ describe('tierPacer', () => {
       behind.video.consumer.free = 10
       behind.audio.consumer.free = 10
 
-      // A picture written after the new keyframe moves the live edge to it.
+      // An opening its room holds back runs a turn a millisecond on while the buffer keeps its keyframe, and the turn after the room is given hands it the
+      // pictures at 33 and 67 ms on its own timestamps from its start a step past the picture at 33 ms, which the live edge at 67 ms has passed: it is
+      // level before the new keyframe, which is sent at its release among the live releases, and so is the picture written after it.
       await at(110)
       stream().write(fragment({
         pictureAt: 400 / 3,
@@ -1865,14 +1987,15 @@ describe('tierPacer', () => {
       await at(200)
 
       expect(behind.video.stamps).toEqual([
-        openingStamp(stampOf(pictures, 33), 0) % 0x100000000,
-        openingStamp(stampOf(pictures, 100), 0) % 0x100000000,
-        openingStamp(stampOf(pictures, 100), 100 / 3) % 0x100000000,
+        ...[0, 100 / 3, 200 / 3].map(time => openingStamp(stampOf(pictures, 33), time) % 0x100000000),
+        stampOf(pictures, 100),
+        stampOf(pictures, 133),
       ])
       expect(behind.audio.stamps.map(stamp => sounds.get(stamp))).toEqual([80, 100, 120])
     })
 
-    it('runs no turn a millisecond on for a session waiting for the next keyframe\'s release, its turns at the samples\' due moments alone', async () => {
+    it('runs no turn of its own for a session that has its start before the release that reaches its stretch, and a turn a millisecond on from that '
+      + 'release while its room holds it back and the buffer keeps its keyframe before a head not yet released', async () => {
       const { at, stream, table, tier, view } = rig()
       const zero = performance.now()
 
@@ -1890,7 +2013,12 @@ describe('tierPacer', () => {
 
       // The session's opening takes its start in the turn a millisecond after its join, at 51 ms, and is handed nothing, since no picture is released after
       // that turn before the head moves past its keyframe. A picture of its stretch falls due at 67 ms, and a keyframe timed ahead of its arrival moves the
-      // head past the session's keyframe at 56 ms and falls due at 100 ms. The session waits for that keyframe's release and runs no turn of its own.
+      // head past the session's keyframe at 56 ms and falls due at 100 ms. The pacer holds that keyframe back at its fragment's end, which keeps the
+      // session's keyframe apart before the head, and the session waits for no keyframe's release: a session waits for one only where a run's end or a
+      // ceiling leaves the buffer no keyframe released, which this stream does not bring. No turn runs before 67 ms, where the release reaches the
+      // session's keyframe, handed with room for that frame alone, and the room then stops it at the picture at 33 ms. While the buffer keeps its keyframe
+      // each turn runs a millisecond after the one before, through the new keyframe's release at 100 ms, since no write after it comes to let that
+      // keyframe go.
       session(table, tier, 1)
       await at(55)
       stream().write(fragment({
@@ -1912,7 +2040,7 @@ describe('tierPacer', () => {
         turns.push(Math.round(performance.now() - zero))
       }
 
-      expect(turns).toEqual([67, 100])
+      expect(turns).toEqual(Array.from({ length: 34 }, (_turn, index) => 67 + index))
     })
 
     it('sends a session nothing after it leaves between two turns of its opening, nor after a failure, and at a mark until the restart\'s first keyframe opens it',
@@ -2555,6 +2683,155 @@ describe('tierPacer', () => {
         })
       }
     })
+
+    it('opens a viewer joining a tier with no prebuffer while the pacer holds its newest keyframe back at once from the keyframe before it, its first '
+      + 'picture that keyframe at the next live release', async () => {
+      const { at, stream, tier, view } = rig()
+      // Pictures of 100 ms, a keyframe each second, the first second and a half written as a pile a millisecond apart and the rest 100 ms apart.
+      const moment = (index: number): number => (index < 15)
+        ? index
+        : 114 + (index - 15) * 100
+      const write = async (from: number, to: number): Promise<void> => {
+        for (let index = from; index < to; index++) {
+          await at(moment(index))
+          stream().write(fragment({
+            keyframe: index % 10 === 0,
+            pictureAt: index * 100,
+            pictures: [100],
+          }))
+        }
+      }
+
+      view()
+      stream().write(tierStreamInitialization())
+      await write(0, 44)
+      await at(2950)
+
+      const head = tier.buffer.head!.time / 1000
+      const { releases } = view()
+
+      await write(44, 50)
+      await at(4000)
+
+      // The pile leaves the stream about a second behind its arrivals: the keyframe at 3 seconds is released at 2611 ms, and the keyframe at 4 seconds
+      // arrives at 2614 ms, moves the head past it and falls due at 3609 ms. The join at 2950 ms finds that newest keyframe held back and the one before it
+      // kept apart before the head, and opens from it, its start a step past the picture at 3.3 seconds. The release of the picture at 3.4 seconds at
+      // 3010 ms reaches the stretch up to it, which the opening is handed whole, level, and the picture at 3.5 seconds comes at its release.
+      expect([
+        head,
+        releases.slice(0, 6).map(({ at: released, time }) => [time, released]),
+      ]).toEqual([
+        4000,
+        [
+          [3000, 3010],
+          [3100, 3010],
+          [3200, 3010],
+          [3300, 3010],
+          [3400, 3010],
+          [3500, 3110],
+        ],
+      ])
+    })
+
+    it('opens a viewer joining after every picture before the newest keyframe has fallen due, that keyframe\'s fragment ended and its release not yet due, '
+      + 'from the keyframe before it', async () => {
+      const { at, stream, view } = rig()
+      const live = view()
+
+      stream().write(tierStreamInitialization())
+      stream().write(fragment({
+        keyframe: true,
+        pictures: [100],
+      }))
+      await at(100)
+      stream().write(fragment({
+        pictureAt: 100,
+        pictures: [100],
+      }))
+      await at(150)
+      stream().write(fragment({
+        keyframe: true,
+        pictureAt: 200,
+        pictures: [100],
+      }))
+      await at(170)
+
+      const { releases } = view()
+
+      await at(300)
+      stream().write(fragment({
+        pictureAt: 300,
+        pictures: [100],
+      }))
+      await at(400)
+
+      // The keyframe at 200 ms, timed ahead of its arrival at 150 ms, falls due at 200 ms. The buffer asks the pacer at that keyframe's fragment's end,
+      // once the pacer has scheduled it, and keeps the keyframe at 0 ms apart before the head with the picture at 100 ms, released at 100 ms. The join at
+      // 170 ms opens from that keyframe, its start a step past the picture at 100 ms, and the new keyframe's release reaches the whole stretch, which the
+      // opening is handed on its own timestamps; the picture at 300 ms comes at its release.
+      const highest = highestBy(live.releases, 170)
+
+      expect(releases.map(({ at: released, time, timestamp }) => [time, released, timestamp])).toEqual([
+        [
+          0,
+          200,
+          openingStamp(highest, 0),
+        ],
+        [
+          100,
+          200,
+          openingStamp(highest, 100),
+        ],
+        [
+          200,
+          200,
+          openingStamp(highest, 200),
+        ],
+        [300, 300, live.releases.at(-1)!.timestamp],
+      ])
+    })
+
+    it('opens a second viewer joining before the second keyframe\'s release from the first, at a start that brings two keyframes at once', async () => {
+      const { at, stream, view } = rig()
+      const first = view()
+
+      // The stream's first write brings two fragments, each of a keyframe and a picture, which the pacer releases at their decode times from that write.
+      stream().write(tierStreamInitialization())
+      stream().write(fragment({
+        keyframe: true,
+        pictures: [100, 100],
+      }))
+      stream().write(fragment({
+        keyframe: true,
+        pictureAt: 200,
+        pictures: [100, 100],
+      }))
+      await at(50)
+
+      const second = view()
+
+      await at(500)
+
+      // The second keyframe moves the head past the first as it arrives, and the pacer holds it back, which keeps the first keyframe and the picture at
+      // 100 ms apart before the head. The join at 50 ms opens from the first keyframe, its start a step past that keyframe's own timestamp, and the release
+      // of the picture at 100 ms reaches both, handed on the opening's timestamps; the second keyframe and the picture after it come at their releases.
+      const highest = highestBy(first.releases, 50)
+
+      expect(second.releases.map(({ at: released, time, timestamp }) => [time, released, timestamp])).toEqual([
+        [
+          0,
+          100,
+          openingStamp(highest, 0),
+        ],
+        [
+          100,
+          100,
+          openingStamp(highest, 100),
+        ],
+        [200, 200, first.releases[2].timestamp],
+        [300, 300, first.releases[3].timestamp],
+      ])
+    })
   })
 
   describe('a viewer\'s keyframe request', () => {
@@ -2769,6 +3046,61 @@ describe('tierPacer', () => {
         thrown: 'stopped',
         unkept: 'no keyframe kept',
       })
+    })
+
+    it('answers a request made while the pacer holds the newest keyframe back from the keyframe before it, sending the stretch from that keyframe again '
+      + 'on fresh timestamps', async () => {
+      const { at, stream, view } = rig()
+      const live = view()
+
+      stream().write(tierStreamInitialization())
+      stream().write(fragment({
+        keyframe: true,
+        pictures: [100],
+      }))
+      await at(100)
+      stream().write(fragment({
+        pictureAt: 100,
+        pictures: [100],
+      }))
+      await at(150)
+      stream().write(fragment({
+        keyframe: true,
+        pictureAt: 200,
+        pictures: [100],
+      }))
+      await at(170)
+
+      // The keyframe at 200 ms falls due at 200 ms and the buffer keeps the keyframe at 0 ms apart before the head, which the request at 170 ms opens the
+      // viewer again from: the release of the new keyframe reaches the stretch, handed again on timestamps from a step past the picture at 100 ms, and the
+      // picture at 300 ms comes at its release.
+      const answer = live.hold.answerKeyframeRequest()
+
+      await at(300)
+      stream().write(fragment({
+        pictureAt: 300,
+        pictures: [100],
+      }))
+      await at(400)
+
+      const highest = highestBy(live.releases, 170)
+
+      expect([
+        answer,
+        live.releases.map(({ at: released, time }) => [time, released]),
+        live.releases.slice(2, 5).map(({ timestamp }) => timestamp),
+      ]).toEqual([
+        'answered',
+        [
+          [0, 0],
+          [100, 100],
+          [0, 200],
+          [100, 200],
+          [200, 200],
+          [300, 300],
+        ],
+        [0, 100, 200].map(time => openingStamp(highest, time)),
+      ])
     })
   })
 

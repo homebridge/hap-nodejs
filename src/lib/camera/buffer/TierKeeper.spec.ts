@@ -237,7 +237,7 @@ describe('tierKeeper', () => {
         })
         // A picture of one slice of 1300 octets, whole under IPv4's packets and in two fragments under IPv6's.
         stream.write(fragmentAt(0.5, false, 4 + 1300))
-        await vi.advanceTimersByTimeAsync(200)
+        await vi.advanceTimersByTimeAsync(500)
 
         // The session opens behind the keyframe the library's hold let go, which it is handed first, its parameter sets and its slice in one aggregation
         // packet.
@@ -282,7 +282,7 @@ describe('tierKeeper', () => {
 
     stream.write(spanning.subarray(0, cut))
     stream.write(spanning.subarray(cut))
-    await vi.advanceTimersByTimeAsync(200)
+    await vi.advanceTimersByTimeAsync(500)
 
     const [joined] = buffer()!.samples.slice(2)
 

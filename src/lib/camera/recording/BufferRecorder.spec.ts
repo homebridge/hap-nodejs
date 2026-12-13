@@ -3637,6 +3637,47 @@ describe('bufferRecorder', () => {
       ]).toEqual([1, MOMENT + 1000, 1])
     })
 
+    it('serves an open of a tier held under keepRunning while the pacer holds the tier\'s newest keyframe back from the buffer\'s head, that newest '
+      + 'keyframe, its first segment carrying no picture before it', async () => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+
+      const opened = rig()
+
+      // A second and a half written at one moment: the pacer holds the keyframe at a second back for a second, and the buffer, whose head moved onto
+      // that keyframe, keeps the keyframe at nothing and the pictures after it apart before the head.
+      initialize(opened.stream())
+      frames(opened.stream(), 0, 45, { clock: CLOCK })
+
+      const buffer = opened.buffer()!
+      const kept = [
+        buffer.head!.time / 1000,
+        buffer.keyframeBefore(buffer.head!.order)!.time / 1000,
+      ]
+      const reading = read(opened.recorder.handleRecordingStreamRequest(1))
+
+      await settle()
+
+      const atOnce = reading.packets.length
+
+      frames(opened.stream(), 45, 151, { clock: CLOCK })
+      await settle()
+
+      // The recording opens at the head and its first segment runs from the keyframe at a second to the keyframe at five, four seconds of pictures.
+      expect([
+        kept,
+        atOnce,
+        (reading.packets[1] as RecorderPacket).wallClock,
+        segmentsOf(reading).map(({ video }) => video.length),
+      ]).toEqual([
+        [1000, 0],
+        1,
+        MOMENT + 1000,
+        [120],
+      ])
+    })
+
     // A stream's one clock across its starts, stated three seconds behind the first start's moment: each start's stream hands over at once the video
     // its camera kept, which that clock states before the start, and then its live video in real time.
     const BEHIND = CLOCK - (3n << 32n)
