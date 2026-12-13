@@ -1273,7 +1273,7 @@ export class MultiTierStreamManagement {
     const { sessionIdentifier } = session
     const answer = (status: RTPStreamingStatus): RTPStreamingControlResponse => ({ sessionIdentifier, status })
     const { audioTier } = this.table
-    const videoTier = this.table.videoTiers.get(request.videoTier)
+    const videoTier = this.table.offeredTiers.get(request.videoTier)
 
     if (session.state === 'streaming' || !this.policy.streamOpen(this.serviceKey) || !videoTier || request.audioTier !== audioTier.tierId) {
       return answer(RTPStreamingStatus.ERROR)

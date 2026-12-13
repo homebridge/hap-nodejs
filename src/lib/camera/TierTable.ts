@@ -201,16 +201,16 @@ interface Opening {
 // read as a heavy stream.
 const SHORTEST_STRETCH = 1
 
-// What a tier's stream's sound is for, from its sensor's source and its settled entry's sound: its own views' under 'tier', and under 'shared' every view's
-// on the sound's tier and nothing on any other.
+// What a tier's stream's sound is for, from its sensor's source and its settled entry's sound: nothing where the entry's sound is false, whatever the
+// source, and otherwise its own views' and its recordings' under 'tier' and every view's under 'shared', where only the sound's tier carries it.
 function tierSound(audioSource: SensorStreamTiers['audioSource'], entry: TierStream['tier']): TierSound {
-  if (audioSource === 'tier') {
-    return 'own'
+  if (!entry.sound) {
+    return 'ignored'
   }
 
-  return entry.sound
-    ? 'shared'
-    : 'ignored'
+  return (audioSource === 'tier')
+    ? 'own'
+    : 'shared'
 }
 
 // Takes one entry off an array of consumers, and does nothing for an entry the array no longer holds, as one a hand-over that threw took off.
@@ -1519,21 +1519,22 @@ export class TierDemand implements TierStream {
 }
 
 /**
- * What a video tier's stream's sound is for, which the table sets once from its tier set: `'own'` for every tier of a sensor whose audio states its source
- * `'tier'`, its sound serving the views of that tier; `'shared'` for the sound's tier of a sensor whose audio states `'shared'`, its sound serving every
- * view of the sensor; and `'ignored'` for every other tier of such a sensor, whose stream's Opus track each demand reads as none.
+ * What a video tier's stream's sound is for, which the table sets once from its tier set: `'own'` for a tier whose settled entry reads `sound` true on a
+ * sensor whose audio states its source `'tier'`, its sound serving the views of that tier and, on the served tier, its recordings; `'shared'` for the
+ * sound's tier of a sensor whose audio states `'shared'`, its sound serving every view of the sensor; and `'ignored'` for every tier whose entry reads
+ * `sound` false, whatever the source, whose stream's Opus track each demand reads as none.
  */
 export type TierSound = 'own' | 'shared' | 'ignored'
 
-/* One video tier of the sensor: the stream tier it was advertised from, what its stream's sound is for, the demand its consumers raise while it has any,
- * which carries the tier's stream, picture and sound, and the tier's buffer for the table's life, which the demand feeds and which empties as the demand
- * leaves. The advertised stream tier is the very object the plugin's validated options hold, and none of its fields is copied onto the tier. Whatever
- * reads a tier's resolution, frame rate or bitrate reads what the service advertises. The tier's settled entry is the very object its tier set holds, which
- * each demand's stream carries.
+/* One video tier the sensor uses, offered to viewers or not: its encoding, what its stream's sound is for, the demand its consumers raise while it has
+ * any, which carries the tier's stream, picture and sound, and the tier's buffer for the table's life, which the demand feeds and which empties as the
+ * demand leaves. The encoding is the very object the tier set holds, the stream tier object the sensor's services advertise for an offered tier, and none
+ * of its fields is copied onto the tier. Whatever reads a tier's resolution, frame rate or bitrate reads its encoding. The tier's settled entry is the very
+ * object its tier set holds, which each demand's stream carries.
  */
 export class Tier {
   readonly context: TierContext
-  readonly advertised: VideoStreamTier
+  readonly encoding: VideoStreamTier
   readonly entry: TierStream['tier']
   readonly tierId: number
   readonly payloadType: number
@@ -1544,11 +1545,11 @@ export class Tier {
   // It lives as the tier does: a reset, an unpublish and a source stated away or back leave it as it stands, and a removal makes the tiers anew.
   toldSilence = false
 
-  constructor(context: TierContext, advertised: VideoStreamTier, entry: TierStream['tier'], payloadType: number, buffer: TierBuffer, sound: TierSound) {
+  constructor(context: TierContext, encoding: VideoStreamTier, entry: TierStream['tier'], payloadType: number, buffer: TierBuffer, sound: TierSound) {
     this.context = context
-    this.advertised = advertised
+    this.encoding = encoding
     this.entry = entry
-    this.tierId = advertised.identifier
+    this.tierId = encoding.identifier
     this.payloadType = payloadType
     this.buffer = buffer
     this.sound = sound
@@ -1674,8 +1675,8 @@ export class TierHold {
 }
 
 /**
- * One video sensor's tier model, which the camera controller builds for each sensor and hands that sensor's stream management: the sensor's stream tiers
- * in the order they are advertised, each video tier's buffer and its demand from its first join to its last, the sensor's one RTP clock every tier's
+ * One video sensor's tier model, which the camera controller builds for each sensor and hands that sensor's stream management: every tier the sensor
+ * uses, the tiers it offers to viewers among them, each video tier's buffer and its demand from its first join to its last, the sensor's one RTP clock every tier's
  * picture and sound are timed on, and the delegate's demand calls. A viewer's keyframe request goes to the hold its consumer joined with, whose demand
  * answers it from the tier's buffer. A demand reads each sample its stream is written and keeps it in its tier's buffer, and its pacer releases each but
  * a recording's lead-up in a turn of its own, when the demand times it and cuts it into the packets its joined consumers send. A holder joins a tier in
@@ -1684,7 +1685,7 @@ export class TierHold {
  */
 export class TierTable {
   /**
-   * The sensor's stream tiers, the very object the table was made from, which the sensor's services advertise.
+   * The sensor's tier set, the very object the table was made from, whose stream tiers the sensor's services advertise.
    */
   readonly streamTiers: SensorStreamTiers
   /**
@@ -1692,16 +1693,23 @@ export class TierTable {
    */
   readonly sensorUUID: string
   /**
-   * The sensor's video tiers by identifier, in the order they are advertised.
+   * Every video tier the sensor uses by identifier, in the sensor's order, a tier no viewer is offered among them: every reader of a recording, the
+   * keepers, a reset and a snapshot read them.
    */
   readonly videoTiers: ReadonlyMap<number, Tier>
+  /**
+   * The tiers the sensor offers to viewers by identifier, the same tiers {@link TierTable.videoTiers} holds, in the order the sensor's services advertise
+   * them: a view at home names its tier among them, and a view from away is offered each of them.
+   */
+  readonly offeredTiers: ReadonlyMap<number, Tier>
   /**
    * The sensor's audio tier, its one, which raises no demand.
    */
   readonly audioTier: AudioTier
   /**
-   * The sensor's sound tier, the one its tier set names, which a view from away takes its sound from: the sensor's best tier where its audio states its
-   * source `'tier'`, and the tier whose sound serves every view of the sensor where it states `'shared'`.
+   * The sensor's sound tier, the one its tier set names, which a view from away takes its sound from: the sensor's best offered tier where its audio
+   * states its source `'tier'`, and the tier whose sound serves every view of the sensor where it states `'shared'`, which can be a tier no viewer is
+   * offered.
    */
   readonly soundTier: Tier
   // The one context every tier of the sensor and its audio tier share.
@@ -1717,7 +1725,7 @@ export class TierTable {
    * @param reporter - The camera's reporter, which every tier, demand and half of the table and each tier's buffer report through.
    */
   constructor(delegate: MultiTierStreamingDelegate, streamTiers: SensorStreamTiers, buffer: (options: TierBufferOptions) => TierBuffer, reporter: CameraReporter) {
-    const { audioSource, audioStreamTiers, sensorUUID, soundTierId, strict, tiers, videoStreamTiers } = streamTiers
+    const { audioSource, audioStreamTiers, encodings, sensorUUID, soundTierId, strict, tiers, videoStreamTiers } = streamTiers
 
     this.streamTiers = streamTiers
     this.sensorUUID = sensorUUID.toLowerCase()
@@ -1734,27 +1742,32 @@ export class TierTable {
     }
 
     this.context = context
-    // Each tier set holds a settled entry for every tier it advertises, as the options boundary builds it, and each tier's sound is read from the set's
-    // source and the entry's own sound, the one fact a plugin reads. The table compares no identifier.
-    this.videoTiers = new Map(videoStreamTiers.tiers.map((advertised) => {
-      const entry = tiers.get(advertised.identifier)!
+    // Each tier set holds an encoding and a settled entry for every tier the sensor uses, as the options boundary builds them, and each tier's sound is
+    // read from the set's source and the entry's own sound, the one fact a plugin reads.
+    this.videoTiers = new Map(Array.from(encodings, ([tierId, encoding]) => {
+      const entry = tiers.get(tierId)!
 
       return [
-        advertised.identifier,
-        new Tier(context, advertised, entry, videoStreamTiers.payloadType, buffer({
+        tierId,
+        new Tier(context, encoding, entry, videoStreamTiers.payloadType, buffer({
           reporter,
           sensorUUID: this.sensorUUID,
-          tierId: advertised.identifier,
+          tierId,
         }), tierSound(audioSource, entry)),
       ]
     }))
+    // The offered tiers are the same tiers, which a view names and is offered, in the order the services advertise them.
+    this.offeredTiers = new Map(videoStreamTiers.tiers.map(({ identifier }) => [
+      identifier,
+      this.videoTiers.get(identifier)!,
+    ]))
     this.audioTier = {
       advertised: audioStreamTiers.tiers[0],
       context,
       payloadType: audioStreamTiers.payloadType,
       tierId: audioStreamTiers.tiers[0].identifier,
     }
-    // The options boundary names the sound tier among the tiers it advertises.
+    // The options boundary names the sound tier among the tiers the sensor uses, a tier no viewer is offered among them under a shared source.
     this.soundTier = this.videoTiers.get(soundTierId)!
   }
 
@@ -1847,7 +1860,7 @@ export class TierTable {
 
   /**
    * The newest keyframe of the sensor's best running tier, as a movie of that one picture with its size and age: among the tiers whose demand serves and
-   * whose buffer keeps a keyframe, the best by {@link bestStreamTier} over their advertised tiers, read from the running tiers rather than the sensor's best
+   * whose buffer keeps a keyframe, the best by {@link bestStreamTier} over their encodings, read from the running tiers rather than the sensor's best
    * tier, which keeps no keyframe while a lesser tier alone runs, and that buffer's newest keyframe, released or still in the pacer.
    * The newest and not the latest released, because a snapshot is held to no viewer's place in the stream, and the newer picture is the fresher one.
    * Nothing is raised for the lookup, and no tierDemandStarted runs for it. A tier whose newest keyframe lacks any of HEVC's video, sequence and picture
@@ -1856,7 +1869,8 @@ export class TierTable {
    * @returns The keyframe, or `undefined` where no tier of the sensor serves with a newest keyframe a decoder can read that is no recording's lead-up.
    */
   latestKeyframe(): CameraKeyframe | undefined {
-    // Each serving tier's newest keyframe a decoder can read, by the stream tier it was advertised from, which bestStreamTier reads.
+    // Each serving tier's newest keyframe a decoder can read, by its encoding, which bestStreamTier reads: every tier the sensor uses, a tier no viewer is
+    // offered among them.
     const kept = new Map<VideoStreamTier, { readonly keyframe: BufferedSample, readonly tier: Tier, readonly video: Mp4StreamVideoTrack }>()
 
     for (const tier of this.videoTiers.values()) {
@@ -1874,7 +1888,7 @@ export class TierTable {
       const video = keyframe.track as Mp4StreamVideoTrack
 
       if (decodable(keyframe.data, video.parameterSets)) {
-        kept.set(tier.advertised, { keyframe, tier, video })
+        kept.set(tier.encoding, { keyframe, tier, video })
       }
     }
 

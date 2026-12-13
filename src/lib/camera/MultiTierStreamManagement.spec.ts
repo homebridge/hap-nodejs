@@ -47,9 +47,12 @@ import {
   handPublishedContext,
   idleStreaming,
   keepStreaming,
+  keptRunning,
   NUMBERED_ACCESSORY_UUID,
   openingStamp,
   pendingStart,
+  recordedAlone,
+  recordingUses,
   savedMapOf,
   scriptedTierDelegate,
   signalOf,
@@ -115,6 +118,15 @@ const SENSOR = videoSensor(SENSOR_UUID)
 
 // The fixture's tiers: video tiers 1 to 3 at payload type 99 and audio tier 1 at payload type 110.
 const TIERS = tierSetOf(SENSOR)
+
+// The first sensor with tier 1 viewed alone, tiers 2 and 3 viewed and recorded and a 4K tier 4 recorded alone, which no viewer is offered.
+const RECORDED_ALONE_SENSOR: CameraVideoSensor = {
+  ...SENSOR,
+  tiers: [
+    ...recordingUses([2, 3], [3]),
+    recordedAlone(),
+  ],
+}
 
 // The master keys and salts the controller writes for its own streams, and the SSRCs its Start names.
 const CONTROLLER_KEYS: Record<StreamTierMedium, SRTPParameters> = {
@@ -1730,6 +1742,36 @@ describe('multiTierStreamManagement', () => {
     })
   })
 
+  it('answers error to a Start naming a tier whose use is \'record\', raising no demand for it, as to one naming a tier the sensor does not offer, and '
+    + 'streams a tier it offers', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { delegate, service } = harness({
+      tiers: tierSetOf(RECORDED_ALONE_SENSOR),
+    })
+    const from = await endpoint()
+    const base = udpSockets()
+    const connection = buildEmitterConnection()
+    const refused = crypto.randomUUID()
+
+    await prepare(service, connection, from, refused)
+
+    const answer = await start(service, connection, refused, 4)
+
+    await end(service, connection, refused)
+
+    const offered = await streaming(service, connection, from, 2)
+
+    await end(service, connection, offered.sessionIdentifier)
+    await settle()
+    await until(() => udpSockets() === base)
+
+    expect([
+      answer,
+      streamsOf(delegate, 4),
+      streamsOf(delegate, 2).length,
+    ]).toEqual([RTPStreamingStatus.ERROR, [], 1])
+  })
+
   describe('the tier stream', () => {
     it('sends each of two sessions at home on two tiers the sound of its own tier\'s stream under the audio tier\'s payload type, and none of the other\'s',
       async () => {
@@ -2405,6 +2447,45 @@ describe('multiTierStreamManagement', () => {
       pending.resolve()
 
       expect(await end(service, connection, sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
+    })
+
+    it('takes a Start\'s sound from a tier no viewer is offered where it is the sound tier, raising that tier\'s demand for the view', async () => {
+      const { delegate, service } = harness({
+        tiers: tierSetOf({
+          ...RECORDED_ALONE_SENSOR,
+          audio: {
+            bitrate: 24,
+            source: 'shared',
+          },
+        }),
+      })
+      const from = await endpoint()
+      const connection = buildEmitterConnection()
+      const answer = await streaming(service, connection, from, 2)
+
+      for (const tierId of [2, 4]) {
+        writeTierFrame(streamOf(delegate, tierId), 'audio', {
+          data: Buffer.alloc(60, tierId),
+          time: 0,
+        })
+      }
+
+      await until(() => from.received.audio.length === 1)
+      await settle()
+
+      expect([
+        streamsOf(delegate).map(({ reason, tier }) => [tier.id, reason]),
+        unprotected(answer, from, 'audio').map(packet => packet.subarray(12)),
+      ]).toEqual([
+        [
+          [2, 'view'],
+          [4, 'view'],
+        ],
+        [
+          Buffer.alloc(60, 4),
+        ],
+      ])
+      expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
     })
 
     it('joins a Start of the sound tier once for both media, as a Start of a tier joins it on a sensor whose tiers each carry their own sound', async () => {
@@ -5874,8 +5955,9 @@ describe('multiTierStreamManagement', () => {
         expect(bestOf()).toBeUndefined()
       })
 
-    it('holds a sensor\'s tiers in their advertised order, each carrying the very stream tier object the sensor\'s WebRTC service is handed', () => {
-      const sensors = [SENSOR, SECOND_SENSOR]
+    it('holds every tier a sensor uses and, apart, the tiers it offers in their advertised order, each offered tier carrying the very stream tier object '
+      + 'both of the sensor\'s services advertise, and a tier whose use is \'record\' among the used tiers alone', () => {
+      const sensors = [RECORDED_ALONE_SENSOR, SECOND_SENSOR]
       const camera = new CameraController(capabilitiesCameraOptions({
         videoSensors: sensors,
         streaming: idleStreaming(),
@@ -5884,7 +5966,7 @@ describe('multiTierStreamManagement', () => {
       cameras.push(camera)
       const handed = vi.spyOn(camera as unknown as { webRTCStreamManagementOptions: () => WebRTCStreamManagementOptions[] }, 'webRTCStreamManagementOptions')
 
-      configured(camera)
+      const map = configured(camera)
 
       const webRTCOptions = handed.mock.results.at(-1)!.value as WebRTCStreamManagementOptions[]
 
@@ -5892,17 +5974,33 @@ describe('multiTierStreamManagement', () => {
 
       for (const { audioStreamTiers, sensorUUID, videoStreamTiers } of webRTCOptions) {
         const table = tableOf(camera, sensorUUID)
-        const videoTiers = Array.from(table.videoTiers.values())
+        const offeredTiers = Array.from(table.offeredTiers.values())
 
-        expect(Array.from(table.videoTiers.keys())).toEqual(videoStreamTiers.tiers.map(tier => tier.identifier))
-        expect(videoTiers).toHaveLength(videoStreamTiers.tiers.length)
+        expect(Array.from(table.offeredTiers.keys())).toEqual(videoStreamTiers.tiers.map(tier => tier.identifier))
+        expect(multiTierServiceOf(map, MultiTierStreamManagement.serviceKey(sensorUUID)).getCharacteristic(Characteristic.SupportedVideoStreamTiers).value)
+          .toBe(encodeSupportedVideoStreamTiers(videoStreamTiers))
 
-        for (const [index, tier] of videoTiers.entries()) {
-          expect(tier.advertised).toBe(videoStreamTiers.tiers[index])
+        for (const [index, tier] of offeredTiers.entries()) {
+          expect(tier.encoding).toBe(videoStreamTiers.tiers[index])
+          expect(table.videoTiers.get(tier.tierId)).toBe(tier)
         }
 
         expect(table.audioTier.advertised).toBe(audioStreamTiers.tiers[0])
       }
+
+      expect([SENSOR, SECOND_SENSOR].map(sensor => [
+        Array.from(tableOf(camera, sensor.uuid).videoTiers.keys()),
+        Array.from(tableOf(camera, sensor.uuid).offeredTiers.keys()),
+      ])).toEqual([
+        [
+          [1, 2, 3, 4],
+          [1, 2, 3],
+        ],
+        [
+          [1, 2, 3],
+          [1, 2, 3],
+        ],
+      ])
     })
 
     it('constructs one multi-tier stream service per video sensor under its key after the capabilities key, and none without the block', () => {
@@ -6221,7 +6319,7 @@ describe('multiTierStreamManagement', () => {
       const camera = wiredCamera([
         {
           ...SENSOR,
-          tiers: SENSOR.tiers.map(tier => ({ ...tier, keepRunning: tier.id === 3 })),
+          tiers: SENSOR.tiers.map(tier => keptRunning(tier, tier.id === 3)),
         },
       ], { delegate })
       const map = configured(camera)
@@ -6680,17 +6778,12 @@ describe('multiTierStreamManagement', () => {
         const delegate = scriptedTierDelegate()
         const pending = pendingStart(delegate)
         const camera = new CameraController(capabilitiesCameraOptions({
-          recording: {
-            prebuffer: 1,
-            tiers: [
-              { id: 1 },
-            ],
-          },
+          recording: { prebuffer: 1 },
           streaming: { delegate },
           videoSensors: [
             {
               ...SENSOR,
-              tiers: SENSOR.tiers.map(tier => ({ ...tier, keepRunning: tier.id === KEPT_TIER })),
+              tiers: recordingUses([1]).map(tier => keptRunning(tier, tier.id === KEPT_TIER)),
             },
             SECOND_SENSOR,
           ],

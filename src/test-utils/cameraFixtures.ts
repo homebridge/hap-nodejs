@@ -7,6 +7,7 @@ import type {
   CameraStreamingOptions,
   CameraVideoSensor,
   CameraVideoTier,
+  CameraVideoTierOptions,
   MultiTierStreamingDelegate,
   MultiTierStreamingOptions,
   RecordingPacket,
@@ -23,7 +24,6 @@ import type {
   CameraControllerLegacyOptions,
   CameraControllerServiceMap,
   CameraRecordingDelegate,
-  CameraRecordingTierIds,
   CameraStreamingDelegate,
   SnapshotRequestCallback,
 } from '../lib/controller/index.js'
@@ -409,8 +409,8 @@ export function endsOf(delegate: Pick<ScriptedTierDelegate, 'disposals' | 'tierD
   return streamsOf(delegate, tierId).reduce((ends, stream) => ends + disposedOf(delegate, stream), 0)
 }
 
-// The conformant video tiers, each within its class's maximum, which every fixture sensor offers.
-const FIXTURE_TIERS: readonly CameraVideoTier[] = [
+// The conformant video tiers, each within its class's maximum, which every fixture sensor offers, each stating its encoding alone.
+const FIXTURE_TIERS: readonly Omit<CameraVideoTierOptions, 'keepRunning' | 'recordOnDemand' | 'use'>[] = [
   {
     bitrate: 1700,
     frameRate: 30,
@@ -487,12 +487,42 @@ export function twoSensorCameraOptions(zones: TwoSensorZones = {}): CameraContro
   })
 }
 
-// The recording option's tiers a row states by their ids, in the order given, each listed as on demand marked onDemand. The ids are one to four, as the
-// option's type takes them, which is why the list is restated as that type.
-export function tiersOf(tierIds: CameraRecordingTierIds, onDemand: readonly number[] = []): NonNullable<CameraBufferRecordingOptions['tiers']> {
-  return tierIds.map(id => onDemand.includes(id)
-    ? { id, onDemand: true }
-    : { id }) as unknown as NonNullable<CameraBufferRecordingOptions['tiers']>
+/* The first sensor's tiers of a camera that records the tiers a row gives by their ids: each given tier follows the camera, which records it, and states
+ * recordOnDemand where the row lists it as on demand, and every other tier states the use 'view'. The camera records them in the sensor's order, whatever
+ * the order a row gives them in.
+ */
+export function recordingUses(tierIds: readonly number[], onDemand: readonly number[] = []): CameraVideoTier[] {
+  return FIXTURE_TIERS.map((tier): CameraVideoTier => {
+    if (!tierIds.includes(tier.id)) {
+      return { ...tier, use: 'view' }
+    }
+
+    return onDemand.includes(tier.id)
+      ? { ...tier, recordOnDemand: true }
+      : { ...tier }
+  })
+}
+
+// A 4K tier of the first sensor that the camera records and offers to no viewer, its fourth beside the fixture's tiers, and on demand where the row
+// says. Beside the fixture's High tier it is recorded only where that tier is viewed alone.
+export function recordedAlone(recordOnDemand?: boolean): CameraVideoTier {
+  return {
+    bitrate: 4500,
+    frameRate: 30,
+    height: 2160,
+    id: 4,
+    quality: CameraVideoQuality.HIGH,
+    recordOnDemand,
+    use: 'record',
+    width: 3840,
+  }
+}
+
+// A tier marked keepRunning as the row gives, through the union: a tier whose use is 'record' takes no keepRunning, and passes as it stands.
+export function keptRunning(tier: CameraVideoTier, keepRunning: boolean): CameraVideoTier {
+  return (tier.use === 'record')
+    ? tier
+    : { ...tier, keepRunning }
 }
 
 /* The two-sensor camera with its block's recording option the one given, and its streaming delegate a script. A row that states no prebuffer records
