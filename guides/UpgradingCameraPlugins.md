@@ -322,7 +322,25 @@ In the modern form you build no recording and no clip. The library holds each ti
   a failed start, and holds a start that hasn't settled for 30 seconds without asking for anything new. The library gives up a recording still waiting for its first
   keyframe 30 seconds after the hub's request, and a hub gives up sooner.
 - **Each recording is dated by when its video was taken**, on its stream's clock: the times your stream states, or without them the earliest its pictures arrived against their place in the stream. Its clip stands there in the Home app's timeline with its lead-up, a buffered served tier's prebuffer or the lead-up a stream on demand brings, however long the upload takes.
-- **`shouldRecord(start)`** lets you decline a recording. It's asked once, and must answer `true` or `false` on the spot. It's asked before any tier on demand has its stream started, and a declined recording wakes none of them.
+- **`shouldRecord(start)`** lets you decline a recording, or end one. It's asked once for each open a hub makes, and answers `true`, `false` or an
+  `AbortSignal` on the spot. It's asked before any tier on demand has its stream started, and a declined recording wakes none of them. A signal records
+  the recording until it aborts, and one that has aborted already declines it as `false` does. A signal that has aborted declines every later open it
+  answers, with no problem raised: answer the signal of your own event to end the recording and decline the hub's next open with one answer, or a new
+  signal at each open, `shouldRecord: () => (current = new AbortController()).signal`, to end one recording and still record the next.
+- **Ending a recording departs from HAP**, which has the accessory keep recording for as long as the hub's data stream session is active. A hub keeps the
+  whole recording, its last seconds included, and finalizes the clip about 15 seconds after the end. It doesn't take the end as the end of its event: in
+  testing it asked for another recording about 19 seconds after the end while motion stayed raised, once, which a signal that has aborted declines, and
+  asked for none where motion was cleared with the end. A tier on demand stays held for as long as motion reads raised. Clear motion with the end:
+
+  ```ts
+  // Each recording a hub opens during your event records until the event is over, and one it opens after is declined.
+  const recording = { prebuffer: true, shouldRecord: (): AbortSignal => event.signal }
+
+  // Your event is over: the open recording ends, and you clear the motion that raised it.
+  event.abort()
+  camera.updateMotionDetected(false)
+  ```
+
 - **Record Audio turned off takes effect at once.** Turned off during a recording, it ends that recording's sound in every segment written from then on, even where it's turned on again. Turned on, it takes effect at the next recording. A recording on demand still waiting for its first picture takes the setting as it reads then.
 - **Every recorded tier's stream is uploaded.** Each has to be what Apple's guide accepts: HEVC at up to 3840 by 2160 and 24 or 30 frames per second, with Opus
   audio. The guide asks for recorded sound captured at 16 or 24 kHz. Opus counts time at 48 kHz whatever rate the sound was captured at, and that's what the
@@ -358,9 +376,10 @@ In the modern form you build no recording and no clip. The library holds each ti
 - **`stream.tier.use`** reads `'both'` on a tier the camera records and offers, `'record'` on a tier it records alone and `'view'` on every other, and
   `stream.tier.recordOnDemand` reads true on a tier it records on demand.
 - **`recording-started` and `recording-ended`** tell you of each recording, each carrying the recording's `sensorUUID` and `tierIds`, the ids of the tiers it
-  records in the order the sensor lists them. `shouldRecord` is handed the same start. `recording-ended` carries how it ended and, where a hub closed it, the
-  hub's reason. Every listener hears a recording's start before its end: an end made inside a `recording-started` listener, a stop among them, is told once
-  that event has reached every listener. Removing the controller there is the exception, its end told at once, before the controller drops its listeners.
+  records in the order the sensor lists them. `shouldRecord` is handed the same start. `recording-ended` carries how it ended, `'aborted'` where your
+  signal ended it, and, where a hub closed it, the hub's reason. Every listener hears a recording's start before its end: an end made inside a
+  `recording-started` listener, a stop among them, is told once that event has reached every listener. Removing the controller there is the exception, its
+  end told at once, before the controller drops its listeners.
 - **A hub's close with the reason TIMEOUT** of a recording still open also raises a `recording-timed-out` problem of its own, naming the served tier.
 
 ### Motion

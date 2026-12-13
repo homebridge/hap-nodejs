@@ -3,7 +3,7 @@ import type { MockInstance } from 'vitest'
 import type { MockIngestAnswer, MockIngestRequest, MockIngestServerOptions } from '../../../test-utils/MockIngestServer.js'
 import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 import type { Characteristic as CharacteristicType } from '../../Characteristic.js'
-import type { CameraRecordingTierIds, ControllerAccessoryContext } from '../../controller/index.js'
+import type { CameraBufferRecordingOptions, CameraRecordingTierIds, ControllerAccessoryContext } from '../../controller/index.js'
 import type { AccessoryInformation, CameraOperatingMode, CameraRecordingManagement } from '../../definitions/index.js'
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { BufferUploadCommandRequest, CameraBufferEvent, CameraRecordingPublishingPointPayload } from '../capabilities/cameraBuffer.js'
@@ -8519,10 +8519,10 @@ describe('cMAFRecordingManagement', () => {
 
     /* A camera with the capabilities block over the fixtures' video sensors that records its first sensor's best tier alone from its camera buffer,
      * buffered at the prebuffer given, and with none given on demand, its recorded tier marked keepRunning: a running tier whose buffer spans nothing.
-     * Beside it, the stream its recorded tier's demand handed out, which a row writes as fragmented MP4.
+     * Beside it, the stream its recorded tier's demand handed out, which a row writes as fragmented MP4. Given a shouldRecord, the camera asks it.
      */
-    function wiredCamera(prebuffer?: number): { camera: CameraController, tier: () => TierStream } {
-      const { options, stream } = bufferCamera({ prebuffer: prebuffer ?? false })
+    function wiredCamera(prebuffer?: number, shouldRecord?: CameraBufferRecordingOptions['shouldRecord']): { camera: CameraController, tier: () => TierStream } {
+      const { options, stream } = bufferCamera({ prebuffer: prebuffer ?? false, shouldRecord })
       const [recordedSensor] = options.cameraCapabilities.videoSensors
 
       recordedSensor.tiers = recordingUses([1])
@@ -8631,8 +8631,12 @@ describe('cMAFRecordingManagement', () => {
       written: number
     }
 
-    async function wiredClip(mockOptions: MockIngestServerOptions = {}, { bridge, sound = false }: { bridge?: Bridge, sound?: boolean } = {}): Promise<WiredClip> {
-      const { camera, tier } = wiredCamera()
+    async function wiredClip(mockOptions: MockIngestServerOptions = {}, { bridge, shouldRecord, sound = false }: {
+      bridge?: Bridge
+      shouldRecord?: CameraBufferRecordingOptions['shouldRecord']
+      sound?: boolean
+    } = {}): Promise<WiredClip> {
+      const { camera, tier } = wiredCamera(undefined, shouldRecord)
       const accessory = await publishedWith(camera, bridge)
       const management = managementOf(camera)
       const connection = buildEmitterConnection()
@@ -9156,35 +9160,37 @@ describe('cMAFRecordingManagement', () => {
       ])
     })
 
-    it('serves a recording its recorder ends at a long gap with its last fragment whole and usable, a clip on it finalizing at that fragment with Session '
-      + 'Stop', async () => {
-      const segments = 2
+    it('serves a recording its plugin\'s signal ends with its last fragment whole and usable, a clip on it finalizing at that fragment with Session Stop',
+      async () => {
+        const segments = 2
+        const event = new AbortController()
 
-      await using clip = await wiredClip()
+        await using clip = await wiredClip({}, {
+          shouldRecord: () => event.signal,
+        })
 
-      await stream(clip, segments)
+        await stream(clip, segments)
 
-      for (let index = 0; index < segments; index++) {
-        await judge(clip, index)
-      }
+        for (let index = 0; index < segments; index++) {
+          await judge(clip, index)
+        }
 
-      const clipID = await startAt(clip, placeOf(clip, 0))
-      const recorder = clip.camera.recordingManagement!.delegate as BufferRecorder
+        const clipID = await startAt(clip, placeOf(clip, 0))
 
-      // The recorder ends the recording itself at a long gap, the segment in progress it closes as it stands sent as its last fragment.
-      recorder.lapsed()
-      await eventually(() => expect(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream).toBe(true))
-      clip.client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
-      await eventually(() => expect(clip.recording.closed).toBe(true))
-      await stopAt(clip, BigInt.asUintN(64, placeOf(clip, segments - 1) + (60n << 32n)))
+        // The plugin's signal ends the recording, the segment in progress the recorder closes as it stands sent as its last fragment.
+        event.abort()
+        await eventually(() => expect(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream).toBe(true))
+        clip.client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
+        await eventually(() => expect(clip.recording.closed).toBe(true))
+        await stopAt(clip, BigInt.asUintN(64, placeOf(clip, segments - 1) + (60n << 32n)))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
-      expect(clip.recording.length).toBe(segments + 1)
-      // @ts-expect-error: private access
-      expect(clip.recording.unusable).toBe(false)
-      expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(clipID, segments + 1))
-    })
+        expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
+        expect(clip.recording.length).toBe(segments + 1)
+        // @ts-expect-error: private access
+        expect(clip.recording.unusable).toBe(false)
+        expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(clipID, segments + 1))
+      })
 
     it('uploads a clip from a recording its recorder serves from the recorded tier\'s stream, end to end, with nothing selected', async () => {
       const updateRecordingConfiguration = vi.spyOn(BufferRecorder.prototype, 'updateRecordingConfiguration')
