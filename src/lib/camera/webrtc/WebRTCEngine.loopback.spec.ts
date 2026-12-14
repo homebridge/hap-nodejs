@@ -758,6 +758,93 @@ describe('webRTCEngine over the loopback interface', () => {
     ]).toEqual([1, 0, true, []])
   }, 20000)
 
+  it('keeps a camera\'s view from away through the loss and return of a tier\'s stream, telling one live-view-started, Number of Active Sessions at one, '
+    + 'and one live-view-ended at its end', async () => {
+    const { CameraController, Characteristic } = await import('../../../index.js')
+    const {
+      FIRST_VIDEO_SENSOR,
+      handPublishedContext,
+      scriptedTierDelegate,
+      streamsOf,
+      twoSensorCameraOptions,
+    } = await import('../../../test-utils/cameraFixtures.js')
+
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    const delegate = scriptedTierDelegate()
+    const options = twoSensorCameraOptions()
+    const camera = new CameraController({
+      ...options,
+      cameraCapabilities: {
+        ...options.cameraCapabilities!,
+        streaming: {
+          ...options.cameraCapabilities!.streaming,
+          delegate,
+        },
+        webrtc: {},
+      },
+    })
+
+    onTestFinished(() => {
+      camera.handleControllerRemoved()
+    })
+
+    const service = camera.constructServices()[`cameraCapabilities:webRTCStream:${FIRST_VIDEO_SENSOR.uuid.toLowerCase()}`] as CameraWebRTCStreamManagement
+    const connection = buildEmitterConnection()
+    const activeSessions = (): unknown => service.getCharacteristic(Characteristic.WebRTCNumberOfActiveSessions).value
+    const views: string[] = []
+
+    camera.on('live-view-started', ({ where }) => views.push(`started ${where}`))
+    camera.on('live-view-ended', ({ where }) => views.push(`ended ${where}`))
+    camera.configureServices()
+    handPublishedContext(camera)
+
+    const solicit = encodeWebRTCSolicitOfferRequest({
+      options: { sframeEnabled: false },
+    })
+    const solicited = decodeWebRTCSolicitOfferResponse(await service.getCharacteristic(Characteristic.WebRTCSolicitOffer).handleSetRequest(solicit,
+      connection) as string)
+    const { sdpOffer, sessionIdentifier } = solicited as Extract<typeof solicited, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>
+    const far = await farEnd()
+
+    await far.setRemoteDescription({ sdp: sdpOffer, type: 'offer' })
+    await far.setLocalDescription(await far.createAnswer())
+    await service.getCharacteristic(Characteristic.WebRTCProvideAnswer).handleSetRequest(encodeWebRTCProvideAnswerRequest({
+      additionalCandidates: [],
+      sdpAnswer: answerOf(far),
+      sessionIdentifier,
+    }), connection)
+    await until(() => delegate.tierDemandStarted.mock.calls.length === 3, realTimePause)
+
+    // The plugin fails tier 2's stream, and the view's join asks for the tier again a second later.
+    const [, lost] = streamsOf(delegate)
+    const across: unknown[] = []
+
+    lost.fail('The encoder stopped.')
+    await until(() => {
+      across.push(activeSessions())
+
+      return streamsOf(delegate, 2).length === 2
+    }, realTimePause)
+
+    expect([
+      lost.tier.id,
+      [
+        ...new Set(across),
+      ],
+      views,
+    ]).toEqual([
+      2,
+      [1],
+      ['started away'],
+    ])
+
+    await far.close()
+    await until(() => activeSessions() === 0, realTimePause)
+
+    expect(views).toEqual(['started away', 'ended away'])
+  }, 20000)
+
   it('hands the plugin\'s sink the sealed voice the far end sends on both payload types and SSRCs no section names, as one stream in order', async () => {
     const { end, engine, far, offer, offerRequest, talkback } = await loopback()
     const { RtpHeader } = await loadWerift()

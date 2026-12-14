@@ -380,7 +380,88 @@ describe('tierStandingJoin', () => {
       ])
     })
 
-    it('leaves the others\' ask armed at one member\'s end, clears it at the last waiting member\'s and sets the wait back at the last member\'s', async () => {
+    it('keeps the wait through a view that ends and another that opens within the longest wait, as a hub\'s restart of a view does: the new view asked for '
+      + 'at once and then at the 30 seconds the doubling stood at', async () => {
+      const rig = rigged()
+      const starts = startsScripted(rig.delegate, 'refuse')
+      const first = member(rig, 'view')
+
+      first.standing.start()
+      await vi.advanceTimersByTimeAsync(36000)
+      first.standing[Symbol.dispose]()
+      await vi.advanceTimersByTimeAsync(400)
+      member(rig, 'view').standing.start()
+      await vi.advanceTimersByTimeAsync(60000)
+
+      expect(starts).toEqual([
+        0,
+        1000,
+        3000,
+        7000,
+        15000,
+        31000,
+        36400,
+        66400,
+        96400,
+      ])
+    })
+
+    it.each([
+      {
+        free: 29999,
+        next: 30000,
+        stood: 'a millisecond short of the longest wait and keeps its wait',
+      },
+      {
+        free: 30000,
+        next: 1000,
+        stood: 'the longest wait and starts its wait over',
+      },
+    ])('asks for a tier that stood with no member $stood', async ({ free, next }) => {
+      const rig = rigged()
+      const starts = startsScripted(rig.delegate, 'refuse')
+      const first = member(rig, 'view')
+
+      first.standing.start()
+      await vi.advanceTimersByTimeAsync(31000)
+      first.standing[Symbol.dispose]()
+      await vi.advanceTimersByTimeAsync(free)
+      member(rig, 'view').standing.start()
+      await vi.advanceTimersByTimeAsync(next)
+
+      expect(starts.slice(6)).toEqual([31000 + free, 31000 + free + next])
+    })
+
+    it('keeps the wait for a member that enters beside another, however long before the tier stood with no member', async () => {
+      const rig = rigged()
+      const starts = startsScripted(rig.delegate, 'refuse')
+      const first = member(rig, 'view')
+
+      // The tier stands with no member for a moment at the start, the first member ending in the turn of its join, and the second holds it from then on,
+      // joined to the start the first raised.
+      first.standing.start()
+      first.standing[Symbol.dispose]()
+      member(rig, 'view').standing.start()
+      await vi.advanceTimersByTimeAsync(45000)
+
+      // A third member enters beside the second 45 seconds on: its join runs the armed round at once, and the next ask waits the 30 seconds the doubling
+      // stands at.
+      member(rig, 'view').standing.start()
+      await vi.advanceTimersByTimeAsync(30000)
+
+      expect(starts).toEqual([
+        0,
+        1000,
+        3000,
+        7000,
+        15000,
+        31000,
+        45000,
+        75000,
+      ])
+    })
+
+    it('leaves the others\' ask armed at one member\'s end, clears it at the last waiting member\'s and keeps the wait at the last member\'s', async () => {
       const rig = rigged()
 
       pendingStart(rig.delegate)
@@ -423,14 +504,18 @@ describe('tierStandingJoin', () => {
 
       const atDoubled = holding.join.mock.calls.length
 
-      // The last member's end sets the wait back to the first.
+      // The last member's end keeps the wait: a member that enters at once and loses the tier is asked for after the wait doubled again.
       holding.standing[Symbol.dispose]()
 
-      const fresh = member(rig, 'view')
+      const next = member(rig, 'view')
 
-      fresh.standing.start()
-      fresh.standing.lose()
-      await vi.advanceTimersByTimeAsync(1000)
+      next.standing.start()
+      next.standing.lose()
+      await vi.advanceTimersByTimeAsync(7999)
+
+      const beforeKept = next.join.mock.calls.length
+
+      await vi.advanceTimersByTimeAsync(1)
 
       expect([
         othersAsk,
@@ -438,13 +523,15 @@ describe('tierStandingJoin', () => {
         cleared,
         beforeDoubled,
         atDoubled,
-        fresh.join.mock.calls.length,
+        beforeKept,
+        next.join.mock.calls.length,
       ]).toEqual([
         true,
         [1, 2],
         false,
         1,
         2,
+        1,
         2,
       ])
 

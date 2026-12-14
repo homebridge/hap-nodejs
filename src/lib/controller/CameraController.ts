@@ -2968,7 +2968,7 @@ export class CameraController extends EventEmitter implements SerializableContro
    * holds, of the recorded tiers each buffered tier alone, a tier on demand raised at a hub's next open. Where the camera left service, every
    * start still pending on any of its tables is then withdrawn with a debug event and no problem, since the plugin did nothing wrong: its signal aborts
    * and what it registered is released at once. The sessions' ends began in the recompute's turn, which is why a view from away whose join waits on such
-   * a start finds its session ending and writes no refusal. A user's switch-off ends the sessions through the same derivations and withdraws nothing.
+   * a start reads no answer from it and asks for the tier no more. A user's switch-off ends the sessions through the same derivations and withdraws nothing.
    */
   private serviceChanged(inService: boolean): void {
     this.operatingMode.serviceChanged()

@@ -1,10 +1,12 @@
+import type { DebugWriter } from './diagnostics/CameraReporter.js'
+import type { StreamTierMedium } from './StreamingOptions.js'
 import type { Tier, TierHold, TierHolder } from './TierTable.js'
 
 import { onAbort } from '../util/onAbort.js'
 import { settleWithin } from './session/settleWithin.js'
 
-// The waits of a tier's asks: the first, which a keyframe picture the tier's demand takes, a recording's open and the leave of the tier's last member each
-// set the wait back to, and the longest, which the doubling stops at.
+// The waits of a tier's asks: the first, which a keyframe picture the tier's demand takes, a recording's open and a member's entry to a tier that has stood
+// with no member for the longest wait each set the wait back to, and the longest, which the doubling stops at.
 const FIRST_WAIT = 1000
 const LONGEST_WAIT = 30 * 1000
 
@@ -34,14 +36,18 @@ interface AskMember {
  *
  * A join made outside a round, a member's first or one after a failed demand left the tier, reads the tier's demand and the ask before it joins: on a free
  * tier under an armed ask its member is marked waiting and the round runs at once, joining it in its place by the round's order, and in every other case it
- * joins as any join does and runs no round. The wait starts over at each keyframe picture the tier's demand takes, at each recording's open and as the
- * tier's last member leaves. A member leaves in the turn of its owner's end: once no member waits the ask's timer is cleared, and it keeps no process alive
- * while it is armed.
+ * joins as any join does and runs no round. The wait starts over at each keyframe picture the tier's demand takes, at each recording's open and as a
+ * member enters a tier that has stood with no member for the longest wait. A tier taken up again sooner keeps its wait, which is what holds the doubling
+ * through a hub's own restart of a view, the end of one session and the join of the next within the second: a tier that keeps failing is asked for at each
+ * new view's join and at the wait the doubling stands at. A member leaves in the turn of its owner's end: once no member waits the ask's timer is cleared,
+ * and it keeps no process alive while it is armed.
  */
 export class TierAskSchedule {
   private readonly tier: Pick<Tier, 'demand'>
   private readonly members: AskMember[] = []
   private wait = FIRST_WAIT
+  // The moment the tier's last member left, which the next member's entry reads.
+  private freeSince?: number
   // The armed ask.
   private timer?: ReturnType<typeof setTimeout>
 
@@ -80,10 +86,15 @@ export class TierAskSchedule {
   }
 
   /**
-   * Adds a standing join's member, not waiting, behind those that entered before it.
+   * Adds a standing join's member, not waiting, behind those that entered before it. The first member of a tier that has stood with no member for the
+   * longest wait starts the wait over, and one that enters sooner, or beside another, leaves the wait as it stands.
    * @param member - The member.
    */
   enter(member: AskMember): void {
+    if ((this.members.length === 0) && (this.freeSince !== undefined) && ((performance.now() - this.freeSince) >= LONGEST_WAIT)) {
+      this.wait = FIRST_WAIT
+    }
+
     this.members.push(member)
   }
 
@@ -121,7 +132,7 @@ export class TierAskSchedule {
 
   /**
    * Takes a member off the schedule in the turn of its owner's end, and does nothing for one not on it: once no member waits the ask's timer is cleared, and
-   * once no member is left the wait is the first.
+   * once no member is left the moment is kept for the next member's entry, the wait standing as it is.
    * @param member - The member.
    */
   leave(member: AskMember): void {
@@ -135,7 +146,7 @@ export class TierAskSchedule {
     member.waiting = false
 
     if (this.members.length === 0) {
-      this.wait = FIRST_WAIT
+      this.freeSince = performance.now()
     }
 
     if (!this.members.some(({ waiting }) => waiting)) {
@@ -508,5 +519,48 @@ export class TierStandingJoin implements Disposable {
 
     holder.left = true
     this.options.leave?.()
+  }
+}
+
+/**
+ * One stream of a view as the debug events of its standing join name it: the view's session, by its identifier and by the words a sentence of it opens
+ * with, the medium the stream sends and the video tier it takes that medium from.
+ */
+export interface ViewStream {
+  readonly medium: StreamTierMedium
+  readonly session: string
+  readonly sessionIdentifier: string
+  readonly tierId: number
+}
+
+/**
+ * What a view's standing join tells its view of the stream's life, written as debug events through the writer of the view's own debug name: `stream-lost`
+ * at each loss, naming its kind, and `stream-returned` at the first join after it that reads its tier started. A view from away and a view at home each
+ * write them through this one writer, on their own debug names.
+ * @param debug - The writer of the view's debug name.
+ * @param stream - The view's stream.
+ * @returns The standing join's `lost` and `returned`.
+ */
+export function viewStreamEvents(debug: DebugWriter, stream: ViewStream): Required<Pick<TierStandingJoinOptions, 'lost' | 'returned'>> {
+  const { medium, session, sessionIdentifier, tierId } = stream
+
+  return {
+    lost: (loss) => {
+      debug('stream-lost', () => ({
+        loss,
+        medium,
+        sentence: `${session} lost its ${medium} stream from video tier ${tierId} (${loss}), and HAP-NodeJS asks for the tier again.`,
+        sessionIdentifier,
+        tierId,
+      }))
+    },
+    returned: () => {
+      debug('stream-returned', () => ({
+        medium,
+        sentence: `${session} takes its ${medium} stream from video tier ${tierId} again.`,
+        sessionIdentifier,
+        tierId,
+      }))
+    },
   }
 }
