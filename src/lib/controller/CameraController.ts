@@ -1708,9 +1708,9 @@ export class CameraController extends EventEmitter implements SerializableContro
    * Stated recovering while not away, the source is reconnecting and its streams fall silent meanwhile: every tier whose stream is running is held through
    * the reconnect for up to 30 seconds, whoever holds it, a tier the library holds raising no `tier-stalled` problem, its views and an open recording
    * waiting on it, and the tier's next picture ends the wait. A tier that hands over no picture by then fails with one `stream-failed` problem, an open
-   * recording told of the gap and the views on it ended, and a tier the library holds raises `tier-failed` and is asked for again. A tier that has handed
-   * over no picture yet is left to the bound on its first picture, and a second statement during the wait stretches nothing. A value that is none of the source's
-   * states throws a `TypeError`, on every camera.
+   * recording told of the gap, each view on it staying open and asking for it again, and a tier the library holds raises `tier-failed` and is asked for
+   * again. A tier that has handed over no picture yet is left to the bound on its first picture, and a second statement during the wait stretches nothing.
+   * A value that is none of the source's states throws a `TypeError`, on every camera.
    *
    * @param state - The source's state.
    */
