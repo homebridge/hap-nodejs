@@ -52,6 +52,13 @@ describe('DataStreamManagement', () => {
     expect(characteristic.props.sensitive).toBeUndefined()
   })
 
+  it('reads its Supported Data Stream Transport Configuration as its one transport, HomeKit Data Stream over TCP', () => {
+    const management = new DataStreamManagement()
+
+    // One Transfer Transport Configuration holding one Transport Type, 0, which is HomeKit Data Stream over TCP.
+    expect(management.getService().getCharacteristic(Characteristic.SupportedDataStreamTransportConfiguration).value).toBe('AQMBAQA=')
+  })
+
   it.each<[string, Partial<SetupWrite>]>([
     [
       'a transport other than the data stream',

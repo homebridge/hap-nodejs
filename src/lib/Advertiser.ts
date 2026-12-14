@@ -205,13 +205,17 @@ export class CiaoAdvertiser extends EventEmitter implements Advertiser {
 
   public static ff(...flags: PairingFeatureFlag[]): number {
     let value = 0
-    flags.forEach(flag => value |= flag)
+    for (const flag of flags) {
+      value |= flag
+    }
     return value
   }
 
   public static sf(...flags: StatusFlag[]): number {
     let value = 0
-    flags.forEach(flag => value |= flag)
+    for (const flag of flags) {
+      value |= flag
+    }
     return value
   }
 }

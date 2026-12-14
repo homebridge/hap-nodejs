@@ -644,7 +644,10 @@ describe('RTPStreamManagement', () => {
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, '22222222-2222-2222-2222-222222222222'), second, buildMockConnection())
 
       expect(bound).toHaveLength(4) // video and audio of both sessions
-      bound.reverse().forEach(resolve => resolve()) // the sockets of the ended session are ready last
+      // the sockets of the ended session are ready last
+      for (const resolve of bound.reverse()) {
+        resolve()
+      }
       await new Promise(resolve => setImmediate(resolve))
 
       expect(first).toHaveBeenCalledExactlyOnceWith(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
@@ -1365,7 +1368,9 @@ describe('RTPStreamManagement', () => {
       } finally {
         vi.restoreAllMocks()
         controller.handleFactoryReset()
-        controller.streamManagements.forEach(management => management.forceStop())
+        for (const management of controller.streamManagements) {
+          management.forceStop()
+        }
       }
     })
   })
