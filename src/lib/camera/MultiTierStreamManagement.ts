@@ -8,7 +8,7 @@ import type { SetupEndpointsRequest, SetupEndpointsResponse } from './capabiliti
 import type { CameraReporter, DebugWriter } from './diagnostics/CameraReporter.js'
 import type { OperatingModePolicy, StreamingEnabledChange } from './OperatingModePolicy.js'
 import type { MultiTierStreamingDelegate, StreamTierMedium, TalkbackSink, Talker } from './StreamingOptions.js'
-import type { Tier, TierHold, TierHolder, TierTable } from './TierTable.js'
+import type { Tier, TierTable } from './TierTable.js'
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
@@ -43,9 +43,9 @@ import { CLOCK_RATES } from './rtp/RTPClock.js'
 import { ConnectionSessions } from './session/ConnectionSessions.js'
 import { wireControlPoint } from './session/controlPoint.js'
 import { SessionTalkback } from './session/SessionTalkback.js'
-import { settleWithin } from './session/settleWithin.js'
 import { StreamingEnabledSwitch } from './session/StreamingEnabledSwitch.js'
 import { PLAIN_PACKET_LIMIT, SRTPContext } from './srtp/SRTPContext.js'
+import { TierStandingJoin, viewStreamEvents } from './TierStandingJoin.js'
 
 const MULTI_TIER_DEBUG = debugChannel('HAP-NodeJS:Camera:MultiTier')
 
@@ -179,8 +179,8 @@ interface MultiTierSessionContext {
 }
 
 // One medium of a session: its socket, connected to the controller, the context protecting what the accessory sends, the context unprotecting what the
-// controller sends, its RTCP and on the audio socket its talkback, the SSRC the accessory answered, and the sender a successful Start joined to the
-// medium's tier, which its sender reports read until the session leaves.
+// controller sends, its RTCP and on the audio socket its talkback, the SSRC the accessory answered, and the sender a successful Start made at the medium's
+// first join, which its sender reports read until the session leaves.
 interface SessionMedium {
   readonly socket: Socket
   readonly outbound: SRTPContext
@@ -189,9 +189,10 @@ interface SessionMedium {
   sender?: TierSender
 }
 
-// A Start's join of its video tier: its hold, and the sender the join made for each of the session's media.
+// A Start's joins of its tiers: the standing join of its picture's tier, whose hold as it stands a keyframe request goes to, and the sender of each of the
+// session's media, made at the medium's first join and handed back at every join after it.
 interface SessionHold {
-  readonly hold: TierHold
+  readonly picture: TierStandingJoin
   readonly senders: Readonly<Record<StreamTierMedium, TierSender>>
 }
 
@@ -266,10 +267,11 @@ async function close(socket: Socket): Promise<void> {
   })
 }
 
-/* One session's sending half for one medium while the session is joined to a tier. Its pool of preallocated buffers, a ring, carries the packets in
- * flight: a send takes the next buffer, copies the packet in, rewrites its payload type and SSRC and writes its own sequence number, numbering the packets
- * it sends from a random start of its own, which means one session's opening shows no other session a gap. The send protects the packet in place and sends a view of it
- * with the one completion callback the sender keeps. Sends complete in the order they were made: each completion frees the oldest buffer. A send that finds
+/* One session's sending half for one medium, made at the medium's first join of a tier and handed back at every join after a loss, which is why the
+ * session's SSRC, numbering and context run on across a loss and a return. Its pool of preallocated buffers, a ring, carries the packets in flight: a
+ * send takes the next buffer, copies the packet in, rewrites its payload type and SSRC and writes its own sequence number, numbering the packets it sends
+ * from a random start of its own, which means one session's opening shows no other session a gap. The send protects the packet in place and sends a view
+ * of it with the one completion callback the sender keeps. Sends complete in the order they were made: each completion frees the oldest buffer. A send that finds
  * every buffer in flight grows the pool first, up to its ceiling, and one that finds a pool at its ceiling in flight refuses the packet, which the tier's
  * stream counts as dropped and which takes the next sequence number all the same. The session's numbering carries the gap its viewer reads as a loss
  * while every other session's own numbering runs on unbroken. The sender answers the room its ceiling leaves, which a view's opening is handed no more
@@ -386,7 +388,7 @@ class TierSender {
   }
 
   // Each completion frees the oldest buffer, and one that reports an error, as a platform's send can for a controller that has gone, is counted on the
-  // session, which streams on until its connection closes, its RTCP falls silent or its tier fails, a silence of the tier's pictures among the failures.
+  // session, which streams on until its End, its connection's close or its controller's silence for the liveness window.
   private readonly sent = (error: Error | null): void => {
     this.oldest = (this.oldest + 1) % this.slots.length
     this.inFlight--
@@ -397,28 +399,14 @@ class TierSender {
   }
 }
 
-/* The holder of a view at home's sound where the view takes it from the sensor's sound tier rather than from the tier of its picture: a holder of its own,
- * which is why that tier's failure, a silence of its pictures among them, and a throw from the view's sound sender end the view's sound alone and never
- * the view, which goes on silent. Its route releases its hold in a microtask of its own, as the keeper's does, since the route runs inside the stream's
- * failure and a failed demand ends only as its last hold releases. The failed tier is left to its other holders rather than held by the view until it
- * ends. A view whose sound is released this way is joined to no later demand of that tier.
- */
-class SoundHolder implements TierHolder {
-  // The hold the view's sound joined the sound tier with, set as the join answers, which the route reads in its microtask, after the join has answered.
-  hold?: TierHold
-
-  tierFailed(): void {
-    queueMicrotask(() => this.hold?.release())
-  }
-}
-
 /* A registered session: its identifier, the connection that opened it, its state, its two media, the talkback that writes its controller's talkback to the
  * plugin's sink, and the stack every resource it holds stands on in the order it was acquired. Its disposal is the one exit routine every path that ends a
- * session runs, through the session table's exit. It holds the tier of its picture itself, and of its sound where the two are one: a failed tier, and a
- * throw from one of its senders as the tier's pacer releases a packet, reach it through its route, which is that exit. A sound it takes from the sensor's
- * sound tier is held through a sound holder, whose route ends the sound alone.
+ * session runs, through the session table's exit. Its Start's standing joins hold the tier of its picture, and of its sound where the two are one, and the
+ * sensor's sound tier for a sound it takes from there. A failed tier, a silence of its pictures among the failures, a refused or cut start and a throw
+ * from one of its senders as the tier's pacer releases a packet each lose a join, which asks for the tier again on the tier's schedule and resumes on the
+ * same senders: nothing a tier does ends the session.
  */
-class MultiTierSession implements AsyncDisposable, TierHolder {
+class MultiTierSession implements AsyncDisposable {
   readonly sessionIdentifier: string
   readonly connection: HAPConnection
   // A session at home is tied to the connection that prepared it, paired or not.
@@ -445,8 +433,9 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
   private failedSends = 0
 
   private videoTier = 0
-  // The hold a successful Start joined the session's video tier with for its picture, which a keyframe request goes to until the session leaves.
-  private tierHold?: TierHold
+  // The standing join a successful Start made of the session's video tier for its picture, whose hold as it stands a keyframe request goes to until the
+  // session leaves.
+  private picture?: TierStandingJoin
   private prepareTimer?: ReturnType<typeof setTimeout>
   private reportTimer?: ReturnType<typeof setTimeout>
   private livenessTimer?: ReturnType<typeof setTimeout>
@@ -479,17 +468,17 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
     this.stack.use(acquired.move())
   }
 
-  /* Reaches a Start's own stack of joins from the session's, through the one registration the Start makes before its first join. A session that exits
-   * while its Start waits releases each join, and with it each sender, above its contexts and sockets, as a streaming session's exit does. A join that
-   * raises a demand runs plugin code that can end the session, whose disposal starts in that turn and refuses a registration made after it, which is why none is
-   * made then. The Start leaves the registration nothing to release as it ends, its own disposal emptying the stack, or as it streams, its move emptying
-   * it, and a retried Start holds nothing through an earlier one's registration.
+  /* Reaches a Start's own stack of standing joins from the session's, through the one registration the Start makes before its first join. A join that
+   * raises a demand runs plugin code that can end the session, whose disposal starts in that turn: it releases each standing join the Start made, and
+   * with it each sender, above the session's contexts and sockets, as a streaming session's exit does, and it refuses a registration made after it, which
+   * is why none is made then. The Start leaves the registration nothing to release as it ends, its own disposal emptying the stack, or as it streams, its
+   * move emptying it.
    */
   reach(joins: AsyncDisposableStack): void {
     this.stack.use(joins)
   }
 
-  // Aborts when the session ends, which cuts a Start's wait for its demands.
+  // Aborts when the session ends, which ends its Start's standing joins: each leaves its tier's schedule in that turn and asks for nothing after it.
   get signal(): AbortSignal {
     return this.controller.signal
   }
@@ -509,11 +498,6 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
     this.stack.defer(() => clearTimeout(this.prepareTimer))
   }
 
-  // The session's route for a failed tier: its exit, as for every other path that ends it.
-  tierFailed(): void {
-    void this.exit('its tier failed')
-  }
-
   // Counts one send whose completion reported an error, on any of the session's media, and writes a debug event of the session's first. A flood writes
   // no event per packet.
   sendFailed(error: Error): void {
@@ -528,11 +512,13 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
     }
   }
 
-  /* A successful Start moves its holds onto the session's stack, above the sockets and contexts its preparation put there: each tier releases the session
-   * before a context is zeroed or a socket closed. It stops the prepare timeout and starts the session's reading: each socket's datagrams read, and the
-   * sender reports scheduled, the timers' clears registered now so a report or the liveness window armed later registers nothing. The hold of the Start's
-   * picture, which a keyframe request goes to, is kept beside the senders, the picture's and the sound's, and as the session leaves each socket's listener
-   * is removed before the hold is cleared and the holds are released, which means no request reaches a released hold.
+  /* A successful Start moves its standing joins onto the session's stack, above the sockets and contexts its preparation put there: each tier releases the
+   * session before a context is zeroed or a socket closed. It stops the prepare timeout and starts the session's reading: each socket's datagrams read,
+   * the timers' clears registered, then the liveness window armed and the sender reports scheduled, which register nothing more. The window runs from
+   * here, the session's tier running or not, and each authenticated RTCP packet restarts it: a controller that sends none for the window ends its session
+   * whether or not a report came. The standing join of the Start's picture, whose hold as it stands a keyframe request goes to, is kept beside the
+   * senders, the picture's and the sound's, and as the session leaves each socket's listener is removed before the join is cleared and the joins end,
+   * which means no request reaches a released hold.
    */
   stream(holds: AsyncDisposableStack, videoTier: number, joined: SessionHold, ssrcs: Record<StreamTierMedium, number>): void {
     this.stack.use(holds.move())
@@ -540,9 +526,9 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
     this.state = 'streaming'
     this.videoTier = videoTier
     this.controllerSSRCs = ssrcs
-    this.tierHold = joined.hold
+    this.picture = joined.picture
     this.stack.defer(() => {
-      this.tierHold = undefined
+      this.picture = undefined
     })
 
     for (const medium of MEDIA) {
@@ -561,6 +547,7 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
       clearTimeout(this.reportTimer)
       clearTimeout(this.livenessTimer)
     })
+    this.livenessTimer = setTimeout(() => void this.exit('its controller sent no RTCP within the liveness window'), LIVENESS_WINDOW).unref()
 
     // The talkback and send counts are read as the session ends, after the talkback's end releases what its talker registered, which stands above this on
     // the stack once a sink is taken.
@@ -599,7 +586,8 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
    * answers go first: a read during the teardown answers the empty value. A streaming session's view ends in the same turn, ahead of every await, which is why
    * the end of a removal reaches the camera's listeners before the controller drops them. The stack then releases everything in reverse: the talkback's
    * end, releasing what its talker registered, and the talkback and send counts, written as debug events, the timers, the report listeners and the
-   * senders, the holds, a streaming session's or a waiting Start's, a demand ending with its last join, the contexts, zeroed, and the sockets, closed.
+   * senders, the standing joins, a streaming session's or those of a Start whose plugin code ended the session, a demand ending with its last join, the
+   * contexts, zeroed, and the sockets, closed.
    */
   async [Symbol.asyncDispose](): Promise<void> {
     if (!this.sessions.beginDisposal(this)) {
@@ -615,11 +603,12 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
     await this.stack.disposeAsync()
   }
 
-  /* Reads one datagram from the controller, RTCP and RTP told apart by RFC 5761 4. Every authenticated RTCP packet arms or restarts the liveness window,
-   * whatever it carries, and a picture loss indication or a full intra request on the video socket goes to the session's hold on its picture's tier, whose
-   * demand answers it for this session alone, from the camera buffer where it keeps a keyframe released, and writes one debug event with what it came to, a
-   * session whose hold has gone reading as stopped. RTP on the audio socket is the controller's talkback, which goes to its own method and never touches
-   * the liveness window, and RTP on the video socket is dropped.
+  /* Reads one datagram from the controller, RTCP and RTP told apart by RFC 5761 4. Every authenticated RTCP packet restarts the liveness window, whatever
+   * it carries, which ends a session whose controller sends none for the window, whether or not a report came before. A picture loss indication or a
+   * full intra request on the video socket goes to the hold of the session's standing join of its picture's tier as it stands, whose demand answers it
+   * for this session alone, from the camera buffer where it keeps a keyframe released, and writes one debug event with what it came to, a session whose
+   * join is lost or has gone reading as stopped. RTP on the audio socket is the controller's talkback, which goes to its own method and never touches the
+   * liveness window, and RTP on the video socket is dropped.
    */
   private receive(medium: StreamTierMedium, datagram: Buffer): void {
     if (datagram.length < 2) {
@@ -671,7 +660,7 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
     }
 
     if (keyframe && medium === 'video') {
-      const outcome = this.tierHold?.answerKeyframeRequest() ?? 'stopped'
+      const outcome = this.picture?.hold?.answerKeyframeRequest() ?? 'stopped'
 
       this.context.reporter.debug(MULTI_TIER_DEBUG, 'keyframe-request', () => ({
         outcome,
@@ -719,15 +708,10 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
     this.sessionTalkback.write(datagram.subarray(0, length))
   }
 
-  // The liveness window arms at the controller's first authenticated RTCP packet and restarts at each later one. A controller that reports and then falls
-  // silent ends its session, and one that never reports streams until its End, its connection's close, its tier's failure or the camera turning off.
+  // The liveness window, armed as the session streams, restarts at each authenticated RTCP packet: a controller that sends none for the window ends its
+  // session, whether or not a report came before.
   private touchLiveness(): void {
-    if (this.livenessTimer) {
-      this.livenessTimer.refresh()
-      return
-    }
-
-    this.livenessTimer = setTimeout(() => void this.exit('its controller sent no RTCP within the liveness window'), LIVENESS_WINDOW).unref()
+    this.livenessTimer?.refresh()
   }
 
   /* Each turn reads the steady clock once, which every report's RTP timestamp advances by, and the time of day once, for the one thing it serves: the NTP
@@ -749,17 +733,20 @@ class MultiTierSession implements AsyncDisposable, TierHolder {
 
 /**
  * Serves one video sensor's Camera Multi-Tier RTP Stream Management service. It prepares each session on its own sockets and SRTP contexts, holds it in a
- * session table that ties it to the connection that opened it, starts and ends it, holds its video tier's picture and sound in the sensor's tier table and
- * sends it, under its own key and SSRC, every packet the tier's stream makes, its sound under the audio tier's payload type while the camera's Microphone
- * is unmuted, reads each controller's RTCP and sends it sender reports, and writes each controller's talkback to a sink the delegate gives that session
- * while the camera's Speaker is unmuted. The tier table reads each video tier's stream, times its picture and its sound on the sensor's one clock, cuts
- * them into packets and reports each tier's demand to the delegate, which runs one encoding for each video tier as demand comes and goes and never sees a
- * session. Its Status Active is the policy's, and its Streaming Enabled is its own.
+ * session table that ties it to the connection that opened it, starts and ends it, holds its video tier's picture and sound in the sensor's tier table
+ * through standing joins and sends it, under its own key and SSRC, every packet the tier's stream makes, its sound under the audio tier's payload type
+ * while the camera's Microphone is unmuted, reads each controller's RTCP and sends it sender reports, and writes each controller's talkback to a sink the
+ * delegate gives that session while the camera's Speaker is unmuted. The tier table reads each video tier's stream, times its picture and its sound on the
+ * sensor's one clock, cuts them into packets and reports each tier's demand to the delegate, which runs one encoding for each video tier as demand comes
+ * and goes and never sees a session. A Start is answered Success as soon as its session has joined its tier, whatever the tier's start then does, and a
+ * tier lost to a refused or cut start, a failed stream or a silence leaves the session streaming: its standing join asks for the tier again on the tier's
+ * schedule and the tier's next stream comes back in the same session, on its SSRCs, sequence numbers and keys. Its Status Active is the policy's, and its
+ * Streaming Enabled is its own.
  *
  * Where the sensor's audio states its source `'shared'`, a session of a tier other than the sensor's sound tier holds its own tier for its picture and the
- * sound tier for its sound alone, through a hold of its own. It starts and runs on its own tier, its sound joining as the sound tier runs, which runs for
- * it where nothing else holds it, and it goes on silent until it is opened again where the sound tier is refused, cut or fails, the failure told as that
- * tier's own problem.
+ * sound tier for its sound alone, through a standing join of its own. It starts and runs on its own tier, its sound joining as the sound tier runs, which
+ * runs for it where nothing else holds it, and it goes on silent while the sound tier is lost, refused, cut or failed, the failure told as that tier's own
+ * problem, asking for that tier again and taking its sound back in the same session.
  *
  * Both control points are transient by their definitions: a writer's last answer reaches it in the write response and on its plain reads alone, until its
  * session ends, the service is destroyed or reset, or the camera is switched off or goes out of service. The service runs its writes one at a time. A
@@ -1013,7 +1000,7 @@ export class MultiTierStreamManagement {
 
   /* Ends every session and withdraws each tier demand whose start is still pending in the same turn, while the exits run and before a later write can hold
    * one: a delegate whose start has not settled hears through its start's signal at the reset or the destroy itself that the library stops waiting, not
-   * at the start's own bound, and a Start that was waiting on it finds its session gone and answers Unknown Session Identifier.
+   * at the start's own bound, and every session's standing joins have left their tiers' schedules in that turn and ask for nothing after it.
    */
   private async endAllSessionsAndDemands(): Promise<void> {
     const ended = this.sessions.endAll(ENDED_BY_OWNER)
@@ -1280,37 +1267,22 @@ export class MultiTierStreamManagement {
       return answer(RTPStreamingStatus.ERROR)
     }
 
-    // The joins' holds stand on this Start's own stack until it succeeds: a Start answered busy leaves no tier holding the session, and a retried Start
-    // joins anew. The session reaches that stack before the joins, which is why a session that ends while its Start waits releases the joins, and its senders, above
-    // its contexts and sockets. A join that raises a demand runs plugin code, the demand's start, and that code can end the session. A join made as the
-    // session's signal aborted is released at once.
+    /* The Start's standing joins stand on its own stack until it succeeds, and the session reaches that stack before the joins, which is why a session plugin
+     * code ends inside a join releases the joins, and their senders, above its contexts and sockets. The Start waits on nothing: one statement decides its
+     * answer in the turn of its joins, Unknown Session Identifier where its joins answer none or the session is gone, plugin code having ended it inside a
+     * join, and Success otherwise, whatever the tier's start then does. A pending start runs on behind the answer, and a refused or cut start or a stream
+     * failed inside it is a loss the standing join asks for again, the session streaming on its senders meanwhile and the view told of at once. A session
+     * answered so streams before its tier runs: a second Prepare from its connection does not replace it, its End answers Success and a second Start
+     * answers Error, as a streaming session's do.
+     */
     await using holds = new AsyncDisposableStack()
 
     session.reach(holds)
 
     const joined = this.hold(holds, session, videoTier)
 
-    if (joined === undefined) {
+    if ((joined === undefined) || !this.sessions.holds(session)) {
       return answer(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-    }
-
-    const { hold } = joined
-
-    // The picture's demand still waiting on its start is waited for within the session's exit alone, since the start's own bound withdraws a start that never
-    // settles and refuses every join waiting on it, and a sound taken from the sensor's sound tier is never waited for: it holds back no view. A session
-    // gone once the wait is over, which a wait its session's signal cut always finds, a failed tier among the ways, answers Unknown Session Identifier. A
-    // wait answered anything but started, a refused start or one a withdrawal cut, its bound's among them, answers Busy with no report of the management's
-    // own and leaves the session prepared, which means a call that never settles releases the service's queue. A hold no wait answers reads its demand as it stands.
-    const started = hold.waiting
-      ? (await settleWithin(hold.answer(), session.signal))?.value === 'started'
-      : hold.started
-
-    if (!this.sessions.holds(session)) {
-      return answer(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
-    }
-
-    if (!started) {
-      return answer(RTPStreamingStatus.BUSY)
     }
 
     session.stream(
@@ -1324,66 +1296,91 @@ export class MultiTierStreamManagement {
     return answer(RTPStreamingStatus.SUCCESS)
   }
 
-  /* Joins a video tier for a session's picture and its sound in one step, its hold's release on the Start's stack, before the Start waits, which is why a stream the
-   * plugin writes while the tier's demand is starting reaches the session that raised it as the tier's pacer releases it, its picture and its sound alike.
-   * The table raises the demand when the tier has none, decides its packet size from the listening family of the session's HAP server when no session is
-   * joined, and makes the session's sender of each medium for that size, under that medium's payload type, before it calls the delegate for a demand it
-   * raised, a join into a running demand calling it for nothing. A join into a tier whose buffer keeps a keyframe the pacer has released opens its picture
-   * from the latest such keyframe, handed across the pacer's turns as the live edge reaches each picture and while it fits its sender's room, while its
-   * sound joins the live releases at once, and a join into a tier whose buffer keeps no such keyframe has its picture start at the stream's next keyframe.
+  /* Joins a video tier for a session's picture and its sound through a standing join of the session's own, and, for a tier whose sound the sensor takes
+   * from its sound tier, the picture alone and the sound tier for the sound alone through a second. Each standing join is registered on the Start's stack
+   * before its start and takes the session's signal, which means it leaves its tier's schedule in the turn the session's end begins, and the session's
+   * signal is read after each start: plugin code that ended the session inside a join has that join's hold released as the join returns and the joins
+   * before it released by the session's exit, and the answer is none.
    *
-   * A tier whose sound the sensor takes from its sound tier is joined for its picture alone, and the sound tier then for the sound alone, through a sound
-   * holder of the session's own, its release on the Start's stack beside the picture's: the sound tier's failure ends the sound and never the view, and
-   * a sound tier whose demand failed before the join is released at once, the view silent from its start. The answer carries the picture's hold, which
-   * the Start waits on and a keyframe request goes to, and a sender of each medium from the join that took it. Each join whose plugin code ended the
-   * session finds the Start's stack swept by the session's exit already, a join made before it released by that sweep, which means its hold is released at once
-   * and the join answers none.
+   * Each join of a standing join, its first and each after a loss, joins its tier in one step, which is why a stream the plugin writes while the tier's
+   * demand is starting reaches the session as the tier's pacer releases it, its picture and its sound alike. The table raises the demand when the tier
+   * has none, decides its packet size from the listening family of the session's HAP server when no session is joined, and takes the session's sender of
+   * each medium before it calls the delegate for a demand it raised, a join into a running demand calling it for nothing. A join into a tier whose buffer
+   * keeps a keyframe the pacer has released opens its picture from the latest such keyframe, handed across the pacer's turns as the live edge reaches
+   * each picture and while it fits its sender's room, while its sound joins the live releases at once, and a join into a tier whose buffer keeps no such
+   * keyframe has its picture start at the stream's next keyframe. The sound tier's loss loses the sound alone and never the picture, the view going on
+   * silent until that tier's next stream brings its sound back. Each standing join writes a debug event at each loss and each return for every stream it
+   * carries, the picture's and the sound's apart as a view from away writes them, and a wait of its own that throws is HAP-NodeJS's failure on the
+   * session. The answer carries the picture's standing join, whose hold as it stands a keyframe request goes to, and the sender of each medium.
    */
   private hold(holds: AsyncDisposableStack, session: MultiTierSession, tier: Tier): SessionHold | undefined {
+    const { sessionIdentifier } = session
+    const { reporter, sensorUUID } = this.context
     const senders: Partial<Record<StreamTierMedium, TierSender>> = {}
+
+    /* A medium's sender is made at its first join and handed back at every join after a loss, at the packet size its first join's demand decided. A later
+     * demand decides the same size, since every session of a camera is on the camera's one HAP server, whose listening family is fixed while it listens:
+     * each publish makes a new server, which binds once, and an unpublish ends every session of the camera in its synchronous part.
+     */
     const joining = (medium: StreamTierMedium, packetSize: number): TierSender => {
-      const sender = new TierSender(session, session.media[medium], this.payloadTypes[medium], CLOCK_RATES[medium], packetSize, POOL_SIZES[medium],
+      senders[medium] ??= new TierSender(session, session.media[medium], this.payloadTypes[medium], CLOCK_RATES[medium], packetSize, POOL_SIZES[medium],
         POOL_CEILINGS[medium])
 
-      senders[medium] = sender
+      return senders[medium]
+    }
+    const standing = (joined: Tier, media: readonly StreamTierMedium[]): TierStandingJoin => {
+      const streams = media.map(medium => viewStreamEvents(this.debug, {
+        medium,
+        session: `Multi-tier session ${sessionIdentifier}`,
+        sessionIdentifier,
+        tierId: joined.tierId,
+      }))
 
-      return sender
+      return holds.use(new TierStandingJoin({
+        asks: joined.asks,
+        failed: (wait, error) => {
+          const waited = (wait === 'start')
+            ? 'start'
+            : 'end of the failed stream'
+          const failure = `HAP-NodeJS failed to wait on the ${waited} of video tier ${joined.tierId} for the ${media.join(' and ')} `
+            + `${nounFor(media.length, 'stream')} of multi-tier session ${sessionIdentifier}`
+
+          reporter.failure('library-failure', failure, error, { sensorUUID, sessionIdentifier })
+        },
+        join: holder => this.table.join(joined, holder, session.connection, media, joining),
+        lost: (loss) => {
+          for (const stream of streams) {
+            stream.lost(loss)
+          }
+        },
+        returned: () => {
+          for (const stream of streams) {
+            stream.returned()
+          }
+        },
+        signal: session.signal,
+      }))
     }
     const soundTier = this.table.soundTierOf(tier)
     const apart = soundTier !== tier
-    const hold = this.table.join(tier, session, session.connection, apart
+    const picture = standing(tier, apart
       ? PICTURE
-      : MEDIA, joining)
+      : MEDIA)
+
+    picture.start()
 
     if (session.signal.aborted) {
-      hold.release()
-
       return undefined
     }
 
-    holds.defer(() => hold.release())
-
     if (apart) {
-      const holder = new SoundHolder()
-      const sound = this.table.join(soundTier, holder, session.connection, SOUND, joining)
-
-      holder.hold = sound
+      standing(soundTier, SOUND).start()
 
       if (session.signal.aborted) {
-        sound.release()
-
         return undefined
-      }
-
-      holds.defer(() => sound.release())
-
-      // A demand that failed before this join, which another holder still keeps, calls this holder's route for no failure, the route having run for the
-      // holds that stood then. The sound's hold is released here. The failed tier is left to its other holders and the view goes on silent.
-      if (!sound.waiting && !sound.started) {
-        sound.release()
       }
     }
 
-    return { hold, senders: senders as Record<StreamTierMedium, TierSender> }
+    return { picture, senders: senders as Record<StreamTierMedium, TierSender> }
   }
 }

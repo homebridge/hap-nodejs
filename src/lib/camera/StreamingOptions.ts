@@ -47,8 +47,8 @@ export interface TierStreamStatistics {
    */
   readonly drops: number
   /**
-   * Every join of the tier's stream, of every kind: each RTP session once for each medium it takes, one whose Start is still waiting among them, each
-   * consumer it hands whole frames, and the library's own hold of the tier, which joins with no consumer.
+   * Every join of the tier's stream, of every kind: each RTP session once for each medium it takes, each consumer it hands whole frames, and the
+   * library's own hold of the tier, which joins with no consumer.
    */
   readonly consumers: number
 }
@@ -257,10 +257,11 @@ export interface TierStream extends ResourceScope {
    */
   discontinuity(): void
   /**
-   * Fails the tier with one `stream-failed` problem on the camera's channel: every consumer joined to the tier ends through its holder, one still waiting
-   * on the tier's start among them, and a controller whose session ends with it is answered nothing. From the failure on nothing more of the stream is
-   * sent, the samples the pacer had not yet sent among them, and every chunk written is ignored. A failure reported once the demand has ended does
-   * nothing, which is why a listener on an encoder's exit may report it: the exit the library's own kill brings arrives after that end.
+   * Fails the tier with one `stream-failed` problem on the camera's channel: every holder joined to the tier loses its hold, one still waiting on the
+   * tier's start among them, and each view and each tier the library holds stays and asks for the tier again. No RTP session's Start is answered busy
+   * for it, a stream failed inside the start among them. From the failure on nothing more of the stream is sent, the samples the pacer had not yet sent
+   * among them, and every chunk written is ignored. A failure reported once the demand has ended does nothing, which is why a listener on an encoder's
+   * exit may report it: the exit the library's own kill brings arrives after that end.
    * @param reason - Why the tier failed, which the problem's sentence names.
    */
   fail(reason: string): void
@@ -275,10 +276,10 @@ export interface TierStream extends ResourceScope {
  * One talker's handle, which `talkbackStarted` is handed: the sensor's UUID, and what the plugin registers on it for the talker, such as its decoder, as
  * {@link ResourceScope} sets out. The library releases every registration once where the talker's talkback ends: from away, where the session stops holding
  * the key of a viewer that seals its voice, removed by the hub or dropped past the store's bound; at its session's teardown, at home and from away, where a
- * browser's talker on a view sent without SFrame ends unless it was declined; at home inside a sink's own `write` that ends its session, by failing its
- * tier's stream for one, before that `write` returns, and from away a turn later, at the session's teardown; and at every decline, after which no packet
- * is written. A viewer whose key the hub removes in one update and writes again in a later one is a new talker, handed a handle of its own, and a key
- * removed and written again within one update keeps its talker.
+ * browser's talker on a view sent without SFrame ends unless it was declined; at home inside a sink's own `write` that ends its session through the
+ * camera controller, before that `write` returns, and from away a turn later, at the session's teardown, a `write` that fails its tier's stream ending
+ * no session and releasing nothing; and at every decline, after which no packet is written. A viewer whose key the hub removes in one update and writes
+ * again in a later one is a new talker, handed a handle of its own, and a key removed and written again within one update keeps its talker.
  *
  * @group Camera
  */
@@ -356,17 +357,22 @@ export interface MultiTierStreamingDelegate {
    * tier's camera buffer is handed the pictures from the latest such keyframe on and then each picture the pacer releases, and any other is sent each
    * sample the pacer releases from its join on, a picture from the next keyframe, as {@link TierStream} sets out. A stream written inside the call reaches
    * every consumer joined by the time it is released, the one whose join raised the demand among them, an RTP session whose Start raised it too, but for
-   * a recording's lead-up, which the recording alone reads. A rejection of the promise refuses the demand: each join waiting on it is refused, an RTP
-   * session's Start as busy, the stream ignores every write and what the start registered on it is released. A start not settled within 30 seconds of
-   * its call, whoever joined the tier since, is withdrawn: its signal is aborted and every join waiting on it is refused, an RTP session's Start as busy,
-   * as at a rejection.
+   * a recording's lead-up, which the recording alone reads. A rejection of the promise refuses the demand: each join waiting on it is refused, the
+   * stream ignores every write and what the start registered on it is released. A start not settled within 30 seconds of its call, whoever joined the
+   * tier since, is withdrawn: its signal is aborted and every join waiting on it is refused, as at a rejection. No RTP session's Start waits on a start:
+   * it is answered once its session has joined the tier.
+   *
+   * Each view and each tier the library holds that loses its tier, to a refused or withdrawn start or a failed stream, stays and asks for the tier again
+   * on the tier's one schedule, which calls this method once a round however many of them wait: the first round a second after the loss, and each later
+   * one at twice the wait before it, up to 30 seconds, the wait starting over at each keyframe picture the tier's stream hands over. A round's stream
+   * states the reason of the library's own hold wherever that hold waits, and `'view'` otherwise.
    *
    * A started stream is held to its silence bounds, whoever joined the tier: its first picture within 30 seconds of the start's settling, a picture written
    * inside the call counting, and each later picture within 10 seconds of the one before. Sound counts for neither. A stream that misses a bound fails
-   * the tier as {@link TierStream.fail} does: every join ends, and the first join after the last release raises a fresh demand and calls this method
-   * again. The tier's silence is told by one `stream-failed` problem, and by none more until the tier hands over a picture again. A source stated
-   * reconnecting through {@link CameraController.updateSourceState} holds a running stream for 30 seconds from the statement, once, until its next
-   * picture.
+   * the tier as {@link TierStream.fail} does, each view and each tier the library holds asking for it again, and the first join after the last release
+   * raises a fresh demand and calls this method again. The tier's silence is told by one `stream-failed` problem, and by none more until the tier hands
+   * over a picture again. A source stated reconnecting through {@link CameraController.updateSourceState} holds a running stream for 30 seconds from the
+   * statement, once, until its next picture.
    *
    * The start registers on its stream what it makes, as it makes it, through {@link ResourceScope.use} and {@link ResourceScope.defer}, and the library
    * releases every registration once, where the demand ends, whichever way it ends: as the tier loses its last joiner, at a refused start and at a
@@ -615,9 +621,9 @@ export interface CameraAudioTier {
    * picture are in exact sync on the sound's tier's own pictures, and only approximate on another tier's pictures, the two lined up by the moment each
    * tier's run opened and not by the media's own times. A view at home of another tier joins the sound's tier for its sound alone: it starts and runs on
    * its own tier, its sound joining as the sound's tier runs, which runs for the view where nothing else holds it, and where the sound's tier is refused,
-   * cut or fails, a silence of its pictures among the failures, the view goes on silent until it is opened again, the failure told as that tier's own
-   * problem. A stream of the sound's tier that carries no Opus track raises one `stream-fault` problem for its demand, and no view of the sensor then has
-   * sound.
+   * cut or fails, a silence of its pictures among the failures, the view goes on silent, the failure told as that tier's own problem, and asks for that
+   * tier again, taking its sound back in the same view. A stream of the sound's tier that carries no Opus track raises one `stream-fault` problem for its
+   * demand, and no view of the sensor then has sound.
    *
    * A plugin that can hand Opus inside every tier's stream leaves the setting at `'tier'`, the better path, since each view's sound then comes from the
    * stream of its own pictures. `'shared'` serves a plugin that cannot: it encodes sound for the sound's tier alone and writes every other tier's stream as
