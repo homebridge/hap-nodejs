@@ -119,7 +119,7 @@ export class HAPStorage {
 
   public storage(): HAPFileStorage {
     if (this.applicationStore) {
-      throw new Error('HAPStorage.storage() answers the library\'s file store, which a process that gave the library a store of its own '
+      throw new Error('HAPStorage.storage() answers HAP-NodeJS\'s file store, which a process that gave HAP-NodeJS a store of its own '
         + 'through HAPStorage.setStore() does not have.')
     }
 
@@ -200,7 +200,7 @@ export class HAPStorage {
     }
 
     if (this.applicationStore) {
-      throw new Error('HAPStorage.setCustomStoragePath() takes no path in a process that gave the library a store of its own '
+      throw new Error('HAPStorage.setCustomStoragePath() takes no path in a process that gave HAP-NodeJS a store of its own '
         + 'through HAPStorage.setStore().')
     }
 
@@ -231,7 +231,7 @@ export class HAPStorage {
     }
 
     if (this.localStore) {
-      throw new Error('HAPStorage.setStore() takes no store once the library\'s store is in use, and this process keeps its records in the library\'s files.')
+      throw new Error('HAPStorage.setStore() takes no store once HAP-NodeJS\'s store is in use, and this process keeps its records in HAP-NodeJS\'s files.')
     }
 
     this.applicationStore = new ApplicationRecordStore(store)

@@ -1363,7 +1363,7 @@ describe('multiTierStreamManagement', () => {
         }))).toEqual([
           {
             sensorUUID: SENSOR_UUID.toLowerCase(),
-            sentence: `The library withdrew the pending start of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" when its service ended `
+            sentence: `HAP-NodeJS withdrew the pending start of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" when its service ended `
               + 'every session: the demand is withdrawn and every join waiting on it is refused.',
             tierId: 1,
           },
@@ -2010,7 +2010,7 @@ describe('multiTierStreamManagement', () => {
         await settle()
 
         expect(warn.mock.calls).toEqual([
-          [`The library refused the stream of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" (${reason}), and HAP-NodeJS asks for it `
+          [`HAP-NodeJS refused the stream of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" (${reason}), and HAP-NodeJS asks for it `
             + 'again.'],
         ])
         expect(endedCalls(delegate)).toBe(1)
@@ -2053,7 +2053,7 @@ describe('multiTierStreamManagement', () => {
         await settle()
 
         expect(warn.mock.calls).toEqual([
-          [`The library refused the stream of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" (The stream's audio track's decode times `
+          [`HAP-NodeJS refused the stream of the video tier 1 of the video sensor "${SENSOR_UUID.toLowerCase()}" (The stream's audio track's decode times `
             + 'do not rise: a sample is timed at or before the one before it.), and HAP-NodeJS asks for it again.'],
         ])
         expect(endedCalls(delegate)).toBe(1)
@@ -2467,8 +2467,8 @@ describe('multiTierStreamManagement', () => {
       await settle()
       management.handleFactoryReset()
 
-      expect(lines.filter(line => line.startsWith('The library withdrew'))).toEqual([
-        `The library withdrew the pending start of the video tier 2 of the video sensor "${SENSOR_UUID.toLowerCase()}" when its service ended every `
+      expect(lines.filter(line => line.startsWith('HAP-NodeJS withdrew'))).toEqual([
+        `HAP-NodeJS withdrew the pending start of the video tier 2 of the video sensor "${SENSOR_UUID.toLowerCase()}" when its service ended every `
         + 'session: the demand is withdrawn and every join waiting on it is refused.',
       ])
       expect(warn).not.toHaveBeenCalled()
@@ -7285,7 +7285,7 @@ describe('multiTierStreamManagement', () => {
         statusActive: [true, true],
         warnings: [],
         withdrawn: [
-          `The library withdrew the pending start of the video tier ${KEPT_TIER} of the video sensor "${SENSOR_UUID.toLowerCase()}" as the camera went `
+          `HAP-NodeJS withdrew the pending start of the video tier ${KEPT_TIER} of the video sensor "${SENSOR_UUID.toLowerCase()}" as the camera went `
           + 'out of service: every join waiting on it is refused.',
         ],
       }
@@ -7506,7 +7506,7 @@ describe('multiTierStreamManagement', () => {
           signal: signalOf(served.delegate, served.kept).aborted,
           statusActive: statusActiveOf(served.services),
           warnings: served.warn.mock.calls,
-          withdrawn: served.lines.filter(line => line.startsWith('The library withdrew')),
+          withdrawn: served.lines.filter(line => line.startsWith('HAP-NodeJS withdrew')),
         }
       }
 

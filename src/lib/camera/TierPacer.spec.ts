@@ -3135,8 +3135,8 @@ describe('tierPacer', () => {
 
   describe('what a start registers and its signal', () => {
     // The sentence a start's settled value other than undefined is logged under, and the one a failed cleanup is logged under.
-    const VALUE_LINE = `MultiTierStreamingDelegate answered tierDemandStarted for the video tier 1 of the video sensor "${TIERS.sensorUUID}" with a value, which the `
-      + 'library does not read, and nothing is released for it.'
+    const VALUE_LINE = `MultiTierStreamingDelegate answered tierDemandStarted for the video tier 1 of the video sensor "${TIERS.sensorUUID}" with a value, which `
+      + 'HAP-NodeJS does not read, and nothing is released for it.'
     const END_FAILURE = 'MultiTierStreamingDelegate failed to end a tier demand: '
 
     // The lines a log took under a sentence.
@@ -3974,7 +3974,7 @@ describe('tierPacer', () => {
 
       expect([
         warn.mock.calls.length,
-        lines.filter(line => line.startsWith('The library withdrew the pending start')).length,
+        lines.filter(line => line.startsWith('HAP-NodeJS withdrew the pending start')).length,
         delegate.aborts.get(stream())!.mock.calls.length,
         await hold.answer(),
       ]).toEqual([0, 1, 1, 'refused'])
@@ -4023,7 +4023,7 @@ describe('tierPacer', () => {
 
   describe('the silence bounds', () => {
     // The sentence of the stream-failed problem a silence of the fixture's video tier 1 raises, by its case.
-    const silenceOf = (silence: string, tierId = 1): string => `The library ended the stream of the video tier ${tierId} of the video sensor `
+    const silenceOf = (silence: string, tierId = 1): string => `HAP-NodeJS ended the stream of the video tier ${tierId} of the video sensor `
       + `"${TIERS.sensorUUID.toLowerCase()}" `
       + `(${silence}), and HAP-NodeJS asks for it again.`
     const LONG_GAP = silenceOf('no picture for 10 seconds')

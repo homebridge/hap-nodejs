@@ -238,7 +238,7 @@ export class AccessoryInfo {
 
     // the increment is otherwise invisible: a bridge whose configuration churns bumps c# (and re-advertises)
     // with no trace in any log, which is exactly what made homebridge/homebridge#3984 hard to diagnose
-    debug('[%s] Configuration number incremented to %d (configuration hash %s -> %s, library version %s -> %s)',
+    debug('[%s] Configuration number incremented to %d (configuration hash %s -> %s, HAP-NodeJS version %s -> %s)',
       this.username, this.configVersion, previousHash || '<none>', configHash, previousVersion, version)
 
     // nothing waits on the number reaching the disk: the advertisement carries it from memory

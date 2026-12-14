@@ -867,7 +867,7 @@ function videoOf(data: Buffer, trackBox: Mp4TrackBox): Mp4StreamVideoTrack {
   const { nalLengthSize, units } = sets
 
   if (nalLengthSize !== FRAME_LENGTH_SIZE) {
-    throw new RangeError(`The stream's video track writes each NAL unit's length in ${counted(nalLengthSize, 'octet')}, and the library takes a length of `
+    throw new RangeError(`The stream's video track writes each NAL unit's length in ${counted(nalLengthSize, 'octet')}, and HAP-NodeJS takes a length of `
       + `${counted(FRAME_LENGTH_SIZE, 'octet')}.`)
   }
 

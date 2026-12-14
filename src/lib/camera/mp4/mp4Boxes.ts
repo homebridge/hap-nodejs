@@ -446,7 +446,7 @@ function readFields(data: Buffer, box: Mp4Box, lengths: readonly [number, number
   const version = data.readUInt8(box.payload)
 
   if (version !== 0 && version !== 1) {
-    return { refusal: `An MP4 ${box.type} box has version ${version}, which the library does not read.` }
+    return { refusal: `An MP4 ${box.type} box has version ${version}, which HAP-NodeJS does not read.` }
   }
 
   if (box.end - box.payload - 4 < lengths[version]) {
@@ -890,7 +890,7 @@ function checkRecord(data: Buffer, record: Mp4Box): void {
   const version = data.readUInt8(record.payload)
 
   if (version !== 1) {
-    throw new RangeError(`An MP4 ${record.type} box has version ${version}, which the library does not read.`)
+    throw new RangeError(`An MP4 ${record.type} box has version ${version}, which HAP-NodeJS does not read.`)
   }
 }
 

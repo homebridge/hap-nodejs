@@ -387,7 +387,7 @@ export class TierKeeper implements Disposable {
 
     if (this.outage !== undefined) {
       this.outage = undefined
-      this.problem('tier-resumed', `The stream of ${this.tierName}, which the library holds, hands over its pictures again.`)
+      this.problem('tier-resumed', `The stream of ${this.tierName}, which HAP-NodeJS holds, hands over its pictures again.`)
     }
   }
 
@@ -399,7 +399,7 @@ export class TierKeeper implements Disposable {
 
     if (!this.outage.stalled) {
       this.outage.stalled = true
-      this.problem('tier-stalled', `The stream of ${this.tierName}, which the library holds, handed over no picture for ${STALL_TIME / 1000} seconds.`)
+      this.problem('tier-stalled', `The stream of ${this.tierName}, which HAP-NodeJS holds, handed over no picture for ${STALL_TIME / 1000} seconds.`)
     }
   }
 
@@ -423,7 +423,7 @@ export class TierKeeper implements Disposable {
 
     if (!this.outage.failed) {
       this.outage.failed = true
-      this.problem('tier-failed', `${this.failure(loss)}, and the library asks for it again.`)
+      this.problem('tier-failed', `${this.failure(loss)}, and HAP-NodeJS asks for it again.`)
     }
   }
 
@@ -433,15 +433,15 @@ export class TierKeeper implements Disposable {
 
     switch (loss) {
       case 'cut':
-        return `The start of the stream of ${tierName}, which the library holds, did not settle within ${DELEGATE_CALL_TIMEOUT / 1000} seconds`
+        return `The start of the stream of ${tierName}, which HAP-NodeJS holds, did not settle within ${DELEGATE_CALL_TIMEOUT / 1000} seconds`
       case 'failed':
-        return `The stream of ${tierName}, which the library holds, failed`
+        return `The stream of ${tierName}, which HAP-NodeJS holds, failed`
       case 'failed-at-join':
-        return `The stream of ${tierName}, which the library holds, had failed when the library joined it`
+        return `The stream of ${tierName}, which HAP-NodeJS holds, had failed when HAP-NodeJS joined it`
       case 'refused':
-        return `The start of the stream of ${tierName}, which the library holds, was refused`
+        return `The start of the stream of ${tierName}, which HAP-NodeJS holds, was refused`
       case 'thrown':
-        return `The library's own reading of the camera buffer failed and ended its hold of the stream of ${tierName}`
+        return `HAP-NodeJS's own reading of the camera buffer failed and ended its hold of the stream of ${tierName}`
     }
   }
 
@@ -463,8 +463,8 @@ export class TierKeeper implements Disposable {
   private waitFailed(wait: 'end' | 'start', error: unknown): void {
     const { reporter, sensorUUID, tierId } = this.options
     const failure = (wait === 'start')
-      ? `The library failed to wait on the start of ${this.tierName} it holds`
-      : `The library failed to wait on the end of the failed stream of ${this.tierName} it holds`
+      ? `HAP-NodeJS failed to wait on the start of ${this.tierName} it holds`
+      : `HAP-NodeJS failed to wait on the end of the failed stream of ${this.tierName} it holds`
 
     reporter.failure('library-failure', failure, error, { sensorUUID, tierId })
   }

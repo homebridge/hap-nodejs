@@ -368,13 +368,13 @@ describe('bufferRecorder', () => {
         {
           cause: 'buffer-filling',
           kind: 'recording-declined',
-          sentence: `The library declined a hub's recording of ${tierName}, because its camera buffer does not yet hold the prebuffer of 2000 milliseconds.`,
+          sentence: `HAP-NodeJS declined a hub's recording of ${tierName}, because its camera buffer does not yet hold the prebuffer of 2000 milliseconds.`,
           tierId: 1,
         },
         {
           cause: 'buffer-filling',
           kind: 'recording-declined',
-          sentence: `The library declined a hub's recording of ${tierName}, because its camera buffer does not yet hold the prebuffer of 2000 milliseconds.`,
+          sentence: `HAP-NodeJS declined a hub's recording of ${tierName}, because its camera buffer does not yet hold the prebuffer of 2000 milliseconds.`,
           tierId: 1,
         },
         {
@@ -387,7 +387,7 @@ describe('bufferRecorder', () => {
         {
           cause: 'undecodable-keyframe',
           kind: 'recording-declined',
-          sentence: `The library declined a hub's recording of ${tierName}, because its stream carries a keyframe without its video, sequence and picture `
+          sentence: `HAP-NodeJS declined a hub's recording of ${tierName}, because its stream carries a keyframe without its video, sequence and picture `
             + 'parameter sets, in its sample or its initialization segment.',
           tierId: 1,
         },
@@ -427,7 +427,7 @@ describe('bufferRecorder', () => {
       expect(filling.alerts.map(({ kind, sentence }: Partial<Record<string, unknown>>) => ({ kind, sentence }))).toEqual([
         {
           kind: 'recording-declined',
-          sentence: `The library declined a hub's recording of the video tier 1 of the video sensor "${FIRST_VIDEO_SENSOR.uuid.toLowerCase()}", because its `
+          sentence: `HAP-NodeJS declined a hub's recording of the video tier 1 of the video sensor "${FIRST_VIDEO_SENSOR.uuid.toLowerCase()}", because its `
             + 'camera buffer does not yet hold the prebuffer of 1 millisecond.',
         },
       ])
@@ -455,7 +455,7 @@ describe('bufferRecorder', () => {
         },
         {
           kind: 'recording-declined',
-          sentence: `The library declined a hub's recording of the video tier 1 of the video sensor "${SENSOR_UUID}", because its stream carries a keyframe `
+          sentence: `HAP-NodeJS declined a hub's recording of the video tier 1 of the video sensor "${SENSOR_UUID}", because its stream carries a keyframe `
             + 'without its video, sequence and picture parameter sets, in its sample or its initialization segment.',
           tierId: 1,
         },
@@ -576,7 +576,7 @@ describe('bufferRecorder', () => {
             kind: 'plugin-failure',
             level: 'error',
             sensorUUID: SENSOR_UUID,
-            sentence: `The shouldRecord function answered a recording of ${TIER} with something other than true, false or an AbortSignal, and the library `
+            sentence: `The shouldRecord function answered a recording of ${TIER} with something other than true, false or an AbortSignal, and HAP-NodeJS `
               + 'records it.',
             tierIds: [1],
           },
@@ -586,7 +586,7 @@ describe('bufferRecorder', () => {
             kind: 'plugin-failure',
             level: 'error',
             sensorUUID: SENSOR_UUID,
-            sentence: `The shouldRecord function failed for a recording of ${TIER}, and the library records it: Error: The plugin's answer failed.`,
+            sentence: `The shouldRecord function failed for a recording of ${TIER}, and HAP-NodeJS records it: Error: The plugin's answer failed.`,
             tierIds: [1],
           },
         ])
@@ -742,7 +742,7 @@ describe('bufferRecorder', () => {
           kind: 'plugin-failure',
           level: 'error',
           sensorUUID: SENSOR_UUID,
-          sentence: `The shouldRecord function failed for a recording of ${TIER}, and the library records it: Error: The plugin's shouldRecord failed.`,
+          sentence: `The shouldRecord function failed for a recording of ${TIER}, and HAP-NodeJS records it: Error: The plugin's shouldRecord failed.`,
           tierIds: [1],
         }
 

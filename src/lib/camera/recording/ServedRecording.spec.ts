@@ -26,8 +26,8 @@ const CAMERA = uuid.generate('served recordings spec camera')
 
 // One block every large fragment's bytes view, a quarter of the store's ceiling. A few fragments reach the ceiling without the memory for each.
 const QUARTER = Buffer.alloc(SERVED_RECORDINGS_CEILING / 4)
-const STORE_FULL = `The camera that records the video sensor "${SENSOR}" held more than the ceiling of 100000000 octets in the recordings it served: the `
-  + 'library released their oldest bytes, and a clip that had not begun to send them skips them and goes on.'
+const STORE_FULL = `The camera that records the video sensor "${SENSOR}" held more than the ceiling of 100000000 octets in the recordings it served: `
+  + 'HAP-NodeJS released their oldest bytes, and a clip that had not begun to send them skips them and goes on.'
 
 // Each fragment's samples sum to FRAGMENT_TICKS at 90 kHz, a whole number of seconds, and its NTP duration D is those seconds in 32.32.
 const SAMPLES = 120

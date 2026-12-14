@@ -734,10 +734,10 @@ describe('tierKeeper', () => {
       }
 
       // Each withdrawal is the library's own, written as a debug event, which is why none prints a warning.
-      expect(lines.filter(line => line.startsWith('The library withdrew'))).toEqual([
-        `The library withdrew the pending start of the video tier 1 of the video sensor "${TIERS.sensorUUID.toLowerCase()}" when its service ended every `
+      expect(lines.filter(line => line.startsWith('HAP-NodeJS withdrew'))).toEqual([
+        `HAP-NodeJS withdrew the pending start of the video tier 1 of the video sensor "${TIERS.sensorUUID.toLowerCase()}" when its service ended every `
         + 'session: the demand is withdrawn and every join waiting on it is refused.',
-        `The library withdrew the pending start of the video tier 1 of the video sensor "${TIERS.sensorUUID.toLowerCase()}" when its service ended every `
+        `HAP-NodeJS withdrew the pending start of the video tier 1 of the video sensor "${TIERS.sensorUUID.toLowerCase()}" when its service ended every `
         + 'session: the demand is withdrawn and every join waiting on it is refused.',
       ])
       expect(warn).not.toHaveBeenCalled()
@@ -799,8 +799,8 @@ describe('tierKeeper', () => {
       expect(alerts.map(({ kind, sentence }) => [kind, sentence])).toEqual([
         [
           'tier-failed',
-          `The start of the stream of the video tier 1 of the video sensor "${table.sensorUUID}", which the library holds, did not settle within 30 seconds, `
-          + 'and the library asks for it again.',
+          `The start of the stream of the video tier 1 of the video sensor "${table.sensorUUID}", which HAP-NodeJS holds, did not settle within 30 seconds, `
+          + 'and HAP-NodeJS asks for it again.',
         ],
       ])
 
@@ -838,8 +838,8 @@ describe('tierKeeper', () => {
       expect(alerts.map(({ kind, sentence }) => [kind, sentence])).toEqual([
         [
           'tier-failed',
-          `The start of the stream of the video tier 1 of the video sensor "${table.sensorUUID}", which the library holds, did not settle within 30 seconds, `
-          + 'and the library asks for it again.',
+          `The start of the stream of the video tier 1 of the video sensor "${table.sensorUUID}", which HAP-NodeJS holds, did not settle within 30 seconds, `
+          + 'and HAP-NodeJS asks for it again.',
         ],
       ])
       expect(warn.mock.calls).toEqual([
@@ -875,7 +875,7 @@ describe('tierKeeper', () => {
       expect(alerts.map(({ kind, sentence }) => [kind, sentence])).toEqual([
         [
           'tier-failed',
-          `The start of the stream of the video tier 1 of the video sensor "${table.sensorUUID}", which the library holds, was refused, and the library asks `
+          `The start of the stream of the video tier 1 of the video sensor "${table.sensorUUID}", which HAP-NodeJS holds, was refused, and HAP-NodeJS asks `
           + 'for it again.',
         ],
       ])
@@ -947,7 +947,7 @@ describe('tierKeeper', () => {
           kind: 'tier-stalled',
           level: 'warning',
           sensorUUID: table.sensorUUID,
-          sentence: `The stream of ${name(table.sensorUUID)}, which the library holds, handed over no picture for 2 seconds.`,
+          sentence: `The stream of ${name(table.sensorUUID)}, which HAP-NodeJS holds, handed over no picture for 2 seconds.`,
           tierId: 1,
         },
         {
@@ -955,7 +955,7 @@ describe('tierKeeper', () => {
           kind: 'tier-resumed',
           level: 'warning',
           sensorUUID: table.sensorUUID,
-          sentence: `The stream of ${name(table.sensorUUID)}, which the library holds, hands over its pictures again.`,
+          sentence: `The stream of ${name(table.sensorUUID)}, which HAP-NodeJS holds, hands over its pictures again.`,
           tierId: 1,
         },
       ])
@@ -1056,10 +1056,10 @@ describe('tierKeeper', () => {
         views: 1,
         ends: 1,
         warnings: [
-          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
+          `HAP-NodeJS ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
         ],
       })
-      expect(alerts[1].sentence).toBe(`The stream of ${name(table.sensorUUID)}, which the library holds, failed, and the library asks for it again.`)
+      expect(alerts[1].sentence).toBe(`The stream of ${name(table.sensorUUID)}, which HAP-NodeJS holds, failed, and HAP-NodeJS asks for it again.`)
 
       await vi.advanceTimersByTimeAsync(999)
 
@@ -1115,7 +1115,7 @@ describe('tierKeeper', () => {
         alerts: ['tier-stalled', 'tier-failed'],
         gaps: 1,
         warnings: [
-          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
+          `HAP-NodeJS ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
         ],
         gapBeforeEnd: true,
       })
@@ -1175,7 +1175,7 @@ describe('tierKeeper', () => {
         views: 1,
         ends: 1,
         warnings: [
-          `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its start's settling), and HAP-NodeJS asks for it again.`,
+          `HAP-NodeJS ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its start's settling), and HAP-NodeJS asks for it again.`,
         ],
       })
 
@@ -1229,7 +1229,7 @@ describe('tierKeeper', () => {
         gaps: 1,
         ends: 1,
         warnings: [
-          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
+          `HAP-NodeJS ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
         ],
       })
     })
@@ -1335,7 +1335,7 @@ describe('tierKeeper', () => {
         [[], 1, 0],
       ])
       // Each withdrawal is the library's own, written as a debug event, which is why none prints a warning.
-      expect(lines.filter(line => line.startsWith('The library withdrew the pending start'))).toHaveLength(2)
+      expect(lines.filter(line => line.startsWith('HAP-NodeJS withdrew the pending start'))).toHaveLength(2)
       expect(warn.mock.calls.filter(([line]) => String(line).startsWith('MultiTierStreamingDelegate did not settle'))).toHaveLength(0)
     })
 
@@ -1454,7 +1454,7 @@ describe('tierKeeper', () => {
           kind: 'tier-failed',
           level: 'warning',
           sensorUUID: table.sensorUUID,
-          sentence: `The stream of ${name(table.sensorUUID)}, which the library holds, failed, and the library asks for it again.`,
+          sentence: `The stream of ${name(table.sensorUUID)}, which HAP-NodeJS holds, failed, and HAP-NodeJS asks for it again.`,
           tierId: 1,
         },
       ])
@@ -1603,7 +1603,7 @@ describe('tierKeeper', () => {
           kind: 'library-failure',
           level: 'error',
           sensorUUID: table.sensorUUID,
-          sentence: `The library failed to wait on the start of ${tierName} it holds: Error: The wait on the start failed.`,
+          sentence: `HAP-NodeJS failed to wait on the start of ${tierName} it holds: Error: The wait on the start failed.`,
           tierId: 1,
         },
       ])
@@ -1614,7 +1614,7 @@ describe('tierKeeper', () => {
           kind: 'library-failure',
           level: 'error',
           sensorUUID: table.sensorUUID,
-          sentence: `The library failed to wait on the end of the failed stream of ${tierName} it holds: Error: The wait on the end failed.`,
+          sentence: `HAP-NodeJS failed to wait on the end of the failed stream of ${tierName} it holds: Error: The wait on the end failed.`,
           tierId: 1,
         },
       ])
@@ -1806,7 +1806,7 @@ describe('tierKeeper', () => {
             kind: 'tier-failed',
             level: 'warning',
             sensorUUID: table.sensorUUID,
-            sentence: `The library's own reading of the camera buffer failed and ended its hold of the stream of ${name(table.sensorUUID)}, and the library `
+            sentence: `HAP-NodeJS's own reading of the camera buffer failed and ended its hold of the stream of ${name(table.sensorUUID)}, and HAP-NodeJS `
               + 'asks for it again.',
             tierId: 1,
           },
@@ -1864,7 +1864,7 @@ describe('tierKeeper', () => {
           2,
           ['tier-failed'],
           [
-            `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and HAP-NodeJS `
+            `HAP-NodeJS ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and HAP-NodeJS `
             + 'asks for it again.',
           ],
         ])
@@ -1969,7 +1969,7 @@ describe('tierKeeper', () => {
           ends: 1,
           starts: 2,
           warnings: [
-            `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and HAP-NodeJS `
+            `HAP-NodeJS ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and HAP-NodeJS `
             + 'asks for it again.',
           ],
         })

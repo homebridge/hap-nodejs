@@ -31,7 +31,7 @@ const FAILED: CameraProblemReport = {
   kind: 'tier-failed',
   level: 'warning',
   sensorUUID: SENSOR,
-  sentence: 'The synthetic tier failed, and the library asks for it again.',
+  sentence: 'The synthetic tier failed, and HAP-NodeJS asks for it again.',
   tierId: 1,
 }
 
