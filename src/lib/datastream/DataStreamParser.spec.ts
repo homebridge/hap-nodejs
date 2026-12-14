@@ -365,4 +365,15 @@ describe('DataStreamParser', () => {
       expect(DataStreamParser.decode(new DataStreamReader(data))).toEqual(value)
     })
   })
+
+  describe('an array with an empty slot', () => {
+    it('should refuse an array with an empty slot, as it refuses one which holds undefined', () => {
+      // An array of three with nothing at its second index, which a walk that skips empty slots would write as three elements holding two.
+      const holed = [1]
+      holed[2] = 3
+
+      expect(() => DataStreamParser.encode(holed, new DataStreamWriter())).toThrow('HDSEncoder: cannot encode undefined')
+      expect(() => DataStreamParser.encode([1, undefined, 3], new DataStreamWriter())).toThrow('HDSEncoder: cannot encode undefined')
+    })
+  })
 })
