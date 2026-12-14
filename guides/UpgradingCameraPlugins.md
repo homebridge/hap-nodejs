@@ -138,10 +138,10 @@ const camera = new hap.CameraController({
   no stream tier list, no Camera Capabilities entry and no view from away, and a view at home that names it is refused. It is recorded, served and uploaded
   as any recorded tier, and it takes no `keepRunning`: a `prebuffer` keeps it running. Where the camera buffers another tier, such a tier recorded on demand
   is a level of the clip and never the served tier. Where the sensor's `audio.source` is `'shared'` and it's the served tier, every view's sound comes from
-  it, which runs it for each view while nothing else holds it, a view from away waiting for its start, and a recording served from it on demand opens at once
-  only while a view holds it for its sound. A plugin that can put sound in every tier's stream leaves `source` at `'tier'`. Give such a tier the quality
-  High where no other recorded tier is High, since the Home app wasn't seen to choose a Highest level among several. No hub's recording from such a tier has
-  been tested, as a hub's motion analysis of a low-quality tier hasn't.
+  it, which runs it for each view while nothing else holds it, a view from away opening without waiting for its start, and a recording served from it on
+  demand opens at once only while a view holds it for its sound. A plugin that can put sound in every tier's stream leaves `source` at `'tier'`. Give such a
+  tier the quality High where no other recorded tier is High, since the Home app wasn't seen to choose a Highest level among several. No hub's recording
+  from such a tier has been tested, as a hub's motion analysis of a low-quality tier hasn't.
 - **A tier runs on demand or all the time, and the choice is yours.** By default the library asks for a tier's stream when its first viewer arrives and ends it when the last one leaves, and the stream runs only while someone is watching. Mark a tier `keepRunning: true` and the library keeps it running whenever streaming is allowed. A view of it then opens at once, from pictures the library already holds, at the cost of a stream that never stops. A tier a camera records buffered runs whenever recording is allowed, marked or not, and a tier it records on demand runs from a hub's open.
 - **Start with tiers on demand.** Leave `keepRunning` off at first. See how quickly views open at home and from away, and only then decide whether any tier is worth keeping on all the time. A tier that never stops puts load on the camera or its controller and on the network around the clock, and on your processor too if you encode it yourself. Most cameras don't need that for every tier. Recording is the other thing that keeps a tier running: a camera that states a `prebuffer` keeps each tier it buffers running, as [Recording](#recording) explains.
 - **The order of `videoSensors` matters.** The first is the one a controller shows and the one snapshots are asked for.
@@ -183,8 +183,14 @@ const delegate: MultiTierStreamingDelegate = {
 - **Short fragments mean a short delay.** The library sends a fragment once its last byte arrives, which makes the fragment's length the delay a viewer sees. One frame per fragment is the shortest.
 - **Register what you start.** `stream.use(value)` takes anything with `[Symbol.dispose]` or `[Symbol.asyncDispose]`, a child process among them, and `stream.defer(fn)` takes a function. The library releases every registration once, when the tier loses its last consumer, and whenever the camera goes out of service. You write no shutdown code.
 - **A start may be asynchronous.** It's handed an abort `signal` as its second argument. Return a promise and hand that signal to what you await. A start that hasn't settled in 30 seconds is withdrawn. A rejection refuses the demand.
-- **`stream.discontinuity()`** marks a restart of your source, at a reconnect. **`stream.fail(reason)`** ends the tier for everyone on it and raises one problem.
-- **Report an encoder that dies.** Fail the tier when your encoder exits, as the example does. An exit you report ends the tier at once. The library also catches an encoder that stops writing without exiting: a stream that hands over no picture for 10 seconds, or no first picture within 30 seconds of your start settling, fails the tier as `stream.fail` does, whoever is on it. Sound alone doesn't count. The library raises one problem for that silence, and it asks again for a tier it keeps running. A view that was open on the tier can keep showing its last picture until it's closed, and the next view starts fresh. A failure reported after the library has ended the stream does nothing, which makes the exit its own shutdown causes harmless. A signal that stops your process can reach your encoder too, and its exit can then come before the library has ended the stream: once your own stop has begun, don't fail the tier for an exit, as the example does.
+- **`stream.discontinuity()`** marks a restart of your source, at a reconnect. **`stream.fail(reason)`** ends the tier's stream and raises one problem.
+  Every view and recording on the tier stays, and HAP-NodeJS asks you for the tier again.
+- **Report an encoder that dies.** Fail the tier when your encoder exits, as the example does. An exit you report ends the tier's stream at once. The library also catches an encoder that stops writing without exiting: a stream that hands over no picture for 10 seconds, or no first picture within 30 seconds of your start settling, fails the tier as `stream.fail` does, whoever is on it. Sound alone doesn't count. The library raises one problem for that silence. A failure reported after the library has ended the stream does nothing, which makes the exit its own shutdown causes harmless. A signal that stops your process can reach your encoder too, and its exit can then come before the library has ended the stream: once your own stop has begun, don't fail the tier for an exit, as the example does.
+- **A view outlasts its tier's stream.** A view at home or from away stays open when its tier's stream fails, when you refuse its start, and when a start
+  doesn't settle in 30 seconds. HAP-NodeJS asks you for the tier again a second after the loss, and then at waits that double up to 30 seconds while the
+  tier keeps failing before it hands over a keyframe. It asks once each time, however many views and recordings wait on the tier. The tier's next stream
+  comes back in the same view, with no new session. A view at home's Start is answered Success as soon as the view joins its tier, whatever your start
+  then does.
 - **`stream.tier.sound`** says whether this tier's stream must carry sound. Read it at each start.
 - **Stay within the tier's bitrates.** A heavier stream is accepted, never refused, but a view of it can start rough. Under `strict: true` a stream past
   twice its tier's peak raises a `stream-fault` problem as a view opens on it. The check reads a view's opening alone, which a tier whose use is
@@ -331,8 +337,12 @@ In the modern form you build no recording and no clip. The library holds each ti
   signal at each open, `shouldRecord: () => (current = new AbortController()).signal`, to end one recording and still record the next.
 - **Ending a recording departs from HAP**, which has the accessory keep recording for as long as the hub's data stream session is active. A hub keeps the
   whole recording, its last seconds included, and finalizes the clip about 15 seconds after the end. It doesn't take the end as the end of its event: in
-  testing it asked for another recording about 19 seconds after the end while motion stayed raised, once, which a signal that has aborted declines, and
-  asked for none where motion was cleared with the end. A tier on demand stays held for as long as motion reads raised. Clear motion with the end:
+  testing it asked for another recording about 20 seconds after the end while motion stayed raised, once, which a signal that has aborted declines, and
+  asked for none where motion was cleared with the end. New motion after an end waits on the hub too. In testing a hub asked for its next recording about
+  20 seconds after an end, wherever in those seconds the new motion began, and nothing HAP-NodeJS did after the last fragment brought it forward.
+  HAP-NodeJS closes the ended recording's stream itself 12 seconds after the end where the hub hasn't, and that wait isn't what holds the next recording
+  back. That recording reaches back only as far as its lead-up, which leaves the start of the new motion unrecorded. End a recording when your event is
+  over, not between two parts of it. A tier on demand stays held for as long as motion reads raised. Clear motion with the end:
 
   ```ts
   // Each recording a hub opens during your event records until the event is over, and one it opens after is declined.
