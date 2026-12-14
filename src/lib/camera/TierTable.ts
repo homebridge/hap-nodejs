@@ -128,22 +128,23 @@ export type KeyframeAnswer = 'answered' | 'no keyframe kept' | 'answered from th
 export type StartAnswer = 'started' | 'refused' | 'cut'
 
 /**
- * What joins a tier: the holder's route for a failed tier, which ends the holder. The route is called once for each of the holder's holds on the tier, one
- * still waiting on the tier's start among them, and the holder releases the hold as it ends. A holder carries no connection: the library holds a tier
- * itself with none, and a packet join hands in its own session's connection for the packet size.
+ * What joins a tier: the holder's route for a failed tier, at which the holder loses its hold. The route is called once for each of the holder's holds on
+ * the tier, one still waiting on the tier's start among them, and the holder releases the hold it lost, a standing join in a later turn, and asks for the
+ * tier again on the tier's schedule. A holder carries no connection: the library holds a tier itself with none, and a packet join hands in its own
+ * session's connection for the packet size.
  */
 export interface TierHolder {
   /**
-   * Ends the holder for a tier whose stream failed.
+   * Tells the holder it has lost its hold on a tier whose stream failed.
    */
   tierFailed(): void
 }
 
 // What a demand sends each of its packets to: one session's sending half for one medium, answering whether a buffer was free for the packet, sent at the
-// moment of the packet's release or of its opening's turn. A throw is reported once, as a library-failure problem, and ends the consumer through its
-// holder's route, and the consumers after it are still sent the packet. The consumer answers the packets it can take before it refuses one, which an
-// opening hands it no more than in a turn, and the packets it takes with nothing in flight, past which a frame of its opening is sent at once as a live
-// release sends it, its packets refused once the consumer is full.
+// moment of the packet's release or of its opening's turn. A throw is reported once, as a library-failure problem, takes the consumer off and loses its
+// holder's hold through the holder's route, and the consumers after it are still sent the packet. The consumer answers the packets it can take before it
+// refuses one, which an opening hands it no more than in a turn, and the packets it takes with nothing in flight, past which a frame of its opening is
+// sent at once as a live release sends it, its packets refused once the consumer is full.
 export interface PacketConsumer {
   readonly free: number
   readonly capacity: number
@@ -159,8 +160,8 @@ export interface FrameConsumer {
   /**
    * Takes one frame of the medium the consumer joined for, which the demand checked: a picture of its opening, on the opening's own timestamps, and then
    * each frame the tier's pacer releases, at the timestamp the demand placed it at, but for a picture before a keyframe after the consumer's join to the
-   * live releases and after each run's opening, which it is never handed. A throw is reported once, as a library-failure problem, and ends the consumer
-   * through its holder's route, and the consumers after it still take the frame.
+   * live releases and after each run's opening, which it is never handed. A throw is reported once, as a library-failure problem, takes the consumer off
+   * and loses its holder's hold through the holder's route, and the consumers after it still take the frame.
    * @param frame - The frame, its `keyframe` with it, whose bytes the consumer reads before the call returns.
    * @param timestamp - The frame's timestamp, whole, which the wire writes modulo 2^32.
    * @param opensRun - Whether the frame opens a run of times for its medium, its medium's first of the run, which a live release alone carries: a
@@ -611,8 +612,8 @@ export class DemandHalf {
     return true
   }
 
-  // A consumer whose send or hand-over threw is taken off wherever it stands: it is sent nothing more, reported once, and ended through its holder's
-  // route.
+  // A consumer whose send or hand-over threw is taken off wherever it stands: it is sent nothing more, reported once, and its holder's hold is lost
+  // through the holder's route.
   private takeOff(join: MediumJoin, error: unknown): void {
     const unit = (join.kind === 'packets')
       ? 'packet'
@@ -991,7 +992,7 @@ export class TierDemand implements TierStream {
   /* Calls the delegate's tierDemandStarted with the demand as its stream and the signal of the start's own controller, once the joins that raised the
    * demand are in place. Every field a write reads is set before the call, the raiser's route and its consumers among them, and so is the start's moment,
    * the wall clock a recording's lead-up is read against: a stream the plugin writes inside the call reaches the raiser timed and counted once the pacer
-   * releases it, which it never does for a recording's lead-up, and a stream failed inside it ends the raiser. The start is pending from the call until its
+   * releases it, which it never does for a recording's lead-up, and a stream failed inside it loses the raiser's hold. The start is pending from the call until its
    * settling. The signal is aborted only by an end in that span, and a rejection that follows the abort is not reported. The start's one bound is counted
    * from this call, whoever waits on the demand, and no join restarts it.
    */
@@ -1404,19 +1405,25 @@ export class TierDemand implements TierStream {
     }
   }
 
-  // A failed stream raises one stream-failed problem naming its cause, with the failure's own sentence, and one whose failure its tier has told of
-  // already raises none.
+  /* A failed stream raises one stream-failed problem naming its cause, with the failure's own sentence, and one whose failure its tier has told of
+   * already raises none. The sentence says HAP-NodeJS asks for the tier again where the demand holds a hold as it fails, since each holder asks again
+   * on the tier's schedule, and ends at the failure's reason where it holds none, a demand whose holders all left while its start was pending.
+   */
   private failWith(cause: StreamFailedCause, who: string, reason: string, told = false): void {
+    const asked = (this.holds.length > 0)
+      ? ', and HAP-NodeJS asks for it again.'
+      : '.'
+
     this.failHolds(told
       ? undefined
-      : { cause, sentence: `${who} the stream of ${this.tierName} (${reason}), and every session on the tier ends.` })
+      : { cause, sentence: `${who} the stream of ${this.tierName} (${reason})${asked}` })
   }
 
-  /* A failed tier calls the route of every join's holder, one waiting on the tier's start among them, which ends it, and the demand ends as the last of
-   * them releases. A hold's answer reads a failed demand as refused, which means a join waiting on it, and one made later, is answered as refused. A failed
-   * demand releases nothing and counts no silence: its pacer and its silence clock stop before any route is called. A failure handed none raises no
-   * stream-failed problem: a silence its tier has told of already, and a pacer whose place the tier's buffer took off, whose throw the buffer reported
-   * as the library's own, each keeper of the tier raising its tier-failed problem as its hold fails.
+  /* A failed tier calls the route of every join's holder, one waiting on the tier's start among them, at which the holder loses its hold, and the demand
+   * ends as the last of them releases. A hold's answer reads a failed demand as refused, which means a join waiting on it, and one made later, is
+   * answered as refused. A failed demand releases nothing and counts no silence: its pacer and its silence clock stop before any route is called. A
+   * failure handed none raises no stream-failed problem: a silence its tier has told of already, and a pacer whose place the tier's buffer took off,
+   * whose throw the buffer reported as the library's own, each keeper of the tier raising its tier-failed problem as its hold fails.
    */
   private failHolds(failure: { readonly cause: StreamFailedCause, readonly sentence: string } | undefined): void {
     if (this.failed || this.state === 'ended') {
@@ -1796,7 +1803,7 @@ export class TierTable {
    * Joins a tier with a packet consumer for each medium given, in one step: the join raises the tier's demand when it has none, decides the demand's packet
    * size from the listening family of its connection's HAP server when no packet consumer is joined, adds each consumer made for that size, and calls the
    * delegate for a demand it raised only after, which is why a stream the plugin writes inside its tierDemandStarted reaches every consumer as the pacer releases it
-   * and a stream failed inside it ends the holder. A join into a running demand calls the delegate for nothing.
+   * and a stream failed inside it loses the holder's hold. A join into a running demand calls the delegate for nothing.
    * @param tier - The tier.
    * @param holder - The holder, whose route a throw from a consumer's send calls.
    * @param connection - The connection of the holder's session, whose HAP server's listening family decides the packet size.

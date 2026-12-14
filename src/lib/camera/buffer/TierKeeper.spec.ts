@@ -1056,7 +1056,7 @@ describe('tierKeeper', () => {
         views: 1,
         ends: 1,
         warnings: [
-          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and every session on the tier ends.`,
+          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
         ],
       })
       expect(alerts[1].sentence).toBe(`The stream of ${name(table.sensorUUID)}, which the library holds, failed, and the library asks for it again.`)
@@ -1115,7 +1115,7 @@ describe('tierKeeper', () => {
         alerts: ['tier-stalled', 'tier-failed'],
         gaps: 1,
         warnings: [
-          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and every session on the tier ends.`,
+          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
         ],
         gapBeforeEnd: true,
       })
@@ -1175,7 +1175,7 @@ describe('tierKeeper', () => {
         views: 1,
         ends: 1,
         warnings: [
-          `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its start's settling), and every session on the tier ends.`,
+          `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its start's settling), and HAP-NodeJS asks for it again.`,
         ],
       })
 
@@ -1229,7 +1229,7 @@ describe('tierKeeper', () => {
         gaps: 1,
         ends: 1,
         warnings: [
-          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and every session on the tier ends.`,
+          `The library ended the stream of ${name(table.sensorUUID)} (no picture for 10 seconds), and HAP-NodeJS asks for it again.`,
         ],
       })
     })
@@ -1864,8 +1864,8 @@ describe('tierKeeper', () => {
           2,
           ['tier-failed'],
           [
-            `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and every `
-            + 'session on the tier ends.',
+            `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and HAP-NodeJS `
+            + 'asks for it again.',
           ],
         ])
       })
@@ -1969,8 +1969,8 @@ describe('tierKeeper', () => {
           ends: 1,
           starts: 2,
           warnings: [
-            `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and every `
-            + 'session on the tier ends.',
+            `The library ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and HAP-NodeJS `
+            + 'asks for it again.',
           ],
         })
       })

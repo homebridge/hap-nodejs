@@ -2699,7 +2699,7 @@ describe('webRTCEngine', () => {
         [
           [
             `The plugin failed the stream of the video tier 2 of the video sensor "${SENSOR_UUID}" (a synthetic failure), `
-            + 'and every session on the tier ends.',
+            + 'and HAP-NodeJS asks for it again.',
           ],
         ],
       ])

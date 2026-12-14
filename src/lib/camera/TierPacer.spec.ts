@@ -3877,12 +3877,40 @@ describe('tierPacer', () => {
       ]).toEqual([
         'ended',
         [
-          `The plugin failed the stream of ${failed.tierName} (The encoder crashed.), and every session on the tier ends.`,
+          `The plugin failed the stream of ${failed.tierName} (The encoder crashed.), and HAP-NodeJS asks for it again.`,
           BOUND_WARNING,
         ],
         true,
       ])
     })
+
+    it('ends a failed stream\'s sentence at its reason for a demand that holds no hold as it fails, its only hold having left while its start pends',
+      async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const delegate = scriptedTierDelegate()
+        const { problems, reporter } = problemsOf()
+        const table = new TierTable(delegate, TIERS, tier => new TierBuffer(tier), reporter)
+
+        pendingStart(delegate)
+
+        const hold = table.hold(table.videoTiers.get(1)!, {
+          tierFailed: () => undefined,
+        }, 'recording')
+        const failed = streamsOf(delegate, 1)[0] as TierDemand
+
+        hold.release()
+        failed.fail('The encoder crashed.')
+
+        expect([
+          failed.state,
+          problems.map(({ kind, sentence }) => [kind, sentence]),
+        ]).toEqual([
+          'ending',
+          [
+            ['stream-failed', `The plugin failed the stream of ${failed.tierName} (The encoder crashed.).`],
+          ],
+        ])
+      })
 
     it('withdraws at 30 seconds from its call a demand a join at 20 seconds took back from ending at 10 seconds, refusing that join then and not at 50',
       async () => {
@@ -3997,7 +4025,7 @@ describe('tierPacer', () => {
     // The sentence of the stream-failed problem a silence of the fixture's video tier 1 raises, by its case.
     const silenceOf = (silence: string, tierId = 1): string => `The library ended the stream of the video tier ${tierId} of the video sensor `
       + `"${TIERS.sensorUUID.toLowerCase()}" `
-      + `(${silence}), and every session on the tier ends.`
+      + `(${silence}), and HAP-NodeJS asks for it again.`
     const LONG_GAP = silenceOf('no picture for 10 seconds')
     const FIRST_PICTURE = silenceOf('no picture within 30 seconds of its start\'s settling')
     const RECONNECT = silenceOf('no picture within 30 seconds of its source being stated reconnecting')

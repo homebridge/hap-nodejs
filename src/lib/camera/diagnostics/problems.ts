@@ -46,7 +46,7 @@ export type CameraProblem = {
   readonly tierId: number
 } | {
   /**
-   * A video tier's stream failed, and every session on the tier ends.
+   * A video tier's stream failed, and each view and each tier the library holds on it asks for the tier again.
    */
   readonly kind: 'stream-failed'
   /**
@@ -204,9 +204,10 @@ export type CameraProblem = {
  * - `plugin-failure`: a function of the plugin's threw, rejected, did not settle within its bound, or answered a value the library cannot use, a failure
  *   of its shouldRecord naming the recording's `tierIds`.
  * - `stream-failed`: a tier's stream failed, by the plugin's own `fail`, by the library refusing its bytes or by a silence, whoever holds the tier, and
- *   every session on the tier ends. A silence is a stream that hands over no first picture within 30 seconds of its start's settling, or no picture for 10 seconds
- *   after one or for 30 seconds from its source being stated reconnecting, sound counting for nothing, and it is told once until the tier hands over a
- *   picture again. Its `cause` names the failure: `plugin`, `refused`, or the silence, `silent-start`, `silent-gap` or `silent-reconnect`.
+ *   each view and each tier the library holds on it asks for the tier again, no view ending. A silence is a stream that hands over no first picture
+ *   within 30 seconds of its start's settling, or no picture for 10 seconds after one or for 30 seconds from its source being stated reconnecting,
+ *   sound counting for nothing, and it is told once until the tier hands over a picture again. Its `cause` names the failure: `plugin`, `refused`, or the
+ *   silence, `silent-start`, `silent-gap` or `silent-reconnect`.
  * - `stream-fault`: a tier's stream carries a fault the library sends on as it stands: a keyframe without its parameter sets, under `strict` a rate past
  *   twice the tier's peak, or no Opus track in the stream of the sound tier of a sensor whose audio states its source `'shared'`.
  * - `view-failed`: a view from away ended on a failure, or never started: no answer accepted, a lost connection, a failed DTLS transport, or no
