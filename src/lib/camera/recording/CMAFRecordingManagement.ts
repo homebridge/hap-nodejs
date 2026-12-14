@@ -1659,7 +1659,7 @@ class ClipSession {
       message,
       sentence: `Clip ${this.clipID} ends on a failure of its own: ${message}`,
     }))
-    this.end(CMAFError.UNKNOWN, `The library met a failure of its own: ${message}`)
+    this.end(CMAFError.UNKNOWN, `HAP-NodeJS met a failure of its own: ${message}`)
   }
 
   // Pauses at the stop: the reader ends, the playlists stay open, and the clip waits for a resume or a Finalize.

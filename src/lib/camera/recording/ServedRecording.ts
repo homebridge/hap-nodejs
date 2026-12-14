@@ -1237,7 +1237,7 @@ export class ServedRecordings implements Disposable {
       level: 'warning',
       sensorUUID,
       sentence: `The camera that records the video sensor "${sensorUUID}" held more than the ceiling of ${SERVED_RECORDINGS_CEILING} octets in the recordings `
-        + 'it served: the library released their oldest bytes, and a clip that had not begun to send them skips them and goes on.',
+        + 'it served: HAP-NodeJS released their oldest bytes, and a clip that had not begun to send them skips them and goes on.',
     })
   }
 }

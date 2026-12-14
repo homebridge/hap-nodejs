@@ -4310,10 +4310,10 @@ describe('cMAFRecordingManagement', () => {
       expect(camera.mock.requests).toEqual([])
       expect(warn.mock.calls).toEqual([
         [
-          expect.stringMatching(/^A clip's upload failed\. The library met a failure of its own: The sample entries cannot be read\.$/),
+          expect.stringMatching(/^A clip's upload failed\. HAP-NodeJS met a failure of its own: The sample entries cannot be read\.$/),
         ],
         [
-          expect.stringMatching(/^A clip's upload failed\. The library met a failure of its own: The run cannot be read\.$/),
+          expect.stringMatching(/^A clip's upload failed\. HAP-NodeJS met a failure of its own: The run cannot be read\.$/),
         ],
       ])
     })
@@ -6534,7 +6534,7 @@ describe('cMAFRecordingManagement', () => {
             'session_1/high': ['session_1/high/segment_1001.m4s'],
           })
           expect(warn.mock.calls).toEqual([
-            [`A clip's upload failed. The library met a failure of its own: ${UNSPLITTABLE}`],
+            [`A clip's upload failed. HAP-NodeJS met a failure of its own: ${UNSPLITTABLE}`],
           ])
         })
     })

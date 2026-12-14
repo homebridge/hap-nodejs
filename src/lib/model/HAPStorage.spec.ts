@@ -220,8 +220,8 @@ describe('HAPStorage', () => {
       const storage = new HAPStorage()
       inStoragePath(() => storage.storage())
 
-      expect(() => storage.setStore(memoryStore())).toThrow(new Error('HAPStorage.setStore() takes no store once the library\'s store is in use, and this '
-        + 'process keeps its records in the library\'s files.'))
+      expect(() => storage.setStore(memoryStore())).toThrow(new Error('HAPStorage.setStore() takes no store once HAP-NodeJS\'s store is in use, and this '
+        + 'process keeps its records in HAP-NodeJS\'s files.'))
     })
 
     it('should refuse a storage path once a store is given', () => {
@@ -229,7 +229,7 @@ describe('HAPStorage', () => {
       storage.setStore(memoryStore())
 
       expect(() => storage.setCustomStoragePath(storagePath)).toThrow(new Error('HAPStorage.setCustomStoragePath() takes no path in a process that gave '
-        + 'the library a store of its own through HAPStorage.setStore().'))
+        + 'HAP-NodeJS a store of its own through HAPStorage.setStore().'))
     })
 
     it('should answer no file store once a store is given, keep a record in the store and make no folder in the working directory', async () => {
@@ -238,7 +238,7 @@ describe('HAPStorage', () => {
       storage.setStore(store)
 
       inStoragePath(() => {
-        expect(() => storage.storage()).toThrow(new Error('HAPStorage.storage() answers the library\'s file store, which a process that gave the library '
+        expect(() => storage.storage()).toThrow(new Error('HAPStorage.storage() answers HAP-NodeJS\'s file store, which a process that gave HAP-NodeJS '
           + 'a store of its own through HAPStorage.setStore() does not have.'))
       })
       await storage.records().setItem('key.json', { a: 1 })
@@ -256,7 +256,7 @@ describe('HAPStorage', () => {
       const store = memoryStore()
       useStore(store)
 
-      expect(() => HAPStorage.storage()).toThrow(new Error('HAPStorage.storage() answers the library\'s file store, which a process that gave the library '
+      expect(() => HAPStorage.storage()).toThrow(new Error('HAPStorage.storage() answers HAP-NodeJS\'s file store, which a process that gave HAP-NodeJS '
         + 'a store of its own through HAPStorage.setStore() does not have.'))
       await HAPStorage.records().setItem('key.json', { a: 1 })
 
