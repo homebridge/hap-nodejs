@@ -932,7 +932,7 @@ export class TierDemand implements TierStream {
     // that track's can fail the tier.
     this.reader = new Mp4StreamReader({
       fail: (reason) => {
-        this.failWith('refused', 'The library refused', reason)
+        this.failWith('refused', 'HAP-NodeJS refused', reason)
       },
       fragmentEnd: () => {
         this.endFragment()
@@ -1216,7 +1216,7 @@ export class TierDemand implements TierStream {
       this.reporter.debug(TIER_DEBUG, 'start-withdrawn', () => ({
         ...this.fields,
         outcome,
-        sentence: `The library withdrew the pending start of ${this.tierName} ${outcome}.`,
+        sentence: `HAP-NodeJS withdrew the pending start of ${this.tierName} ${outcome}.`,
       }))
     }
 
@@ -1396,7 +1396,7 @@ export class TierDemand implements TierStream {
 
     this.silence = undefined
     videoTier.toldSilence = true
-    this.failWith(cause, 'The library ended', silence, told)
+    this.failWith(cause, 'HAP-NodeJS ended', silence, told)
   }
 
   private endFragment(): void {
@@ -1465,7 +1465,7 @@ export class TierDemand implements TierStream {
         ...this.fields,
         kind: 'plugin-failure',
         level: 'error',
-        sentence: `MultiTierStreamingDelegate answered tierDemandStarted for ${this.tierName} with a value, which the library does not read, and nothing is `
+        sentence: `MultiTierStreamingDelegate answered tierDemandStarted for ${this.tierName} with a value, which HAP-NodeJS does not read, and nothing is `
           + 'released for it.',
       })
     }

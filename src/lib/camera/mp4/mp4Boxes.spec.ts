@@ -645,7 +645,7 @@ describe('mp4Boxes', () => {
         [
           'hvc1',
           [versionZero],
-          'An MP4 hvcC box has version 0, which the library does not read.',
+          'An MP4 hvcC box has version 0, which HAP-NodeJS does not read.',
         ],
         ['hvc1', [], 'An MP4 hvc1 box holds no hvcC box.'],
       ]

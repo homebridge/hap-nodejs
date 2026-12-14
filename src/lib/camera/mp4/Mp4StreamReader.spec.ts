@@ -1925,7 +1925,7 @@ describe('the live path\'s frames', () => {
       [
         initialization(visualSampleEntry('hev1', 64, 36, hvcC([], 1))),
       ],
-      'The stream\'s video track writes each NAL unit\'s length in 1 octet, and the library takes a length of 4 octets.',
+      'The stream\'s video track writes each NAL unit\'s length in 1 octet, and HAP-NodeJS takes a length of 4 octets.',
     ],
     [
       'NAL unit lengths of two octets',
@@ -1933,7 +1933,7 @@ describe('the live path\'s frames', () => {
       [
         initialization(visualSampleEntry('hev1', 64, 36, hvcC([], 2))),
       ],
-      'The stream\'s video track writes each NAL unit\'s length in 2 octets, and the library takes a length of 4 octets.',
+      'The stream\'s video track writes each NAL unit\'s length in 2 octets, and HAP-NodeJS takes a length of 4 octets.',
     ],
     [
       'a malformed box',

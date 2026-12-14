@@ -2454,7 +2454,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       return true
     }
 
-    const failure = `The shouldRecord function failed for a recording of ${this.recordingName}, and the library records it`
+    const failure = `The shouldRecord function failed for a recording of ${this.recordingName}, and HAP-NodeJS records it`
     let answer: unknown
 
     try {
@@ -2480,7 +2480,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
         level: 'error',
         sensorUUID,
         sentence: `The shouldRecord function answered a recording of ${this.recordingName} `
-          + 'with something other than true, false or an AbortSignal, and the library records it.',
+          + 'with something other than true, false or an AbortSignal, and HAP-NodeJS records it.',
         tierIds,
       })
     }
@@ -2506,6 +2506,6 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       ? 'its stream carries a keyframe without its video, sequence and picture parameter sets, in its sample or its initialization segment'
       : `its camera buffer does not yet hold the prebuffer of ${counted(this.options.prebuffer, 'millisecond')}`
 
-    return `The library declined a hub's recording of ${this.servedName}, because ${why}.`
+    return `HAP-NodeJS declined a hub's recording of ${this.servedName}, because ${why}.`
   }
 }
