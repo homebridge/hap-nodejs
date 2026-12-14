@@ -45,7 +45,6 @@ async function plainStream(medium: StreamTierMedium, cutter: FrameCutter): Promi
       payloadType: medium === 'video'
         ? 99
         : 110,
-      route: vi.fn(),
       sender: sender as unknown as werift.RTCRtpSender,
       table: {} as TierTable,
       tier: {} as Tier,
@@ -188,7 +187,6 @@ describe('engineSession', () => {
     const stream = new EngineStream({
       medium: 'video',
       payloadType: 99,
-      route: vi.fn(),
       sealer: new SFrameSealer(deriveStreamKeys({
         keyId: 0x8000n,
         sessionKey: Buffer.alloc(32, 1),
@@ -285,7 +283,6 @@ describe('engineSession', () => {
     const parts = {
       medium: 'video',
       payloadType: 99,
-      route: vi.fn(),
       sender: {} as werift.RTCRtpSender,
       table: {} as TierTable,
       tier: {} as Tier,
