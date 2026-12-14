@@ -155,10 +155,6 @@ export type CameraProblem = {
    * The identifier of the view's session.
    */
   readonly sessionIdentifier: string
-  /**
-   * The video tier that refused the view, for a view a tier refused.
-   */
-  readonly tierId?: number
 } | {
   /**
    * A record the camera keeps that could not be written.
@@ -213,8 +209,8 @@ export type CameraProblem = {
  *   picture again. Its `cause` names the failure: `plugin`, `refused`, or the silence, `silent-start`, `silent-gap` or `silent-reconnect`.
  * - `stream-fault`: a tier's stream carries a fault the library sends on as it stands: a keyframe without its parameter sets, under `strict` a rate past
  *   twice the tier's peak, or no Opus track in the stream of the sound tier of a sensor whose audio states its source `'shared'`.
- * - `view-failed`: a view from away ended on a failure, or never started: no answer accepted, a lost connection, a failed DTLS transport, no connection
- *   in time, or a tier that refused it.
+ * - `view-failed`: a view from away ended on a failure, or never started: no answer accepted, a lost connection, a failed DTLS transport, or no
+ *   connection in time.
  * - `upload-failed`: a clip's upload failed.
  * - `upload-refused`: no clip is uploaded, because the camera holds no upload credential or no publishing point from a home hub, or no usable Camera
  *   Key, told of at most once an hour.

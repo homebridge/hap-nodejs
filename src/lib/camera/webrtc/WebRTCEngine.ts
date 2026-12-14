@@ -4,7 +4,7 @@ import type { VideoStreamTier } from '../capabilities/streamTiers.js'
 import type { SFrameKeyData } from '../capabilities/webrtc.js'
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
 import type { StreamTierMedium } from '../StreamingOptions.js'
-import type { Tier, TierContext, TierHold, TierTable } from '../TierTable.js'
+import type { Tier, TierContext, TierTable } from '../TierTable.js'
 import type {
   WebRTCAnswer,
   WebRTCOffer,
@@ -26,7 +26,7 @@ import { counted } from '../../util/counted.js'
 import { inspectInline } from '../diagnostics/debugChannels.js'
 import { FrameCutter } from '../rtp/FrameCutter.js'
 import { SessionTalkback } from '../session/SessionTalkback.js'
-import { settleWithin } from '../session/settleWithin.js'
+import { TierStandingJoin, viewStreamEvents } from '../TierStandingJoin.js'
 import { CALL_TIMEOUT, CONNECT_TIMEOUT, ENGINE_DEBUG, ENGINE_PACKET_SIZE, EngineSession, EngineStream, settleWerift } from './EngineSession.js'
 import { describeShape, dropMDNSCandidates, isMDNSCandidate, retransmissionSSRCs, writeTierRestrictions } from './sessionDescription.js'
 import { deriveStreamKeys, SFRAME_AUDIO_SUITE, SFRAME_VIDEO_SUITE, SFrameSealer } from './sframe.js'
@@ -112,12 +112,6 @@ interface TierTransceiver {
   readonly payloadType: number
   readonly tier: Tier
   readonly transceiver: RTCRtpTransceiver
-}
-
-// A stream's join of its tier, with the stream that joined.
-interface StreamJoin {
-  readonly hold: TierHold
-  readonly stream: EngineStream
 }
 
 // A session's connection, built for its sensor's tiers, its transceivers in the offer's order and each layer's tier by its rid.
@@ -313,11 +307,9 @@ function engineFailed({ reporter, sensorUUID, sessionIdentifier }: EngineSession
   reporter.failure('library-failure', failure, error, { sensorUUID, sessionIdentifier })
 }
 
-// What a route that ends a session with the engine's own view-failed problem tells of the view's end: its sentence, and the tier that refused the session
-// where one did.
+// What a route that ends a session with the engine's own view-failed problem tells of the view's end: its sentence.
 interface ViewEndReport {
   readonly sentence: string
-  readonly tierId?: number
 }
 
 /**
@@ -333,9 +325,11 @@ interface ViewEndReport {
  * to it is zeroed at once. For a sensor whose delegate takes talkback, a plain session offers its audio section two-way, and its reader writes its viewer's
  * voice, from the first packet that says voice to the session's end, to one talkback sink for the view while the camera's Speaker is unmuted. Once its
  * connection connects, a sealed session joins every video tier it offered for its picture and the sensor's sound tier for its sound, which the tier table
- * holds back while the camera's Microphone is muted, and a plain session joins only those whose section its viewer's answer takes. A sealed session seals
- * each frame whole and a plain one cuts each into RTP packets of RFC 7798 and RFC 7587, and each sends through its stream's own sender, while each picture
- * stream's keyframe requests go to its own join's hold, whose demand answers that stream alone.
+ * holds back while the camera's Microphone is muted, and a plain session joins only those whose section its viewer's answer takes. Each stream holds its
+ * tier through a standing join of its own: a tier lost to a refused or cut start, a failed stream or a silence leaves the view open, the join asks for the
+ * tier again on the tier's one schedule of asks, and the tier's next stream comes back on the same stream. A sealed session seals each frame whole and a
+ * plain one cuts each into RTP packets of RFC 7798 and RFC 7587, and each sends through its stream's own sender, while each picture stream's keyframe
+ * requests go to its standing join's hold as it stands, whose demand answers that stream alone.
  *
  * Every session holds its resources on its one stack, released in the reverse of the order acquired at its teardown, which is {@link endSession} and
  * nothing beside it. Every method reads whether its session's end has begun after each of its awaits and registers nothing once it has, and every wait
@@ -444,7 +438,6 @@ export class WebRTCEngine implements WebRTCStreamEngine {
           }),
       medium,
       payloadType,
-      route: guarded(session, 'a failed tier', () => this.endForFailedTier(session, tier)),
       sender,
       table,
       tier,
@@ -932,96 +925,78 @@ export class WebRTCEngine implements WebRTCStreamEngine {
    * sound, which is why the sound's stream joins the live releases in the turn the pictures open. A sealed session joins every stream it offered, whatever
    * its answer took. A plain session joins only the streams whose section its viewer's answer takes, read from each stream's transceiver as that answer's
    * apply left it: werift drops every send on a section that does not send, and the demand of a tier whose section was refused is never raised. A plain
-   * session whose viewer takes none of its video sections joins nothing and ends with one view-failed problem. Each stream joins its tier as the frame
-   * consumer of its own medium and the join's holder. A picture stream opens from the latest keyframe its tier's pacer has released, handed across the
-   * pacer's turns as the live edge reaches each picture, as a session's at home is, and starts at the stream's next keyframe where its tier's buffer keeps
-   * no such keyframe; the sound stream joins the live releases. A join that raises a demand runs plugin code, the delegate's tierDemandStarted, which can
-   * end the session. The pass reads the session's ending after each join, joins nothing once that end has begun and releases at once a join made after
-   * it began. Each kept join's release is registered on the session's stack, and after it each picture stream's subscription of its keyframe requests to
-   * its own join's hold, which is why the subscription is undone before the hold's release and no request reaches a released hold, each request writing
-   * one debug event with what it came to.
+   * session whose viewer takes none of its video sections joins nothing and ends with one view-failed problem.
+   *
+   * Each stream holds its tier through a standing join of its own, made with its tier's schedule of asks and the session's signal and registered on the
+   * session's stack before its start, which joins the tier with the stream as the frame consumer of its own medium. A loss of the tier, a refused or cut
+   * start, a failed stream, a silence or a throw from the stream's own hand-over, leaves the view open: the join asks for the tier again on the tier's
+   * schedule, which asks the plugin once a round however many streams and holders wait on the tier, and the tier's next stream comes back on the same
+   * stream. Each loss and each return writes a debug event, and a wait of the join's own that throws is the engine's failure on the session. A picture
+   * stream opens from the latest keyframe its tier's pacer has released, handed across the pacer's turns as the live edge reaches each picture, as a
+   * session's at home is, and starts at the stream's next keyframe where its tier's buffer keeps no such keyframe; the sound stream joins the live
+   * releases. A join that raises a demand runs plugin code, the delegate's tierDemandStarted, which can end the session: the pass reads the session's ending
+   * after each start and joins nothing once that end has begun, the join that start made holding nothing once it returns. After each picture stream's
+   * standing join comes its subscription of its keyframe requests to the join's hold as it stands, which is why the subscription is undone before the join
+   * ends, each request writing one debug event with what it came to, `stopped` while the stream is lost. The pass is the last registration on the
+   * session's stack: a loss and a return register nothing.
    */
   private join(session: EngineSession): void {
+    const { sessionIdentifier } = session
     const streams = (session.form === 'sealed')
       ? session.streams
       : session.streams.filter(stream => takes(session, stream))
 
     if ((session.form === 'plain') && !streams.some(({ medium }) => medium === 'video')) {
-      this.routeEnd(session, { sentence: `The viewer of WebRTC session ${session.sessionIdentifier} accepted none of its video sections. The session ends.` })
+      this.routeEnd(session, { sentence: `The viewer of WebRTC session ${sessionIdentifier} accepted none of its video sections. The session ends.` })
 
       return
     }
 
-    const joins: StreamJoin[] = []
+    const debug = session.reporter.writer(ENGINE_DEBUG)
 
     for (const stream of streams) {
       const { medium, table, tier } = stream
-      const hold = table.joinFrames(tier, medium, stream, stream)
+      const standing = session.use(new TierStandingJoin({
+        ...viewStreamEvents(debug, {
+          medium,
+          session: `WebRTC session ${sessionIdentifier}`,
+          sessionIdentifier,
+          tierId: tier.tierId,
+        }),
+        asks: tier.asks,
+        failed: (wait, error) => {
+          const waited = (wait === 'start')
+            ? 'start'
+            : 'end of the failed stream'
+          const failure = `The WebRTC engine failed to wait on the ${waited} of video tier ${tier.tierId} for the ${medium} stream of WebRTC session `
+            + `${sessionIdentifier}`
+
+          engineFailed(session, failure, error)
+        },
+        join: holder => table.joinFrames(tier, medium, holder, stream),
+        signal: session.signal,
+      }))
+
+      standing.start()
 
       if (session.ending) {
-        hold.release()
         return
       }
 
-      session.defer(() => hold.release())
-      joins.push({ hold, stream })
-
       if (medium === 'video') {
         const requests = stream.sender.onKeyFrameRequest.subscribe(guarded(session, 'a keyframe request', () => {
-          const outcome = hold.answerKeyframeRequest()
+          const outcome = standing.hold?.answerKeyframeRequest() ?? 'stopped'
 
           session.reporter.debug(ENGINE_DEBUG, 'keyframe-request', () => ({
             outcome,
-            sentence: `WebRTC session ${session.sessionIdentifier} takes a keyframe request on video tier ${tier.tierId}: ${outcome}.`,
-            sessionIdentifier: session.sessionIdentifier,
+            sentence: `WebRTC session ${sessionIdentifier} takes a keyframe request on video tier ${tier.tierId}: ${outcome}.`,
+            sessionIdentifier,
             tierId: tier.tierId,
           }))
         }))
 
         session.defer(() => requests.unSubscribe())
       }
-    }
-
-    void this.awaitJoins(session, joins).catch((error: unknown) => {
-      engineFailed(session, `The WebRTC engine failed to wait on the tiers of WebRTC session ${session.sessionIdentifier}`, error)
-    })
-  }
-
-  /* Waits for every join whose demand is still starting, together, within the session's signal alone, as a Start at home does, while the frames written
-   * during the wait are sent, since each demand's own bound withdraws a start that never settles and refuses every join waiting on it. A waiting join
-   * answered cut, its demand withdrawn at its bound, ends the session with no problem of the engine's own, the demand's one plugin-failure problem naming
-   * its tier, and a tier that refused its join, read over every join as not started, ends the session with the engine's one view-failed problem, naming
-   * the first such tier. A session whose end began during the wait, a tier that failed among the ways, is left to that end.
-   */
-  private async awaitJoins(session: EngineSession, joins: readonly StreamJoin[]): Promise<void> {
-    const { sensorUUID, sessionIdentifier, signal } = session
-    const waiting = joins.filter(({ hold }) => hold.waiting)
-    const answers = (waiting.length > 0)
-      ? (await settleWithin(Promise.all(waiting.map(async ({ hold }) => hold.answer())), signal))?.value
-      : []
-
-    if (session.ending || signal.aborted) {
-      return
-    }
-
-    if (answers?.includes('cut')) {
-      if (this.routeEnd(session)) {
-        session.reporter.debug(ENGINE_DEBUG, 'join-cut', () => ({
-          sentence: `WebRTC session ${sessionIdentifier} ends, a demand it joined not started within its bound.`,
-          sessionIdentifier,
-        }))
-      }
-
-      return
-    }
-
-    const refused = joins.find(({ hold }) => !hold.started)?.stream.tier
-
-    if (refused) {
-      this.routeEnd(session, {
-        sentence: `The video tier ${refused.tierId} of the video sensor "${sensorUUID}" refused WebRTC session ${sessionIdentifier}. The session ends.`,
-        tierId: refused.tierId,
-      })
     }
   }
 
@@ -1038,18 +1013,6 @@ export class WebRTCEngine implements WebRTCStreamEngine {
     })
   }
 
-  // Ends a session for a tier it joined whose stream failed, a silence among the failures, under the problem the tier table raises for it, which names the
-  // tier, or under the one its silence raised already: the engine adds no second one.
-  private endForFailedTier(session: EngineSession, tier: Tier): void {
-    if (this.routeEnd(session)) {
-      session.reporter.debug(ENGINE_DEBUG, 'ended-for-tier', () => ({
-        sentence: `WebRTC session ${session.sessionIdentifier} ends, the stream of its video tier ${tier.tierId} failed.`,
-        sessionIdentifier: session.sessionIdentifier,
-        tierId: tier.tierId,
-      }))
-    }
-  }
-
   // Ends a plain session whose viewer closed its own DTLS transport, an ordinary end of the view that raises no problem, and writes its debug event only
   // where it ended the session.
   private endForViewerClose(session: EngineSession): void {
@@ -1061,12 +1024,11 @@ export class WebRTCEngine implements WebRTCStreamEngine {
     }
   }
 
-  /* Ends a session from a route of the engine's own, through the signaling class, with one view-failed problem, the view's failure on the session's sensor
-   * and the tier that refused it where one did, or with none for a route whose failure the tier table reports itself and for a plain view whose viewer
-   * closed its own connection. The route marks the session ending synchronously, before it calls the signaling class, which calls endSession back in
-   * that same turn, and a route that finds the mark set does nothing. The routes for one failure end a session once between them: werift runs the
-   * connection's failed subscribers inside the DTLS transport's own pass, where an unSubscribe made during the pass does not stop them. A handler is kept
-   * on the call's promise.
+  /* Ends a session from a route of the engine's own, through the signaling class, with one view-failed problem, the view's failure on the session's
+   * sensor, or with none for a plain view whose viewer closed its own connection: nothing a tier the view joined does ends it. The route marks the session
+   * ending synchronously, before it calls the signaling class, which calls endSession back in that same turn, and a route that finds the mark set does
+   * nothing. The routes for one failure end a session once between them: werift runs the connection's failed subscribers inside the DTLS transport's own
+   * pass, where an unSubscribe made during the pass does not stop them. A handler is kept on the call's promise.
    */
   private routeEnd(session: EngineSession, report?: ViewEndReport): boolean {
     if (!session.markEnding()) {

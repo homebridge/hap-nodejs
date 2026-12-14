@@ -363,11 +363,10 @@ export interface MultiTierStreamingDelegate {
    *
    * A started stream is held to its silence bounds, whoever joined the tier: its first picture within 30 seconds of the start's settling, a picture written
    * inside the call counting, and each later picture within 10 seconds of the one before. Sound counts for neither. A stream that misses a bound fails
-   * the tier as {@link TierStream.fail} does: every join ends, a view from away among them, which joins each offered tier of its sensor, or, sent without
-   * SFrame to a connection that has not completed Pair Verify, each video tier its viewer's answer accepts, and the first join after the last release
-   * raises a fresh demand and calls this method again. The tier's silence is told by one `stream-failed` problem, and by none more until the tier hands
-   * over a picture again. A source stated reconnecting through {@link CameraController.updateSourceState} holds a running stream for 30 seconds from the
-   * statement, once, until its next picture.
+   * the tier as {@link TierStream.fail} does: every join ends, and the first join after the last release raises a fresh demand and calls this method
+   * again. The tier's silence is told by one `stream-failed` problem, and by none more until the tier hands over a picture again. A source stated
+   * reconnecting through {@link CameraController.updateSourceState} holds a running stream for 30 seconds from the statement, once, until its next
+   * picture.
    *
    * The start registers on its stream what it makes, as it makes it, through {@link ResourceScope.use} and {@link ResourceScope.defer}, and the library
    * releases every registration once, where the demand ends, whichever way it ends: as the tier loses its last joiner, at a refused start and at a
@@ -552,9 +551,9 @@ export interface CameraVideoTierOptions {
    * tier is: the library holds its stream for recording, it can be the served tier a hub's recording is pulled from, and it is a level of each clip.
    * What it withholds is its picture alone. Where its sensor's audio states its {@link CameraAudioTier.source} `'shared'` and it is the served tier, it
    * is the sound's tier: each view of the sensor joins it for its sound, which runs it for that view where nothing else holds it, its stream's
-   * {@link TierStream.reason} then reading `'view'`, and a view from away waits for its start and ends where it is refused or fails. A recording served
-   * from such a tier on demand then opens at once only while a view holds the tier for its sound. A plugin that can hand Opus inside every tier's stream
-   * leaves `source` at `'tier'`, where no view reads such a tier.
+   * {@link TierStream.reason} then reading `'view'`, and a view from away takes its sound once it runs, asking for it again where it is refused or
+   * fails. A recording served from such a tier on demand then opens at once only while a view holds the tier for its sound. A plugin that can hand Opus
+   * inside every tier's stream leaves `source` at `'tier'`, where no view reads such a tier.
    *
    * The camera controller's constructor throws a `TypeError` for a value that is none of these and for a sensor whose every tier's use is `'record'`,
    * and, where the camera records, for a use of `'both'` or `'record'` on a sensor it does not record, for a sensor it records whose every tier's use is

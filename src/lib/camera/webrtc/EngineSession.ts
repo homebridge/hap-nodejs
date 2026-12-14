@@ -3,7 +3,7 @@ import type { RTCPeerConnection, RTCRtpSender } from 'werift'
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
 import type { FrameCutter } from '../rtp/FrameCutter.js'
 import type { StreamTierMedium, TierFrame } from '../StreamingOptions.js'
-import type { FrameConsumer, Tier, TierHolder, TierTable } from '../TierTable.js'
+import type { FrameConsumer, Tier, TierTable } from '../TierTable.js'
 import type { WebRTCOfferRequest } from '../WebRTCStreamManagement.js'
 import type { SFrameSealer } from './sframe.js'
 import type { PlainVoice } from './voice/PlainVoice.js'
@@ -78,10 +78,6 @@ interface EngineStreamParts {
    */
   readonly payloadType: number
   /**
-   * Ends the stream's session for a tier whose stream failed, or one whose hand-over the stream threw from.
-   */
-  readonly route: () => void
-  /**
    * The werift sender of the stream's section.
    */
   readonly sender: RTCRtpSender
@@ -121,10 +117,9 @@ interface PlainFraming {
 type EngineStreamFraming = SealedFraming | PlainFraming
 
 /**
- * What a stream is made from: the medium it sends and the payload type its packets carry, the route that ends its session for a failed tier, the werift
- * sender of its section, the video tier whose stream it takes its medium from with that tier's table, the werift exports its packets are built from, and
- * its framing, a sealer for a sealed stream or a cutter for a plain one. Each framing refuses the other's member, which is how the types refuse a stream
- * given both or neither.
+ * What a stream is made from: the medium it sends and the payload type its packets carry, the werift sender of its section, the video tier whose stream it
+ * takes its medium from with that tier's table, the werift exports its packets are built from, and its framing, a sealer for a sealed stream or a cutter
+ * for a plain one. Each framing refuses the other's member, which is how the types refuse a stream given both or neither.
  */
 export type EngineStreamOptions = EngineStreamParts & EngineStreamFraming
 
@@ -139,9 +134,10 @@ export interface EngineStreamCounts {
 
 /**
  * One stream a session offers: the medium it sends and the video tier whose stream it takes that medium from, the werift sender of the stream's section,
- * the SSRC that section names, and the stream's framing, a sealer keyed by that SSRC for a sealed stream or a cutter for a plain one. The stream is both the
- * frame consumer of its tier's join and the holder of that join, which is how its tier's failure ends its session. Its medium and its payload type are its
- * own, never read from the tier it joins: sound joined to a video tier is framed and sent as sound.
+ * the SSRC that section names, and the stream's framing, a sealer keyed by that SSRC for a sealed stream or a cutter for a plain one. The stream is the
+ * frame consumer of every join its session's standing join makes of its tier, which holds the tier through a loss and joins it again with this same stream:
+ * the tier's next stream comes back on the stream's SSRC, its sequence and a sealed stream's count running on. Its medium and its payload type are its own,
+ * never read from the tier it joins: sound joined to a video tier is framed and sent as sound.
  *
  * A sealed stream seals each frame whole under its sealer, whose count runs for the session whatever a keyframe request, a source's restart or a Reoffer
  * does, and sends it through the stream's own sender: a picture cut into payloads of at most PICTURE_PAYLOAD_SIZE octets, the marker on the last alone,
@@ -151,7 +147,7 @@ export interface EngineStreamCounts {
  * it is handed for retransmission, which is why each packet's payload is a buffer of its own that nothing writes after its send: a plain stream copies each
  * payload out of its cutter's one buffer before it asks for the next packet.
  */
-export class EngineStream implements FrameConsumer, TierHolder {
+export class EngineStream implements FrameConsumer {
   /**
    * The medium the stream sends.
    */
@@ -177,7 +173,6 @@ export class EngineStream implements FrameConsumer, TierHolder {
    */
   readonly tier: Tier
   private readonly framing: EngineStreamFraming
-  private readonly route: () => void
   private readonly werift: Pick<Werift, 'RtpHeader' | 'RtpPacket'>
   private sequenceNumber = firstSequence()
   private frames = 0
@@ -191,7 +186,6 @@ export class EngineStream implements FrameConsumer, TierHolder {
   constructor(options: EngineStreamOptions) {
     this.medium = options.medium
     this.payloadType = options.payloadType
-    this.route = options.route
     this.framing = options.cutter === undefined
       ? { sealer: options.sealer }
       : { cutter: options.cutter }
@@ -249,13 +243,6 @@ export class EngineStream implements FrameConsumer, TierHolder {
       this.packets++
       void this.sender.sendRtp(new this.werift.RtpPacket(header, payloads[index])).catch(this.countFailedSend)
     }
-  }
-
-  /**
-   * Ends the stream's session for its tier, whose stream failed.
-   */
-  tierFailed(): void {
-    this.route()
   }
 
   /* Cuts a frame of a plain stream's medium and sends each packet the cutter makes. The cutter makes every packet in its one buffer, which is why each
@@ -492,7 +479,8 @@ export class EngineSession {
 
   /* The session's teardown: the stack's disposal, within the call budget counted from this call. The connection's close, which comes last, is awaited
    * in what remains of it, since werift bounds only its own close_notify. Its synchronous part only marks the end and then yields, its first await one
-   * microtask: no release runs inside the caller's turn, which can be a frame's hand-over, a failed tier's walk or the signaling class's own exit.
+   * microtask: no release runs inside the caller's turn, which can be werift's own pass over its subscribers, a plugin's code inside the start of a tier
+   * the session joins or the signaling class's own exit.
    */
   async end(): Promise<void> {
     this.endMark = true
