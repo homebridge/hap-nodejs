@@ -331,9 +331,10 @@ export class DataStreamParser {
             buffer.writeTag(DataFormatTags.ARRAY_TERMINATED)
           }
 
-          data.forEach((element) => {
+          // An empty slot is walked as undefined, which the encoder refuses: a walk that skipped it would write fewer elements than the length it wrote.
+          for (const element of data) {
             this.encode(element, buffer)
-          })
+          }
 
           if (length > 12) {
             buffer.writeTag(DataFormatTags.TERMINATOR)
