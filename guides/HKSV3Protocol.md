@@ -318,6 +318,21 @@ A viewer at home that loses a video packet freezes on its last good picture unti
 
 A keyframe made on request ends the freeze as soon as the encoder delivers it. A keyframe from a buffer ends it immediately, at the price of the viewer seeing the stretch since that keyframe again, briefly.
 
+#### When A Stream Stops
+
+A view at home whose stream stopped froze on its last picture and stayed open.
+
+- An RTCP BYE for each SSRC, sent as the camera ended the session, didn't close the view. Nor did ending the session without one.
+- The iPhone started over by itself about 30 seconds after the last picture: an RTP Streaming Control write for the ended session, then Setup Endpoints
+  and a Start for a new one.
+- A stream that resumed in the same session, on the same SSRCs, sequence numbers and SRTP contexts, came back in the same view after a gap of about 1
+  second and of about 11 seconds, with no new session.
+
+**In HAP-NodeJS** a Start is answered Success as soon as the session has joined its tier, whatever the plugin's start of that tier then does, and the
+camera tells of the view as started then. A stream that fails, a start the plugin refuses and one that doesn't settle in 30 seconds each leave the session
+open: HAP-NodeJS asks for the tier again as it does for a view from away, and the tier's next stream goes on in the same session, on its SSRCs, sequence
+numbers and keys. A session ends when its controller sends no RTCP for 25 seconds, counted from its Start, whether or not it reported before.
+
 #### Talkback At Home
 
 A camera that publishes a Speaker gets a talk button in the Home app. A camera with a Microphone and no Speaker doesn't.
@@ -417,12 +432,24 @@ After the answer, a hub writes WebRTC Update Session with the keys the camera ne
 #### Sending The Picture
 
 - **Send every tier you offered, all the time.** Each tier goes out on the SSRC its section names. The viewer chooses among them, and the camera is never told which one is on screen.
+- **A tier that stops can drop out alone.** A tier the viewer wasn't watching stopped while the others went on, and nothing on screen or in the sound
+  changed. A tier the viewer had been watching, stopped and sent again later on its own SSRC, at its next sequence number and SFrame counter, came back on
+  screen in the same view.
+- **A viewer on the tier that stops moves to another tier or freezes.** Once it asked another tier for a keyframe within a second and a half and showed
+  that tier. Once it froze on the stopped tier, asking it for a keyframe every 5 seconds and never moving. What tells the two apart isn't known.
+- **The sound goes with its tier.** The sound stopped whenever the tier carrying it stopped, whichever tier's picture was on screen, and came back when
+  that tier was sent again. A view whose sound alone stopped went on silent and took the sound back, and the hub didn't restart it.
 - **One frame is one SFrame ciphertext.** The plaintext is the frame's NAL units, each preceded by its length as four bytes, big-endian, with the parameter sets ahead of a keyframe's picture. Video uses the cipher suite with the ten-byte tag. Video sealed with the four-byte tag showed nothing.
 - **The ciphertext is cut across RTP packets**, and each piece gets one byte in front of it: `0x80` on the first packet of a frame, `0x00` in the middle, `0x40` on the last, and `0xC0` when one packet holds the whole thing. The marker bit goes on the last packet. Every packet of a frame carries the frame's timestamp, on the codec's 90 kHz clock.
 - **No packet carries a stream ID.** The offer lists the `sdes:rtp-stream-id` extension, and the camera must not actually put it on a packet. With it there, a viewer refused every video packet and the session died at about a minute. Without it, nothing was refused.
 - **Every tier shares one RTP clock.** One moment in time carries one timestamp on every tier. When I stamped each tier from its own source's start, a viewer played the first tier it took and threw away every frame of the next one as too old. With the tiers on one clock it moved among them freely.
 - **Never reuse a counter.** Each stream counts its ciphertexts from zero and keeps counting for the life of the session's key, through a source that restarts, a keyframe request and a Reoffer. A counter used twice under one key breaks the encryption.
 - Each stream sends RTCP sender reports for the clock its packets carry.
+
+**In HAP-NodeJS** a view never ends because a tier's stream failed, its start was refused or a start didn't settle within 30 seconds. The view goes on
+with every tier that runs, and HAP-NodeJS asks the plugin for a lost tier again a second after the loss, and then at waits that double up to 30 seconds
+while the tier keeps failing before its next keyframe. It asks once each time, however many views and recordings wait on that tier. The tier's next stream
+goes out on the same SSRC, at the next sequence number and the next SFrame counter, which a viewer took up in the same view.
 
 #### Sending The Sound
 
@@ -534,6 +561,9 @@ A camera is never told whether a picture is on screen. These are the signs that 
 
 - A hub ends a session that shows no picture after about a minute.
 - A stream that stopped for 5, 15 and 25 seconds came back each time, and the picture with it. About 36 seconds after a stream stopped, the hub removed the session's keys, and a stream that came back after that was not shown.
+- A view whose pictures all stopped while its sound went on was ended the same way, about 36 seconds after its last picture: the hub removed its keys,
+  ended it and solicited a new session at once. Sound keeps no view alive.
+- A view that had never shown a picture wasn't ended at that mark. One ran 52 seconds without a picture, and played once the pictures came.
 - A view with three packets in a hundred lost stayed open, and choppy. Views whose loss climbed to ten and then thirty in a hundred were ended about half a minute after it first rose.
 - While a view stays open, the hub solicits again after a session ends, usually within a second.
 
@@ -702,7 +732,7 @@ So a clip is always a run of whole fragments of the recording the hub just pulle
 - The same last fragment with no pause in the video before it, the end a plugin makes: the hub judged it Should Record and kept it, and sent neither an
   acknowledgment nor a close in the next 12 seconds, when the camera closed the stream itself. The hub wrote its Stop 14 to 15 seconds after the last
   fragment, whether the camera had closed the stream 1 second or 12 seconds after it, and the clip held every fragment of the recording. With motion
-  still raised it asked for the next recording about 19 seconds after the end, once. With motion cleared as the recording ended it asked for none.
+  still raised it asked for the next recording about 20 seconds after the end, once. With motion cleared as the recording ended it asked for none.
   In the Home app each of those clips played to its end.
 - In the Home app each of the first two clips played, and ran on into the next recording as one event, with a break where it ended.
 - After Stop, a hub asks nothing more about the clip.
@@ -903,6 +933,10 @@ What the far end does when a camera says no, or gets something wrong.
 | Sends video without SFrame, or under the four-byte tag                                                                                | The session is kept, nothing is shown, and the hub ends it at about a minute.                                                                                  |
 | Puts a stream ID on its RTP packets                                                                                                   | The viewer refuses every video packet. The hub ends the session at about a minute.                                                                             |
 | Stamps each tier on a clock of its own                                                                                                | The viewer plays the first tier it takes, and discards every frame of the next.                                                                                |
+| Stops one tier of a view from away while sending the others                                                                           | A viewer on another tier sees nothing change. One on that tier moves to another tier or freezes on it.                                                         |
+| Stops every picture of a view from away, its sound going on                                                                           | The hub ends the session about 36 seconds after the last picture, and solicits a new one at once.                                                              |
+| Ends a view at home's session, with an RTCP BYE or without                                                                            | The view freezes and stays open. The iPhone starts a new session about 30 seconds after the last picture.                                                      |
+| Resumes a view at home's stream in the same session within that time                                                                  | The picture comes back in the same view.                                                                                                                       |
 | Advertises an H.264 tier                                                                                                              | Sessions start, keyframe requests come several times a second, and no picture is ever shown.                                                                   |
 | Sends a keyframe stamped the same as the last picture it sent                                                                         | The viewer doesn't take it, and keeps asking until the stream's next keyframe.                                                                                 |
 | Serves a recording without `prft` boxes                                                                                               | The hub pulls it to a normal close, writes no verdict and no command, and nothing is kept.                                                                     |
@@ -1160,7 +1194,7 @@ All from my home, my network and my hubs. They show the pace of things and promi
 | A last fragment with no pause         | The hub's close                                                   | None in 12 seconds, when the camera closed the stream     |
 | A last fragment with no pause         | The hub's Stop                                                    | 14 to 15 seconds                                          |
 | A camera's end after a pause          | The hub's next request                                            | 8 to 10 seconds                                           |
-| A camera's end with no pause          | The hub's next request, with motion still raised                  | 19 seconds                                                |
+| A camera's end with no pause          | The hub's next request, with motion still raised                  | 19 to 20 seconds                                          |
 | The hub closing a recording           | The Stop command                                                  | 5 to 38 milliseconds                                      |
 | A clip's Start                        | A forced cut to a new clip, the hub's or the camera's own         | The hub's at 300 seconds, the camera's at most 300        |
 | A viewer at home reading the database | Its Setup Endpoints write                                         | 50 to 70 milliseconds                                     |
