@@ -2,6 +2,7 @@ import type { MockInstance } from 'vitest'
 
 import type { MockIngestAnswer, MockIngestRequest, MockIngestServerOptions } from '../../../test-utils/MockIngestServer.js'
 import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../test-utils/mp4Fixtures.js'
+import type { SealedStart } from '../../../test-utils/sealedValues.js'
 import type { Characteristic as CharacteristicType } from '../../Characteristic.js'
 import type { CameraBufferRecordingOptions, CameraRecordingTierIds, ControllerAccessoryContext } from '../../controller/index.js'
 import type { AccessoryInformation, CameraOperatingMode, CameraRecordingManagement } from '../../definitions/index.js'
@@ -18,7 +19,7 @@ import type { IngestObject } from './IngestSession.js'
 import type { ServedRecording, ServedRecordingsOptions } from './ServedRecording.js'
 
 import { Buffer } from 'node:buffer'
-import { createDecipheriv, randomBytes, verify, X509Certificate } from 'node:crypto'
+import { randomBytes, verify, X509Certificate } from 'node:crypto'
 import http2 from 'node:http2'
 import process from 'node:process'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -60,6 +61,7 @@ import {
   tierStreamInitialization,
 } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, namedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
+import { openSealedSegment, openSealedStart } from '../../../test-utils/sealedValues.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
 import { failedWriteWarning, failWrites, holdWrites, storedText } from '../../../test-utils/storeFixtures.js'
 import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from '../../Accessory.js'
@@ -689,28 +691,14 @@ function body(camera: Pick<ClipCamera, 'mock'>, path: string, cameraKey: CameraK
     return bytes
   }
 
-  const decipher = createDecipheriv('aes-256-gcm', contentKeyOf(cameraKey).key, bytes.subarray(0, 16), { authTagLength: 16 })
-
-  decipher.setAuthTag(bytes.subarray(-16))
-
-  return Buffer.concat([
-    decipher.update(bytes.subarray(16, -16)),
-    decipher.final(),
-  ])
+  return openSealedSegment(contentKeyOf(cameraKey).key, bytes)
 }
 
 // The start a clip's multivariant playlist states in its date line, opened under the content key of the Camera Key given, as the text it seals.
 function startOf(camera: Pick<ClipCamera, 'mock'>, path: string, cameraKey: CameraKeyPayload = CAMERA_KEY): string {
   const value = /^#EXT-X-SESSION-DATA:DATA-ID="com\.apple\.encrypted-datetime\.timestamp",VALUE="([^"]+)"$/m.exec(body(camera, path).toString())![1]
-  const { ciphertext, iv, tag } = JSON.parse(Buffer.from(value, 'base64').toString('utf8')) as Record<string, string>
-  const decipher = createDecipheriv('aes-256-gcm', contentKeyOf(cameraKey).key, Buffer.from(iv, 'base64'), { authTagLength: 16 })
 
-  decipher.setAuthTag(Buffer.from(tag, 'base64'))
-
-  return Buffer.concat([
-    decipher.update(Buffer.from(ciphertext, 'base64')),
-    decipher.final(),
-  ]).toString('utf8')
+  return openSealedStart(contentKeyOf(cameraKey).key, JSON.parse(Buffer.from(value, 'base64').toString('utf8')) as SealedStart).toString('utf8')
 }
 
 // A mock's answers by path: each path's sends answered in turn from its list, and 201 once a list runs out.

@@ -1,8 +1,8 @@
 import { Buffer } from 'node:buffer'
-import { createDecipheriv } from 'node:crypto'
 
 import { describe, expect, it } from 'vitest'
 
+import { openSealedSegment, openSealedStart } from '../../../test-utils/sealedValues.js'
 import { contentKeyOf, keyAttributes, seal, sealStart } from './clipSealing.js'
 
 // A Camera Key of the bytes 0 to 31 and key number 0x1000. The content key was recomputed through WebCrypto's HKDF, independently of the module's.
@@ -25,30 +25,13 @@ describe('clipSealing', () => {
     const contentKey = contentKeyOf(CAMERA_KEY)
     const segment = Buffer.from('a media segment, prft, moof and mdat')
     const sealed = seal(contentKey, segment)
-    const decipher = createDecipheriv('aes-256-gcm', contentKey.key, sealed.subarray(0, 16), { authTagLength: 16 })
-
-    decipher.setAuthTag(sealed.subarray(-16))
 
     expect(sealed).toHaveLength(segment.length + 32)
-    expect(Buffer.concat([
-      decipher.update(sealed.subarray(16, -16)),
-      decipher.final(),
-    ])).toEqual(segment)
+    expect(openSealedSegment(contentKey.key, sealed)).toEqual(segment)
   })
 
   it('seals a segment handed in parts as the parts joined, under a fresh IV each time, and a segment of one part as a segment whole', () => {
     const contentKey = contentKeyOf(CAMERA_KEY)
-    // A sealed segment's plaintext, read with no additional data under the IV before its ciphertext.
-    const opened = (sealed: Buffer): Buffer => {
-      const decipher = createDecipheriv('aes-256-gcm', contentKey.key, sealed.subarray(0, 16), { authTagLength: 16 })
-
-      decipher.setAuthTag(sealed.subarray(-16))
-
-      return Buffer.concat([
-        decipher.update(sealed.subarray(16, -16)),
-        decipher.final(),
-      ])
-    }
     const parts = [
       Buffer.from('a box, a moof and an mdat header, '),
       Buffer.from('a view of a run, '),
@@ -58,10 +41,10 @@ describe('clipSealing', () => {
     const sealed = seal(contentKey, ...parts)
 
     expect(sealed).toHaveLength(whole.length + 32)
-    expect(opened(sealed)).toEqual(whole)
+    expect(openSealedSegment(contentKey.key, sealed)).toEqual(whole)
     expect(seal(contentKey, ...parts).subarray(0, 16)).not.toEqual(sealed.subarray(0, 16))
     expect(seal(contentKey, whole)).toHaveLength(whole.length + 32)
-    expect(opened(seal(contentKey, whole))).toEqual(whole)
+    expect(openSealedSegment(contentKey.key, seal(contentKey, whole))).toEqual(whole)
   })
 
   it('takes a fresh IV for every seal', () => {
@@ -75,10 +58,7 @@ describe('clipSealing', () => {
     + 'under the content key to the start\'s ISO text, and its key identifier the one the key\'s address names', () => {
     const contentKey = contentKeyOf(CAMERA_KEY)
     const value = sealStart(contentKey, Date.parse('2026-11-12T00:00:05.321Z'))
-    const line = JSON.parse(Buffer.from(value, 'base64').toString('utf8')) as Record<string, string>
-    const decipher = createDecipheriv('aes-256-gcm', contentKey.key, Buffer.from(line.iv, 'base64'), { authTagLength: 16 })
-
-    decipher.setAuthTag(Buffer.from(line.tag, 'base64'))
+    const line = JSON.parse(Buffer.from(value, 'base64').toString('utf8')) as Record<'ciphertext' | 'iv' | 'kid' | 'method' | 'tag', string>
 
     // Each base64 text is the standard alphabet with its padding, which reads back as itself.
     for (const text of [
@@ -99,10 +79,7 @@ describe('clipSealing', () => {
     ])
     expect(line.method).toBe('AES-256-GCM')
     expect([line.iv, line.tag].map(text => Buffer.from(text, 'base64').length)).toEqual([16, 16])
-    expect(Buffer.concat([
-      decipher.update(Buffer.from(line.ciphertext, 'base64')),
-      decipher.final(),
-    ]).toString('utf8')).toBe('2026-11-12T00:00:05.321Z')
+    expect(openSealedStart(contentKey.key, line).toString('utf8')).toBe('2026-11-12T00:00:05.321Z')
     expect(keyAttributes(contentKey)).toBe(`METHOD=AES-256-GCM,URI="hksv3:${line.kid}.key"`)
     expect(line.kid).toBe('10004000')
     expect(sealStart(contentKey, Date.parse('2026-11-12T00:00:05.321Z'))).not.toBe(value)
