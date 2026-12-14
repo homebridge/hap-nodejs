@@ -5,7 +5,7 @@ import { Buffer } from 'node:buffer'
 import { describe, expect, it, vi } from 'vitest'
 
 import { createCameraControllerOptions, MockDelegate } from '../../test-utils/cameraFixtures.js'
-import { Accessory } from '../Accessory.js'
+import { Accessory, AccessoryEventTypes } from '../Accessory.js'
 import { EventTriggerOption } from '../camera/index.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { Service } from '../Service.js'
@@ -77,6 +77,21 @@ describe('DoorbellController', () => {
     doorbell.ringDoorbell()
 
     expect(rings).toEqual([Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS])
+  })
+
+  it('reports a Programmable Switch Event listener\'s throw at a ring as its warning, and returns', () => {
+    const accessory = new Accessory('Doorbell', uuid.generate('doorbell-throwing-listener'))
+    const doorbell = new DoorbellController(createCameraControllerOptions())
+    const warnings: string[] = []
+
+    accessory.configureController(doorbell)
+    accessory.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, ({ message }) => warnings.push(message))
+    accessory.getService(Service.Doorbell)!.getCharacteristic(Characteristic.ProgrammableSwitchEvent).on(CharacteristicEventTypes.CHANGE, () => {
+      throw new Error('The listener failed.')
+    })
+
+    expect(() => doorbell.ringDoorbell()).not.toThrow()
+    expect(warnings).toEqual(['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
   })
 
   describe('ringDoorbell while the controller is not added to an accessory', () => {

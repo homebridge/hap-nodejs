@@ -35,6 +35,7 @@ import {
 import { HAPStatus } from '../HAPServer.js'
 import { ColorUtils } from '../util/color-utils.js'
 import { errorMessage, errorStack } from '../util/errors.js'
+import { guardedEventNotification, guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { epochMillisFromMillisSince2001_01_01Buffer } from '../util/time.js'
 import * as tlv from '../util/tlv.js'
@@ -673,7 +674,9 @@ export class AdaptiveLightingController
 
     this.didRunFirstInitializationStep = false
 
-    this.activeTransitionCount?.sendEventNotification(0)
+    if (this.activeTransitionCount) {
+      guardedEventNotification(this.activeTransitionCount, 0)
+    }
 
     debug('[%s] Disabling adaptive lighting', this.lightbulb.displayName)
   }
@@ -752,7 +755,7 @@ export class AdaptiveLightingController
   private handleActiveTransitionUpdated(calledFromDeserializer = false): void {
     if (this.activeTransitionCount) {
       if (!calledFromDeserializer) {
-        this.activeTransitionCount.sendEventNotification(1)
+        guardedEventNotification(this.activeTransitionCount, 1)
       } else {
         this.activeTransitionCount.value = 1
       }
@@ -1065,15 +1068,17 @@ export class AdaptiveLightingController
       }
 
       if (this.lastNotifiedTemperatureValue !== temperature) {
-        this.colorTemperatureCharacteristic?.sendEventNotification(temperature, eventContext)
+        if (this.colorTemperatureCharacteristic) {
+          guardedEventNotification(this.colorTemperatureCharacteristic, temperature, eventContext)
+        }
         this.lastNotifiedTemperatureValue = temperature
       }
       if (this.saturationCharacteristic && this.lastNotifiedSaturationValue !== color.saturation) {
-        this.saturationCharacteristic.sendEventNotification(color.saturation, eventContext)
+        guardedEventNotification(this.saturationCharacteristic, color.saturation, eventContext)
         this.lastNotifiedSaturationValue = color.saturation
       }
       if (this.hueCharacteristic && this.lastNotifiedHueValue !== color.hue) {
-        this.hueCharacteristic.sendEventNotification(color.hue, eventContext)
+        guardedEventNotification(this.hueCharacteristic, color.hue, eventContext)
         this.lastNotifiedHueValue = color.hue
       }
     }
@@ -1106,9 +1111,9 @@ export class AdaptiveLightingController
   configureServices(): void {
     this.supportedTransitionConfiguration = this.lightbulb.getCharacteristic(Characteristic.SupportedCharacteristicValueTransitionConfiguration)
     this.transitionControl = this.lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl)
-      .updateValue('')
+    guardedUpdate(this.transitionControl, '')
     this.activeTransitionCount = this.lightbulb.getCharacteristic(Characteristic.CharacteristicValueActiveTransitionCount)
-      .updateValue(0)
+    guardedUpdate(this.activeTransitionCount, 0)
 
     this.supportedTransitionConfiguration
       .onGet(this.handleSupportedTransitionConfigurationRead.bind(this))

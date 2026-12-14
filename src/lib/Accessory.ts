@@ -87,6 +87,7 @@ import { clone } from './util/clone.js'
 import { counted } from './util/counted.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { HAPConnectionEvent } from './util/eventedhttp.js'
+import { guardedUpdate } from './util/guardedUpdate.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { once } from './util/once.js'
 import { callDelegate, callFactoryReset } from './util/promise-utils.js'
@@ -1074,11 +1075,9 @@ export class Accessory extends EventEmitter {
    * data is removed, and a controller being removed is handed it alone, reading not published, before its factory reset. A controller treats a context
    * whose username, UUID and published state are unchanged as no change.
    *
-   * Each controller's hand is guarded: a throw or a rejection is logged once as that controller's failure, and the hand goes on to the accessory's other
-   * controllers, a bridge's to every bridged accessory after it, and its caller runs to its end. A controller's handler writes characteristics, a camera's
-   * as it leaves service, and the library emits a characteristic's change event with no guard. A listener a plugin attached there can throw out of the
-   * hand, and Homebridge's shutdown calls unpublish with nothing above it to answer for a failure. A controller whose handler failed is left as far as its
-   * handler got.
+   * Each controller's hand is guarded, because a controller can be a plugin's own: a throw or a rejection is logged once as that controller's failure, and
+   * the hand goes on to the accessory's other controllers, a bridge's to every bridged accessory after it, and its caller runs to its end. A controller
+   * whose handler failed is left as far as its handler got.
    */
   private handAccessoryContext(published = (this.bridged ? this.bridge?._server : this._server) !== undefined): void {
     const context = this.accessoryContext(published)
@@ -1471,7 +1470,7 @@ export class Accessory extends EventEmitter {
         .slice(0, 4)
         .toUpperCase()}`
       this.identifyingMaterialAdded = true
-      this.getService(Service.AccessoryInformation)!.updateCharacteristic(Characteristic.Name, this.displayName)
+      guardedUpdate(this.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name), this.displayName)
     }
 
     // attempt to load existing AccessoryInfo from disk
@@ -1614,8 +1613,7 @@ export class Accessory extends EventEmitter {
       }
 
       // bonjour service name MUST match the name in the accessory information service
-      this.getService(Service.AccessoryInformation)!
-        .updateCharacteristic(Characteristic.Name, name)
+      guardedUpdate(this.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name), name)
     })
 
     // create our HAP server which handles all communication between iOS devices and us

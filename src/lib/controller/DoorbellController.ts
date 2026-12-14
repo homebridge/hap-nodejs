@@ -7,6 +7,7 @@ import { Buffer } from 'node:buffer'
 import { EventTriggerOption } from '../camera/index.js'
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import * as tlv from '../util/tlv.js'
 import { CameraController } from './CameraController.js'
 
@@ -132,7 +133,7 @@ export class DoorbellController extends CameraController {
       return
     }
 
-    this.doorbellService.updateCharacteristic(Characteristic.ProgrammableSwitchEvent, Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS)
+    guardedUpdate(this.doorbellService.getCharacteristic(Characteristic.ProgrammableSwitchEvent), Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS)
   }
 
   /**
@@ -161,7 +162,10 @@ export class DoorbellController extends CameraController {
       return
     }
 
-    this.doorbellService.updateCharacteristic(Characteristic.OperatingStateResponse, encodeOperatingStateResponse(state, abnormalReasons))
+    // The state is encoded before the characteristic is read, because the read adds it at the first call and a state the encoder refuses adds nothing.
+    const response = encodeOperatingStateResponse(state, abnormalReasons)
+
+    guardedUpdate(this.doorbellService.getCharacteristic(Characteristic.OperatingStateResponse), response)
   }
 
   override constructServices(): CameraControllerServiceMap {

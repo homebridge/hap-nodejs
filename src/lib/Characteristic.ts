@@ -305,6 +305,7 @@ import { HAPStatus } from './HAPServer.js'
 import { clone } from './util/clone.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { HAPConnectionEvent } from './util/eventedhttp.js'
+import { lendListenerReport } from './util/guardedUpdate.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { once } from './util/once.js'
 import {
@@ -321,6 +322,9 @@ import { BASE_UUID, toShortForm } from './util/uuid.js'
 import { lendGuardInstall } from './util/valueGuard.js'
 
 const debug = createDebug('HAP-NodeJS:Characteristic')
+
+// The sentence a change listener's throw under a guarded update is reported under, in the words the read and write handlers' failures use.
+const CHANGE_LISTENER_FAILURE = 'Unhandled error thrown inside change listener for characteristic'
 
 /* The whole steps a range holds. A range that divides into a whole number of steps, every whole range over a step of one among them, is that number as it
  * stands. Any other has its floating point error rounded away before it is rounded down, because (0.3 - 0) / 0.1 comes out as 2.9999999999999996, which is
@@ -619,6 +623,9 @@ export enum CharacteristicEventTypes {
   /**
    * Emitted after a new value is set for the characteristic.
    * The new value can be set via a request by a HomeKit controller or via an API call.
+   *
+   * A listener that throws stops the listeners after it. Its throw from an update HAP-NodeJS makes itself is reported as the characteristic's warning
+   * and reaches no caller, and its throw from a plugin's own update reaches that update's caller.
    */
   CHANGE = 'change',
   /**
@@ -2017,6 +2024,12 @@ export class Characteristic extends EventEmitter {
           Reflect.deleteProperty(characteristic, 'validateUserInput')
         },
       }
+    })
+
+    // A change listener's throw under a guarded update is the characteristic's error warning. It prints nothing when no one hears it, because a thrown
+    // value's message can quote a value, as every warning but a declaration's can.
+    lendListenerReport((characteristic, error) => {
+      characteristic.characteristicWarning(`${CHANGE_LISTENER_FAILURE}: ${errorMessage(error)}`, CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
     })
   }
 

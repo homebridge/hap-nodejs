@@ -5679,6 +5679,27 @@ describe('multiTierStreamManagement', () => {
         },
       ])
     })
+
+    it('reports a write after a restore under the write\'s reason, and a write that leaves the value as it stands reaches no hook or delegate', async () => {
+      const { changes, management, service } = harness()
+      const streamingEnabled = service.getCharacteristic(Characteristic.StreamingEnabled)
+      const saves = vi.fn()
+
+      management.setupStateChangeDelegate(saves)
+      management.deserialize({ streamingEnabled: false })
+      await streamingEnabled.handleSetRequest(true, buildEmitterConnection())
+
+      expect(changes.map(({ reason, value }) => [reason, value])).toEqual([
+        ['restore', false],
+        ['write', true],
+      ])
+
+      saves.mockClear()
+      await streamingEnabled.handleSetRequest(true, buildEmitterConnection())
+
+      expect(changes).toHaveLength(2)
+      expect(saves).not.toHaveBeenCalled()
+    })
   })
 
   describe('over paired connections', () => {

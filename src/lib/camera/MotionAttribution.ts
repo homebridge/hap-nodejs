@@ -2,6 +2,7 @@ import type { MotionSensor } from '../definitions/index.js'
 import type { CameraReporter } from './diagnostics/CameraReporter.js'
 
 import { Characteristic } from '../Characteristic.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import { admitsValue } from '../util/valueGuard.js'
 import { encodeContributingSensors } from './capabilities/cameraSensors.js'
 
@@ -71,12 +72,8 @@ export class MotionAttribution {
     }
 
     this.reporting = true
-
-    try {
-      this.motionDetected.updateValue(detected)
-    } finally {
-      this.reporting = false
-    }
+    guardedUpdate(this.motionDetected, detected)
+    this.reporting = false
   }
 
   /**
@@ -138,6 +135,6 @@ export class MotionAttribution {
   private write(sensorUUIDs: readonly string[]): void {
     const sensorList = sensorUUIDs.map(sensorUUID => ({ sensorUUID }))
 
-    this.contributingSensors.updateValue(encodeContributingSensors({ sensorList }))
+    guardedUpdate(this.contributingSensors, encodeContributingSensors({ sensorList }))
   }
 }

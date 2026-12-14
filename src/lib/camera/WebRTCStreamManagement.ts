@@ -24,6 +24,7 @@ import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { CommandQueue } from '../util/commandQueue.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { onAbort } from '../util/onAbort.js'
 import * as uuid from '../util/uuid.js'
@@ -522,10 +523,10 @@ export class WebRTCStreamManagement {
     this.sessions = new ConnectionSessions(this.service, this.debug, 'WebRTC')
     this.streamingEnabled = new StreamingEnabledSwitch(this.service.getCharacteristic(Characteristic.StreamingEnabled), this.sensorUUID, 'away', onStreamingEnabledChange)
 
-    this.service.updateCharacteristic(Characteristic.SensorUUID, uuid.write(sensorUUID).toString('base64'))
-    this.service.updateCharacteristic(Characteristic.WebRTCSupportedVideoStreamTiers, supportedVideoStreamTiers)
-    this.service.updateCharacteristic(Characteristic.WebRTCSupportedAudioStreamTiers, supportedAudioStreamTiers)
-    this.service.updateCharacteristic(Characteristic.WebRTCNumberOfActiveSessions, this.activeSessions)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.SensorUUID), uuid.write(sensorUUID).toString('base64'))
+    guardedUpdate(this.service.getCharacteristic(Characteristic.WebRTCSupportedVideoStreamTiers), supportedVideoStreamTiers)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.WebRTCSupportedAudioStreamTiers), supportedAudioStreamTiers)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.WebRTCNumberOfActiveSessions), this.activeSessions)
     this.setupServiceHandlers()
   }
 
@@ -633,7 +634,7 @@ export class WebRTCStreamManagement {
   // A service this class builds is keyed by the sensor's UUID, in lowercase: the sensor's identity and not its position binds it.
   private constructService(subtype: string): CameraWebRTCStreamManagement {
     const service = new Service.CameraWebRTCStreamManagement('', subtype)
-    service.updateCharacteristic(Characteristic.StreamingEnabled, true)
+    guardedUpdate(service.getCharacteristic(Characteristic.StreamingEnabled), true)
 
     return service
   }
@@ -689,7 +690,7 @@ export class WebRTCStreamManagement {
 
   private countSessions(change: 1 | -1): void {
     this.activeSessions += change
-    this.service.updateCharacteristic(Characteristic.WebRTCNumberOfActiveSessions, this.activeSessions)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.WebRTCNumberOfActiveSessions), this.activeSessions)
   }
 
   // The view a session from away is, as the live-view events tell of it: of the sensor and of no one tier, a sealed view streaming from every video tier and a
