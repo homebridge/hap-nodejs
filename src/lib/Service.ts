@@ -555,6 +555,9 @@ export class Service extends EventEmitter {
    */
   linkedServices: Service[] = []
 
+  // What takes the service's own listeners off each characteristic it holds, which that characteristic's removal calls.
+  private readonly unlinks = new WeakMap<Characteristic, () => void>()
+
   public constructor(displayName = '', UUID: string, subtype?: string) {
     super()
     assert(UUID, 'Services must be created with a valid UUID.')
@@ -676,6 +679,10 @@ export class Service extends EventEmitter {
     const index = this.characteristics.indexOf(characteristic)
     if (index !== -1) {
       this.characteristics.splice(index, 1)
+
+      // The service takes its own listeners off the characteristic it lets go, and a listener anything else added stays with it. Given no event,
+      // removeAllListeners drops the characteristic's read and write handlers and no listener.
+      this.unlinks.get(characteristic)?.()
       characteristic.removeAllListeners()
 
       this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
@@ -1031,14 +1038,19 @@ export class Service extends EventEmitter {
    */
   private setupCharacteristicEventHandlers(characteristic: Characteristic): void {
     // listen for changes in characteristics and bubble them up
-    characteristic.on(CharacteristicEventTypes.CHANGE, (change: CharacteristicChange) => {
-      this.emit(ServiceEventTypes.CHARACTERISTIC_CHANGE, { ...change, characteristic })
-    })
-
-    characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, this.emitCharacteristicWarningEvent.bind(this, characteristic))
-
+    const forwardChange = (change: CharacteristicChange): boolean => this.emit(ServiceEventTypes.CHARACTERISTIC_CHANGE, { ...change, characteristic })
+    const forwardWarning = this.emitCharacteristicWarningEvent.bind(this, characteristic)
     // changed properties change the configuration served to HomeKit
-    characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_CONFIGURATION_CHANGE, () => this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE))
+    const forwardConfigurationChange = (): boolean => this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
+
+    characteristic.on(CharacteristicEventTypes.CHANGE, forwardChange)
+      .on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, forwardWarning)
+      .on(CharacteristicEventTypes.CHARACTERISTIC_CONFIGURATION_CHANGE, forwardConfigurationChange)
+
+    // Each listener is held by name, which is what lets the removal take off these and no listener anything else added.
+    this.unlinks.set(characteristic, () => characteristic.off(CharacteristicEventTypes.CHANGE, forwardChange)
+      .off(CharacteristicEventTypes.CHARACTERISTIC_WARNING, forwardWarning)
+      .off(CharacteristicEventTypes.CHARACTERISTIC_CONFIGURATION_CHANGE, forwardConfigurationChange))
   }
 
   /**

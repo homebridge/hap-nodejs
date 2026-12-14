@@ -4,7 +4,7 @@ import type { HAPConnection } from './util/eventedhttp.js'
 import { describe, expect, it, vi } from 'vitest'
 
 import { Characteristic, CharacteristicEventTypes, Formats, Perms } from './Characteristic.js'
-import { Service } from './Service.js'
+import { Service, ServiceEventTypes } from './Service.js'
 import * as uuid from './util/uuid.js'
 
 function createService() {
@@ -20,6 +20,46 @@ describe('Service', () => {
 
     it('should fail to load with no UUID', () => {
       expect(() => new Service('Test', '', 'subtype')).toThrow('valid UUID')
+    })
+  })
+
+  describe('#removeCharacteristic()', () => {
+    it('leaves no listener of the service on the characteristic it removes, whose later change reaches no listener of the service', () => {
+      const service = createService()
+      const characteristic = service.addCharacteristic(Characteristic.Brightness)
+      const changed = vi.fn()
+      service.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, changed)
+
+      service.removeCharacteristic(characteristic)
+      characteristic.updateValue(40)
+
+      expect(characteristic.eventNames()).toEqual([])
+      expect(changed).not.toHaveBeenCalled()
+    })
+
+    it('keeps a listener a plugin added on the characteristic it removes', () => {
+      const service = createService()
+      const characteristic = service.addCharacteristic(Characteristic.Brightness)
+      const heard = vi.fn()
+      characteristic.on(CharacteristicEventTypes.CHANGE, heard)
+
+      service.removeCharacteristic(characteristic)
+      characteristic.updateValue(40)
+
+      expect(heard).toHaveBeenCalledOnce()
+    })
+
+    it('tells of one change, not two, on a characteristic removed and added back', () => {
+      const service = createService()
+      const characteristic = service.addCharacteristic(Characteristic.Brightness)
+      const changed = vi.fn()
+      service.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, changed)
+
+      service.removeCharacteristic(characteristic)
+      service.addCharacteristic(characteristic)
+      characteristic.updateValue(40)
+
+      expect(changed).toHaveBeenCalledOnce()
     })
   })
 
