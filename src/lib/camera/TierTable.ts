@@ -28,6 +28,7 @@ import { HandleScope } from './session/HandleScope.js'
 import { DELEGATE_CALL_TIMEOUT, settleWithinBound } from './session/settleWithin.js'
 import { bestStreamTier } from './StreamingOptions.js'
 import { TierPacer } from './TierPacer.js'
+import { TierAskSchedule } from './TierStandingJoin.js'
 
 const TIER_DEBUG = debugChannel('HAP-NodeJS:Camera:Tier')
 
@@ -1300,9 +1301,10 @@ export class TierDemand implements TierStream {
 
   // Hands a sample its format check lets through to the tier's buffer, with the moment of the steady clock it arrived, any wall clock its stream states
   // for it and, on a recording's demand not yet live, whether it is lead-up, read from that same moment, which tells every place in the buffer of it, the
-  // pacer's among them: no packet of it is sent before the buffer has it. A picture then moves the silence clock on, lead-up among them, unless the take
-  // itself ended or failed the demand: a place reading the sample can run a plugin's code, as a recording's place does where a trim ends its recording and a
-  // plugin's recording-ended listener states the source away, and a demand failed or ended counts no silence.
+  // pacer's among them: no packet of it is sent before the buffer has it. A keyframe picture starts the tier's ask wait over first, ahead of every place
+  // that reads it, whoever holds the tier. A picture then moves the silence clock on, lead-up among them, unless the take itself ended or failed the demand:
+  // a place reading the sample can run a plugin's code, as a recording's place does where a trim ends its recording and a plugin's recording-ended listener
+  // states the source away, and a demand failed or ended counts no silence.
   private take(sample: Mp4StreamSample): void {
     if (!this.feeds) {
       return
@@ -1315,6 +1317,10 @@ export class TierDemand implements TierStream {
     }
 
     const arrival = performance.now()
+
+    if (sample.sync && (medium === 'video')) {
+      this.videoTier.asks.startOver()
+    }
 
     this.videoTier.buffer.take(sample, arrival, !this.live && this.leadUp(sample, arrival))
 
@@ -1498,7 +1504,7 @@ export class TierDemand implements TierStream {
    * release: a start cut while pending is told before what it registered is released. The release comes while the tier still holds the demand, which means
    * every cleanup is called before any later start of the tier: the release calls each in this one call, and a join a cleanup sets off meets the ended
    * demand, which calls no start. Where that join is the library's own keeper's, the keeper reads its hold as failed, raises its `tier-failed` problem and asks
-   * for the tier again after its first wait. The demand then leaves its tier, its pacer stopped and its buffer emptied.
+   * for the tier again on the tier's schedule. The demand then leaves its tier, its pacer stopped and its buffer emptied.
    */
   private end(): void {
     this.state = 'ended'
@@ -1527,10 +1533,10 @@ export class TierDemand implements TierStream {
 export type TierSound = 'own' | 'shared' | 'ignored'
 
 /* One video tier the sensor uses, offered to viewers or not: its encoding, what its stream's sound is for, the demand its consumers raise while it has
- * any, which carries the tier's stream, picture and sound, and the tier's buffer for the table's life, which the demand feeds and which empties as the
- * demand leaves. The encoding is the very object the tier set holds, the stream tier object the sensor's services advertise for an offered tier, and none
- * of its fields is copied onto the tier. Whatever reads a tier's resolution, frame rate or bitrate reads its encoding. The tier's settled entry is the very
- * object its tier set holds, which each demand's stream carries.
+ * any, which carries the tier's stream, picture and sound, the tier's buffer for the table's life, which the demand feeds and which empties as the demand
+ * leaves, and its one schedule of asks for its stream, for the table's life too. The encoding is the very object the tier set holds, the stream tier
+ * object the sensor's services advertise for an offered tier, and none of its fields is copied onto the tier. Whatever reads a tier's resolution, frame
+ * rate or bitrate reads its encoding. The tier's settled entry is the very object its tier set holds, which each demand's stream carries.
  */
 export class Tier {
   readonly context: TierContext
@@ -1541,6 +1547,9 @@ export class Tier {
   readonly buffer: TierBuffer
   readonly sound: TierSound
   demand?: TierDemand
+  // The tier's one schedule of asks for its stream, which every holder that waits on the tier shares: a holder that loses the tier waits on the schedule's
+  // one ask, whose round asks for the tier once however many holders wait.
+  readonly asks = new TierAskSchedule(this)
   // Whether the tier's silence is told, from the silence end that raised its stream-failed problem to the tier's next picture, whichever demand takes it.
   // It lives as the tier does: a reset, an unpublish and a source stated away or back leave it as it stands, and a removal makes the tiers anew.
   toldSilence = false
