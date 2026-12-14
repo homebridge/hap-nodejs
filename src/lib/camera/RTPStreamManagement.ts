@@ -1671,15 +1671,10 @@ export class RTPStreamManagement {
   /**
    * @private
    */
-  serialize(): RTPStreamManagementState | undefined {
-    const characteristicValue = this.service.getCharacteristic(Characteristic.Active).value
-    if (characteristicValue === true) {
-      return undefined
-    }
-
+  serialize(): RTPStreamManagementState {
     return {
       id: this.id,
-      active: !!characteristicValue,
+      active: !!this.service.getCharacteristic(Characteristic.Active).value,
     }
   }
 

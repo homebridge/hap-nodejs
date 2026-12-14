@@ -3050,17 +3050,8 @@ export class CameraController extends EventEmitter implements SerializableContro
    * @private
    */
   serialize(): CameraControllerState | undefined {
-    const streamManagementStates: RTPStreamManagementState[] = []
-
-    for (const management of this.streamManagements) {
-      const serializedState = management.serialize()
-      if (serializedState) {
-        streamManagementStates.push(serializedState)
-      }
-    }
-
     const state: CameraControllerState = {
-      streamManagements: streamManagementStates,
+      streamManagements: this.streamManagements.map(management => management.serialize()),
       recordingManagement: this.recordingManagement?.serialize(),
       operatingMode: this.operatingMode.serialize(),
     }
