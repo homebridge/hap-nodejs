@@ -371,10 +371,10 @@ export class DataStreamParser {
             buffer.writeTag(DataFormatTags.DICTIONARY_TERMINATED)
           }
 
-          entries.forEach((entry) => {
+          for (const entry of entries) {
             this.encode(entry[0], buffer) // encode key
             this.encode(entry[1], buffer) // encode value
-          })
+          }
 
           if (entries.length > 14) {
             buffer.writeTag(DataFormatTags.TERMINATOR)

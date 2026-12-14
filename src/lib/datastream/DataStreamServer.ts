@@ -1188,9 +1188,10 @@ export class DataStreamConnection extends EventEmitter {
       }
     }
 
-    messages.forEach((message) => {
+    for (const message of messages) {
       if (this.state >= ConnectionState.CLOSING) {
-        return // a handler of an earlier message in this chunk closed the connection: the rest is not for anybody anymore
+        // a handler of an earlier message in this chunk closed the connection: the rest is not for anybody anymore
+        continue
       }
 
       if (isDroppedRequest(message)) {
@@ -1209,7 +1210,7 @@ export class DataStreamConnection extends EventEmitter {
         if (!responseHandler) {
           // we got a response to a request we did not send; we ignore it for now, since nobody will be hurt
           debug('WARNING we received a response to a request we have not sent: %o', message)
-          return
+          continue
         }
 
         callDelegate(() => responseHandler(undefined, message.status, message.message), RESPONSE_HANDLER_FAILURE)
@@ -1222,7 +1223,7 @@ export class DataStreamConnection extends EventEmitter {
           // send message to the server to check if there are some global handlers for it
           this.dispatchMessage(message, report => callListeners(this, DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY, [message],
             connectionListenerFailure(DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY), report))
-          return
+          continue
         }
 
         if (message.type === MessageType.EVENT) {
@@ -1230,7 +1231,7 @@ export class DataStreamConnection extends EventEmitter {
           // eslint-disable-next-line no-cond-assign
           if (!handler.eventHandler || !Object.hasOwn(handler.eventHandler, message.topic) || !(eventHandler = handler.eventHandler[message.topic])) {
             debug('[%s] WARNING no event handler was found for message: %o', this.remoteAddress, message)
-            return
+            continue
           }
 
           callDelegate(() => eventHandler(message.message), handlerFailure('event', message))
@@ -1240,7 +1241,7 @@ export class DataStreamConnection extends EventEmitter {
           if (!handler.requestHandler || !Object.hasOwn(handler.requestHandler, message.topic) || !(requestHandler = handler.requestHandler[message.topic])) {
             debug('[%s] WARNING no request handler was found for message: %o', this.remoteAddress, message)
             this.respondToUnhandledRequest(message)
-            return
+            continue
           }
 
           this.dispatchMessage(message, report => callDelegate(() => requestHandler(message.id!, message.message), handlerFailure('request', message), report))
@@ -1248,7 +1249,7 @@ export class DataStreamConnection extends EventEmitter {
           debug('[%s] Encountered unknown message type with id %d', this.remoteAddress, message.type)
         }
       }
-    })
+    }
   }
 
   private decodeHDSFrames(data: Buffer) {
@@ -1425,7 +1426,7 @@ export class DataStreamConnection extends EventEmitter {
   private decodePayloads(frames: HDSFrame[]): (DataStreamMessage | DroppedRequest)[] {
     const messages: (DataStreamMessage | DroppedRequest)[] = []
 
-    frames.forEach((frame) => {
+    for (const frame of frames) {
       const payload = frame.plaintextPayload
       if (!payload) {
         throw new HDSConnectionError('Reached illegal state. Encountered HDSFrame which wasn\'t decrypted yet!', HDSConnectionErrorType.ILLEGAL_STATE)
@@ -1433,7 +1434,7 @@ export class DataStreamConnection extends EventEmitter {
 
       if (payload.length < 1 || payload.readUInt8(0) > payload.length - 1) {
         debug('[%s] Encountered HDS payload with a missing or too long header (payload: %s)', this.remoteAddress, payload.toString('hex'))
-        return
+        continue
       }
 
       const headerLength = payload.readUInt8(0)
@@ -1452,7 +1453,7 @@ export class DataStreamConnection extends EventEmitter {
         headerPayload.finished()
       } catch (error) {
         debug('[%s] Failed to decode header payload: %s', this.remoteAddress, errorMessage(error))
-        return
+        continue
       }
 
       // A body that does not decode drops its message as one that decodes to something other than a dictionary does, once the header is read.
@@ -1467,7 +1468,7 @@ export class DataStreamConnection extends EventEmitter {
 
       if (!isHDSMessage(headerDictionary)) {
         debug('[%s] Encountered payload header which is not a dictionary: %o', this.remoteAddress, headerDictionary)
-        return
+        continue
       }
 
       // the payload is sent by the controller, so nothing is known about its shape before it is checked.
@@ -1484,7 +1485,7 @@ export class DataStreamConnection extends EventEmitter {
             request: headerDictionary.request,
           })
         }
-        return
+        continue
       }
 
       if (!bodyDecoded || !isHDSMessage(messageDictionary)) {
@@ -1497,14 +1498,14 @@ export class DataStreamConnection extends EventEmitter {
             request: header.topic,
           })
         }
-        return
+        continue
       }
 
       messages.push({
         ...header,
         message: messageDictionary,
       })
-    })
+    }
 
     return messages
   }

@@ -5372,7 +5372,9 @@ describe('Accessory', () => {
       accessory.addService(Service.Switch, 'Alpha', 'a')
       accessory.addService(Service.Switch, 'Beta', 'b')
       const json = Accessory.serialize(accessory)
-      json.services.filter(service => service.subtype).forEach(service => service.primaryService = true)
+      for (const service of json.services.filter(service => service.subtype)) {
+        service.primaryService = true
+      }
 
       const restored = Accessory.deserialize(json)
       expect(restored.services.filter(service => service.isPrimaryService)).toEqual([

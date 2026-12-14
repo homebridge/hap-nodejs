@@ -1015,7 +1015,7 @@ export class HAPServer extends EventEmitter {
         }
 
         const tlvList: tlv.TLVEncodable[] = []
-        data!.forEach((value: PairingInformation, index: number) => {
+        for (const [index, value] of data!.entries()) {
           if (index > 0) {
             tlvList.push(TLVValues.SEPARATOR, Buffer.alloc(0))
           }
@@ -1025,7 +1025,7 @@ export class HAPServer extends EventEmitter {
             TLVValues.PUBLIC_KEY, value.publicKey,
             TLVValues.PERMISSIONS, value.permission,
           )
-        })
+        }
 
         const list = tlv.encode(TLVValues.STATE, PairingStates.M2, ...tlvList)
         response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': HAPMimeTypes.PAIRING_TLV8 })
