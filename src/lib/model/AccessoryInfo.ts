@@ -4,7 +4,6 @@ import type { HAPConnection, HAPUsername } from '../util/eventedhttp.js'
 import assert from 'node:assert'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import util from 'node:util'
 
 import createDebug from 'debug'
@@ -12,6 +11,7 @@ import createDebug from 'debug'
 import { Categories } from '../Accessory.js'
 import { EventedHTTPServer } from '../util/eventedhttp.js'
 import { generateEd25519KeyPair } from '../util/hapCrypto.js'
+import { libraryVersion } from '../util/libraryVersion.js'
 import { HAPStorage } from './HAPStorage.js'
 import { isPlainObject } from './plainObject.js'
 
@@ -33,14 +33,6 @@ function isStoredKey(value: unknown, bytes: number): boolean {
  */
 function isPairingRecord(value: unknown): boolean {
   return isPlainObject(value) && isStoredKey(value.signSk, SECRET_KEY_BYTES) && isStoredKey(value.signPk, PUBLIC_KEY_BYTES)
-}
-
-let libraryVersion: string | undefined
-
-function getVersion(): string {
-  // the version cannot change while the process runs, so the file is read only once
-  libraryVersion ??= JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf-8')).version as string
-  return libraryVersion
 }
 
 /**
@@ -222,7 +214,7 @@ export class AccessoryInfo {
     // firmware update, the number being what tells a controller to read the accessory again. A version that differs raises it whether it is newer or
     // older, because a controller holding what another library served has to read the accessory again all the same.
     const version = checkFirmwareIncrement
-      ? getVersion()
+      ? libraryVersion()
       : this.lastFirmwareVersion
 
     if (configHash === this.configHash && version === this.lastFirmwareVersion) {
@@ -332,7 +324,7 @@ export class AccessoryInfo {
     AccessoryInfo.assertValidUsername(username)
     const accessoryInfo = new AccessoryInfo(username)
 
-    accessoryInfo.lastFirmwareVersion = getVersion()
+    accessoryInfo.lastFirmwareVersion = libraryVersion()
 
     // Create a new unique key pair for this accessory.
     const keyPair = generateEd25519KeyPair()
@@ -386,7 +378,7 @@ export class AccessoryInfo {
 
       info.setupID = saved.setupID || ''
 
-      info.lastFirmwareVersion = saved.lastFirmwareVersion || getVersion()
+      info.lastFirmwareVersion = saved.lastFirmwareVersion || libraryVersion()
 
       info.ensureConfigVersionBounds()
 

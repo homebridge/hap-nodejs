@@ -23,14 +23,16 @@ import { HAPStorage } from './HAPStorage.js'
 describe('AccessoryInfo', () => {
   it('should not read package.json again for every firmware version check', () => {
     const readFileSync = vi.spyOn(fs, 'readFileSync')
-    syncBuiltinESMExports() // makes the spy visible to the named import in AccessoryInfo.ts
+    // The spy is made visible to the named import of the library's one version reader.
+    syncBuiltinESMExports()
     try {
       const info = AccessoryInfo.create('AA:BB:CC:DD:EE:11')
       info.checkForCurrentConfigurationNumberIncrement([], true)
       info.checkForCurrentConfigurationNumberIncrement([], true)
 
       const reads = readFileSync.mock.calls.filter(([file]) => String(file).endsWith('package.json'))
-      expect(reads.length).toBeLessThanOrEqual(1) // none when an earlier test already asked for the version
+      // The version reader read the package file once, as its module loaded, before the spy stood.
+      expect(reads).toHaveLength(0)
       // @ts-expect-error: private access
       expect(info.lastFirmwareVersion).toMatch(/^\d+\.\d+\.\d+/)
     } finally {
