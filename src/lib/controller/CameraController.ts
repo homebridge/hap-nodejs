@@ -85,6 +85,7 @@ import { RecordingProvisioning } from '../model/RecordingProvisioning.js'
 import { Service } from '../Service.js'
 import { counted } from '../util/counted.js'
 import { DisposableStack } from '../util/disposableStack.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { onAbort } from '../util/onAbort.js'
 import { isThenable, logDelegateFailure } from '../util/promise-utils.js'
@@ -173,7 +174,7 @@ function writeMute(service: Microphone | Speaker | undefined, muted: boolean): v
   const mute = service?.getCharacteristic(Characteristic.Mute)
 
   if (mute && (mute.value !== muted)) {
-    mute.updateValue(muted)
+    guardedUpdate(mute, muted)
   }
 }
 
@@ -1673,7 +1674,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     }
 
     if (this.motionService) {
-      this.motionService.updateCharacteristic(Characteristic.MotionDetected, detected)
+      guardedUpdate(this.motionService.getCharacteristic(Characteristic.MotionDetected), detected)
       return
     }
 
@@ -1773,7 +1774,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     }
 
     this.microphoneMuted = muted
-    this.microphoneService.updateCharacteristic(Characteristic.Mute, muted)
+    guardedUpdate(this.microphoneService.getCharacteristic(Characteristic.Mute), muted)
   }
 
   public setMicrophoneVolume(volume: number): void {
@@ -1782,7 +1783,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     }
 
     this.microphoneVolume = volume
-    this.microphoneService.updateCharacteristic(Characteristic.Volume, volume)
+    guardedUpdate(this.microphoneService.getCharacteristic(Characteristic.Volume), volume)
   }
 
   /**
@@ -1807,7 +1808,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     }
 
     this.speakerMuted = muted
-    this.speakerService.updateCharacteristic(Characteristic.Mute, muted)
+    guardedUpdate(this.speakerService.getCharacteristic(Characteristic.Mute), muted)
   }
 
   public setSpeakerVolume(volume: number): void {
@@ -1816,7 +1817,7 @@ export class CameraController extends EventEmitter implements SerializableContro
     }
 
     this.speakerVolume = volume
-    this.speakerService.updateCharacteristic(Characteristic.Volume, volume)
+    guardedUpdate(this.speakerService.getCharacteristic(Characteristic.Volume), volume)
   }
 
   /* The one setter of a camera with the block's Microphone mute, which a HomeKit write, the plugin's setter, a restore and a factory reset each call, and a
@@ -3123,7 +3124,7 @@ export class CameraController extends EventEmitter implements SerializableContro
       if (!this.recordingManagement && (serialized.recordingManagement || serialized.operatingMode?.recordingActive !== undefined)) {
         // Active characteristic cannot be controlled if removing HSV, ensure they are all active!
         for (const streamManagement of this.streamManagements) {
-          streamManagement.service.updateCharacteristic(Characteristic.Active, true)
+          guardedUpdate(streamManagement.service.getCharacteristic(Characteristic.Active), true)
         }
 
         this.stateChangeDelegate?.()

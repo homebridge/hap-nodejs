@@ -130,6 +130,9 @@ function refused(change: string, cause: string): string {
   return `[Access Code] The access code delegate answered ${change}, but ${cause}. The code is answered as failed.`
 }
 
+/** The warning a change listener's throw under one of the library's own updates raises, for a listener that throws `The listener failed.` */
+const LISTENER_FAILURE = 'Unhandled error thrown inside change listener for characteristic: The listener failed.'
+
 /** The opening of the line a throw while a late answer is recorded logs. */
 const LATE_RECORD_FAILURE = /^\[Access Code\] HAP-NodeJS could not record a late answer of the access code delegate: /
 
@@ -561,6 +564,26 @@ describe('AccessCodeManagement', () => {
       await expect(write(management, '010103 0206 020435363738')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       expect(calls).toEqual([])
       expect(management.getAccessCodes()).toHaveLength(1)
+    })
+
+    it('should answer an add whose Configuration State listener throws with the code\'s success, and report the throw as its warning', async () => {
+      const { management } = cloudLock()
+      const configurationState = management.getService().getCharacteristic(Characteristic.ConfigurationState)
+      const warnings: string[] = []
+
+      configurationState.on('change', () => {
+        throw new Error('The listener failed.')
+      })
+      configurationState.on('characteristic-warning', (_type, message) => warnings.push(message))
+
+      expect(answers(await write(management, ADD_5678))).toEqual([
+        { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
+      ])
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '1234' },
+        { identifier: 20, accessCode: '5678' },
+      ])
+      expect(warnings).toEqual([LISTENER_FAILURE])
     })
 
     it('should fail a write the delegate throws in, and keep the codes it changed before', async () => {
@@ -1144,7 +1167,8 @@ describe('AccessCodeManagement', () => {
       warn.mockRestore()
     })
 
-    it('should log a throw while a late success is recorded, and handle the next change', async () => {
+    it('should report a Configuration State listener\'s throw while a late success is recorded as its warning, record the success, and handle the next '
+      + 'change', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const late = deferred<{ identifier: number }>()
@@ -1156,15 +1180,30 @@ describe('AccessCodeManagement', () => {
             : { identifier: 21 }
         },
       })
-      management.getService().getCharacteristic(Characteristic.ConfigurationState).once('change', () => {
+      const configurationState = management.getService().getCharacteristic(Characteristic.ConfigurationState)
+      const warnings: string[] = []
+      const listener = vi.fn()
+
+      configurationState.once('change', () => {
         throw new Error('The listener failed.')
       })
+      configurationState.on('characteristic-warning', (_type, message) => warnings.push(message))
+      management.on(AccessCodeManagementEvent.ACCESS_CODES_UPDATED, listener)
 
       await cutChange(management, ADD_5678)
       late.resolve({ identifier: 20 })
       await vi.advanceTimersByTimeAsync(0)
-      expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(LATE_RECORD_FAILURE))
-      expect(error.mock.calls[0][0]).toMatch(/delegate: Error: The listener failed\./)
+      vi.runAllTimers()
+      expect(warnings).toEqual([LISTENER_FAILURE])
+      expect(error).not.toHaveBeenCalled()
+      expect(management.getAccessCodes()).toEqual([
+        { identifier: 7, accessCode: '1234' },
+        { identifier: 20, accessCode: '5678' },
+      ])
+      expect(listener).toHaveBeenCalledExactlyOnceWith([
+        { identifier: 7, accessCode: '1234' },
+        { identifier: 20, accessCode: '5678' },
+      ])
 
       expect(answers(await write(management, ADD_9999))).toEqual([
         { identifier: 21, status: AccessCodeResponseStatus.SUCCESS },

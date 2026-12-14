@@ -8,6 +8,7 @@ import createDebug from 'debug'
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
 import { errorMessage } from '../util/errors.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import * as tlv from '../util/tlv.js'
 import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 
@@ -162,14 +163,14 @@ export class AccessControlManagement extends EventEmitter {
   }
 
   private setupServiceHandlers(enabledPasswordCharacteristics?: boolean) {
-    this.accessControlService.getCharacteristic(Characteristic.AccessControlLevel)
+    const accessControlLevel = this.accessControlService.getCharacteristic(Characteristic.AccessControlLevel)
       .onSet(value => this.handleAccessLevelChange(value as number))
-      .updateValue(0)
+    guardedUpdate(accessControlLevel, 0)
 
     if (enabledPasswordCharacteristics) {
-      this.accessControlService.getCharacteristic(Characteristic.PasswordSetting)
+      const passwordSetting = this.accessControlService.getCharacteristic(Characteristic.PasswordSetting)
         .onSet(value => this.handlePasswordChange(value as string))
-        .updateValue('')
+      guardedUpdate(passwordSetting, '')
     }
   }
 }

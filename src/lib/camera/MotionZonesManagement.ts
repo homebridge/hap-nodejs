@@ -12,6 +12,7 @@ import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { CommandQueue } from '../util/commandQueue.js'
 import { counted } from '../util/counted.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { CAMERA_SPECIFICATION_VERSION } from './capabilities/cameraSensors.js'
 import { decodeCameraZones, encodeCameraZones, ZONE_DATA_VERSION } from './capabilities/zones.js'
@@ -186,7 +187,7 @@ export class MotionZonesManagement {
     this.serviceKey = MotionZonesManagement.serviceKey(this.sensorUUID)
     this.service = service ?? new Service.CameraMotionZones('', this.sensorUUID)
 
-    this.service.updateCharacteristic(Characteristic.Version, CAMERA_SPECIFICATION_VERSION)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.Version), CAMERA_SPECIFICATION_VERSION)
     this.project()
     this.setupServiceHandlers()
   }
@@ -429,10 +430,10 @@ export class MotionZonesManagement {
     return pending
   }
 
-  // Writes the zones in force to Active and Camera Zones through updateCharacteristic, never a set path. No write of the class's own reaches a handler.
+  // Writes the zones in force to Active and Camera Zones through the guarded update, never a set path. No write of the class's own reaches a handler.
   private project(): void {
-    this.service.updateCharacteristic(Characteristic.Active, this.activeValue())
-    this.service.updateCharacteristic(Characteristic.CameraZones, this.state.zones)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.Active), this.activeValue())
+    guardedUpdate(this.service.getCharacteristic(Characteristic.CameraZones), this.state.zones)
   }
 
   private activeValue(): number {

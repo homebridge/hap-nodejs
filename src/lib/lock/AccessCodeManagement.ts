@@ -10,6 +10,7 @@ import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { CommandQueue } from '../util/commandQueue.js'
 import { counted, nounFor } from '../util/counted.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { logDelegateFailure } from '../util/promise-utils.js'
 import { RepeatedWarning } from '../util/repeatedWarning.js'
@@ -998,7 +999,7 @@ export class AccessCodeManagement extends EventEmitter {
     this.configurationState = this.configurationState >= 0xFFFF
       ? 1
       : this.configurationState + 1
-    this.accessCodeService.updateCharacteristic(Characteristic.ConfigurationState, this.configurationState)
+    guardedUpdate(this.accessCodeService.getCharacteristic(Characteristic.ConfigurationState), this.configurationState)
   }
 
   /**
@@ -1136,19 +1137,17 @@ export class AccessCodeManagement extends EventEmitter {
   }
 
   private setupServiceHandlers() {
-    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeSupportedConfiguration)
-      .updateValue(Buffer.concat([
-        tlv.encode(AccessCodeSupportedConfigurationTypes.CHARACTER_SET, CHARACTER_SET_ARABIC_NUMERALS),
-        tlv.encode(AccessCodeSupportedConfigurationTypes.MINIMUM_VALUE_LENGTH, this.minimumLength),
-        tlv.encode(AccessCodeSupportedConfigurationTypes.MAXIMUM_VALUE_LENGTH, this.maximumLength),
-        tlv.encode(AccessCodeSupportedConfigurationTypes.MAXIMUM_ACCESS_CODES, this.maximumAccessCodes),
-      ]).toString('base64'))
+    guardedUpdate(this.accessCodeService.getCharacteristic(Characteristic.AccessCodeSupportedConfiguration), Buffer.concat([
+      tlv.encode(AccessCodeSupportedConfigurationTypes.CHARACTER_SET, CHARACTER_SET_ARABIC_NUMERALS),
+      tlv.encode(AccessCodeSupportedConfigurationTypes.MINIMUM_VALUE_LENGTH, this.minimumLength),
+      tlv.encode(AccessCodeSupportedConfigurationTypes.MAXIMUM_VALUE_LENGTH, this.maximumLength),
+      tlv.encode(AccessCodeSupportedConfigurationTypes.MAXIMUM_ACCESS_CODES, this.maximumAccessCodes),
+    ]).toString('base64'))
 
-    this.accessCodeService.getCharacteristic(Characteristic.ConfigurationState)
-      .updateValue(this.configurationState)
+    guardedUpdate(this.accessCodeService.getCharacteristic(Characteristic.ConfigurationState), this.configurationState)
 
-    this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint)
+    const controlPoint = this.accessCodeService.getCharacteristic(Characteristic.AccessCodeControlPoint)
       .onSet(value => this.handleControlPointWrite(value as string))
-      .updateValue('')
+    guardedUpdate(controlPoint, '')
   }
 }

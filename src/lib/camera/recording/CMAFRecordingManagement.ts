@@ -34,6 +34,7 @@ import { CommandQueue } from '../../util/commandQueue.js'
 import { counted } from '../../util/counted.js'
 import { DisposableStack } from '../../util/disposableStack.js'
 import { errorMessage } from '../../util/errors.js'
+import { guardedUpdate } from '../../util/guardedUpdate.js'
 import { HapStatusError } from '../../util/hapStatusError.js'
 import { libraryVersion } from '../../util/libraryVersion.js'
 import { distance, ntpSpan, wallClockOf } from '../../util/ntp.js'
@@ -2096,7 +2097,7 @@ export class CMAFRecordingManagement {
     }
 
     this.events = new CameraEventQueue({ reporter: this.reporter, restoredMark })
-    this.services.buffer.updateCharacteristic(Characteristic.BufferEventSequenceNumber, this.events.characteristicValue)
+    guardedUpdate(this.services.buffer.getCharacteristic(Characteristic.BufferEventSequenceNumber), this.events.characteristicValue)
     this.saveMark()
   }
 
@@ -2110,7 +2111,7 @@ export class CMAFRecordingManagement {
     }
 
     events.enqueue(event)
-    this.services.buffer.updateCharacteristic(Characteristic.BufferEventSequenceNumber, events.characteristicValue)
+    guardedUpdate(this.services.buffer.getCharacteristic(Characteristic.BufferEventSequenceNumber), events.characteristicValue)
 
     if (events.sequenceNumber - (this.entry.sequenceMark ?? 0n) >= SKIP_AHEAD / 2n) {
       this.saveMark()
@@ -2880,12 +2881,12 @@ export class CMAFRecordingManagement {
 
     if (keyID !== this.servedKeyID) {
       this.servedKeyID = keyID
-      this.services.key.updateCharacteristic(Characteristic.CameraKeyID, keyID)
+      guardedUpdate(this.services.key.getCharacteristic(Characteristic.CameraKeyID), keyID)
     }
 
     if (needsUpdate !== this.servedNeedsUpdate) {
       this.servedNeedsUpdate = needsUpdate
-      this.services.certificate.updateCharacteristic(Characteristic.CameraClientCertificateStatus, status)
+      guardedUpdate(this.services.certificate.getCharacteristic(Characteristic.CameraClientCertificateStatus), status)
     }
 
     return { keyID, status }

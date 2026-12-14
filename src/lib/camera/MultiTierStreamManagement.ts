@@ -22,6 +22,7 @@ import { CommandQueue } from '../util/commandQueue.js'
 import { nounFor } from '../util/counted.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { ntpTime } from '../util/ntp.js'
 import * as uuid from '../util/uuid.js'
@@ -818,10 +819,10 @@ export class MultiTierStreamManagement {
     this.sessions = new ConnectionSessions(this.service, this.debug, 'multi-tier')
     this.streamingEnabled = new StreamingEnabledSwitch(this.service.getCharacteristic(Characteristic.StreamingEnabled), this.sensorUUID, 'home', onStreamingEnabledChange)
 
-    this.service.updateCharacteristic(Characteristic.SensorUUID, uuid.write(this.sensorUUID).toString('base64'))
-    this.service.updateCharacteristic(Characteristic.SupportedVideoStreamTiers, encodeSupportedVideoStreamTiers(videoStreamTiers))
-    this.service.updateCharacteristic(Characteristic.SupportedAudioStreamTiers, encodeSupportedAudioStreamTiers(audioStreamTiers))
-    this.service.updateCharacteristic(Characteristic.SupportedRTPConfiguration, SUPPORTED_RTP_CONFIGURATION)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.SensorUUID), uuid.write(this.sensorUUID).toString('base64'))
+    guardedUpdate(this.service.getCharacteristic(Characteristic.SupportedVideoStreamTiers), encodeSupportedVideoStreamTiers(videoStreamTiers))
+    guardedUpdate(this.service.getCharacteristic(Characteristic.SupportedAudioStreamTiers), encodeSupportedAudioStreamTiers(audioStreamTiers))
+    guardedUpdate(this.service.getCharacteristic(Characteristic.SupportedRTPConfiguration), SUPPORTED_RTP_CONFIGURATION)
     this.setupServiceHandlers()
   }
 
@@ -887,7 +888,7 @@ export class MultiTierStreamManagement {
    * @private
    */
   writeStatusActive(): void {
-    this.service.updateCharacteristic(Characteristic.StatusActive, this.policy.statusActive(this.serviceKey))
+    guardedUpdate(this.service.getCharacteristic(Characteristic.StatusActive), this.policy.statusActive(this.serviceKey))
   }
 
   /**
@@ -948,7 +949,7 @@ export class MultiTierStreamManagement {
   // A service this class builds is keyed by the sensor's UUID, in lowercase, and the sensor's identity and not its position binds it.
   private static constructService(subtype: string): CameraMultiTierRTPStreamManagement {
     const service = new Service.CameraMultiTierRTPStreamManagement('', subtype)
-    service.updateCharacteristic(Characteristic.StreamingEnabled, true)
+    guardedUpdate(service.getCharacteristic(Characteristic.StreamingEnabled), true)
 
     return service
   }
@@ -990,7 +991,7 @@ export class MultiTierStreamManagement {
   // The policy tells this listener each time the service's Status Active moves, which the user's switches and its own Streaming Enabled alone move, after
   // the gate's listener has ended the sessions of a switch-off.
   private readonly statusActiveChanged = (active: boolean): void => {
-    this.service.updateCharacteristic(Characteristic.StatusActive, active)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.StatusActive), active)
   }
 
   /* Whether a Setup Endpoints write may prepare a session, read at its first check and at its re-check after the sockets bind: false while the camera is
