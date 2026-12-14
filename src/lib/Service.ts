@@ -102,6 +102,7 @@ import createDebug from 'debug'
 import { CharacteristicWarningType } from './Accessory.js'
 import { Characteristic, CharacteristicEventTypes } from './Characteristic.js'
 import { checkName } from './util/checkName.js'
+import { printDeclarationWarning } from './util/declarationWarning.js'
 import { toShortForm } from './util/uuid.js'
 
 const debug = createDebug('HAP-NodeJS:Service')
@@ -718,8 +719,11 @@ export class Service extends EventEmitter {
       const instance = this.addCharacteristic(name)
       // Not found in optional Characteristics. Adding anyway, but warning about it if it isn't the Name.
       if (name.UUID !== Characteristic.Name.UUID) {
+        // eslint-disable-next-line unicorn/error-message -- only here to capture the stack
+        const { stack } = new Error()
+
         this.emitCharacteristicWarningEvent(instance, CharacteristicWarningType.WARN_MESSAGE,
-          `Characteristic not in required or optional characteristic section for service ${this.constructor.name}. Adding anyway.`)
+          `Characteristic not in required or optional characteristic section for service ${this.constructor.name}. Adding anyway.`, stack, true)
       }
 
       return instance
@@ -1054,16 +1058,25 @@ export class Service extends EventEmitter {
   }
 
   /**
+   * Hands a warning about one of the service's characteristics to the service's listeners. A service on no accessory has none, and a warning of how the
+   * plugin declared the characteristic, the characteristic's own, which this service heard, or this service's of one it does not list, would go nowhere:
+   * that warning is printed as the characteristic prints one nothing hears. A warning that quotes a value stays unprinted, since the value can be a
+   * secret.
    * @private
    */
-  private emitCharacteristicWarningEvent(characteristic: Characteristic, type: CharacteristicWarningType, message: string, stack?: string): void {
-    this.emit(ServiceEventTypes.CHARACTERISTIC_WARNING, {
+  private emitCharacteristicWarningEvent(characteristic: Characteristic, type: CharacteristicWarningType, message: string, stack?: string,
+    declaration?: boolean): void {
+    const heard = this.emit(ServiceEventTypes.CHARACTERISTIC_WARNING, {
       characteristic,
       type,
       message,
       originatorChain: [this.displayName, characteristic.displayName],
       stack,
     })
+
+    if (!heard && declaration) {
+      printDeclarationWarning(characteristic, message, stack)
+    }
   }
 
   /**

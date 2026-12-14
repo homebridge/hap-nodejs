@@ -54,7 +54,12 @@ describe('guardedUpdate and guardedEventNotification', () => {
     update(characteristic)
 
     expect(warnings).toEqual([
-      [CharacteristicWarningType.ERROR_MESSAGE, `${SENTENCE}: The listener failed.`, thrown.stack],
+      [
+        CharacteristicWarningType.ERROR_MESSAGE,
+        `${SENTENCE}: The listener failed.`,
+        thrown.stack,
+        false,
+      ],
     ])
     expect(characteristic.value).toBe(40)
     expect(later).not.toHaveBeenCalled()

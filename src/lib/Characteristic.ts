@@ -303,6 +303,7 @@ import createDebug from 'debug'
 import { CharacteristicWarningType } from './Accessory.js'
 import { HAPStatus } from './HAPServer.js'
 import { clone } from './util/clone.js'
+import { printDeclarationWarning } from './util/declarationWarning.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { lendListenerReport } from './util/guardedUpdate.js'
@@ -695,7 +696,7 @@ export declare interface Characteristic {
   /**
    * @private
    */
-  on(event: 'characteristic-warning', listener: (type: CharacteristicWarningType, message: string, stack?: string) => void): this
+  on(event: 'characteristic-warning', listener: (type: CharacteristicWarningType, message: string, stack?: string, declaration?: boolean) => void): this
   /**
    * @private
    */
@@ -724,7 +725,7 @@ export declare interface Characteristic {
   /**
    * @private
    */
-  emit(event: 'characteristic-warning', type: CharacteristicWarningType, message: string, stack?: string): boolean
+  emit(event: 'characteristic-warning', type: CharacteristicWarningType, message: string, stack?: string, declaration?: boolean): boolean
   /**
    * @private
    */
@@ -3499,11 +3500,12 @@ export class Characteristic extends EventEmitter {
    * @param message - what went wrong.
    * @param type - the severity the subscribers see.
    * @param stack - where it was raised.
-   * @param reportWhenUnheard - print to the console if nothing is subscribed. **Only for a message that describes how a characteristic was DECLARED.**
-   * A characteristic that is not part of a service yet has nothing subscribed to its warnings, and a declaration is made in the constructor, which is
-   * exactly where a plugin gets it wrong - so those warnings would otherwise vanish. Every other warning quotes the offending characteristic VALUE
-   * (see {@link validateUserInput}), and on something like {@link Characteristic.PasswordSetting} that value is the secret itself, so those keep the
-   * long-standing behaviour of going nowhere until an accessory is listening.
+   * @param reportWhenUnheard - print to the console if nothing is subscribed, and hand the listeners the warning as a declaration's, which a service on no
+   * accessory prints where nothing subscribes to it. **Only for a message that describes how a characteristic was DECLARED.** A characteristic that is
+   * not part of a service yet has nothing subscribed to its warnings, and a declaration is made in the constructor, which is exactly where a plugin gets
+   * it wrong - so those warnings would otherwise vanish. Every other warning quotes the offending characteristic VALUE (see {@link validateUserInput}),
+   * and on something like {@link Characteristic.PasswordSetting} that value is the secret itself, so those keep the long-standing behavior of going
+   * nowhere until an accessory is listening.
    */
   private characteristicWarning(
     message: string,
@@ -3512,12 +3514,10 @@ export class Characteristic extends EventEmitter {
     stack = new Error().stack,
     reportWhenUnheard = false,
   ): void {
-    const heard = this.emit(CharacteristicEventTypes.CHARACTERISTIC_WARNING, type, message, stack)
+    const heard = this.emit(CharacteristicEventTypes.CHARACTERISTIC_WARNING, type, message, stack, reportWhenUnheard)
 
     if (!heard && reportWhenUnheard) {
-      // The stack the subscribers would have received goes with it: a characteristic with no service carries no accessory or service name, so it is
-      // the only thing that locates the fault.
-      console.warn(`HAP-NodeJS WARNING: [${this.displayName} (${this.UUID})] ${message}\nThrown at: ${stack ?? 'unknown'}`)
+      printDeclarationWarning(this, message, stack)
     }
   }
 
