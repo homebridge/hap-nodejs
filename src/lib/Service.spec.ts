@@ -1,8 +1,12 @@
+import type { MockInstance } from 'vitest'
+
+import type { CharacteristicWarning } from './Accessory.js'
 import type { SerializedService } from './Service.js'
 import type { HAPConnection } from './util/eventedhttp.js'
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { CharacteristicWarningType } from './Accessory.js'
 import { Characteristic, CharacteristicEventTypes, Formats, Perms } from './Characteristic.js'
 import { Service, ServiceEventTypes } from './Service.js'
 import * as uuid from './util/uuid.js'
@@ -60,6 +64,117 @@ describe('Service', () => {
       characteristic.updateValue(40)
 
       expect(changed).toHaveBeenCalledOnce()
+    })
+  })
+
+  describe('a characteristic\'s warning', () => {
+    // The console's warning and error lines, each spied on and quiet until the row finishes.
+    function spiedConsole(): { error: MockInstance<typeof console.error>, warn: MockInstance<typeof console.warn> } {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      onTestFinished(() => {
+        error.mockRestore()
+        warn.mockRestore()
+      })
+
+      return { error, warn }
+    }
+
+    it('prints a declaration warning of a characteristic on a service on no accessory as one console line, the characteristic\'s own with its stack', () => {
+      const { warn } = spiedConsole()
+      const service = createService()
+      const characteristic = service.addCharacteristic(Characteristic.Brightness)
+      const told: { message: string, stack?: string }[] = []
+      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message, stack) => {
+        told.push({ message, stack })
+      })
+
+      characteristic.setProps({
+        perms: [null, Perms.NOTIFY] as unknown as Perms[],
+      })
+
+      expect(told).toHaveLength(1)
+      expect(told[0].message).toMatch(/^characteristic contains invalid permissions/)
+      expect(told[0].stack).toMatch(/\n\s+at /)
+      expect(warn).toHaveBeenCalledExactlyOnceWith(`HAP-NodeJS WARNING: [${characteristic.displayName} (${characteristic.UUID})] ${told[0].message}\nThrown at: `
+        + `${told[0].stack}`)
+    })
+
+    it('prints no warning quoting a value of a characteristic on a service on no accessory', () => {
+      const { error, warn } = spiedConsole()
+      const service = createService()
+      const characteristic = service.addCharacteristic(new Characteristic('Secret', uuid.generate('a secret'), {
+        format: Formats.STRING,
+        maxLen: 4,
+        perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+      }))
+      const told: string[] = []
+      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => {
+        told.push(message)
+      })
+
+      characteristic.updateValue('a synthetic secret')
+
+      expect(told).toHaveLength(1)
+      expect(told[0]).toContain('a synthetic secret')
+      expect(warn).not.toHaveBeenCalled()
+      expect(error).not.toHaveBeenCalled()
+    })
+
+    it('prints no declaration warning of a characteristic on a service someone listens to, and hands the listener the warning', () => {
+      const { warn } = spiedConsole()
+      const service = createService()
+      const heard: CharacteristicWarning[] = []
+      service.on(ServiceEventTypes.CHARACTERISTIC_WARNING, (warning) => {
+        heard.push(warning)
+      })
+      const characteristic = service.addCharacteristic(Characteristic.Brightness)
+
+      characteristic.setProps({
+        perms: [null, Perms.NOTIFY] as unknown as Perms[],
+      })
+
+      expect(warn).not.toHaveBeenCalled()
+      expect(heard).toHaveLength(1)
+      expect(heard[0].characteristic).toBe(characteristic)
+      expect(heard[0]).toMatchObject({
+        message: expect.stringMatching(/^characteristic contains invalid permissions/),
+        originatorChain: ['Test', 'Brightness'],
+        stack: expect.stringMatching(/\n\s+at /),
+        type: CharacteristicWarningType.ERROR_MESSAGE,
+      })
+    })
+
+    it('prints the warning of a characteristic the service does not list as one console line with its stack, once, on a service on no accessory', () => {
+      const { warn } = spiedConsole()
+      const service = createService()
+      const characteristic = service.getCharacteristic(Characteristic.Brightness)
+
+      expect(service.getCharacteristic(Characteristic.Brightness)).toBe(characteristic)
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(new RegExp(`^HAP-NodeJS WARNING: \\[Brightness \\(${characteristic.UUID}\\)\\] `
+        + 'Characteristic not in required or optional characteristic section for service Service\\. Adding anyway\\.\\nThrown at: Error.*\\n\\s+at ')))
+    })
+
+    it('hands the warning of a characteristic the service does not list to its listener with the stack, and prints nothing', () => {
+      const { warn } = spiedConsole()
+      const service = createService()
+      const heard: CharacteristicWarning[] = []
+      service.on(ServiceEventTypes.CHARACTERISTIC_WARNING, (warning) => {
+        heard.push(warning)
+      })
+      const characteristic = service.getCharacteristic(Characteristic.Brightness)
+
+      expect(warn).not.toHaveBeenCalled()
+      expect(heard).toEqual([
+        {
+          characteristic,
+          message: 'Characteristic not in required or optional characteristic section for service Service. Adding anyway.',
+          originatorChain: ['Test', 'Brightness'],
+          stack: expect.stringMatching(/\n\s+at /),
+          type: CharacteristicWarningType.WARN_MESSAGE,
+        },
+      ])
     })
   })
 
