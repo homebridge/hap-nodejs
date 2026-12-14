@@ -227,12 +227,12 @@ export class DataStreamManagement {
 
   private buildSupportedDataStreamTransportConfigurationTLV(supportedConfiguration: TransportType[]): string {
     const buffers: Buffer[] = []
-    supportedConfiguration.forEach((type) => {
+    for (const type of supportedConfiguration) {
       const transportType = tlv.encode(TransportTypeTypes.TRANSPORT_TYPE, type)
       const transferTransportConfiguration = tlv.encode(TransferTransportConfigurationTypes.TRANSFER_TRANSPORT_CONFIGURATION, transportType)
 
       buffers.push(transferTransportConfiguration)
-    })
+    }
 
     return Buffer.concat(buffers).toString('base64')
   }

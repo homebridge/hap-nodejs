@@ -283,33 +283,35 @@ export class ControllerStorage {
 
     // storing data into our local controllerData Record
     if (data) {
-      data.forEach(saved => this.controllerData[saved.type] = saved.controllerData)
+      for (const saved of data) {
+        this.controllerData[saved.type] = saved.controllerData
+      }
     }
 
     const restoredControllers: ControllerIdentifier[] = []
     this.restoring = true
     try {
-      this.trackedControllers.forEach((controller) => {
+      for (const controller of this.trackedControllers) {
         this.restoreController(controller)
         restoredControllers.push(controller.controllerId())
-      })
+      }
     } finally {
       this.restoring = false
     }
     this.trackedControllers.splice(0, this.trackedControllers.length) // clear tracking list
 
     let purgedData = false
-    Object.entries(this.controllerData).forEach(([id, data]) => {
+    for (const [id, data] of Object.entries(this.controllerData)) {
       if (data.purgeOnNextLoad) {
         delete this.controllerData[id]
         purgedData = true
-        return
+        continue
       }
 
       if (!restoredControllers.includes(id)) {
         data.purgeOnNextLoad = true
       }
-    })
+    }
 
     if (purgedData) {
       this.markChanged()
@@ -359,14 +361,14 @@ export class ControllerStorage {
     this.init(ownData)
 
     if (this.linkedAccessories) {
-      this.linkedAccessories.forEach((linkedStorage) => {
+      for (const linkedStorage of this.linkedAccessories) {
         const savedData = saved && saved.accessories[linkedStorage.accessoryUUID]
         linkedStorage.init(savedData)
 
         if (saved) {
           delete saved.accessories[linkedStorage.accessoryUUID]
         }
-      })
+      }
     }
 
     if (saved && Object.keys(saved.accessories).length > 0) {
@@ -415,13 +417,15 @@ export class ControllerStorage {
       [this.accessoryUUID]: this.controllerData,
     }
     if (this.linkedAccessories) { // grab data from all linked storage objects
-      this.linkedAccessories.forEach(accessory => accessories[accessory.accessoryUUID] = accessory.controllerData)
+      for (const accessory of this.linkedAccessories) {
+        accessories[accessory.accessoryUUID] = accessory.controllerData
+      }
     }
 
     // A copy: what is written here must not end up in the restored data, or an entry that is cleared later comes back
     // with every save. The restored data only holds the accessories which were not seen (again) yet.
     const accessoryData: Record<string, StoredControllerData[]> = { ...this.restoredAccessories }
-    Object.entries(accessories).forEach(([uuid, controllerData]) => {
+    for (const [uuid, controllerData] of Object.entries(accessories)) {
       const entries = Object.entries(controllerData)
 
       if (entries.length > 0) {
@@ -430,7 +434,7 @@ export class ControllerStorage {
           controllerData: data,
         }))
       }
-    })
+    }
 
     const store = HAPStorage.records()
     const key = ControllerStorage.persistKey(username)

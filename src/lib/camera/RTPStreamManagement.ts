@@ -1542,7 +1542,7 @@ export class RTPStreamManagement {
   private checkForLegacyAudioCodecRepresentation(codecs: AudioStreamingCodec[]) { // we basically merge the samplerates here
     const codecMap: Record<string, AudioStreamingCodec> = {}
 
-    codecs.slice().forEach((codec) => {
+    for (const codec of codecs.slice()) {
       const previous = codecMap[codec.type]
 
       if (previous) {
@@ -1559,7 +1559,7 @@ export class RTPStreamManagement {
       } else {
         codecMap[codec.type] = codec
       }
-    })
+    }
   }
 
   private _supportedAudioStreamConfiguration(audioOptions?: AudioStreamingOptions): string {

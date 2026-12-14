@@ -993,11 +993,11 @@ export class Accessory extends EventEmitter {
       serviceMap = controller.constructServices() // let the controller create its services
       controller.configureServices() // let the controller setup all its handlers
 
-      Object.values(serviceMap).forEach((service) => {
+      for (const service of Object.values(serviceMap)) {
         if (service && !this.services.includes(service)) {
           this.addService(service)
         }
-      })
+      }
     }
 
     // --- init handlers and setup context ---
@@ -1056,11 +1056,11 @@ export class Accessory extends EventEmitter {
         this.activeCameraController = undefined
       }
 
-      Object.values(storedController.serviceMap).forEach((service) => {
+      for (const service of Object.values(storedController.serviceMap)) {
         if (service) {
           this.removeService(service)
         }
-      })
+      }
     }
 
     if (this.serializedControllers) {
@@ -1119,7 +1119,8 @@ export class Accessory extends EventEmitter {
   private handleUpdatedControllerServiceMap(originalServiceMap: ControllerServiceMap, updatedServiceMap: ControllerServiceMap, kept: Service[]) {
     updatedServiceMap = clone(updatedServiceMap) // clone it so we can alter it
 
-    Object.keys(originalServiceMap).forEach((name) => { // this loop removed any services contained in both ServiceMaps
+    // this loop removed any services contained in both ServiceMaps
+    for (const name of Object.keys(originalServiceMap)) {
       const service = originalServiceMap[name]
       const updatedService = updatedServiceMap[name]
 
@@ -1132,20 +1133,20 @@ export class Accessory extends EventEmitter {
           this.addService(updatedService)
         }
       }
-    })
+    }
 
     // now originalServiceMap contains only deleted services and updateServiceMap only added services
 
-    Object.values(originalServiceMap).forEach((service) => {
+    for (const service of Object.values(originalServiceMap)) {
       if (service && !kept.includes(service)) {
         this.removeService(service)
       }
-    })
-    Object.values(updatedServiceMap).forEach((service) => {
+    }
+    for (const service of Object.values(updatedServiceMap)) {
       if (service) {
         this.addService(service)
       }
-    })
+    }
   }
 
   setupURI(): string {
@@ -1293,7 +1294,9 @@ export class Accessory extends EventEmitter {
     }
 
     // any accessories we are bridging are validated the same way; the list is empty for anything that is not a bridge
-    this.bridgedAccessories.forEach(accessory => accessory.validateAccessory())
+    for (const accessory of this.bridgedAccessories) {
+      accessory.validateAccessory()
+    }
   }
 
   /**
@@ -2580,18 +2583,18 @@ export class Accessory extends EventEmitter {
     const linkedServices: Record<ServiceId, ServiceId[]> = {}
     let hasLinkedServices = false
 
-    accessory.services.forEach((service) => {
+    for (const service of accessory.services) {
       json.services.push(Service.serialize(service))
 
       const linkedServicesPresentation: ServiceId[] = []
-      service.linkedServices.forEach((linkedService) => {
+      for (const linkedService of service.linkedServices) {
         linkedServicesPresentation.push(linkedService.getServiceId())
-      })
+      }
       if (linkedServicesPresentation.length > 0) {
         linkedServices[service.getServiceId()] = linkedServicesPresentation
         hasLinkedServices = true
       }
-    })
+    }
 
     if (hasLinkedServices) {
       json.linkedServices = linkedServices
@@ -2600,21 +2603,21 @@ export class Accessory extends EventEmitter {
     const controllers: SerializedControllerContext[] = []
 
     // save controllers
-    Object.values(accessory.controllers).forEach((context: ControllerContext) => {
+    for (const context of Object.values(accessory.controllers)) {
       controllers.push({
         type: context.controller.controllerId(),
         services: Accessory.serializeServiceMap(context.serviceMap),
       })
-    })
+    }
 
     // also save controller which didn't get initialized (could lead to service duplication if we throw that data away)
     if (accessory.serializedControllers) {
-      Object.entries(accessory.serializedControllers).forEach(([id, serviceMap]) => {
+      for (const [id, serviceMap] of Object.entries(accessory.serializedControllers)) {
         controllers.push({
           type: id,
           services: Accessory.serializeServiceMap(serviceMap),
         })
-      })
+      }
     }
 
     if (controllers.length > 0) {
@@ -2633,12 +2636,12 @@ export class Accessory extends EventEmitter {
     const services: Service[] = []
     const servicesMap: Record<ServiceId, Service> = {}
 
-    json.services.forEach((serialized) => {
+    for (const serialized of json.services) {
       const service = Service.deserialize(serialized)
 
       services.push(service)
       servicesMap[service.getServiceId()] = service
-    })
+    }
 
     if (json.linkedServices) {
       for (const [serviceId, linkedServicesKeys] of Object.entries(json.linkedServices)) {
@@ -2648,13 +2651,13 @@ export class Accessory extends EventEmitter {
           continue
         }
 
-        linkedServicesKeys.forEach((linkedServiceKey) => {
+        for (const linkedServiceKey of linkedServicesKeys) {
           const linkedService = servicesMap[linkedServiceKey]
 
           if (linkedService) {
             primaryService.addLinkedService(linkedService)
           }
-        })
+        }
       }
     }
 
@@ -2662,9 +2665,9 @@ export class Accessory extends EventEmitter {
       const serializedControllers: Record<ControllerIdentifier, ControllerServiceMap> = {}
       accessory.serializedControllers = serializedControllers
 
-      json.controllers.forEach((serializedController) => {
+      for (const serializedController of json.controllers) {
         serializedControllers[serializedController.type] = Accessory.deserializeServiceMap(serializedController.services, servicesMap)
-      })
+      }
     }
 
     accessory._sideloadServices(services)
@@ -2682,13 +2685,13 @@ export class Accessory extends EventEmitter {
   private static serializeServiceMap(serviceMap: ControllerServiceMap): SerializedServiceMap {
     const serialized: SerializedServiceMap = {}
 
-    Object.entries(serviceMap).forEach(([name, service]) => {
+    for (const [name, service] of Object.entries(serviceMap)) {
       if (!service) {
-        return
+        continue
       }
 
       serialized[name] = service.getServiceId()
-    })
+    }
 
     return serialized
   }
@@ -2696,12 +2699,12 @@ export class Accessory extends EventEmitter {
   private static deserializeServiceMap(serializedServiceMap: SerializedServiceMap, servicesMap: Record<ServiceId, Service>): ControllerServiceMap {
     const controllerServiceMap: ControllerServiceMap = {}
 
-    Object.entries(serializedServiceMap).forEach(([name, serviceId]) => {
+    for (const [name, serviceId] of Object.entries(serializedServiceMap)) {
       const service = servicesMap[serviceId]
       if (service) {
         controllerServiceMap[name] = service
       }
-    })
+    }
 
     return controllerServiceMap
   }

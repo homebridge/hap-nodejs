@@ -641,14 +641,14 @@ export class RemoteController<O = unknown> extends EventEmitter
       supportedButtons.push(ButtonType.SIRI)
     }
 
-    supportedButtons.forEach((button) => {
+    for (const button of supportedButtons) {
       const buttonConfiguration: SupportedButtonConfiguration = {
         buttonID: 100 + button,
         buttonType: button,
       }
       configuration.supportedButtonConfiguration.push(buttonConfiguration)
       this.buttons[button] = buttonConfiguration.buttonID // also saving mapping of type to id locally
-    })
+    }
 
     return configuration
   }
@@ -990,7 +990,7 @@ export class RemoteController<O = unknown> extends EventEmitter
 
     if (configTLV[TargetConfigurationTypes.BUTTON_CONFIGURATION]) {
       const buttonConfigurationTLV = tlv.decodeList(configTLV[TargetConfigurationTypes.BUTTON_CONFIGURATION], ButtonConfigurationTypes.BUTTON_ID)
-      buttonConfigurationTLV.forEach((entry) => {
+      for (const entry of buttonConfigurationTLV) {
         const buttonId = entry[ButtonConfigurationTypes.BUTTON_ID].readUInt8(0)
         const buttonType = tlv.readUInt16(entry[ButtonConfigurationTypes.BUTTON_TYPE])
         let buttonName
@@ -1005,7 +1005,7 @@ export class RemoteController<O = unknown> extends EventEmitter
           buttonType,
           buttonName,
         }
-      })
+      }
     }
 
     return {
@@ -1083,13 +1083,13 @@ export class RemoteController<O = unknown> extends EventEmitter
     )
 
     const supportedButtonConfigurationBuffers: Uint8Array[] = []
-    configuration.supportedButtonConfiguration.forEach((value) => {
+    for (const value of configuration.supportedButtonConfiguration) {
       const tlvBuffer = tlv.encode(
         SupportedButtonConfigurationTypes.BUTTON_ID, value.buttonID,
         SupportedButtonConfigurationTypes.BUTTON_TYPE, tlv.writeUInt16(value.buttonType),
       )
       supportedButtonConfigurationBuffers.push(tlvBuffer)
-    })
+    }
     const supportedButtonConfiguration = tlv.encode(
       TargetControlCommands.SUPPORTED_BUTTON_CONFIGURATION, Buffer.concat(supportedButtonConfigurationBuffers),
     )
@@ -1752,7 +1752,7 @@ export class SiriAudioSession<O = unknown> extends EventEmitter {
     // eslint-disable-next-line no-cond-assign
     while ((queued = this.popSome()) !== null) { // send packets
       const packets: AudioFramePacket[] = []
-      queued.forEach((frame) => {
+      for (const frame of queued) {
         const packetData: AudioFramePacket = {
           data: frame.data,
           metadata: {
@@ -1761,7 +1761,7 @@ export class SiriAudioSession<O = unknown> extends EventEmitter {
           },
         }
         packets.push(packetData)
-      })
+      }
 
       const lastPacket = this.endOfStream && this.audioFrameQueue.length === 0
       const message: DataSendMessageData = {

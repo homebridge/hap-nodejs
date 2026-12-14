@@ -858,23 +858,28 @@ export class Service extends EventEmitter {
     }
 
     const foreignCharacteristics: Record<string, Characteristic> = {} // index foreign characteristics by UUID
-    service.characteristics.forEach(characteristic => foreignCharacteristics[characteristic.UUID] = characteristic)
+    for (const characteristic of service.characteristics) {
+      foreignCharacteristics[characteristic.UUID] = characteristic
+    }
 
-    this.characteristics.forEach((characteristic) => {
+    for (const characteristic of this.characteristics) {
       const foreignCharacteristic = foreignCharacteristics[characteristic.UUID]
       if (foreignCharacteristic) {
         delete foreignCharacteristics[characteristic.UUID]
 
         if (!foreignCharacteristic.value && foreignCharacteristic.value !== 0 && foreignCharacteristic.value !== false) {
-          return // ignore falsy values except if it's the number zero or literally false
+          // ignore falsy values except if it's the number zero or literally false
+          continue
         }
 
         characteristic.replaceBy(foreignCharacteristic)
       }
-    })
+    }
 
     // add all additional characteristics which were not present already
-    Object.values(foreignCharacteristics).forEach(characteristic => this.addCharacteristic(characteristic))
+    for (const characteristic of Object.values(foreignCharacteristics)) {
+      this.addCharacteristic(characteristic)
+    }
   }
 
   /**

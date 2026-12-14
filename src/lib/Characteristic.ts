@@ -3552,7 +3552,9 @@ export class Characteristic extends EventEmitter {
     if (getListeners.length) {
       // the callback can only be called once, so we remove all old listeners
       this.removeAllListeners(CharacteristicEventTypes.GET)
-      getListeners.forEach(listener => this.addListener(CharacteristicEventTypes.GET, listener))
+      for (const listener of getListeners) {
+        this.addListener(CharacteristicEventTypes.GET, listener)
+      }
     }
 
     this.removeOnGet()
@@ -3564,7 +3566,9 @@ export class Characteristic extends EventEmitter {
     if (setListeners.length) {
       // the callback can only be called once, so we remove all old listeners
       this.removeAllListeners(CharacteristicEventTypes.SET)
-      setListeners.forEach(listener => this.addListener(CharacteristicEventTypes.SET, listener))
+      for (const listener of setListeners) {
+        this.addListener(CharacteristicEventTypes.SET, listener)
+      }
     }
 
     this.removeOnSet()
