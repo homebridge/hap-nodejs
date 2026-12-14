@@ -796,6 +796,38 @@ describe('webRTCStreamManagement', () => {
       expect(activeSessions(service)).toBe(0)
     })
 
+    it('ends a closed connection\'s session with the engine, and reports a Number Of Active Sessions listener\'s throw at 0 as its warning', async () => {
+      const { engine, service } = harness()
+      const connection = buildEmitterConnection()
+      const sessionIdentifier = await connect(service, connection)
+      const count = service.getCharacteristic(Characteristic.WebRTCNumberOfActiveSessions)
+      const warnings: string[] = []
+      // The listener collects each rejection no handler takes during the row, any of which would end a Homebridge process.
+      const unhandled: unknown[] = []
+      const collect = (reason: unknown): void => {
+        unhandled.push(reason)
+      }
+
+      count.on(CharacteristicEventTypes.CHANGE, ({ newValue }) => {
+        if (newValue === 0) {
+          throw new Error('The listener failed.')
+        }
+      })
+      count.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
+      process.on('unhandledRejection', collect)
+
+      try {
+        connection.emit('closed')
+        await settle()
+      } finally {
+        process.off('unhandledRejection', collect)
+      }
+
+      expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, REPORTER)
+      expect(warnings).toEqual(['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
+      expect(unhandled).toEqual([])
+    })
+
     it('keeps every control point\'s value empty after its writes and answers a plain read empty, after a refused write too', async () => {
       const { service } = harness()
       const connection = buildEmitterConnection()

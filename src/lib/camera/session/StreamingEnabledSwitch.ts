@@ -3,6 +3,7 @@ import type { StateChangeDelegate } from '../../controller/index.js'
 import type { CameraChangeReason, StreamingEnabledChange } from '../OperatingModePolicy.js'
 
 import { CharacteristicEventTypes } from '../../Characteristic.js'
+import { guardedUpdate } from '../../util/guardedUpdate.js'
 import { changeReason } from '../OperatingModePolicy.js'
 
 /**
@@ -94,14 +95,10 @@ export class StreamingEnabledSwitch {
     this.stateChangeDelegate = delegate
   }
 
-  // The listener runs inside the update. The own-change reason it reports is set for exactly that change and cleared even when a listener throws.
+  // The listener runs inside the update. The own-change reason it reports is set for exactly that change and cleared.
   private write(value: boolean, reason: CameraChangeReason): void {
     this.ownChange = reason
-
-    try {
-      this.characteristic.updateValue(value)
-    } finally {
-      this.ownChange = undefined
-    }
+    guardedUpdate(this.characteristic, value)
+    this.ownChange = undefined
   }
 }

@@ -4,11 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
-import { Accessory } from '../Accessory.js'
-import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
+import { Accessory, AccessoryEventTypes } from '../Accessory.js'
+import { ChangeReason, Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { IdentifierCache } from '../model/IdentifierCache.js'
-import { Service } from '../Service.js'
+import { Service, ServiceEventTypes } from '../Service.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
 import { AdaptiveLightingController, AdaptiveLightingControllerEvents, AdaptiveLightingControllerMode } from './AdaptiveLightingController.js'
@@ -553,6 +553,66 @@ describe('AdaptiveLightingController', () => {
         setTimeoutSpy.mockRestore()
         controller.disableAdaptiveLighting()
       }
+    })
+  })
+
+  describe('a change listener that throws under the controller\'s own update', () => {
+    const WARNING = 'Unhandled error thrown inside change listener for characteristic: The listener failed.'
+
+    it('reports a Color Temperature listener\'s throw at a timed update as its warning and schedules the next update', async () => {
+      const { lightbulb, controller } = createController()
+      const colorTemperature = lightbulb.getCharacteristic(Characteristic.ColorTemperature)
+      const start = Date.now()
+      const warnings: string[] = []
+
+      await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(5)))
+      colorTemperature.on(CharacteristicEventTypes.CHANGE, ({ reason }) => {
+        if (reason === ChangeReason.EVENT) {
+          throw new Error('The listener failed.')
+        }
+      })
+      colorTemperature.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
+
+      // The curve's next step, past the threshold the controller notifies at, which the next timed update reaches.
+      vi.setSystemTime(start + HOUR)
+
+      try {
+        expect(() => vi.advanceTimersByTime(60000)).not.toThrow()
+        expect(warnings).toEqual([WARNING])
+        // @ts-expect-error: private access
+        expect(controller.updateTimeout).toBeDefined()
+      } finally {
+        controller.disableAdaptiveLighting()
+      }
+    })
+
+    it('reports a service listener\'s throw at the configure\'s Transition Control write as its warning, and registers the controller with its handlers', async () => {
+      const accessory = new Accessory('Light', uuid.generate('adaptive lighting throwing listener'))
+      const lightbulb = accessory.addService(Service.Lightbulb, 'Light')
+      const warnings: string[] = []
+
+      lightbulb.addCharacteristic(Characteristic.ColorTemperature)
+      lightbulb.getCharacteristic(Characteristic.Brightness).value = 50
+
+      const controller = new AdaptiveLightingController(lightbulb)
+
+      lightbulb.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, ({ characteristic }) => {
+        if (characteristic.UUID === Characteristic.CharacteristicValueTransitionControl.UUID) {
+          throw new Error('The listener failed.')
+        }
+      })
+      accessory.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, ({ message }) => warnings.push(message))
+
+      expect(() => accessory.configureController(controller)).not.toThrow()
+
+      const transitionControl = lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl)
+
+      expect(warnings).toEqual([WARNING])
+      // @ts-expect-error: private access
+      expect(Object.values(accessory.controllers).map(context => context.controller)).toEqual([controller])
+      // @ts-expect-error: private access
+      expect(transitionControl.getHandler).toBeDefined()
+      await expect(transitionControl.handleGetRequest()).resolves.toBe('')
     })
   })
 })

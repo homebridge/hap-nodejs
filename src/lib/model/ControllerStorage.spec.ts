@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { storedText } from '../../test-utils/storeFixtures.js'
 import { Accessory } from '../Accessory.js'
 import { Bridge } from '../Bridge.js'
-import { Characteristic } from '../Characteristic.js'
+import { ChangeReason, Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { AdaptiveLightingController } from '../controller/AdaptiveLightingController.js'
 import { Service } from '../Service.js'
 import * as uuid from '../util/uuid.js'
@@ -189,6 +189,77 @@ describe('ControllerStorage', () => {
       // the file held the expired schedule alone, which leaves nothing to keep
       expect(storedText(ControllerStorage.persistKey(username))).toBeUndefined()
     } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('restores a running schedule whose Color Temperature listener throws at the restore\'s notification, reporting the throw as its warning', async () => {
+    vi.useFakeTimers()
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const lightbulb = new Service.Lightbulb('Light')
+
+    lightbulb.addCharacteristic(Characteristic.ColorTemperature)
+    lightbulb.getCharacteristic(Characteristic.Brightness).value = 50
+
+    const controller = new AdaptiveLightingController(lightbulb)
+    const colorTemperature = lightbulb.getCharacteristic(Characteristic.ColorTemperature)
+    const warnings: string[] = []
+
+    try {
+      const username = 'AA:BB:CC:00:00:12'
+
+      controller.configureServices()
+      colorTemperature.on(CharacteristicEventTypes.CHANGE, ({ reason }) => {
+        if (reason === ChangeReason.EVENT) {
+          throw new Error('The listener failed.')
+        }
+      })
+      colorTemperature.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
+
+      const accessory = new Accessory('Test', uuid.generate('controller-storage-running'))
+      const storage = new ControllerStorage(accessory)
+      storage.trackController(controller)
+
+      // A schedule of one hour which started half an hour ago, stored under the username the storage loads.
+      const start = Date.now() - 1800000
+      HAPStorage.storage().setItemSync(ControllerStorage.persistKey(username), {
+        accessories: {
+          [accessory.UUID]: [
+            {
+              type: controller.controllerId(),
+              controllerData: {
+                data: {
+                  activeTransition: {
+                    iid: 1,
+                    transitionStartMillis: start,
+                    timeMillisOffset: 0,
+                    transitionId: '00000000-0000-0000-0000-000000000000',
+                    controllerContext: '',
+                    transitionCurve: [
+                      { temperature: 200, brightnessAdjustmentFactor: 0, transitionTime: 0 },
+                      { temperature: 300, brightnessAdjustmentFactor: 0, transitionTime: 3600000 },
+                    ],
+                    brightnessCharacteristicIID: 2,
+                    brightnessAdjustmentRange: { minBrightnessValue: 10, maxBrightnessValue: 100 },
+                    updateInterval: 60000,
+                    notifyIntervalThreshold: 600000,
+                  },
+                },
+              },
+            },
+          ],
+        },
+      })
+      storage.load(username)
+      await turnSaved()
+
+      expect(warn.mock.calls.filter(([text]) => String(text).startsWith('Could not initialize controller'))).toEqual([])
+      expect(warnings).toEqual(['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
+      expect(controller.isAdaptiveLightingActive()).toBe(true)
+    } finally {
+      controller.disableAdaptiveLighting()
+      warn.mockRestore()
       vi.useRealTimers()
     }
   })

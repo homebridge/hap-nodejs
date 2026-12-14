@@ -51,6 +51,7 @@ import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
+import { guardedEventNotification, guardedUpdate } from '../util/guardedUpdate.js'
 import * as tlv from '../util/tlv.js'
 import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import {
@@ -520,7 +521,7 @@ export class RemoteController<O = unknown> extends EventEmitter
 
     debug('%d is now the active target', activeIdentifier)
     this.activeIdentifier = activeIdentifier
-    this.targetControlService!.getCharacteristic(Characteristic.ActiveIdentifier).updateValue(activeIdentifier)
+    guardedUpdate(this.targetControlService!.getCharacteristic(Characteristic.ActiveIdentifier), activeIdentifier)
 
     if (this.activeAudioSession) {
       this.handleSiriAudioStop()
@@ -906,7 +907,7 @@ export class RemoteController<O = unknown> extends EventEmitter
     this.activeConnection = undefined
     this.activeConnectionDisconnectListener = undefined
 
-    this.targetControlService!.getCharacteristic(Characteristic.Active).updateValue(false)
+    guardedUpdate(this.targetControlService!.getCharacteristic(Characteristic.Active), false)
     debug('Remote was set to INACTIVE')
 
     setTimeout(() => this.emit(RemoteControllerEvents.ACTIVE_CHANGE, false), 0)
@@ -967,7 +968,7 @@ export class RemoteController<O = unknown> extends EventEmitter
       timestampTlv,
       activeIdentifierTlv,
     ]).toString('base64')
-    this.targetControlService!.getCharacteristic(Characteristic.ButtonEvent).sendEventNotification(this.lastButtonEvent)
+    guardedEventNotification(this.targetControlService!.getCharacteristic(Characteristic.ButtonEvent), this.lastButtonEvent)
   }
 
   private parseTargetConfigurationTLV(data: Buffer): TargetConfiguration {
@@ -1477,12 +1478,12 @@ export class RemoteController<O = unknown> extends EventEmitter
       })
 
     if (this.audioSupported) {
-      this.audioStreamManagementService!.getCharacteristic(Characteristic.SelectedAudioStreamConfiguration)
+      const selectedAudioConfiguration = this.audioStreamManagementService!.getCharacteristic(Characteristic.SelectedAudioStreamConfiguration)
         .on(CharacteristicEventTypes.GET, (callback) => {
           callback(null, this.selectedAudioConfigurationString)
         })
         .on(CharacteristicEventTypes.SET, this.handleSelectedAudioConfigurationWrite.bind(this))
-        .updateValue(this.selectedAudioConfigurationString)
+      guardedUpdate(selectedAudioConfiguration, this.selectedAudioConfigurationString)
 
       this.dataStreamManagement!
         .onEventMessage(Protocols.TARGET_CONTROL, Topics.WHOAMI, this.handleTargetControlWhoAmI.bind(this))

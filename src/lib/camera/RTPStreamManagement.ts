@@ -20,6 +20,7 @@ import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { once } from '../util/once.js'
 import { callDelegate, logDelegateFailure } from '../util/promise-utils.js'
@@ -673,7 +674,7 @@ export class RTPStreamManagement {
     this.resetSelectedStreamConfiguration()
     this.releaseSetupEndpointsAnswers()
 
-    this.service.updateCharacteristic(Characteristic.Active, true)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.Active), true)
   }
 
   public destroy(): void {
@@ -1482,9 +1483,7 @@ export class RTPStreamManagement {
   private _updateStreamStatus(status: StreamingStatus): void {
     this.streamStatus = status
 
-    this.service.updateCharacteristic(Characteristic.StreamingStatus, tlv.encode(
-      StreamingStatusTypes.STATUS, this.streamStatus,
-    ).toString('base64'))
+    guardedUpdate(this.service.getCharacteristic(Characteristic.StreamingStatus), tlv.encode(StreamingStatusTypes.STATUS, this.streamStatus).toString('base64'))
   }
 
   private static _supportedVideoStreamConfiguration(videoOptions: VideoStreamingOptions): string {
@@ -1666,7 +1665,7 @@ export class RTPStreamManagement {
         SessionControlTypes.COMMAND, SessionControlCommand.SUSPEND_SESSION,
       ),
     ).toString('base64')
-    this.service.updateCharacteristic(Characteristic.SelectedRTPStreamConfiguration, this.selectedConfiguration)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration), this.selectedConfiguration)
   }
 
   /**
@@ -1690,7 +1689,7 @@ export class RTPStreamManagement {
   deserialize(serialized: RTPStreamManagementState): void {
     assert(serialized.id === this.id, `Tried to initialize RTPStreamManagement ${this.id} with data from management with id ${serialized.id}!`)
 
-    this.service.updateCharacteristic(Characteristic.Active, serialized.active)
+    guardedUpdate(this.service.getCharacteristic(Characteristic.Active), serialized.active)
   }
 
   /**

@@ -1303,6 +1303,41 @@ describe('RTPStreamManagement', () => {
     })
   })
 
+  describe('a change listener that throws under the stream\'s own update', () => {
+    it('reports a Selected RTP Stream Configuration listener\'s throw at a connection\'s close as its warning, and ends the session', async () => {
+      const controller = new CameraController(buildControllerOptions(mockStreamingOptions))
+
+      controller.constructServices()
+      controller.configureServices()
+
+      const rtp = controller.streamManagements[0] as RTPStreamManagement
+      const selected = rtp.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
+      const connection = buildClosableConnection()
+      const requests = recordStreamRequests()
+      const warnings: string[] = []
+
+      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+
+      try {
+        // @ts-expect-error: private method access
+        await new Promise<void>(resolve => rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), () => resolve(), connection))
+        selected.once(CharacteristicEventTypes.CHANGE, () => {
+          throw new Error('The listener failed.')
+        })
+        selected.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
+
+        expect(() => connection.close()).not.toThrow()
+        expect(warnings).toEqual(['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
+        // A Streaming Status of AVAILABLE, its one entry's status 0.
+        expect(rtp.service.getCharacteristic(Characteristic.StreamingStatus).value).toBe(tlv.encode(0x01, 0x00).toString('base64'))
+        expect(requests).toEqual([`stop:${SESSION}`])
+      } finally {
+        vi.restoreAllMocks()
+        controller.handleFactoryReset()
+      }
+    })
+  })
+
   describe('handleSetupEndpoints in proxy mode for a camera without audio', () => {
     it('should answer the setup instead of failing on the missing audio response', async () => {
       const options: CameraStreamingOptions = {

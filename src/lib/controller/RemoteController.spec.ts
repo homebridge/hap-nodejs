@@ -945,4 +945,31 @@ describe('RemoteController', () => {
       ])
     })
   })
+
+  describe('a change listener that throws under the remote\'s own update', () => {
+    it('reports an Active listener\'s throw at the active connection\'s close as its warning, and tells that the remote went inactive', async () => {
+      const controller = createController()
+      const connection = buildEmitterConnection()
+      // @ts-expect-error: private access
+      const active = controller.targetControlService!.getCharacteristic(Characteristic.Active)
+      const changes: boolean[] = []
+      const warnings: string[] = []
+
+      await writeTargetControl(controller, Operation.ADD, targetTLV(1, 'Living Room', [
+        buttonTLV(101, 1),
+      ]))
+      await active.handleSetRequest(1, connection)
+      active.on(CharacteristicEventTypes.CHANGE, () => {
+        throw new Error('The listener failed.')
+      })
+      active.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
+      controller.on(RemoteControllerEvents.ACTIVE_CHANGE, value => changes.push(value))
+
+      expect(() => connection.emit(HAPConnectionEvent.CLOSED)).not.toThrow()
+      await nextTick()
+
+      expect(warnings).toEqual(['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
+      expect(changes).toEqual([false])
+    })
+  })
 })

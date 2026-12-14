@@ -5,6 +5,7 @@ import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../tes
 import type { Characteristic as CharacteristicType } from '../../Characteristic.js'
 import type { CameraBufferRecordingOptions, CameraRecordingTierIds, ControllerAccessoryContext } from '../../controller/index.js'
 import type { AccessoryInformation, CameraOperatingMode, CameraRecordingManagement } from '../../definitions/index.js'
+import type { ServiceCharacteristicChange } from '../../Service.js'
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { BufferUploadCommandRequest, CameraBufferEvent, CameraRecordingPublishingPointPayload } from '../capabilities/cameraBuffer.js'
 import type { CameraClientCertificateRequest, CameraClientCSRResponse, CameraKeyPayload } from '../capabilities/provisioning.js'
@@ -61,16 +62,16 @@ import {
 import { detachedReporter, namedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
 import { failedWriteWarning, failWrites, holdWrites, storedText } from '../../../test-utils/storeFixtures.js'
-import { Accessory, Categories, MDNSAdvertiser } from '../../Accessory.js'
+import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from '../../Accessory.js'
 import { Bridge } from '../../Bridge.js'
-import { Access, Characteristic } from '../../Characteristic.js'
+import { Access, Characteristic, CharacteristicEventTypes } from '../../Characteristic.js'
 import { CameraController } from '../../controller/index.js'
 import { HDSProtocolSpecificErrorReason, Protocols, Topics } from '../../datastream/index.js'
 import { HAPStatus } from '../../HAPServer.js'
 import { PermissionTypes } from '../../model/AccessoryInfo.js'
 import { HAPStorage } from '../../model/HAPStorage.js'
 import { RecordingProvisioning } from '../../model/RecordingProvisioning.js'
-import { Service } from '../../Service.js'
+import { Service, ServiceEventTypes } from '../../Service.js'
 import { EventedHTTPServer } from '../../util/eventedhttp.js'
 import { libraryVersion } from '../../util/libraryVersion.js'
 import { ntpTime } from '../../util/ntp.js'
@@ -129,6 +130,8 @@ const QUIET_FEED: ServedRecordingsOptions = {
   sensorUUID: 'b1b2c3d4-0000-4000-8000-00000000000a',
 }
 const DAY = 24 * 60 * 60 * 1000
+// The warning a change listener's throw under one of the library's own updates raises, for a listener that throws `The listener failed.`
+const LISTENER_FAILURE = 'Unhandled error thrown inside change listener for characteristic: The listener failed.'
 const HOUR = 60 * 60 * 1000
 const NONCE = Buffer.alloc(32, 0x4E)
 const POINT = {
@@ -1270,12 +1273,16 @@ describe('cMAFRecordingManagement', () => {
       await provision(management, connection)
       management.handleFactoryReset()
 
-      const updates = Object.values(management.services).map(service => vi.spyOn(service, 'updateCharacteristic'))
+      const changes: ServiceCharacteristicChange[] = []
       const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+
+      for (const service of Object.values(management.services)) {
+        service.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, (change: ServiceCharacteristicChange) => changes.push(change))
+      }
 
       management.handleFactoryReset()
 
-      expect(updates.flatMap(update => update.mock.calls)).toEqual([])
+      expect(changes).toEqual([])
       expect(setItem).not.toHaveBeenCalled()
       await management.destroy()
     })
@@ -1297,19 +1304,21 @@ describe('cMAFRecordingManagement', () => {
       // The certificate ends seven and a half days out, and the first daily check finds it inside the seventh day.
       await provision(renewing, connection, 7.5)
 
-      const status = vi.spyOn(renewing.services.certificate, 'updateCharacteristic')
+      const changes: ServiceCharacteristicChange[] = []
+
+      renewing.services.certificate.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, change => changes.push(change))
 
       expect(await needsUpdate(renewing, connection)).toBe(false)
 
       vi.advanceTimersByTime(DAY - 1)
 
-      expect(status).not.toHaveBeenCalled()
+      expect(changes).toEqual([])
 
       vi.advanceTimersByTime(1)
 
-      expect(status.mock.calls).toEqual([
+      expect(changes.map(({ characteristic, newValue }) => [characteristic.UUID, newValue])).toEqual([
         [
-          Characteristic.CameraClientCertificateStatus,
+          Characteristic.CameraClientCertificateStatus.UUID,
           expect.any(String),
         ],
       ])
@@ -1317,11 +1326,34 @@ describe('cMAFRecordingManagement', () => {
 
       vi.advanceTimersByTime(3 * DAY)
 
-      expect(status).toHaveBeenCalledTimes(1)
+      expect(changes).toHaveLength(1)
 
       await renewing.destroy()
 
       expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('reports a Client Certificate Status listener\'s throw at the daily check as its warning, the status reading Needs Update', async () => {
+      const connection = buildEmitterConnection()
+
+      vi.useFakeTimers()
+
+      const renewing = published()
+      const warnings: string[] = []
+
+      await provision(renewing, connection, 7.5)
+
+      const status = renewing.services.certificate.getCharacteristic(Characteristic.CameraClientCertificateStatus)
+
+      status.on(CharacteristicEventTypes.CHANGE, () => {
+        throw new Error('The listener failed.')
+      })
+      status.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
+
+      expect(() => vi.advanceTimersByTime(DAY)).not.toThrow()
+      expect(warnings).toEqual([LISTENER_FAILURE])
+      expect(await needsUpdate(renewing, connection)).toBe(true)
+      await renewing.destroy()
     })
 
     it('takes a renewal\'s four writes as a whole provisioning, each replacing its value and no mark moving, and reads the status from every part', async () => {
@@ -1749,13 +1781,15 @@ describe('cMAFRecordingManagement', () => {
     it('queues a Motion event at every edge, each setting Buffer Event Sequence Number', async () => {
       const connection = buildEmitterConnection()
       const management = published()
-      const updates = vi.spyOn(management.services.buffer, 'updateCharacteristic')
+      const changes: ServiceCharacteristicChange[] = []
 
+      management.services.buffer.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, change => changes.push(change))
       management.motionChanged(true)
       management.motionChanged(false)
       management.motionChanged(true)
 
-      expect(updates.mock.calls).toEqual([1, 2, 3].map(value => [Characteristic.BufferEventSequenceNumber, value]))
+      expect(changes.map(({ characteristic, newValue }) => [characteristic.UUID, newValue]))
+        .toEqual([1, 2, 3].map(value => [Characteristic.BufferEventSequenceNumber.UUID, value]))
       expect((await queried(management, connection)).map(event => event.type === CameraBufferEventType.MOTION && event.active)).toEqual([true, false, true])
       await management.destroy()
     })
@@ -8820,6 +8854,30 @@ describe('cMAFRecordingManagement', () => {
       camera.handleFactoryReset()
 
       expect(decodeCameraKeyID(await read(managementOf(camera), Characteristic.CameraKeyID, connection)).keyID).toBe(9n)
+    })
+
+    it('reports a Buffer Event Sequence Number listener\'s throw at the camera\'s first context as its warning, and saves the event mark', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { camera } = wiredCamera()
+      const accessory = new Accessory('Camera', ACCESSORY_UUID)
+      const warnings: string[] = []
+
+      accessories.push(accessory)
+      accessory.configureController(camera)
+      accessory.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, ({ message }) => warnings.push(message))
+      managementOf(camera).services.buffer.getCharacteristic(Characteristic.BufferEventSequenceNumber).on(CharacteristicEventTypes.CHANGE, () => {
+        throw new Error('The listener failed.')
+      })
+      await accessory.publish({
+        advertiser: MDNSAdvertiser.BONJOUR,
+        category: Categories.CAMERA,
+        pincode: '031-45-154',
+        username: USERNAME,
+      })
+
+      expect(error.mock.calls.filter(([text]) => String(text).includes('A controller failed to take its accessory\'s context'))).toEqual([])
+      expect(warnings).toEqual([LISTENER_FAILURE])
+      expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)?.sequenceMark).toBe(0n)
     })
 
     it('writes the marks alone at an unpairing whose motion zones reset raises a motion edge that takes the counter across the half step', async () => {

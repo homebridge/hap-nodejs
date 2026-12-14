@@ -14,6 +14,7 @@ import type { Service } from '../Service.js'
 import { Access, ChangeReason, Characteristic, CharacteristicEventTypes, Formats } from '../Characteristic.js'
 import { ServiceEventTypes } from '../Service.js'
 import { DisposableStack } from '../util/disposableStack.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 
 /**
  * A camera's persisted operating mode, one boolean per field the operating-mode policy owns. The optional fields are the ones only a camera with the
@@ -668,7 +669,7 @@ export class OperatingModePolicy implements Disposable {
     // A new boolean characteristic reads false, and the first projection becomes the field's source, which is why one this bind adds takes the field's reading first.
     // A value a restore held reaches it at the bind.
     if (added) {
-      characteristic.updateValue(this.read('motionEnabled'))
+      guardedUpdate(characteristic, this.read('motionEnabled'))
     }
 
     this.follow(service, motionSensorFields)
@@ -947,13 +948,11 @@ export class OperatingModePolicy implements Disposable {
     const previous = this.refreshing
     this.refreshing = field
 
-    try {
-      for (const { characteristic } of projections) {
-        characteristic.updateValue(projectedValue(characteristic, value))
-      }
-    } finally {
-      this.refreshing = previous
+    for (const { characteristic } of projections) {
+      guardedUpdate(characteristic, projectedValue(characteristic, value))
     }
+
+    this.refreshing = previous
   }
 
   // Refreshes only the projections that read a value other than the field's, as a bind or an unbind does, and one that agrees fires no change event.

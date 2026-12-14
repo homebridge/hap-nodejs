@@ -211,6 +211,30 @@ export default antfu(
     },
   })
   .append({
+    // Every characteristic update the library makes itself goes through the guarded update, which reports a change listener's throw as the characteristic's
+    // warning and returns. The classes that define the update and the guarded update itself make the bare call, and so does a generated service constructor,
+    // whose Name it writes on a service no listener can hold yet. The preset's own restrictions stay beside this one, because this entry replaces its list.
+    files: ['src/lib/**/*.ts'],
+    ignores: [
+      'src/lib/**/*.spec.ts',
+      'src/lib/Characteristic.ts',
+      'src/lib/definitions/ServiceDefinitions.ts',
+      'src/lib/Service.ts',
+      'src/lib/util/guardedUpdate.ts',
+    ],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        'TSEnumDeclaration[const=true]',
+        'TSExportAssignment',
+        {
+          selector: 'CallExpression[callee.property.name=/^(updateValue|updateCharacteristic|sendEventNotification)$/]',
+          message: 'Update a characteristic through guardedUpdate or guardedEventNotification, which report a change listener\'s throw as its warning.',
+        },
+      ],
+    },
+  })
+  .append({
     // A constant set and the type derived from it share one name, which this rule reads as a redeclaration. The rule is off only where the library declares
     // such a set, and stays on for every other file.
     files: ['src/lib/camera/capabilities/**/*.ts', 'src/lib/camera/recording/clipPackaging.ts', 'src/lib/lock/AccessCodeManagement.ts'],
