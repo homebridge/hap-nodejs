@@ -2068,7 +2068,7 @@ describe('tierKeeper', () => {
       // Whether the keeper has armed an ask.
       function asking(keeper: TierKeeper): boolean {
         // @ts-expect-error: private access
-        return keeper.askTimer !== undefined
+        return keeper.target?.standing.asking === true
       }
 
       it('joins at once as raise does on a keeper not raised, its span set, and starts nothing on a closed keeper whose ask is armed, that ask joining at '
