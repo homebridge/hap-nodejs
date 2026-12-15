@@ -182,14 +182,34 @@ export class ControllerStorage {
   }
 
   public untrackController(controller: SerializableController): void {
+    this.detach(controller)
+    this.purgeControllerData(controller)
+  }
+
+  /**
+   * Lets go of a controller another takes the place of, keeping its data for that one: its state is saved as it reads now where the storage has loaded,
+   * and a storage still to load keeps what the disk holds. The controller configured in its place restores the data as it would at a restart, and
+   * nothing is purged.
+   * @param controller - The controller leaving the accessory.
+   * @private
+   */
+  public releaseController(controller: SerializableController): void {
+    if (this.initialized) {
+      this.handleStateChange(controller)
+    }
+
+    this.detach(controller)
+  }
+
+  // Takes a controller off the tracking list, where the storage has not loaded yet, and takes its state-change delegate away, the step an untrack and a
+  // release share.
+  private detach(controller: SerializableController): void {
     const index = this.trackedControllers.indexOf(controller)
-    if (index !== -1) { // remove from trackedControllers if storage wasn't initialized yet
+    if (index !== -1) {
       this.trackedControllers.splice(index, 1)
     }
 
-    controller.setupStateChangeDelegate(undefined) // remove association with this storage object
-
-    this.purgeControllerData(controller)
+    controller.setupStateChangeDelegate(undefined)
   }
 
   public purgeControllerData(controller: SerializableController): void {
@@ -247,17 +267,21 @@ export class ControllerStorage {
     if (controllerData) {
       const wasRestoring = this.restoring
       this.restoring = true
-      try {
-        controller.deserialize(controllerData.data)
-      } catch (error) {
-        console.warn(`Could not initialize controller of type '${controller.controllerId()}' from data stored on disk. Resetting to default: ${errorStack(error) ?? errorMessage(error)}`)
-        // The reset must be saved, otherwise the unreadable data stays on disk. It runs through its guard under the accessory's name as it reads at this
-        // call, a name Homebridge can change: a failure is logged, and the restore of every controller after this one runs on.
-        this.restoring = false
-        callFactoryReset(controller, this.accessory.displayName)
-      } finally {
-        this.restoring = wasRestoring
-      }
+      // The restore and the reset of one that fails are calls into the controller, which the accessory counts, a linked storage's on its bridged accessory.
+      this.accessory.callControllers(() => {
+        try {
+          controller.deserialize(controllerData.data)
+        } catch (error) {
+          console.warn(`Could not initialize controller of type '${controller.controllerId()}' from data stored on disk. Resetting to default: `
+            + `${errorStack(error) ?? errorMessage(error)}`)
+          // The reset must be saved, otherwise the unreadable data stays on disk. It runs through its guard under the accessory's name as it reads at this
+          // call, a name Homebridge can change: a failure is logged, and the restore of every controller after this one runs on.
+          this.restoring = false
+          callFactoryReset(controller, this.accessory.displayName)
+        } finally {
+          this.restoring = wasRestoring
+        }
+      })
 
       // A purge mark the disk holds would drop this data at the next start, which is why a restore that clears one saves.
       if (controllerData.purgeOnNextLoad) {

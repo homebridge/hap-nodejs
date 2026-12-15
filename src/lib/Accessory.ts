@@ -515,6 +515,13 @@ export class Accessory extends EventEmitter {
   private activeCameraController?: CameraController
 
   /**
+   * How many calls into this accessory's controllers are running, each through {@link callControllers}, and whether one of them is a replacement, which
+   * {@link replaceController}, {@link configureController} and {@link removeController} each refuse inside.
+   */
+  private controllerCalls = 0
+  private replacing = false
+
+  /**
    * The UUIDs of the bridged accessories removed while this accessory has no username. The first publish learns the username their recording provisioning
    * entries are stored under and clears each entry to its marks. A removal after a destroy needs no clear, because the destroy removed that username's
    * whole record.
@@ -949,10 +956,21 @@ export class Accessory extends EventEmitter {
    * When called, it will be checked if there are any services and persistent data the Controller (for the given
    * {@link ControllerIdentifier}) can be restored from. Otherwise, the Controller will be created with new services.
    *
+   * A camera whose options change while it runs takes its new options through {@link replaceController}, rather than a removal and a configure. A call
+   * made while HAP-NodeJS is replacing a controller of this accessory, from a listener the replacement reaches, throws.
    *
    * @param controllerConstructor - The Controller instance or constructor to the Controller with no required arguments.
    */
   public configureController(controllerConstructor: Controller | ControllerConstructor): void {
+    if (this.replacing) {
+      throw this.calledInside('configureController')
+    }
+
+    this.callControllers(() => this.configure(controllerConstructor))
+  }
+
+  // The configure a call of configureController and a replacement share, made through the count of calls into the controllers.
+  private configure(controllerConstructor: Controller | ControllerConstructor): void {
     const controller = typeof controllerConstructor === 'function'
       ? new controllerConstructor() // any custom constructor arguments should be passed before using .bind(...)
       : controllerConstructor
@@ -1021,59 +1039,191 @@ export class Accessory extends EventEmitter {
 
   /**
    * This method will remove a given Controller from this accessory.
-   * The controller object will be restored to its initial state.
+   * The controller object will be restored to its initial state, its saved state is removed and its services leave the accessory.
    * Event handlers which the plugin added to an adaptive lighting or remote controller stay on that object.
    * The camera controller (and the doorbell controller) removes every event handler set up on it, and a camera ends every tier's stream within the call.
+   *
+   * A camera whose options change while it runs takes its new options through {@link replaceController} instead, which keeps its services and its saved
+   * state. A call made while HAP-NodeJS is replacing a controller of this accessory, from a listener the replacement reaches, throws.
    *
    * @param controller - The controller which should be removed from the accessory.
    */
   public removeController(controller: Controller): void {
-    const id = controller.controllerId()
+    if (this.replacing) {
+      throw this.calledInside('removeController')
+    }
 
-    const storedController = this.controllers[id]
-    if (storedController) {
-      if (storedController.controller !== controller) {
-        throw new Error(`[${this.displayName}] tried removing a controller with the id/type '${id
-        }' though provided controller isn't the same instance that is registered!`)
-      }
+    this.callControllers(() => {
+      const id = controller.controllerId()
+      const storedController = this.controllers[id]
 
-      if (isSerializableController(controller)) {
-        // this will reset the state change delegate before we call handleControllerRemoved()
-        this.controllerStorage.untrackController(controller)
-        // The controller leaves the accessory, and it alone is handed a context reading not published, before its factory reset, through the hand's guard:
-        // a failure there is logged and the removal runs on.
-        callDelegate(() => controller.handleAccessoryContext?.(this.accessoryContext(false)),
-          `[${this.displayName}] A controller failed to take its accessory's context`)
-      }
+      if (storedController) {
+        if (storedController.controller !== controller) {
+          throw new Error(`[${this.displayName}] tried removing a controller with the id/type '${id
+          }' though provided controller isn't the same instance that is registered!`)
+        }
 
-      // The factory reset runs through its own guard, and a failure there, a plugin's listener inside it among them, is logged and the removal runs on.
-      callFactoryReset(controller, this.displayName)
-      controller.handleControllerRemoved()
+        this.detachController(storedController, 'removal')
 
-      delete this.controllers[id]
-
-      if (this.activeCameraController === controller) {
-        this.activeCameraController = undefined
-      }
-
-      for (const service of Object.values(storedController.serviceMap)) {
-        if (service) {
-          this.removeService(service)
+        for (const service of Object.values(storedController.serviceMap)) {
+          if (service) {
+            this.removeService(service)
+          }
         }
       }
+
+      if (this.serializedControllers) {
+        delete this.serializedControllers[id]
+      }
+    })
+  }
+
+  /**
+   * Replaces a camera's controller configured on this accessory with another while the accessory runs, which is how a camera takes options that changed
+   * after it was constructed: build the replacement with the code that built the running camera, its new options given, and hand the accessory both.
+   * The replacement takes the running camera's place as a restart would give it, without the restart.
+   *
+   * ```ts
+   * const replacement = this.buildCamera()
+   *
+   * this.accessory.replaceController(this.camera, replacement)
+   * this.camera = replacement
+   * this.api.updatePlatformAccessories([this.accessory])
+   * ```
+   *
+   * Under Homebridge, as in the example, `this.accessory` is the platform accessory, which passes the call through where its version of Homebridge has the
+   * method.
+   *
+   * It serves a camera's controller alone, whatever the camera's form, a doorbell's among them, and a camera can become a doorbell and a doorbell a camera.
+   * What stays is what a restart keeps: the pairing, every service the replacement still has with its instance IDs, the user's settings, the motion zones
+   * and what a hub provisioned the camera with to upload its clips. What ends is what a restart ends: every open view, the open recording, every clip
+   * still uploading, every hub data stream connection, a snapshot in progress and every tier's stream, each told to the running camera's listeners within
+   * the call, and the running camera then removes every listener of its own. The replacement's listeners hear the restored values with the reason
+   * `restore`, and the replacement starts the streams HAP-NodeJS keeps running within the call, which is why a plugin attaches the replacement's
+   * listeners, and states its source away where the device cannot be reached, before the call. The configuration number moves as a restart would move
+   * it, once, at the accessory's next configuration pass.
+   *
+   * It throws, changing nothing, for a `controller` that is not the camera's controller configured on this accessory, a `replacement` that is the same
+   * object or no camera's controller, and a call made while HAP-NodeJS is calling a controller of this accessory: inside a configure, a removal or a
+   * replacement, a publish, an unpublish, a link or an unlink, a restore or a reset. Call it on a later turn there. It also throws, changing nothing, where
+   * the replacement would add a service of a type the running camera holds none of while the accessory holds one, a motion sensor of the plugin's own
+   * beside a replacement that builds its own among them: remove that service first or, where the replacement's options take one, hand it to the
+   * replacement. A service the accessory refuses past that check, above all at its limit of 100 services, throws once the running camera has left, which
+   * leaves the accessory with no camera.
+   *
+   * @param controller - The camera's controller configured on this accessory.
+   * @param replacement - The camera's controller to take its place, constructed with the camera's options as they now read.
+   */
+  public replaceController(controller: CameraController, replacement: CameraController): void {
+    if (this.controllerCalls > 0) {
+      throw this.calledInside('replaceController')
     }
 
-    if (this.serializedControllers) {
-      delete this.serializedControllers[id]
+    if (!(controller instanceof CameraController) || !(replacement instanceof CameraController) || (replacement === controller)) {
+      throw new TypeError(`[${this.displayName}] replaceController takes a camera's controller configured on the accessory and another camera's controller to `
+        + 'take its place.')
     }
+
+    const id = controller.controllerId()
+    const standing = this.controllers[id]
+
+    if (standing?.controller !== controller) {
+      throw new Error(`[${this.displayName}] replaceController was handed a camera's controller that is not the one configured on the accessory.`)
+    }
+
+    /* A type the replacement builds with an empty subtype is adopted where the running camera's map holds a service of it, and added otherwise, which
+     * the accessory refuses beside a service of that type, whatever its subtype. That refusal is made here, before the running camera leaves.
+     */
+    const held = Object.values(standing.serviceMap)
+    const added = replacement.serviceTypesWithoutSubtype().find(type => !held.some(service => service?.UUID === type.UUID)
+      && this.services.some(service => service.UUID === type.UUID))
+
+    if (added) {
+      throw new Error(`[${this.displayName}] replaceController cannot replace the camera: the replacement builds its own ${added.name} service, and the `
+        + 'accessory holds another the running camera does not. Remove that service from the accessory first or, where the replacement\'s options take one, '
+        + 'hand it to the replacement.')
+    }
+
+    this.replacing = true
+
+    try {
+      this.callControllers(() => {
+        this.detachController(standing, 'replacement')
+        // The running camera's services wait where a cached accessory's stand before its controller is configured, and the replacement restores from them.
+        this.serializedControllers = { ...this.serializedControllers, [id]: standing.serviceMap }
+
+        // A replacement whose configure throws, as one past the accessory's limit of services does, has listened on the services it adopted by then, and its
+        // teardown takes every listener of its own off them before the error goes on.
+        try {
+          this.configure(replacement)
+        } catch (error) {
+          replacement.handleControllerRemoved()
+          throw error
+        }
+      })
+    } finally {
+      this.replacing = false
+    }
+  }
+
+  /* The steps a removal and a replacement share, in the order a camera needs. The storage lets go of the controller, a removal purging its saved state and
+   * a replacement keeping it as it reads now. The controller alone is then handed a context reading not published, through the hand's guard, where a
+   * failure is logged and the call runs on, which ends a camera's views and recording within the call. A removal resets the controller after that
+   * hand, through the reset's own guard: a camera that reads out of service by then raises no tier at its reset. The controller's teardown follows, and
+   * it is unregistered and stops being the accessory's active camera.
+   */
+  private detachController({ controller }: ControllerContext, departure: 'removal' | 'replacement'): void {
+    if (isSerializableController(controller)) {
+      if (departure === 'removal') {
+        this.controllerStorage.untrackController(controller)
+      } else {
+        this.controllerStorage.releaseController(controller)
+      }
+
+      callDelegate(() => controller.handleAccessoryContext?.(this.accessoryContext(false)), `[${this.displayName}] A controller failed to take its accessory's context`)
+    }
+
+    if (departure === 'removal') {
+      callFactoryReset(controller, this.displayName)
+    }
+
+    controller.handleControllerRemoved()
+    delete this.controllers[controller.controllerId()]
+
+    if (this.activeCameraController === controller) {
+      this.activeCameraController = undefined
+    }
+  }
+
+  /**
+   * Runs a call into this accessory's controllers, counted while it runs: every configure, removal and replacement, every hand of the accessory's context,
+   * an unpairing's resets, and its controller storage's restores with the reset of one that fails go through here. {@link replaceController} refuses while
+   * the count stands above none, since a replacement made inside one leaves a camera running unregistered, a controller unrestored or the recording
+   * provisioning cleared.
+   * @param call - The call into the controllers.
+   * @private
+   */
+  callControllers(call: () => void): void {
+    this.controllerCalls++
+
+    try {
+      call()
+    } finally {
+      this.controllerCalls--
+    }
+  }
+
+  // The refusal of a call made inside the accessory's own controller work, naming the method called.
+  private calledInside(method: string): Error {
+    return new Error(`[${this.displayName}] ${method} was called while HAP-NodeJS was calling a controller of the accessory. Call it on a later turn.`)
   }
 
   /* Hands each serializable controller of this accessory the accessory's context: its Accessory Information service, its UUID, the username it is
    * published under and whether it is published, which it is while it holds a server, the username and the server read from its bridge for a bridged
    * accessory. It runs at every controller configure, at every publish once the controller storage has restored what it holds and again at the publish's
    * end, at the unpublish that drops the server, before its first wait, and at every link and unlink. A destroy hands it reading not published once its
-   * data is removed, and a controller being removed is handed it alone, reading not published, before its factory reset. A controller treats a context
-   * whose username, UUID and published state are unchanged as no change.
+   * data is removed, and a controller being removed or replaced is handed it alone, reading not published, a removed one before its factory reset. A
+   * controller treats a context whose username, UUID and published state are unchanged as no change.
    *
    * Each controller's hand is guarded, because a controller can be a plugin's own: a throw or a rejection is logged once as that controller's failure, and
    * the hand goes on to the accessory's other controllers, a bridge's to every bridged accessory after it, and its caller runs to its end. A controller
@@ -1082,11 +1232,13 @@ export class Accessory extends EventEmitter {
   private handAccessoryContext(published = (this.bridged ? this.bridge?._server : this._server) !== undefined): void {
     const context = this.accessoryContext(published)
 
-    for (const { controller } of Object.values(this.controllers)) {
-      if (isSerializableController(controller)) {
-        callDelegate(() => controller.handleAccessoryContext?.(context), `[${this.displayName}] A controller failed to take its accessory's context`)
+    this.callControllers(() => {
+      for (const { controller } of Object.values(this.controllers)) {
+        if (isSerializableController(controller)) {
+          callDelegate(() => controller.handleAccessoryContext?.(context), `[${this.displayName}] A controller failed to take its accessory's context`)
+        }
       }
-    }
+    })
   }
 
   // The context a controller of this accessory is handed, its username read from its bridge for a bridged accessory.
@@ -1105,15 +1257,17 @@ export class Accessory extends EventEmitter {
   // Resets each controller and then purges its data, controller by controller. Each reset runs through its guard: a failure is logged, and the
   // controller's purge, every later controller's reset and purge and every bridged accessory's run on.
   private handleAccessoryUnpairedForControllers(): void {
-    for (const context of Object.values(this.controllers)) {
-      const controller = context.controller
+    this.callControllers(() => {
+      for (const context of Object.values(this.controllers)) {
+        const controller = context.controller
 
-      callFactoryReset(controller, this.displayName)
+        callFactoryReset(controller, this.displayName)
 
-      if (isSerializableController(controller)) {
-        this.controllerStorage.purgeControllerData(controller)
+        if (isSerializableController(controller)) {
+          this.controllerStorage.purgeControllerData(controller)
+        }
       }
-    }
+    })
   }
 
   private handleUpdatedControllerServiceMap(originalServiceMap: ControllerServiceMap, updatedServiceMap: ControllerServiceMap, kept: Service[]) {

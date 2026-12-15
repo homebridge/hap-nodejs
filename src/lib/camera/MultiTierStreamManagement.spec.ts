@@ -7610,7 +7610,7 @@ describe('multiTierStreamManagement', () => {
   })
 })
 
-describe('a camera removed with a view at home open on its published accessory', () => {
+describe('a camera replaced or removed with a view at home open on its published accessory', () => {
   // The order each row reads: the views' ends, the streams' starts and cleanups, and the call's own marks.
   const log: string[] = []
 
@@ -7618,19 +7618,25 @@ describe('a camera removed with a view at home open on its published accessory',
     log.splice(0)
   })
 
-  /* A camera over the fixture's sensor whose delegate logs each start and its cleanup under the label given, and whose listener logs each view's end. It is
-   * torn down as the row ends.
+  /* A camera over the fixture's sensor whose delegate logs each start and its cleanup under the label given and then runs what the row hands it, keeping
+   * tier 1 running where the row says, and whose listener logs each view's end. It is torn down as the row ends.
    */
-  function camera(label: string): CameraController {
+  function camera(label: string, keepRunning = false, started: () => void = () => undefined): CameraController {
     const delegate = scriptedTierDelegate()
 
     delegate.tierDemandStarted.mockImplementation(async (stream) => {
       log.push(`${label} start ${stream.tier.id}`)
       stream.defer(() => void log.push(`${label} cleanup ${stream.tier.id}`))
+      started()
     })
 
     const made = new CameraController(capabilitiesCameraOptions({
-      videoSensors: [SENSOR],
+      videoSensors: [
+        {
+          ...SENSOR,
+          tiers: SENSOR.tiers.map(tier => keptRunning(tier, keepRunning && (tier.id === 1))),
+        },
+      ],
       streaming: { delegate },
     }))
 
@@ -7666,6 +7672,25 @@ describe('a camera removed with a view at home open on its published accessory',
     return status
   }
 
+  it('tells the view\'s end to the running camera inside a replacement, and ends its stream before the replacement starts the tier', async () => {
+    const first = camera('first')
+    const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
+
+    expect(await viewed(first, accessory)).toBe(RTPStreamingStatus.SUCCESS)
+
+    log.push('call')
+    accessory.replaceController(first, camera('second', true))
+    log.push('returned')
+
+    expect(log.slice(log.indexOf('call'))).toEqual([
+      'call',
+      'first live-view-ended',
+      'first cleanup 1',
+      'second start 1',
+      'returned',
+    ])
+  })
+
   it('tells the view\'s end, then ends its stream, before a removal returns', async () => {
     const first = camera('first')
     const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
@@ -7682,5 +7707,59 @@ describe('a camera removed with a view at home open on its published accessory',
       'first cleanup 1',
       'returned',
     ])
+  })
+
+  it('refuses a replacement, a configure and a removal inside the view\'s end a replacement tells, and the replacement stands', async () => {
+    const first = camera('first')
+    const second = camera('second')
+    const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
+
+    expect(await viewed(first, accessory)).toBe(RTPStreamingStatus.SUCCESS)
+    const refusals: string[] = []
+    const attempt = (call: () => void): void => {
+      try {
+        call()
+      } catch (error) {
+        refusals.push((error as Error).message.replace(/^\[.*?\] /, ''))
+      }
+    }
+
+    first.on('live-view-ended', () => {
+      attempt(() => accessory.replaceController(second, camera('third')))
+      attempt(() => accessory.configureController(camera('fourth')))
+      attempt(() => accessory.removeController(first))
+    })
+    accessory.replaceController(first, second)
+
+    expect(refusals).toEqual(['replaceController', 'configureController', 'removeController'].map(method => `${method} was called while HAP-NodeJS was calling `
+      + 'a controller of the accessory. Call it on a later turn.'))
+    // @ts-expect-error: private access
+    expect(accessory.activeCameraController).toBe(second)
+  })
+
+  it('allows a replacement inside the tier\'s start a view\'s Start raised, which prints nothing a turn later', async () => {
+    const warn = vi.spyOn(console, 'warn')
+    const error = vi.spyOn(console, 'error')
+    const second = camera('second')
+    const thrown: unknown[] = []
+    const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
+    // The view's start of its tier replaces the camera, a call of the plugin's made outside every call HAP-NodeJS makes into a controller.
+    const first = camera('first', false, () => {
+      try {
+        accessory.replaceController(first, second)
+      } catch (cause) {
+        thrown.push(cause)
+      }
+    })
+
+    // The hub's Start reads its session unknown, since the session left with the camera within the start.
+    expect(await viewed(first, accessory)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
+    await new Promise(resolve => setImmediate(resolve))
+    await settle()
+
+    expect(thrown).toEqual([])
+    // @ts-expect-error: private access
+    expect(accessory.activeCameraController).toBe(second)
+    expect([warn.mock.calls, error.mock.calls]).toEqual([[], []])
   })
 })

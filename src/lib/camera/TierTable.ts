@@ -1196,7 +1196,8 @@ export class TierDemand implements TierStream {
 
   /**
    * Ends the demand at once, whatever still holds it, as the camera that raised it is torn down: every cleanup a start registered is called in that turn,
-   * after the teardown's parts have told each view's end. A demand ended already changes nothing.
+   * after the teardown's parts have told each view's end, and before a camera built over the same services starts the tier again. A demand ended already
+   * changes nothing.
    */
   close(): void {
     if (this.state !== 'ended') {
@@ -1967,7 +1968,8 @@ export class TierTable {
 
   /**
    * Ends every video tier's demand at once, as the camera that holds the table is torn down, rather than as the holds its teardown released let go of each
-   * in later turns: the call that tears the camera down then returns after the last stream's cleanup.
+   * in later turns: the call that tears the camera down then returns after the last stream's cleanup, and a camera built over the same services in the same
+   * turn starts each tier after it.
    */
   close(): void {
     for (const tier of this.videoTiers.values()) {
