@@ -51,6 +51,9 @@ export class ControllerStorage {
   private loadCompleted = false
 
   private trackedControllers: SerializableController[] = [] // used to track controllers before data was loaded from disk
+  // The ids of the controllers restored while the load's walk runs, a controller configured inside another's restore among them, which the walk's end
+  // reads to mark the data no controller took. It stands only for the walk.
+  private restoredControllers?: ControllerIdentifier[]
   private controllerData: Record<ControllerIdentifier, ControllerData> = {}
   private restoredAccessories?: Record<string, StoredControllerData[]> // indexed by accessory UUID
 
@@ -236,6 +239,8 @@ export class ControllerStorage {
 
     const controllerData = this.controllerData[controller.controllerId()]
 
+    this.restoredControllers?.push(controller.controllerId())
+
     hksvDebug('restoreController acc=%s ctrl=%s hasStoredData=%s',
       this.accessoryUUID, controller.controllerId(), !!controllerData)
 
@@ -288,17 +293,21 @@ export class ControllerStorage {
       }
     }
 
+    /* Each controller leaves the tracking list as its restore begins, which empties the list by the walk's end and keeps the walk right where a plugin
+     * removes or configures a controller inside a restore: a removed controller is off the list, whether restored already or never, and one configured
+     * meanwhile is restored at once and counted among the restored.
+     */
     const restoredControllers: ControllerIdentifier[] = []
+    this.restoredControllers = restoredControllers
     this.restoring = true
     try {
-      for (const controller of this.trackedControllers) {
+      for (let controller = this.trackedControllers.shift(); controller; controller = this.trackedControllers.shift()) {
         this.restoreController(controller)
-        restoredControllers.push(controller.controllerId())
       }
     } finally {
       this.restoring = false
+      this.restoredControllers = undefined
     }
-    this.trackedControllers.splice(0, this.trackedControllers.length) // clear tracking list
 
     let purgedData = false
     for (const [id, data] of Object.entries(this.controllerData)) {
