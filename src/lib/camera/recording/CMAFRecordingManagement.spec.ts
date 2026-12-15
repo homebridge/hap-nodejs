@@ -1,5 +1,6 @@
 import type { MockInstance } from 'vitest'
 
+import type { ScriptedTierDelegate } from '../../../test-utils/cameraFixtures.js'
 import type { MockIngestAnswer, MockIngestRequest, MockIngestServerOptions } from '../../../test-utils/MockIngestServer.js'
 import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 import type { SealedStart } from '../../../test-utils/sealedValues.js'
@@ -8592,10 +8593,15 @@ describe('cMAFRecordingManagement', () => {
 
     /* A camera with the capabilities block over the fixtures' video sensors that records its first sensor's best tier alone from its camera buffer,
      * buffered at the prebuffer given, and with none given on demand, its recorded tier marked keepRunning: a running tier whose buffer spans nothing.
-     * Beside it, the stream its recorded tier's demand handed out, which a row writes as fragmented MP4. Given a shouldRecord, the camera asks it.
+     * Given false, the tier is on demand and nothing keeps it running, which means a hub's open raises its start. Beside it, its scripted streaming
+     * delegate and the stream its recorded tier's demand handed out, which a row writes as fragmented MP4. Given a shouldRecord, the camera asks it.
      */
-    function wiredCamera(prebuffer?: number, shouldRecord?: CameraBufferRecordingOptions['shouldRecord']): { camera: CameraController, tier: () => TierStream } {
-      const { options, stream } = bufferCamera({ prebuffer: prebuffer ?? false, shouldRecord })
+    function wiredCamera(prebuffer?: number | false, shouldRecord?: CameraBufferRecordingOptions['shouldRecord']): {
+      camera: CameraController
+      delegate: ScriptedTierDelegate
+      tier: () => TierStream
+    } {
+      const { delegate, options, stream } = bufferCamera({ prebuffer: prebuffer ?? false, shouldRecord })
       const [recordedSensor] = options.cameraCapabilities.videoSensors
 
       recordedSensor.tiers = recordingUses([1])
@@ -8608,7 +8614,7 @@ describe('cMAFRecordingManagement', () => {
 
       cameras.push(camera)
 
-      return { camera, tier: stream }
+      return { camera, delegate, tier: stream }
     }
 
     // A legacy camera without the block, recording through the delegate given with the legacy recording options.
@@ -10021,6 +10027,111 @@ describe('cMAFRecordingManagement', () => {
       expect(clip.management.clips.size).toBe(0)
       expect(setItem).not.toHaveBeenCalled()
       expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toBeUndefined()
+    })
+
+    describe('a camera replaced on its published accessory', () => {
+      it('ends its open recording as cancelled inside the call, told to the running camera\'s listener before the call returns', async () => {
+        const { camera, tier } = wiredCamera()
+        const accessory = await publishedWith(camera)
+        const log: string[] = []
+
+        camera.on('recording-started', () => void log.push('started'))
+        camera.on('recording-ended', ({ outcome }) => void log.push(`ended ${outcome}`))
+        await pull(camera, tier)
+        log.push('call')
+        accessory.replaceController(camera, wiredCamera().camera)
+        log.push('returned')
+
+        expect(log).toEqual([
+          'started',
+          'call',
+          'ended cancelled',
+          'returned',
+        ])
+      })
+
+      it('ends a clip still uploading inside the call, its upload canceled before the call returns, and the replacement loads the record, its marks raised '
+        + 'as at a restart', async () => {
+        const open = vi.spyOn(IngestSession, 'open')
+
+        await using clip = await wiredClip({
+          answer: answers({
+            'session_1/high/segment_1001.m4s': [
+              { hold: true },
+            ],
+          }),
+        })
+
+        await stream(clip)
+        await judge(clip, 0)
+        await startAt(clip, placeOf(clip, 0))
+        await eventually(() => expect(paths(clip)).toContain('session_1/high/segment_1001.m4s'))
+
+        const entry = RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)!
+        const sessions = await Promise.all(open.mock.results.map(async ({ value }) => await (value as Promise<IngestSession>)))
+        const replacement = wiredCamera().camera
+
+        clip.accessory.replaceController(clip.camera, replacement)
+
+        // @ts-expect-error: private access
+        expect(sessions.map(session => session.failure?.message)).toEqual(sessions.map(() => 'The ingest session was canceled.'))
+        // @ts-expect-error: private access
+        await eventually(() => expect(sessions.every(session => session.session.destroyed)).toBe(true))
+        // The credential, the Camera Key and the publishing point stay, and the replacement raises the marks as a restart raises them.
+        expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toStrictEqual({
+          ...entry,
+          clipMark: entry.clipMark! + 16n,
+          sequenceMark: entry.sequenceMark! + SKIP_AHEAD,
+        })
+        expect(await read(managementOf(replacement), Characteristic.CameraRecordingPublishingPoint, clip.connection)).not.toBe('')
+      })
+
+      it('ends a hub\'s data stream connection inside the call, and the hub\'s next connection reaches the replacement\'s', async () => {
+        const { camera } = wiredCamera()
+        const accessory = await publishedWith(camera)
+        const replacement = wiredCamera().camera
+        const client = await DataStreamClient.connect(camera.recordingManagement!.dataStreamManagement)
+
+        await settle()
+
+        expect(client.socket.end).not.toHaveBeenCalled()
+
+        accessory.replaceController(camera, replacement)
+
+        expect(client.socket.end).toHaveBeenCalledOnce()
+
+        client.closeSocket()
+
+        const next = await DataStreamClient.connect(replacement.recordingManagement!.dataStreamManagement)
+
+        expect(next.answerTo(1)?.header).toMatchObject({ protocol: 'control', response: 'hello', status: 0 })
+      })
+
+      it('allows a replacement inside the start of a tier on demand that a hub\'s recording open raised, which prints nothing a turn later', async () => {
+        const warn = vi.spyOn(console, 'warn')
+        const error = vi.spyOn(console, 'error')
+        const { camera, delegate } = wiredCamera(false)
+        const replacement = wiredCamera(false).camera
+        const accessory = await publishedWith(camera)
+        const thrown: unknown[] = []
+
+        delegate.tierDemandStarted.mockImplementationOnce(async () => {
+          try {
+            accessory.replaceController(camera, replacement)
+          } catch (cause) {
+            thrown.push(cause)
+          }
+        })
+        await pull(camera)
+        await new Promise(resolve => setImmediate(resolve))
+        await settle()
+
+        expect(streamsOf(delegate).map(({ reason }) => reason)).toEqual(['recording'])
+        expect(thrown).toEqual([])
+        // @ts-expect-error: private access
+        expect(accessory.activeCameraController).toBe(replacement)
+        expect([warn.mock.calls, error.mock.calls]).toEqual([[], []])
+      })
     })
   })
 })

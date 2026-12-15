@@ -27,7 +27,7 @@ import type {
 import { Buffer } from 'node:buffer'
 import { getEventListeners } from 'node:events'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import * as hap from '../../index.js'
 import {
@@ -48,7 +48,7 @@ import {
 import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
 import { detachedReporter, problemsOf } from '../../test-utils/reporterFixtures.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
-import { Accessory } from '../Accessory.js'
+import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { CameraController, CameraControllerEvents, DoorbellController } from '../controller/index.js'
 import { HAPStatus } from '../HAPServer.js'
@@ -3450,5 +3450,46 @@ describe('webRTCStreamManagement', () => {
       expect(ended).toHaveBeenCalledOnce()
       expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, reporter)
     })
+
+    it('tells the running camera\'s listeners of the end of a view from away inside a replacement on its published accessory, before the call returns',
+      async () => {
+        const camera = wiredCamera()
+        const accessory = new Accessory('Camera', uuid.generate('webrtc stream management replaced camera'))
+        const log: unknown[] = []
+
+        accessory.configureController(camera)
+        onTestFinished(async () => {
+          await accessory.destroy()
+        })
+        await accessory.publish({
+          advertiser: MDNSAdvertiser.BONJOUR,
+          category: Categories.CAMERA,
+          pincode: '031-45-154',
+          username: NUMBERED_USERNAME,
+        })
+
+        const first = accessory.getServiceById(Service.CameraWebRTCStreamManagement, FIRST_SENSOR.uuid.toLowerCase()) as CameraWebRTCStreamManagement
+        const sessionIdentifier = await connect(first, buildEmitterConnection())
+        const reporter = reporterOf(camera)
+
+        camera.on(CameraControllerEvents.LIVE_VIEW_ENDED, view => void log.push(view))
+        log.push('call')
+        accessory.replaceController(camera, wiredCamera())
+        log.push('returned')
+
+        expect(log).toStrictEqual([
+          'call',
+          {
+            sensorUUID: FIRST_SENSOR.uuid.toLowerCase(),
+            sessionIdentifier,
+            where: 'away',
+          },
+          'returned',
+        ])
+
+        await settle()
+
+        expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, reporter)
+      })
   })
 })
