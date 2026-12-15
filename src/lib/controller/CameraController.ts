@@ -2886,6 +2886,12 @@ export class CameraController extends EventEmitter implements SerializableContro
 
     // The stack releases every part in reverse order, the policy last, and a new stack and policy follow. A controller configured again starts over.
     this.ownership.dispose()
+
+    // Every tier's demand then ends in this turn, after the parts told each view's end, which means each stream's cleanup comes before a removal returns.
+    for (const table of this.tierTables.values()) {
+      table.close()
+    }
+
     this.ownership = new DisposableStack()
     this.operatingMode = this.createOperatingModePolicy()
 
