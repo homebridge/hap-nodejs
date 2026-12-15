@@ -1,5 +1,5 @@
 /* global NodeJS */
-import type { CharacteristicValue, SessionIdentifier } from '../../types.js'
+import type { SessionIdentifier } from '../../types.js'
 import type {
   CameraRecordingConfiguration,
   CameraRecordingOptions,
@@ -29,7 +29,7 @@ import type {
   ValidatedVideoSensors,
 } from '../camera/StreamingOptions.js'
 import type { WebRTCStreamingOptions, WebRTCStreamManagementOptions, WebRTCStreamManagementState } from '../camera/WebRTCStreamManagement.js'
-import type { CharacteristicChange, CharacteristicGetCallback, CharacteristicSetCallback } from '../Characteristic.js'
+import type { CharacteristicChange } from '../Characteristic.js'
 import type { HDSProtocolSpecificErrorReason } from '../datastream/index.js'
 import type {
   CameraCapabilities,
@@ -88,6 +88,7 @@ import { DisposableStack } from '../util/disposableStack.js'
 import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { onAbort } from '../util/onAbort.js'
+import { onCharacteristic } from '../util/onCharacteristic.js'
 import { isThenable, logDelegateFailure } from '../util/promise-utils.js'
 import { guardValues } from '../util/valueGuard.js'
 import { DefaultControllerType } from './Controller.js'
@@ -2286,60 +2287,63 @@ export class CameraController extends EventEmitter implements SerializableContro
   configureServices(): void {
     /* A HomeKit write of Mute on a camera with the block answers first, since the characteristic takes the written value inside the callback, and then
      * calls the mute's one setter, which finds the characteristic holding the value and writes nothing: the write fires its one change before its one
-     * event. A legacy camera's write assigns the field and answers.
+     * event. A legacy camera's write assigns the field and answers. The ownership stack releases each handler at a removal, since a controller built later
+     * over the same services adds its own.
      */
     if (this.microphoneService) {
-      this.microphoneService.getCharacteristic(Characteristic.Mute)
-        .on(CharacteristicEventTypes.GET, (callback: CharacteristicGetCallback) => {
-          callback(undefined, this.microphoneMuted)
-        })
-        .on(CharacteristicEventTypes.SET, (value: CharacteristicValue, callback: CharacteristicSetCallback) => {
-          if (this.legacy) {
-            this.microphoneMuted = value as boolean
-            callback()
-          } else {
-            callback()
-            this.muteMicrophone(value as boolean)
-          }
+      const mute = this.microphoneService.getCharacteristic(Characteristic.Mute)
+      const volume = this.microphoneService.getCharacteristic(Characteristic.Volume)
 
-          this.emitMicrophoneChange()
-        })
-      this.microphoneService.getCharacteristic(Characteristic.Volume)
-        .on(CharacteristicEventTypes.GET, (callback: CharacteristicGetCallback) => {
-          callback(undefined, this.microphoneVolume)
-        })
-        .on(CharacteristicEventTypes.SET, (value: CharacteristicValue, callback: CharacteristicSetCallback) => {
-          this.microphoneVolume = value as number
+      this.ownership.use(onCharacteristic(mute, CharacteristicEventTypes.GET, (callback) => {
+        callback(undefined, this.microphoneMuted)
+      }))
+      this.ownership.use(onCharacteristic(mute, CharacteristicEventTypes.SET, (value, callback) => {
+        if (this.legacy) {
+          this.microphoneMuted = value as boolean
           callback()
-          this.emitMicrophoneChange()
-        })
+        } else {
+          callback()
+          this.muteMicrophone(value as boolean)
+        }
+
+        this.emitMicrophoneChange()
+      }))
+      this.ownership.use(onCharacteristic(volume, CharacteristicEventTypes.GET, (callback) => {
+        callback(undefined, this.microphoneVolume)
+      }))
+      this.ownership.use(onCharacteristic(volume, CharacteristicEventTypes.SET, (value, callback) => {
+        this.microphoneVolume = value as number
+        callback()
+        this.emitMicrophoneChange()
+      }))
     }
 
     if (this.speakerService) {
-      this.speakerService.getCharacteristic(Characteristic.Mute)
-        .on(CharacteristicEventTypes.GET, (callback: CharacteristicGetCallback) => {
-          callback(undefined, this.speakerMuted)
-        })
-        .on(CharacteristicEventTypes.SET, (value: CharacteristicValue, callback: CharacteristicSetCallback) => {
-          if (this.legacy) {
-            this.speakerMuted = value as boolean
-            callback()
-          } else {
-            callback()
-            this.muteSpeaker(value as boolean)
-          }
+      const mute = this.speakerService.getCharacteristic(Characteristic.Mute)
+      const volume = this.speakerService.getCharacteristic(Characteristic.Volume)
 
-          this.emitSpeakerChange()
-        })
-      this.speakerService.getCharacteristic(Characteristic.Volume)
-        .on(CharacteristicEventTypes.GET, (callback: CharacteristicGetCallback) => {
-          callback(undefined, this.speakerVolume)
-        })
-        .on(CharacteristicEventTypes.SET, (value: CharacteristicValue, callback: CharacteristicSetCallback) => {
-          this.speakerVolume = value as number
+      this.ownership.use(onCharacteristic(mute, CharacteristicEventTypes.GET, (callback) => {
+        callback(undefined, this.speakerMuted)
+      }))
+      this.ownership.use(onCharacteristic(mute, CharacteristicEventTypes.SET, (value, callback) => {
+        if (this.legacy) {
+          this.speakerMuted = value as boolean
           callback()
-          this.emitSpeakerChange()
-        })
+        } else {
+          callback()
+          this.muteSpeaker(value as boolean)
+        }
+
+        this.emitSpeakerChange()
+      }))
+      this.ownership.use(onCharacteristic(volume, CharacteristicEventTypes.GET, (callback) => {
+        callback(undefined, this.speakerVolume)
+      }))
+      this.ownership.use(onCharacteristic(volume, CharacteristicEventTypes.SET, (value, callback) => {
+        this.speakerVolume = value as number
+        callback()
+        this.emitSpeakerChange()
+      }))
     }
 
     /* The sensors' Status Active follows HomeKit Camera Active: through the recording management, which holds the sensors, on a camera that records, and

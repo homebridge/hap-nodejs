@@ -20,6 +20,7 @@ import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
+import { onCharacteristic } from '../util/onCharacteristic.js'
 import * as tlv from '../util/tlv.js'
 import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import { DataStreamServer } from './DataStreamServer.js'
@@ -78,7 +79,7 @@ export class DataStreamManagement {
 
   private readonly supportedDataStreamTransportConfiguration: string
 
-  // What destroy releases: the data stream server, adopted last so it is destroyed first and refuses every write still waiting for its port, then every
+  // What destroy releases: the data stream server, adopted last so it is destroyed first and refuses every write still waiting for its port, then its
   // Setup Data Stream Transport write listener and every answer the characteristic holds for its writers.
   private readonly stack = new DisposableStack()
 
@@ -249,15 +250,14 @@ export class DataStreamManagement {
   private setupServiceHandlers() {
     const setupDataStreamTransport = this.dataStreamTransportManagementService.getCharacteristic(Characteristic.SetupDataStreamTransport)
 
-    this.stack.defer(() => setupDataStreamTransport.removeAllListeners(CharacteristicEventTypes.SET).releaseTransientAnswers())
-    setupDataStreamTransport
-      .on(CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
-        if (!connection) {
-          debug('Set event handler for SetupDataStreamTransport cannot be called from plugin! Connection undefined!')
-          callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
-          return
-        }
-        this.handleSetupDataStreamTransportWrite(value, callback, connection)
-      })
+    this.stack.defer(() => setupDataStreamTransport.releaseTransientAnswers())
+    this.stack.use(onCharacteristic(setupDataStreamTransport, CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
+      if (!connection) {
+        debug('Set event handler for SetupDataStreamTransport cannot be called from plugin! Connection undefined!')
+        callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        return
+      }
+      this.handleSetupDataStreamTransportWrite(value, callback, connection)
+    }))
   }
 }

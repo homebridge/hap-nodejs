@@ -1312,16 +1312,19 @@ describe('camera controller characterization', () => {
       expect(accessory.controllerStorage.controllerData.camera).toBeUndefined()
     })
 
-    it('serves the selected configuration of a stream the camera removed', async () => {
+    it('leaves no listener of a stream the camera removed, a read of its selected configuration reaching the characteristic alone', async () => {
       const accessory = new Accessory('Camera', uuid.generate('camera-characterization-removed-stream'))
       const camera = new CameraController(legacyOptions())
       accessory.configureController(camera)
       const stream = camera.streamManagements[0]
+      const selected = stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
 
       accessory.removeController(camera)
       stream.selectedConfiguration = 'selected'
 
-      await expect(stream.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration).handleGetRequest()).resolves.toBe('selected')
+      await expect(selected.handleGetRequest()).resolves.toBe(selected.value)
+      expect(selected.value).not.toBe('selected')
+      expect([CharacteristicEventTypes.GET, CharacteristicEventTypes.SET].map(event => selected.listenerCount(event))).toEqual([0, 0])
     })
 
     it('keeps the record purged while a removed camera resets', () => {

@@ -18,11 +18,13 @@ import { Access, Characteristic, CharacteristicEventTypes } from '../Characteris
 import { CameraController } from '../controller/CameraController.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { once } from '../util/once.js'
+import { onCharacteristic } from '../util/onCharacteristic.js'
 import { callDelegate, logDelegateFailure } from '../util/promise-utils.js'
 import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../util/request-util.js'
 import * as tlv from '../util/tlv.js'
@@ -556,6 +558,12 @@ export class RTPStreamManagement {
    */
   private readonly streamingDisabled?: () => boolean
 
+  /**
+   * Every listener the management adds to its service, which it may have adopted, released at its destroy: a management built later over the same service
+   * is the only one that answers it.
+   */
+  private readonly listeners = new DisposableStack()
+
   constructor(
     id: number,
     options: CameraStreamingOptions,
@@ -677,12 +685,17 @@ export class RTPStreamManagement {
     guardedUpdate(this.service.getCharacteristic(Characteristic.Active), true)
   }
 
+  /**
+   * Ends a live session, telling its delegate STOP, releases every answer Setup Endpoints holds and then, the session ended, every listener the management
+   * added to its service, which a later management may adopt.
+   */
   public destroy(): void {
     if (this.activeConnection) {
       this._handleStopStream()
     }
 
     this.releaseSetupEndpointsAnswers()
+    this.listeners.dispose()
   }
 
   private constructService(id: number): CameraRTPStreamManagement {
@@ -701,17 +714,18 @@ export class RTPStreamManagement {
       this.service.setCharacteristic(Characteristic.Active, true)
     }
     // The release comes before the state-change delegate, whose throw would otherwise leave a disabled stream's answers held.
-    this.service.getCharacteristic(Characteristic.Active)
-      .on(CharacteristicEventTypes.CHANGE, () => {
-        if (this.streamingIsDisabled()) {
-          this.releaseSetupEndpointsAnswers()
-        }
+    const active = this.service.getCharacteristic(Characteristic.Active)
 
-        this.stateChangeDelegate?.()
-      })
-      .setProps({
-        adminOnlyAccess: [Access.WRITE],
-      })
+    this.listeners.use(onCharacteristic(active, CharacteristicEventTypes.CHANGE, () => {
+      if (this.streamingIsDisabled()) {
+        this.releaseSetupEndpointsAnswers()
+      }
+
+      this.stateChangeDelegate?.()
+    }))
+    active.setProps({
+      adminOnlyAccess: [Access.WRITE],
+    })
 
     // ensure that configurations are up-to-date and reflected in the characteristic values
     this.service.setCharacteristic(Characteristic.SupportedRTPConfiguration, this.supportedRTPConfiguration)
@@ -720,35 +734,37 @@ export class RTPStreamManagement {
 
     this._updateStreamStatus(StreamingStatus.AVAILABLE) // reset streaming status to available
 
-    this.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
-      .on(CharacteristicEventTypes.GET, (callback) => {
-        if (this.streamingIsDisabled()) {
-          callback(null, tlv.encode(
-            SelectedRTPStreamConfigurationTypes.SESSION_CONTROL, tlv.encode(
-              SessionControlTypes.COMMAND, SessionControlCommand.SUSPEND_SESSION,
-            ),
-          ).toString('base64'))
-          return
-        }
+    const selected = this.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
 
-        callback(null, this.selectedConfiguration)
-      })
-      .on(CharacteristicEventTypes.SET, this._handleSelectedStreamConfigurationWrite.bind(this))
+    this.listeners.use(onCharacteristic(selected, CharacteristicEventTypes.GET, (callback) => {
+      if (this.streamingIsDisabled()) {
+        callback(null, tlv.encode(
+          SelectedRTPStreamConfigurationTypes.SESSION_CONTROL, tlv.encode(
+            SessionControlTypes.COMMAND, SessionControlCommand.SUSPEND_SESSION,
+          ),
+        ).toString('base64'))
+        return
+      }
+
+      callback(null, this.selectedConfiguration)
+    }))
+    this.listeners.use(onCharacteristic(selected, CharacteristicEventTypes.SET, this._handleSelectedStreamConfigurationWrite.bind(this)))
 
     // Setup Endpoints is transient and sensitive by its definition: a writer's answer is held for it and served ahead of this listener, which every
     // other read reaches.
-    this.service.getCharacteristic(Characteristic.SetupEndpoints)
-      .on(CharacteristicEventTypes.GET, (callback) => {
-        callback(null, SETUP_ENDPOINTS_ERROR)
-      })
-      .on(CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
-        if (!connection) {
-          debug('Set event handler for SetupEndpoints cannot be called from plugin. Connection undefined!')
-          callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
-          return
-        }
-        this.handleSetupEndpoints(value, callback, connection)
-      })
+    const setupEndpoints = this.service.getCharacteristic(Characteristic.SetupEndpoints)
+
+    this.listeners.use(onCharacteristic(setupEndpoints, CharacteristicEventTypes.GET, (callback) => {
+      callback(null, SETUP_ENDPOINTS_ERROR)
+    }))
+    this.listeners.use(onCharacteristic(setupEndpoints, CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
+      if (!connection) {
+        debug('Set event handler for SetupEndpoints cannot be called from plugin. Connection undefined!')
+        callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        return
+      }
+      this.handleSetupEndpoints(value, callback, connection)
+    }))
   }
 
   private handleSessionClosed(): void { // called when the streaming was ended or aborted and needs to be cleaned up
