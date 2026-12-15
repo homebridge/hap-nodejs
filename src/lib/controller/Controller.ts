@@ -68,7 +68,7 @@ export interface ControllerAccessoryContext {
   readonly accessoryUUID: string
   /**
    * Whether the accessory the controller is configured on is published, which for a bridged accessory is whether its bridge is published. It reads false in
-   * every context a destroy of the accessory, or of its bridge, hands, and in the context a controller being removed is handed.
+   * every context a destroy of the accessory, or of its bridge, hands, and in the context a controller being removed or replaced is handed.
    */
   readonly published: boolean
   /**
@@ -152,15 +152,17 @@ export interface Controller<M extends ControllerServiceMap = ControllerServiceMa
   configureServices(): void
 
   /**
-   * This method is called once the Controller is removed from the accessory.
+   * This method is called once the Controller is removed from the accessory, or replaced by another through {@link Accessory.replaceController}.
    * The controller MUST reset everything to its initial state (just as it would have been constructed freshly)
    * from the constructor.
    * Adding the Controller back to an accessory after it was removed MUST be supported!
    * If the controller is a {@link SerializableController} it MUST NOT call the {@link StateChangeDelegate}
    * as a result of a call to this method.
    *
-   * All services contained in the {@link ControllerServiceMap} returned by {@link constructServices}
-   * will be automatically removed from the Accessory. The Controller MUST remove any references to those services.
+   * At a removal, all services contained in the {@link ControllerServiceMap} returned by {@link constructServices}
+   * will be automatically removed from the Accessory. A camera's controller, the only one a replacement reaches, leaves them at a replacement to the
+   * controller that takes its place, which is why it MUST release every listener it added to them. Either way the Controller MUST remove any references to
+   * those services.
    */
   handleControllerRemoved(): void
 
@@ -168,7 +170,8 @@ export interface Controller<M extends ControllerServiceMap = ControllerServiceMa
    * This method is called to signal a factory reset of the controller and its services and characteristics.
    * A controller MUST reset any configuration or states to default values.
    *
-   * This method is called once the accessory gets unpaired or the Controller gets removed from the Accessory.
+   * This method is called once the accessory gets unpaired or the Controller gets removed from the Accessory. A replacement through
+   * {@link Accessory.replaceController} resets nothing.
    */
   handleFactoryReset?(): void
 
@@ -220,7 +223,8 @@ export interface SerializableController<M extends ControllerServiceMap = Control
   /**
    * This method is called with the context of the accessory the controller is configured on: at every configure of a controller on the accessory; at every
    * publish of the accessory, or of its bridge, once its controller storage has restored what it holds, and again at the end of that publish; at the
-   * unpublish that follows it; at every link to or unlink from a bridge; at a destroy; and at the controller's own removal, before its factory reset.
+   * unpublish that follows it; at every link to or unlink from a bridge; at a destroy; at the controller's own removal, before its factory reset; and at its
+   * replacement through {@link Accessory.replaceController}, reading not published as at a removal.
    * Because the calls repeat, a context whose username, UUID and `published` are unchanged means no change.
    * A context carrying a username is handed only once the accessory's controller storage has restored the controller, which means the first one is the point at
    * which the controller's restore has completed. A bridged accessory's context carries its bridge's username.

@@ -1,5 +1,5 @@
 /* global NodeJS */
-import type { SessionIdentifier } from '../../types.js'
+import type { SessionIdentifier, WithUUID } from '../../types.js'
 import type {
   CameraRecordingConfiguration,
   CameraRecordingOptions,
@@ -390,7 +390,7 @@ export interface CameraSensorOptions {
    * is off, which means that motion is never stored and never sent to a hub. A plugin keeps the Motion Enabled the controller adds, because one
    * it replaces with a fresh characteristic becomes the switch's source at that characteristic's value, with no `operating-mode-change` event. The
    * controller added Contributing Sensors and Motion Enabled when the camera ran with the block, and it removes them from any motion sensor, a plugin's
-   * own among them, when the camera returns without the block at a restart.
+   * own among them, when the camera returns without the block at a restart or a replacement.
    *
    * The controller takes this sensor once, as it is configured, and follows no sensor removed from its accessory or added in its place. A plugin
    * keeps the sensor it gave for the controller's life. On a camera with the block the same holds for the sensor's
@@ -1095,8 +1095,8 @@ export interface CameraRecordingStart {
  *
  * - `ended`: the hub acknowledged the recording's end or closed it normally.
  * - `cancelled`: the hub closed it as not allowed, or the camera ended it as recording stopped being allowed or the camera went out of service, at a
- *   factory reset or at the controller's removal. A close of the segment in progress that fails as the source is stated away still ends the recording
- *   `cancelled`, without that segment, its failure raised as a `library-failure` problem.
+ *   factory reset, at the controller's removal or at its replacement. A close of the segment in progress that fails as the source is stated away still
+ *   ends the recording `cancelled`, without that segment, its failure raised as a `library-failure` problem.
  * - `gap`: the served tier handed over no picture for the long-gap time of 10 seconds, or of 30 seconds from its source being stated reconnecting,
  *   the recording ending after its segment in progress.
  * - `failed`: a track the recording carries changed its codec description, the recording ending after its segment in progress, a ceiling of the camera
@@ -1211,6 +1211,9 @@ export declare interface CameraController {
 
 /**
  * Everything needed to expose a HomeKit Camera.
+ *
+ * Its options are read as it is constructed. A camera whose options change while it runs is constructed again with the new options and handed to
+ * {@link Accessory.replaceController}, which keeps its pairing, its services and the user's settings.
  *
  * @group Camera
  */
@@ -1971,6 +1974,52 @@ export class CameraController extends EventEmitter implements SerializableContro
     }
 
     return services
+  }
+
+  /**
+   * The type of every service the camera builds with an empty subtype, by the rules its construct and its restore share: each sensor its options build, its
+   * Microphone and Speaker where it publishes them, the recording services where it records, the capabilities block's own services where it has the block,
+   * and the HKSV3 recording services where it records with the block. The accessory refuses a replacement that would add one of these beside a service of
+   * the same type it already holds, before the running camera leaves.
+   * @private
+   */
+  serviceTypesWithoutSubtype(): WithUUID<typeof Service>[] {
+    const { bufferRecording, recording, sensorOptions, sensorRegistry } = this
+    const records = (recording !== undefined) || (bufferRecording !== undefined)
+    const built: readonly (readonly [boolean, readonly WithUUID<typeof Service>[]])[] = [
+      [
+        sensorOptions?.motion === true,
+        [Service.MotionSensor],
+      ],
+      [
+        sensorOptions?.occupancy === true,
+        [Service.OccupancySensor],
+      ],
+      [
+        this.microphoneWanted(),
+        [Service.Microphone],
+      ],
+      [
+        this.speakerWanted(),
+        [Service.Speaker],
+      ],
+      [
+        records,
+        [Service.CameraRecordingManagement, Service.CameraOperatingMode, Service.DataStreamTransportManagement],
+      ],
+      [
+        sensorRegistry !== undefined,
+        [Service.CameraCapabilities, Service.CameraGlobalOperatingMode],
+      ],
+      [
+        (sensorRegistry !== undefined) && (bufferRecording !== undefined),
+        [Service.CameraBufferManagement, Service.CameraClientCertificateManagement, Service.CameraKeyManagement],
+      ],
+    ]
+
+    return built.flatMap(([builds, types]) => builds
+      ? types
+      : [])
   }
 
   protected _initWithServices(serviceMap: CameraControllerServiceMap): { serviceMap: CameraControllerServiceMap, updated: boolean } {
@@ -2887,7 +2936,8 @@ export class CameraController extends EventEmitter implements SerializableContro
     // The stack releases every part in reverse order, the policy last, and a new stack and policy follow. A controller configured again starts over.
     this.ownership.dispose()
 
-    // Every tier's demand then ends in this turn, after the parts told each view's end, which means each stream's cleanup comes before a removal returns.
+    // Every tier's demand then ends in this turn, after the parts told each view's end, which means each stream's cleanup comes before a camera configured
+    // over the same services in this turn starts the tier, and before a removal returns.
     for (const table of this.tierTables.values()) {
       table.close()
     }

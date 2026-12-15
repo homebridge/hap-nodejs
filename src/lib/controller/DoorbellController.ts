@@ -1,3 +1,4 @@
+import type { WithUUID } from '../../types.js'
 import type { Doorbell } from '../definitions/index.js'
 import type { CameraControllerOptions, CameraControllerServiceMap } from './CameraController.js'
 import type { ControllerServiceMap } from './Controller.js'
@@ -98,6 +99,8 @@ export interface DoorbellOptions {
  * As the possibility exists, both the CameraController and DoorbellController are written to support migration
  * from one to another. Meaning a serialized CameraController can be initialized as a DoorbellController
  * (on startup in {@link Controller.initWithServices}) and vice versa.
+ * A doorbell whose options change while it runs is constructed again with the new options and handed to {@link Accessory.replaceController}, which
+ * takes a camera to a doorbell and a doorbell to a camera too.
  *
  * @group Doorbell
  */
@@ -227,6 +230,19 @@ export class DoorbellController extends CameraController {
     }
 
     return services
+  }
+
+  /**
+   * The camera's types and the Doorbell, which the doorbell builds where the plugin supplies none of its own.
+   * @private
+   */
+  override serviceTypesWithoutSubtype(): WithUUID<typeof Service>[] {
+    return this.doorbellOptions.externalDoorbellService
+      ? super.serviceTypesWithoutSubtype()
+      : [
+          ...super.serviceTypesWithoutSubtype(),
+          Service.Doorbell,
+        ]
   }
 
   // eslint-disable-next-line unused-imports/no-unused-vars
