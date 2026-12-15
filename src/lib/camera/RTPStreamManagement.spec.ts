@@ -981,7 +981,7 @@ describe('RTPStreamManagement', () => {
       await expect(readSetupEndpoints(neverWrote)).resolves.toBe('AgEC')
     })
 
-    it('releases a held answer at a factory reset, its writer then reading an error, and another at destroy the same way', async () => {
+    it('releases a held answer at a factory reset, its writer then reading an error, and another at destroy, which leaves no listener of its own', async () => {
       vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(() => undefined)
       const reset = hubConnection()
       const destroyed = hubConnection()
@@ -1002,7 +1002,13 @@ describe('RTPStreamManagement', () => {
 
       rtp.destroy()
 
-      await expect(readSetupEndpoints(destroyed)).resolves.toBe('AgEC')
+      // The destroy released the held answer and then every listener the management added, which means a read reaches the characteristic's own value, and
+      // each characteristic keeps only its service's own change listener.
+      await expect(readSetupEndpoints(destroyed)).resolves.toBe('')
+      for (const characteristic of rtp.service.characteristics) {
+        expect([CharacteristicEventTypes.GET, CharacteristicEventTypes.SET, CharacteristicEventTypes.CHANGE].map(event => characteristic.listenerCount(event)))
+          .toEqual([0, 0, 1])
+      }
     })
 
     it('holds no answer from a prepare that settles after the stream turns off: its writer reads an error then and once the stream is back on', async () => {

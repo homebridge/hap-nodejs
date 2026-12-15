@@ -24,6 +24,7 @@ import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import { CommandQueue } from '../util/commandQueue.js'
+import { DisposableStack } from '../util/disposableStack.js'
 import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { onAbort } from '../util/onAbort.js'
@@ -466,6 +467,9 @@ export class WebRTCStreamManagement {
   private readonly sensorUUID: string
   private readonly service: CameraWebRTCStreamManagement
   private readonly streamingEnabled: StreamingEnabledSwitch
+  // Every listener the management adds to its service, which it may have adopted, released at its destroy: a management built later over the same service
+  // is the only one that hears it.
+  private readonly listeners = new DisposableStack()
   private readonly queue = new CommandQueue()
   private readonly sessions: ConnectionSessions<WebRTCSession>
   private readonly context: WebRTCSessionContext
@@ -625,9 +629,11 @@ export class WebRTCStreamManagement {
 
   /**
    * Ends every session, releases every answer the control points hold and answers each later write without a session, before the service is dropped.
+   * Every listener the management added to the service is released within the call's synchronous part.
    */
   async destroy(): Promise<void> {
     this.sessions.markDestroyed()
+    this.listeners.dispose()
     await this.endAllSessions()
   }
 
@@ -642,7 +648,7 @@ export class WebRTCStreamManagement {
   private setupServiceHandlers(): void {
     // The release and the session end, which endAllSessions makes, come before the hook and the state-change delegate, whose throw would otherwise leave a
     // disabled service's answers held and its sessions live; the release reaches a connection whose answer has no session left too.
-    this.streamingEnabled.listen(() => void this.endAllSessions())
+    this.listeners.use(this.streamingEnabled.listen(() => void this.endAllSessions()))
 
     wireControlPoint(
       this.service.getCharacteristic(Characteristic.WebRTCSolicitOffer),
