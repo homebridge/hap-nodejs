@@ -28,6 +28,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import {
   bufferCamera,
+  buildEmitterConnection,
   capabilitiesCameraOptions,
   createCameraControllerOptions,
   endedOf,
@@ -68,6 +69,7 @@ import { Bridge } from '../Bridge.js'
 import { TierKeeper } from '../camera/buffer/TierKeeper.js'
 import { decodeCameraClientCertificateStatus } from '../camera/capabilities/provisioning.js'
 import { CameraVideoQuality } from '../camera/capabilities/streamTiers.js'
+import { CameraZoneApplicationMethod, encodeCameraZones } from '../camera/capabilities/zones.js'
 import { onCameraProblem } from '../camera/diagnostics/problems.js'
 import { CameraSensorIntent, EventTriggerOption } from '../camera/index.js'
 import { MotionZonesManagement } from '../camera/MotionZonesManagement.js'
@@ -2989,6 +2991,132 @@ describe('CameraController', () => {
 
         return moves
       }
+
+      // A Camera Zones value holding one triangle, which a row draws as a hub would.
+      const DRAWN = encodeCameraZones({
+        zoneData: [
+          {
+            method: CameraZoneApplicationMethod.NORMAL,
+            polygons: [
+              {
+                identifier: 'a0000001-0000-4000-8000-00000000000a',
+                vertices: [
+                  [0, 0],
+                  [100, 0],
+                  [0, 100],
+                ],
+              },
+            ],
+          },
+        ],
+        zoneDataVersion: 2,
+      })
+
+      // A camera with the zones function on its first sensor, recording from its camera buffer or recording nothing as the row says.
+      function zonedCamera(records: boolean): CameraController {
+        const { options } = bufferCamera()
+
+        options.cameraCapabilities.videoSensors[0].motionZones = motionZonesFunction()
+
+        if (!records) {
+          options.cameraCapabilities.recording = false
+        }
+
+        return camera(options)
+      }
+
+      it.each([
+        ['records', true],
+        ['records nothing', false],
+      ] as const)('tells a subscriber nothing of its sensors\' Status Active or its zones as a switched-off camera with zones drawn that %s is restored after '
+        + 'its accessory\'s publish', async (_, records) => {
+        const first = new Accessory('Camera', ACCESSORY_UUID)
+
+        const hub = buildEmitterConnection()
+
+        first.configureController(zonedCamera(records))
+        await publish(first)
+        await first.getService(Service.CameraMotionZones)!.getCharacteristic(Characteristic.CameraZones).handleSetRequest(DRAWN, hub)
+
+        const homeKitCameraActive = first.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(Characteristic.HomeKitCameraActive)
+
+        await homeKitCameraActive.handleSetRequest(Characteristic.HomeKitCameraActive.OFF, hub)
+        await settle()
+        await first.unpublish()
+
+        // The restart Homebridge makes: the cached accessory published, and its camera configured after it.
+        const restored = Accessory.deserialize(Accessory.serialize(first))
+
+        await publish(restored)
+
+        const sensors = [Service.MotionSensor, Service.OccupancySensor].map(type => restored.getService(type)!)
+        const zones = restored.getService(Service.CameraMotionZones)!
+        const moves = movesOf(sensors)
+
+        for (const type of [Characteristic.Active, Characteristic.CameraZones]) {
+          zones.getCharacteristic(type).on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue }: CharacteristicChange) => {
+            if (newValue !== oldValue) {
+              moves.push(newValue)
+            }
+          })
+        }
+
+        restored.configureController(zonedCamera(records))
+        await settle()
+
+        expect(moves).toEqual([])
+        expect([
+          ...statusActiveOf(sensors),
+          zones.getCharacteristic(Characteristic.CameraZones).value,
+        ]).toEqual([false, false, DRAWN])
+      })
+
+      it('writes the default zones to a cached zones service holding a drawn value with no stored record behind it, its camera configured on the published '
+        + 'accessory, a subscriber hearing that one move', async () => {
+        const first = new Accessory('Camera', ACCESSORY_UUID)
+
+        first.configureController(zonedCamera(true))
+        first.getService(Service.CameraMotionZones)!.updateCharacteristic(Characteristic.CameraZones, DRAWN)
+
+        // The cached accessory Homebridge publishes before it configures the camera, its zones service holding the drawn value and no record stored.
+        const cached = Accessory.deserialize(Accessory.serialize(first))
+
+        await publish(cached)
+
+        const zones = cached.getService(Service.CameraMotionZones)!.getCharacteristic(Characteristic.CameraZones)
+        const moves: unknown[] = []
+
+        zones.on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue }: CharacteristicChange) => {
+          if (newValue !== oldValue) {
+            moves.push(newValue)
+          }
+        })
+        cached.configureController(zonedCamera(true))
+        await settle()
+
+        const defaults = encodeCameraZones({ zoneData: [], zoneDataVersion: 2 })
+
+        expect(moves).toEqual([defaults])
+        expect(zones.value).toBe(defaults)
+      })
+
+      it('writes a plugin\'s own sensor\'s Status Active at the camera\'s first context and none at its configure', () => {
+        const own = new Service.MotionSensor('Own', 'own')
+        const made = camera({
+          ...bufferCamera().options,
+          sensors: { motion: own },
+        })
+
+        own.setCharacteristic(Characteristic.StatusActive, false)
+        made.constructServices()
+        made.configureServices()
+
+        const configured = own.getCharacteristic(Characteristic.StatusActive).value
+
+        handPublishedContext(made)
+
+        expect([configured, own.getCharacteristic(Characteristic.StatusActive).value]).toEqual([false, true])
+      })
 
       it('raises no kept tier and no recorded tier while its accessory is not published, recording and streaming on, leaving each multi-tier status active '
         + 'on, and raises each once its accessory is published', async () => {

@@ -310,8 +310,8 @@ export function changeReason(reason: ChangeReason): CameraChangeReason {
 }
 
 // A camera's motion and occupancy sensors carry Status Active, which follows HomeKit Camera Active at each of its changes, at a restore and at a factory
-// reset. This is the one write of that rule: the recording management makes it for the sensors it holds, and the camera controller for its own where the
-// camera has no recording management, its global service then carrying HomeKit Camera Active alone.
+// reset. This is the one write of that rule: the recording management makes it for the sensors it holds, and the camera controller at the first context of
+// each configuration and for its own where the camera has no recording management, its global service then carrying HomeKit Camera Active alone.
 export function writeSensorStatusActive(sensors: Iterable<Service>, active: boolean): void {
   for (const sensor of sensors) {
     sensor.setCharacteristic(Characteristic.StatusActive, active)

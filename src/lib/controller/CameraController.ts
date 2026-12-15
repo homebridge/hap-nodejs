@@ -169,6 +169,14 @@ function reconcileAudioService<K extends 'microphone' | 'speaker'>(
   return { modified: false }
 }
 
+// A motion or occupancy sensor the camera builds, active from the start, at a construct and at a restore alike. A sensor the camera adopts or the plugin
+// supplies takes its Status Active at the camera's first context, which means the camera's construct and its restore write none to it.
+function activeSensor<S extends MotionSensor | OccupancySensor>(sensor: S): S {
+  sensor.setCharacteristic(Characteristic.StatusActive, true)
+
+  return sensor
+}
+
 // Writes an audio service's Mute only where the characteristic holds another value. A HomeKit write, whose characteristic has taken the written value
 // by the time the setter runs, fires its one change and no second.
 function writeMute(service: Microphone | Speaker | undefined, muted: boolean): void {
@@ -1882,24 +1890,20 @@ export class CameraController extends EventEmitter implements SerializableContro
 
     if (this.sensorOptions?.motion) {
       if (typeof this.sensorOptions.motion === 'boolean') {
-        this.motionService = new Service.MotionSensor('', '')
+        this.motionService = activeSensor(new Service.MotionSensor('', ''))
       } else {
         this.motionService = this.sensorOptions.motion
         this.motionServiceExternallySupplied = true
       }
-
-      this.motionService.setCharacteristic(Characteristic.StatusActive, true)
     }
 
     if (this.sensorOptions?.occupancy) {
       if (typeof this.sensorOptions.occupancy === 'boolean') {
-        this.occupancyService = new Service.OccupancySensor('', '')
+        this.occupancyService = activeSensor(new Service.OccupancySensor('', ''))
       } else {
         this.occupancyService = this.sensorOptions.occupancy
         this.occupancyServiceExternallySupplied = true
       }
-
-      this.occupancyService.setCharacteristic(Characteristic.StatusActive, true)
     }
 
     const serviceMap: CameraControllerServiceMap = {
@@ -2117,7 +2121,7 @@ export class CameraController extends EventEmitter implements SerializableContro
   private reconcileMotionSensor(serviceMap: CameraControllerServiceMap): boolean {
     const option = this.sensorOptions?.motion
     const savedWithBlock = Object.keys(serviceMap).some(key => key.startsWith(CAPABILITY_KEY_PREFIX))
-    const { service, modified } = this.reconcileSensor(serviceMap, 'motionService', option, () => new Service.MotionSensor('', ''))
+    const { service, modified } = this.reconcileSensor(serviceMap, 'motionService', option, () => activeSensor(new Service.MotionSensor('', '')))
 
     if (service) {
       this.motionService = service
@@ -2146,7 +2150,7 @@ export class CameraController extends EventEmitter implements SerializableContro
 
   private reconcileOccupancySensor(serviceMap: CameraControllerServiceMap): boolean {
     const option = this.sensorOptions?.occupancy
-    const { service, modified } = this.reconcileSensor(serviceMap, 'occupancyService', option, () => new Service.OccupancySensor('', ''))
+    const { service, modified } = this.reconcileSensor(serviceMap, 'occupancyService', option, () => activeSensor(new Service.OccupancySensor('', '')))
 
     if (service) {
       this.occupancyService = service
@@ -2162,8 +2166,8 @@ export class CameraController extends EventEmitter implements SerializableContro
   /* The rule the motion and the occupancy sensor share. A sensor its option leaves out is deleted from the map. A boolean option adopts the saved sensor or
    * creates one and inserts it under its key, which is why the accessory adds it through the map as it adds any service a restore inserts. A service option is the
    * plugin's own sensor, which the plugin restores itself, and a saved sensor it replaces is deleted from the map. A deleted sensor is unlinked from the
-   * recording service first, and the wanted sensor is marked active and linked to it. An external sensor an earlier run linked is not in the map, which is
-   * why unlinkReplacedSensors unlinks it once both sensors are reconciled.
+   * recording service first, and the wanted sensor is linked to it, its Status Active written here only where the reconciler creates it. An external sensor
+   * an earlier run linked is not in the map, which is why unlinkReplacedSensors unlinks it once both sensors are reconciled.
    */
   private reconcileSensor(
     serviceMap: CameraControllerServiceMap,
@@ -2204,7 +2208,6 @@ export class CameraController extends EventEmitter implements SerializableContro
       }
     }
 
-    service.setCharacteristic(Characteristic.StatusActive, true)
     recordingService?.addLinkedService(service)
     return { service, modified }
   }
@@ -2938,14 +2941,22 @@ export class CameraController extends EventEmitter implements SerializableContro
     this.cmafRecordingManagement?.handleAccessoryContext(context)
     this.serviceChanged(inService)
 
-    /* A configure writes no Status Active, since the accessory hands its first context after the configure and the restore. The first context of each
-     * configuration writes each multi-tier service's from the policy as it stands, and the derivations carry each later move. A camera configured after
-     * its accessory is published then moves no Status Active to false on the way to true.
+    /* A configure writes no Status Active to a service it adopts or the plugin supplies, and no zones to a zones service it adopts, since the accessory
+     * hands its first context after the configure and the restore. The first context of each configuration writes each multi-tier service's Status Active
+     * from the policy as it stands, every motion and occupancy sensor's from HomeKit Camera Active and each zones service's zones in force, and the
+     * subscriptions and a later restore carry each later move. A switched-off camera configured after its accessory is published then moves nothing to on
+     * and back.
      */
     if (held === undefined) {
       for (const management of this.multiTierStreamManagements.values()) {
         management.writeStatusActive()
       }
+
+      for (const management of this.motionZonesManagements.values()) {
+        management.project()
+      }
+
+      writeSensorStatusActive([this.motionService, this.occupancyService].filter(sensor => sensor !== undefined), this.operatingMode.homeKitCameraActive)
     }
 
     // The accessory hands a context carrying a username only once its controller storage has restored this controller, which means the first one is where the
