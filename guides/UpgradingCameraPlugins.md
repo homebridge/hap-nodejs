@@ -28,6 +28,8 @@ Most of a camera plugin's streaming and recording code goes away. What's left is
 
 And nothing forces the move. A camera in the legacy form keeps working as it does today.
 
+A running camera in either form takes new options without a restart, as [Changing A Camera While It Runs](#changing-a-camera-while-it-runs) shows.
+
 ## Who Needs To Do What
 
 - **Your plugin has no camera.** Check the Node.js version below. Two other items in [What Changed For Every Plugin](#what-changed-for-every-plugin) can reach you, and both are rare: a `Characteristic` subclass that declares a name the class now uses, and a `DataStreamServer` used after it's destroyed.
@@ -62,6 +64,8 @@ These apply to a camera set up exactly as it was in 2.3.1.
 - **A recording delegate can hear `updateRecordingActive` at more moments**: when the camera finishes restoring its saved state with a value that differs from the stored one, before the first recording if it hasn't been told yet, and when the value changes by something other than a write. The configuration is still handed over before it.
 - **Setup Endpoints keeps no value.** `characteristic.value` reads nothing for it, and a serialized accessory stores `null` there. A hub's write and read are served as before.
 - **A snapshot handler whose promise rejects fails its snapshot at once.** In 2.3.1 and earlier the rejection went unhandled and the request waited out its 25 seconds. The warning at 8 seconds and the failure at 25 are unchanged.
+
+A camera in the legacy form can be replaced while it runs too, as [Changing A Camera While It Runs](#changing-a-camera-while-it-runs) shows.
 
 One more applies wherever a HomeKit Data Stream is used, a remote with Siri as much as a camera:
 
@@ -303,9 +307,10 @@ In the modern form you build no recording and no clip. The library holds each ti
   use is `'record'` for nothing, telling of it with a `tier-unused` debug event, and needs no motion sensor. At its start it clears the upload credentials a hub
   gave it, as a camera in the legacy form does. In testing, a camera without the recording services paired, its views at home played, and the Home app showed it
   with no recording settings. A view from away did not open: no home hub asked the camera for one, and the Home app showed No Response.
-- **Changing `recording` between `false` and recording takes effect at the camera's next start.** The library removes or adds the recording services and
-  tells HomeKit the configuration changed. A camera that records again starts with recording off until a hub turns it on. In testing, the hubs took up
-  recording services added to a paired camera, but the Home app may not show its recording options until the camera is removed and added again.
+- **Make a change of `recording` between `false` and recording at the camera's next start**, not through
+  [Changing A Camera While It Runs](#changing-a-camera-while-it-runs). The library removes or adds the recording services and tells HomeKit the
+  configuration changed. A camera that records again starts with recording off until a hub turns it on. In testing, the hubs took up recording services
+  added to a paired camera, but the Home app may not show its recording options until the camera is removed and added again.
 - **A buffered tier** is kept running while the user allows recording and holds its recent video, and each recording reaches back the prebuffer before the event.
 - **A tier on demand** is for a camera that can't keep a stream open, such as a battery or a cloud camera. The library asks for its stream when a hub opens a
   recording, the served tier's first where it's one of them and then the others in the order the sensor lists them, and keeps each while a recording is open
@@ -422,6 +427,44 @@ One caution. `HAP-NodeJS:Camera:WebRTC:werift` turns on the WebRTC stack's own o
 
 The accessory's own debug lines print `<redacted>` for the camera's key material, including Setup Endpoints, and print other TLV8 values by size.
 
+## Changing A Camera While It Runs
+
+A camera's options are read when you construct it, and nothing reads them again while it runs. When the device behind it changes its video sizes, or gains a
+speaker or a motion sensor, build the camera again with the code that built it at startup, and hand the accessory both:
+
+```ts
+const replacement = this.buildCamera()
+
+this.accessory.replaceController(this.camera, replacement)
+this.camera = replacement
+this.api.updatePlatformAccessories([this.accessory])
+```
+
+The replacement takes the running camera's place as a restart would give it, without the restart, for a camera in either form.
+
+- **Build the replacement first, completely.** If its constructor throws, the running camera is untouched.
+- **Attach its listeners before the call, and state its source away if the device can't be reached.** The replacement hears the user's saved settings during the
+  call, and the streams the library keeps running start during it.
+- **After the call, let go of the old camera and have Homebridge save the accessory.** The old camera's listeners are gone, and nothing you call on it reaches HomeKit.
+- **What can change**: the tiers, with each tier's `use`, `recordOnDemand` and `keepRunning`, the `prebuffer`, the sound, the motion and occupancy sensors, the
+  Speaker, your functions and your delegate, and for a camera in the legacy form its streaming and recording options. A camera can become a doorbell, and a
+  doorbell a camera.
+- **What stays**: the pairing, every service the camera still has, with the user's automations on it, the user's camera settings, the motion zones, and what a
+  hub gave the camera to upload its clips. A camera in the modern form keeps its mutes, the Speaker's for as long as it has a Speaker.
+- **What ends**: every open view, the open recording, which a camera in the modern form reports as `cancelled`, every clip still uploading, and every running
+  stream, which starts again when something needs it. Microphone and Speaker volume return to 100, and a camera in the legacy form is unmuted. In
+  testing, a view at home came back by itself after about 30 seconds, and one from away after about 37. Where the new camera adds or removes a service, such as
+  the Speaker, a view at home went black and stayed black until it was opened again.
+- **Call it when your device's change reaches you**, not from inside a function the library calls, such as `tierDemandStarted` or `shouldRecord`. It throws
+  while the library is setting up, removing or resetting a controller on that accessory, or publishing it. Call it on a later turn there, with `setImmediate`.
+- **Take your own service away first** where the replacement would add one of the same type: your own motion sensor, say, when the new camera states
+  `sensors: { motion: true }` and the running one didn't. Remove yours, or hand it to the replacement. The call throws otherwise, and the running camera keeps
+  running.
+- **Leave these to a restart**: the camera's form, a video sensor added or removed, and `recording` switched between `false` and recording. The library doesn't
+  refuse them. In testing, even at a restart the Home app didn't show the recording options a paired camera gained, and one camera whose form changed went
+  without its upload credential until it was started again.
+- **Check that the method is there.** An older Homebridge doesn't have `replaceController` on its accessories. Where it's missing, make the change at the next start.
+
 ## A Plugin That Serves Both Forms
 
 Most plugins will serve both: the modern form where a camera and the user's home can take it, and the legacy form everywhere else. That's one branch, at the point you construct the controller.
@@ -435,7 +478,7 @@ const controller = wantsModernForm(device)
 - **Check the library before you take the branch.** Homebridge pins HAP-NodeJS at one version, and your plugin will run on libraries with and without the modern form. Read the version from `api.hap.HAPLibraryVersion()` and take the modern form only at the first version that carries it, 2.4.0 or the beta you're testing against.
 - **Fall back if the constructor throws.** Wrap the modern construction, and on a throw build the legacy camera instead. A mistake the constructor catches then never takes a user's cameras away.
 - **Say so when the modern form is in use.** Users look for that line to see whether it worked.
-- **To change a camera's form, construct it in the other form at the next start.** The library adds and removes the services to match and tells HomeKit the configuration changed. A camera's settings aren't read again while it runs.
+- **To change a camera's form, construct it in the other form at the next start.** The library adds and removes the services to match and tells HomeKit the configuration changed. Its other options can change while it runs, through [Changing A Camera While It Runs](#changing-a-camera-while-it-runs).
 - **A modern camera run on a library before 2.4 is half-working until the library moves forward again.** Nothing crashes and no setting is reset, but the older library lists the camera's new services with no code behind them: motion can read inactive, snapshots can go unanswered and a live view can fail to start. Going forward to 2.4 again restores it, and a camera that never used the modern form isn't affected.
 
 [homebridge-unifi-protect](https://github.com/hjdhjd/homebridge-unifi-protect) serves both forms this way, and is a working example to read.
@@ -446,3 +489,4 @@ const controller = wantsModernForm(device)
 - Your plugin compiles against 2.4.
 - For each camera you move: it produces HEVC and Opus, it states its sensors and tiers, its delegate feeds fragmented MP4, it has a motion sensor if it records, unless it's a doorbell, and it answers snapshots through the new function.
 - Your plugin checks the library's version, falls back to the legacy form on a throw, and logs when the modern form is in use.
+- Where a device can change while your plugin runs, your plugin builds the camera again and calls `replaceController` where the accessory has it.

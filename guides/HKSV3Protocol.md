@@ -189,7 +189,7 @@ Each sensor's multi-tier stream service and WebRTC stream service must each be l
 - **HEVC is required.** A viewer at home accepts an H.264 tier, starts its stream, asks for a keyframe about four times a second and never shows a picture. None of the H.264 encodings I tried played, from two different encoders. From away, the viewer showed a spinner.
 - **The audio tier is Opus**, one channel, in 20 millisecond packets, reported at 48 kHz.
 - **A bitrate a little over the advertised peak plays.** A tier sent about 15 percent over its advertised peak played smoothly at home. A stream sent at about three times its advertised peak lost packets at home, though it played from away. The guide says its maximums should not be exceeded, and I'd take it at its word.
-- **Raise the configuration number when the tiers change.** Once it rises, every device fetches the database again within about six seconds. I never tested whether a device notices a change without it.
+- **Raise the configuration number when the tiers change.** Once it rises, every device fetches the database again within about six seconds. It works on a running camera: the next view and the next recording took the changed tiers, with nothing restarted. I never tested whether a device notices a change without it. **In HAP-NodeJS** `accessory.replaceController` makes the change and raises the number.
 
 #### More Than One Sensor
 
@@ -325,6 +325,8 @@ A view at home whose stream stopped froze on its last picture and stayed open.
 - An RTCP BYE for each SSRC, sent as the camera ended the session, didn't close the view. Nor did ending the session without one.
 - The iPhone started over by itself about 30 seconds after the last picture: an RTP Streaming Control write for the ended session, then Setup Endpoints
   and a Start for a new one.
+- It didn't start over where the camera had added or removed a service as it ended the session, a Speaker in my test. The view went black, and played
+  once it was opened again.
 - A stream that resumed in the same session, on the same SSRCs, sequence numbers and SRTP contexts, came back in the same view after a gap of about 1
   second and of about 11 seconds, with no new session.
 
@@ -663,6 +665,8 @@ The recording is fragmented MP4, sent as HAP's data stream recordings always hav
 - A fragment opens on a keyframe. Four-second fragments are what HAP asks for, and five-second fragments from a camera whose keyframes come five seconds apart were taken as well.
 - The recording starts before the motion does where the camera keeps its recent video. The first fragment is the camera's prebuffer, and the first two
   fragments usually leave together.
+- A recording the camera cuts off in the middle doesn't stop the next one. With motion still raised, a hub asked again about 6 seconds later. With motion
+  cleared, the next motion drew a new recording.
 - H.264 under the `avc1` sample entry and HEVC under `hvc1` are both judged, with AAC-LC or Opus sound.
 
 **The `prft` box is required**, and it's the single most important thing in this section that isn't written down anywhere. It's the producer reference time box of the ISO base media file format, and it tells the hub what time on the clock a fragment began. With it in front of every fragment, a hub analyzes each fragment and tells the camera what it thinks. Without it, a hub pulls the same recording to the same normal close, says nothing, and nothing is kept. Appendix A has its layout.
