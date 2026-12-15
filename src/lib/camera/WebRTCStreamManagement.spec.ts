@@ -3291,7 +3291,7 @@ describe('webRTCStreamManagement', () => {
       expect(await end(first, connection, sessionIdentifier)).toEqual({ sessionIdentifier, status: WebRTCStreamingStatus.UNKNOWN_SESSION_IDENTIFIER })
     })
 
-    it('ends every webrtc session, destroys each management and leaves no policy listener at a reset and a removal, the second run throwing nothing', async () => {
+    it('ends every webrtc session, destroys each management and leaves no camera listener at a reset and a removal, the second run throwing nothing', async () => {
       const camera = wiredCamera()
       const map = configured(camera)
       const first = webRTCServiceOf(map, FIRST_KEY)
@@ -3319,12 +3319,10 @@ describe('webRTCStreamManagement', () => {
       expect(await solicit(first, connection)).toEqual({ status: WebRTCSolicitOfferStatus.ERROR })
       expect(engine.createOffer).toHaveBeenCalledTimes(2)
 
-      // Each characteristic keeps only its service's own change listener, and Streaming Enabled its class's as well.
+      // Each characteristic keeps only its service's own change listener.
       for (const service of [first, second]) {
         for (const characteristic of service.characteristics) {
-          expect(characteristic.listenerCount(CharacteristicEventTypes.CHANGE)).toBe(characteristic.UUID === Characteristic.StreamingEnabled.UUID
-            ? 2
-            : 1)
+          expect(characteristic.listenerCount(CharacteristicEventTypes.CHANGE)).toBe(1)
         }
       }
       expect(camera.serialize()!.webRTCStreamManagements).toBeUndefined()

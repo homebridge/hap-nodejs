@@ -4,6 +4,7 @@ import type { CameraChangeReason, StreamingEnabledChange } from '../OperatingMod
 
 import { CharacteristicEventTypes } from '../../Characteristic.js'
 import { guardedUpdate } from '../../util/guardedUpdate.js'
+import { onCharacteristic } from '../../util/onCharacteristic.js'
 import { changeReason } from '../OperatingModePolicy.js'
 
 /**
@@ -49,9 +50,10 @@ export class StreamingEnabledSwitch {
    * reset. A change to false runs `onDisabled` first; each change then reaches the hook, reporting the restore's or the reset's reason for the owner's own
    * writes and a write's or an update's for every other change, and then the state-change delegate.
    * @param onDisabled - What a change to false runs before the hook and the state-change delegate, for an owner that ends its own sessions.
+   * @returns The registration, which the owner releases where it is destroyed, since an owner built later over the same service registers its own.
    */
-  listen(onDisabled?: () => void): void {
-    this.characteristic.on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue, reason }) => {
+  listen(onDisabled?: () => void): Disposable {
+    return onCharacteristic(this.characteristic, CharacteristicEventTypes.CHANGE, ({ newValue, oldValue, reason }) => {
       if ((this.ownChange === undefined) && (!!newValue === !!oldValue)) {
         return
       }

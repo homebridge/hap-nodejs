@@ -187,6 +187,54 @@ describe('CameraController', () => {
     })
   })
 
+  describe('controllers made over one service map', () => {
+    // Each listener a characteristic of the map's services holds, by service, characteristic and event, a count of none left out.
+    function listenersOf(map: CameraControllerServiceMap): Record<string, number> {
+      const counts: Record<string, number> = {}
+
+      for (const service of Object.values(map).filter(candidate => candidate !== undefined)) {
+        for (const characteristic of service.characteristics) {
+          for (const event of [CharacteristicEventTypes.GET, CharacteristicEventTypes.SET, CharacteristicEventTypes.CHANGE]) {
+            if (characteristic.listenerCount(event) > 0) {
+              counts[`${service.getServiceId()} ${characteristic.displayName} ${event}`] = characteristic.listenerCount(event)
+            }
+          }
+        }
+      }
+
+      return counts
+    }
+
+    it.each([
+      {
+        form: 'legacy',
+        options: (): CameraControllerOptions => createCameraControllerOptions(),
+      },
+      {
+        form: 'modern',
+        options: (): CameraControllerOptions => bufferCamera().options,
+      },
+    ])('leaves each characteristic of a $form camera as many listeners as its first configure did, over three controllers torn down and made again', ({ options }) => {
+      const first = new CameraController(options())
+      const map = savedMapOf(first)
+
+      first.configureServices()
+
+      const afterFirst = listenersOf(map)
+      let standing = first
+
+      for (let round = 0; round < 3; round++) {
+        standing.handleControllerRemoved()
+        standing = new CameraController(options())
+        standing.initWithServices(map)
+        standing.configureServices()
+      }
+
+      expect(listenersOf(map)).toEqual(afterFirst)
+      standing.handleControllerRemoved()
+    })
+  })
+
   describe('retrieveEventTriggerOptions', () => {
     it('with motion service', () => {
       // @ts-expect-error (private access)

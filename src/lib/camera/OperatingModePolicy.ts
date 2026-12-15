@@ -15,6 +15,7 @@ import { Access, ChangeReason, Characteristic, CharacteristicEventTypes, Formats
 import { ServiceEventTypes } from '../Service.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { guardedUpdate } from '../util/guardedUpdate.js'
+import { onCharacteristic } from '../util/onCharacteristic.js'
 
 /**
  * A camera's persisted operating mode, one boolean per field the operating-mode policy owns. The optional fields are the ones only a camera with the
@@ -207,7 +208,7 @@ interface Projection {
 // A stream service's bound Streaming Enabled and the policy's listener on it, kept together so a rebind of the key removes that listener at once.
 interface StreamingEnabledBinding {
   readonly characteristic: Characteristic
-  readonly listener: () => void
+  readonly registration: Disposable
 }
 
 type FieldCharacteristic = readonly [OperatingModeField, WithUUID<{ new (): Characteristic }>]
@@ -689,12 +690,10 @@ export class OperatingModePolicy implements Disposable {
       return
     }
 
-    previous?.characteristic.removeListener(CharacteristicEventTypes.CHANGE, previous.listener)
+    previous?.registration[Symbol.dispose]()
 
-    const listener = (): void => this.notifyService(serviceKey)
-    characteristic.on(CharacteristicEventTypes.CHANGE, listener)
-    this.listeners.defer(() => characteristic.removeListener(CharacteristicEventTypes.CHANGE, listener))
-    this.streamingEnabled.set(serviceKey, { characteristic, listener })
+    const registration = this.listeners.use(onCharacteristic(characteristic, CharacteristicEventTypes.CHANGE, () => this.notifyService(serviceKey)))
+    this.streamingEnabled.set(serviceKey, { characteristic, registration })
     this.notifyService(serviceKey)
   }
 
@@ -986,8 +985,7 @@ export class OperatingModePolicy implements Disposable {
         this.write(field, value, changeReason(change.reason), characteristic)
       }
     }
-    characteristic.on(CharacteristicEventTypes.CHANGE, listener)
-    this.listeners.defer(() => characteristic.removeListener(CharacteristicEventTypes.CHANGE, listener))
+    this.listeners.use(onCharacteristic(characteristic, CharacteristicEventTypes.CHANGE, listener))
 
     // The first projection becomes the field's source, taking under the refresh guard a value a restore held for it, and the seed runs no write. The second
     // seeds the stored value from the first, and a later one takes the stored value.

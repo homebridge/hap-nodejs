@@ -766,6 +766,9 @@ export class MultiTierStreamManagement {
   private readonly service: CameraMultiTierRTPStreamManagement
   private readonly table: TierTable
   private readonly streamingEnabled: StreamingEnabledSwitch
+  // Every listener the management adds to its service, which it may have adopted, released at its destroy: a management built later over the same service
+  // is the only one that hears it.
+  private readonly listeners = new DisposableStack()
   private readonly queue = new CommandQueue()
   private readonly sessions: ConnectionSessions<MultiTierSession>
   private readonly context: MultiTierSessionContext
@@ -865,7 +868,7 @@ export class MultiTierStreamManagement {
 
     // The listener comes after the bind: the policy's listener, and with it the release and the session end, runs ahead of the state-change delegate, whose
     // throw would otherwise leave a disabled service's answers held and its sessions live.
-    this.streamingEnabled.listen()
+    this.listeners.use(this.streamingEnabled.listen())
   }
 
   /**
@@ -926,10 +929,12 @@ export class MultiTierStreamManagement {
 
   /**
    * Ends every session, releases every answer the control points hold, withdraws each tier demand still pending, refusing every join waiting on it, and
-   * answers each later write without a session, before the service is dropped.
+   * answers each later write without a session, before the service is dropped. Every listener the management added to the service is released within the
+   * call's synchronous part.
    */
   async destroy(): Promise<void> {
     this.sessions.markDestroyed()
+    this.listeners.dispose()
     await this.endAllSessionsAndDemands()
   }
 

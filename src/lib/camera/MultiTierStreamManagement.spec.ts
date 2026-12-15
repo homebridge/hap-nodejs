@@ -7052,7 +7052,7 @@ describe('multiTierStreamManagement', () => {
       expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
     })
 
-    it('ends every session and leaves no policy listener on a removed service at a reset and a removal, the second run throwing nothing', async () => {
+    it('ends every session and leaves no camera listener on a removed service at a reset and a removal, the second run throwing nothing', async () => {
       const camera = wiredCamera()
       const map = configured(camera)
       const service = multiTierServiceOf(map, SERVICE_KEY)
@@ -7073,18 +7073,12 @@ describe('multiTierStreamManagement', () => {
 
       expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.UNKNOWN_SESSION_IDENTIFIER)
 
-      // Each characteristic keeps only its service's own change listener, the legacy stream's Active and each multi-tier and WebRTC Streaming Enabled
-      // their class's as well, and no service keeps a configuration listener.
-      const streamServices = [Service.CameraMultiTierRTPStreamManagement.UUID, Service.CameraWebRTCStreamManagement.UUID]
-
+      // Each characteristic keeps only its service's own change listener, and no service keeps a configuration listener.
       for (const removed of Object.values(map).filter(candidate => candidate !== undefined)) {
         expect(removed.listenerCount(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)).toBe(0)
 
         for (const characteristic of removed.characteristics) {
-          const ownedByClass = (removed.UUID === Service.CameraRTPStreamManagement.UUID && characteristic.UUID === Characteristic.Active.UUID)
-            || (streamServices.includes(removed.UUID) && characteristic.UUID === Characteristic.StreamingEnabled.UUID)
-
-          expect(characteristic.listenerCount(CharacteristicEventTypes.CHANGE)).toBe(ownedByClass ? 2 : 1)
+          expect(characteristic.listenerCount(CharacteristicEventTypes.CHANGE)).toBe(1)
         }
       }
     })
