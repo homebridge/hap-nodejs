@@ -1023,7 +1023,7 @@ export class Accessory extends EventEmitter {
    * This method will remove a given Controller from this accessory.
    * The controller object will be restored to its initial state.
    * Event handlers which the plugin added to an adaptive lighting or remote controller stay on that object.
-   * The camera controller (and the doorbell controller) removes every event handler set up on it.
+   * The camera controller (and the doorbell controller) removes every event handler set up on it, and a camera ends every tier's stream within the call.
    *
    * @param controller - The controller which should be removed from the accessory.
    */

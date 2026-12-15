@@ -1194,6 +1194,16 @@ export class TierDemand implements TierStream {
     }
   }
 
+  /**
+   * Ends the demand at once, whatever still holds it, as the camera that raised it is torn down: every cleanup a start registered is called in that turn,
+   * after the teardown's parts have told each view's end. A demand ended already changes nothing.
+   */
+  close(): void {
+    if (this.state !== 'ended') {
+      this.end()
+    }
+  }
+
   /* A demand still pending is withdrawn, and the delegate is told through its start's signal, since the library stops waiting for its start: the start's
    * own bound withdraws its demand, a reset or a destroy each demand its sessions left, and the camera going out of service every pending demand of its
    * tables. Each withdrawal tells of itself once, in a sentence the caller's outcome closes: the start's bound raises a plugin-failure problem naming the
@@ -1952,6 +1962,16 @@ export class TierTable {
   sourceRecovering(): void {
     for (const tier of this.videoTiers.values()) {
       tier.demand?.sourceRecovering()
+    }
+  }
+
+  /**
+   * Ends every video tier's demand at once, as the camera that holds the table is torn down, rather than as the holds its teardown released let go of each
+   * in later turns: the call that tears the camera down then returns after the last stream's cleanup.
+   */
+  close(): void {
+    for (const tier of this.videoTiers.values()) {
+      tier.demand?.close()
     }
   }
 

@@ -34,7 +34,7 @@ import crypto from 'node:crypto'
 import dgram from 'node:dgram'
 
 import tweetnacl from 'tweetnacl'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
   advanceAsync,
@@ -7607,5 +7607,80 @@ describe('multiTierStreamManagement', () => {
         ]).toEqual([1, 0])
       })
     })
+  })
+})
+
+describe('a camera removed with a view at home open on its published accessory', () => {
+  // The order each row reads: the views' ends, the streams' starts and cleanups, and the call's own marks.
+  const log: string[] = []
+
+  afterEach(() => {
+    log.splice(0)
+  })
+
+  /* A camera over the fixture's sensor whose delegate logs each start and its cleanup under the label given, and whose listener logs each view's end. It is
+   * torn down as the row ends.
+   */
+  function camera(label: string): CameraController {
+    const delegate = scriptedTierDelegate()
+
+    delegate.tierDemandStarted.mockImplementation(async (stream) => {
+      log.push(`${label} start ${stream.tier.id}`)
+      stream.defer(() => void log.push(`${label} cleanup ${stream.tier.id}`))
+    })
+
+    const made = new CameraController(capabilitiesCameraOptions({
+      videoSensors: [SENSOR],
+      streaming: { delegate },
+    }))
+
+    made.on('live-view-ended', () => void log.push(`${label} live-view-ended`))
+    onTestFinished(() => made.handleControllerRemoved())
+
+    return made
+  }
+
+  // The accessory published through the advertiser the suite mocks with the camera configured, and a view at home started on its tier 1, its Start's status
+  // answered.
+  async function viewed(first: CameraController, accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))): Promise<RTPStreamingStatus> {
+    accessory.configureController(first)
+    onTestFinished(async () => {
+      await accessory.destroy()
+    })
+    await accessory.publish({
+      advertiser: MDNSAdvertiser.BONJOUR,
+      category: Categories.CAMERA,
+      pincode: '031-45-154',
+      username: Array.from(crypto.randomBytes(6), octet => octet.toString(16).padStart(2, '0').toUpperCase()).join(':'),
+    })
+    const service = accessory.getService(Service.CameraMultiTierRTPStreamManagement) as CameraMultiTierRTPStreamManagement
+    const connection = buildEmitterConnection()
+    const sessionIdentifier = crypto.randomUUID()
+
+    await prepare(service, connection, await endpoint(), sessionIdentifier)
+
+    const status = await start(service, connection, sessionIdentifier)
+
+    await settle()
+
+    return status
+  }
+
+  it('tells the view\'s end, then ends its stream, before a removal returns', async () => {
+    const first = camera('first')
+    const accessory = new Accessory('Camera', uuid.generate(crypto.randomUUID()))
+
+    expect(await viewed(first, accessory)).toBe(RTPStreamingStatus.SUCCESS)
+
+    log.push('call')
+    accessory.removeController(first)
+    log.push('returned')
+
+    expect(log.slice(log.indexOf('call'))).toEqual([
+      'call',
+      'first live-view-ended',
+      'first cleanup 1',
+      'returned',
+    ])
   })
 })
