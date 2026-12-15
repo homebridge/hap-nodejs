@@ -3,7 +3,7 @@ import type { MockInstance } from 'vitest'
 import type { MockIngestAnswer, MockIngestRequest, MockIngestServerOptions } from '../../../test-utils/MockIngestServer.js'
 import type { SampleFixture, SampleRunFixture, TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 import type { SealedStart } from '../../../test-utils/sealedValues.js'
-import type { Characteristic as CharacteristicType } from '../../Characteristic.js'
+import type { CharacteristicChange, Characteristic as CharacteristicType } from '../../Characteristic.js'
 import type { CameraBufferRecordingOptions, CameraRecordingTierIds, ControllerAccessoryContext } from '../../controller/index.js'
 import type { AccessoryInformation, CameraOperatingMode, CameraRecordingManagement } from '../../definitions/index.js'
 import type { ServiceCharacteristicChange } from '../../Service.js'
@@ -1012,6 +1012,57 @@ describe('cMAFRecordingManagement', () => {
         RecordingProvisioning.persistKey(OTHER_USERNAME),
       ])
       await management.destroy()
+    })
+
+    it.each([
+      [
+        'nothing where its record stands',
+        false,
+        [],
+        { keyID: 7n, needsUpdate: false },
+      ],
+      [
+        'of one move of each where its record was cleared',
+        true,
+        ['Camera Key ID', 'Camera Client Certificate Status'],
+        { keyID: undefined, needsUpdate: true },
+      ],
+    ] as const)('tells a subscriber to Camera Key ID and the certificate status of a provisioned camera\'s adopted services %s, at the first context and none '
+      + 'before it', async (_, cleared, told, reads) => {
+      const connection = buildEmitterConnection()
+      const first = published()
+      const moves: string[] = []
+
+      await provision(first, connection)
+      await first.destroy()
+
+      if (cleared) {
+        await RecordingProvisioning.clearProvisioning(USERNAME, CAMERA)
+      }
+
+      for (const type of [Characteristic.CameraKeyID, Characteristic.CameraClientCertificateStatus]) {
+        characteristic(first, type).on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue }: CharacteristicChange) => {
+          if (newValue !== oldValue) {
+            moves.push(characteristic(first, type).displayName)
+          }
+        })
+      }
+
+      const adopting = new CMAFRecordingManagement(options(), first.services)
+      const adopted = [...moves]
+
+      adopting.handleAccessoryContext(context(USERNAME))
+
+      const keyID = await read(adopting, Characteristic.CameraKeyID, connection)
+
+      expect([adopted, moves]).toEqual([[], told])
+      expect({
+        keyID: keyID === ''
+          ? undefined
+          : decodeCameraKeyID(keyID).keyID,
+        needsUpdate: await needsUpdate(adopting, connection),
+      }).toEqual(reads)
+      await adopting.destroy()
     })
 
     it('publishes each part its stored record leaves out as a part-unreadable debug event naming its camera, the part named alone', async () => {
