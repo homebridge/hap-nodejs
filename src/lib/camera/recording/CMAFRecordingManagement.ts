@@ -1934,7 +1934,8 @@ export class CMAFRecordingManagement {
 
   /**
    * Adopts the saved services or builds them, binds their characteristics, and ends every clip once recording is disallowed or its accessory is
-   * unpublished.
+   * unpublished. Camera Key ID and the certificate status are first written at the context that names the camera's identity, from the entry it loads,
+   * which means a hub subscribed to an adopted service is never told that a provisioned camera holds no key and needs a certificate.
    * @param options - The camera's served recordings, its operating-mode policy, the tiers it records, its reporter and the longest segment its recording
    * can cut.
    * @param services - The saved services to adopt, each built new when absent.
@@ -1969,7 +1970,6 @@ export class CMAFRecordingManagement {
 
     check.unref()
     this.stack.defer(() => clearInterval(check))
-    this.publish()
 
     this.policy.subscribeDerivation('recordingPublished', (allowed) => {
       if (!allowed) {

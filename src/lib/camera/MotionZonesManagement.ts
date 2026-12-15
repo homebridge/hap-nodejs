@@ -174,8 +174,9 @@ export class MotionZonesManagement {
   private writeInFlight?: AbortController
 
   /**
-   * Adopts the saved service or builds one, and writes its version and the defaults to it. Its characteristics and the zones in force agree before a
-   * restore.
+   * Adopts the saved service or builds one, and writes its version to it and the defaults to a service it builds. An adopted service keeps the values it
+   * holds until the restore or the camera's first context writes the zones in force, which means a hub subscribed to it hears no move to the defaults
+   * and back.
    * @param options - The sensor's options.
    * @param service - A saved service to adopt.
    */
@@ -188,7 +189,11 @@ export class MotionZonesManagement {
     this.service = service ?? new Service.CameraMotionZones('', this.sensorUUID)
 
     guardedUpdate(this.service.getCharacteristic(Characteristic.Version), CAMERA_SPECIFICATION_VERSION)
-    this.project()
+
+    if (service === undefined) {
+      this.project()
+    }
+
     this.setupServiceHandlers()
   }
 
@@ -430,8 +435,13 @@ export class MotionZonesManagement {
     return pending
   }
 
-  // Writes the zones in force to Active and Camera Zones through the guarded update, never a set path. No write of the class's own reaches a handler.
-  private project(): void {
+  /**
+   * Writes the zones in force to Active and Camera Zones through the guarded update, never a set path, which the camera controller calls at the first
+   * context of each configuration. No write of the class's own reaches a handler, and a write that leaves a value as it stands tells a subscribed hub
+   * nothing.
+   * @private
+   */
+  project(): void {
     guardedUpdate(this.service.getCharacteristic(Characteristic.Active), this.activeValue())
     guardedUpdate(this.service.getCharacteristic(Characteristic.CameraZones), this.state.zones)
   }

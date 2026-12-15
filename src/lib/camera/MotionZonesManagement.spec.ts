@@ -171,7 +171,7 @@ describe('motionZonesManagement', () => {
   })
 
   describe('the service', () => {
-    it('builds the service under the lowercase sensor UUID with the spec version, active on and no zone, and gives an adopted one the defaults', () => {
+    it('builds the service under the lowercase sensor UUID with the spec version, active on and no zone, and leaves an adopted one\'s values but its version', () => {
       const { management, service, active, zones } = harness()
 
       expect(service.UUID).toBe(Service.CameraMotionZones.UUID)
@@ -187,9 +187,10 @@ describe('motionZonesManagement', () => {
       saved.updateCharacteristic(Characteristic.CameraZones, TRIANGLE)
       const adopted = harness(saved)
 
+      // An adopted service keeps what it holds until the restore or the camera's first context writes the zones in force, which are the defaults here.
       expect(adopted.service).toBe(saved)
-      expect(adopted.active.value).toBe(Characteristic.Active.ACTIVE)
-      expect(adopted.zones.value).toBe(DEFAULT_ZONES)
+      expect(adopted.active.value).toBe(Characteristic.Active.INACTIVE)
+      expect(adopted.zones.value).toBe(TRIANGLE)
       expect(saved.getCharacteristic(Characteristic.Version).value).toBe(CAMERA_SPECIFICATION_VERSION)
       expect(adopted.management.serialize()).toEqual(DEFAULT_STATE)
     })
