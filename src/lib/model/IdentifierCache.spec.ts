@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { failWrites, storedText } from '../../test-utils/storeFixtures.js'
 import { HAPStorage } from './HAPStorage.js'
 import { IdentifierCache } from './IdentifierCache.js'
 
@@ -110,6 +111,57 @@ describe('IdentifierCache', () => {
       const result = identifierCache.getIID('00', '11')
       expect(result).toEqual(2)
     })
+
+    it('writes each ID under the key existing installs hold: the accessory and the service, then the subtype and the characteristic where given', () => {
+      const identifierCache = createIdentifierCache()
+
+      identifierCache.getIID('00', '11')
+      identifierCache.getIID('00', '11', 'subtype')
+      identifierCache.getIID('00', '11', 'subtype', '99')
+      identifierCache.getIID('00', '11', undefined, '99')
+
+      expect(Object.keys(identifierCache._cache).filter(key => !key.endsWith('nextIID'))).toEqual([
+        '00|11',
+        '00|11|subtype',
+        '00|11|subtype|99',
+        '00|11|99',
+      ])
+    })
+  })
+
+  describe('#holdsService()', () => {
+    it('answers the key getIID writes for an accessory\'s service with no subtype, and that accessory\'s alone', () => {
+      const identifierCache = createIdentifierCache()
+
+      expect(identifierCache.holdsService('00', '11')).toBe(false)
+
+      identifierCache.getIID('00', '11')
+
+      expect(identifierCache.holdsService('00', '11')).toBe(true)
+      expect(identifierCache.holdsService('01', '11')).toBe(false)
+    })
+
+    it('answers nothing for the keys of a service with a subtype and of its characteristic', () => {
+      const identifierCache = createIdentifierCache()
+
+      identifierCache.getIID('00', '11', 'subtype')
+      identifierCache.getIID('00', '11', 'subtype', '99')
+
+      expect(identifierCache.holdsService('00', '11')).toBe(false)
+    })
+
+    it('marks nothing used inside a pass, which expires the key it read', () => {
+      const identifierCache = createIdentifierCache()
+
+      identifierCache.getIID('00', '11')
+      identifierCache.startTrackingUsage()
+
+      expect(identifierCache.holdsService('00', '11')).toBe(true)
+
+      identifierCache.stopTrackingUsageAndExpireUnused()
+
+      expect(identifierCache.holdsService('00', '11')).toBe(false)
+    })
   })
 
   describe('#save()', () => {
@@ -132,7 +184,7 @@ describe('IdentifierCache', () => {
 
     function spyOnSaveWork() {
       return {
-        setItemSync: vi.spyOn(HAPStorage.storage(), 'setItemSync'),
+        setItem: vi.spyOn(HAPStorage.storage(), 'setItem'),
         stringify: vi.spyOn(JSON, 'stringify'),
         createHash: vi.spyOn(crypto, 'createHash'),
       }
@@ -151,7 +203,7 @@ describe('IdentifierCache', () => {
       identifierCache.stopTrackingUsageAndExpireUnused()
       identifierCache.save()
 
-      expect(spies.setItemSync).not.toHaveBeenCalled()
+      expect(spies.setItem).not.toHaveBeenCalled()
       expect(spies.stringify).not.toHaveBeenCalled()
       expect(spies.createHash).not.toHaveBeenCalled()
     })
@@ -165,21 +217,52 @@ describe('IdentifierCache', () => {
       const spies = spyOnSaveWork()
       loaded.save()
 
-      expect(spies.setItemSync).not.toHaveBeenCalled()
+      expect(spies.setItem).not.toHaveBeenCalled()
       expect(spies.stringify).not.toHaveBeenCalled()
     })
 
-    it('still saves after a new id was handed out', () => {
+    it('still saves after a new id was handed out', async () => {
       const identifierCache = createIdentifierCache('changed')
       identifierCache.getAID('accessory')
       identifierCache.save()
 
       const spies = spyOnSaveWork()
       identifierCache.getAID('other accessory')
-      identifierCache.save()
+      await identifierCache.save()
 
-      expect(spies.setItemSync).toHaveBeenCalledTimes(1)
-      expect(IdentifierCache.load('changed')!._cache).toEqual({ 'accessory': 2, 'other accessory': 3, '|nextAID': 4 })
+      expect(spies.setItem).toHaveBeenCalledTimes(1)
+      // the file holds the new id, which the store's memory alone would not prove
+      expect(JSON.parse(storedText(IdentifierCache.persistKey('changed'))!)).toEqual({
+        cache: { 'accessory': 2, 'other accessory': 3, '|nextAID': 4 },
+      })
+    })
+
+    it('tries a failed save nobody waits on again at the same unchanged save, which answers the retried write', async () => {
+      const identifierCache = createIdentifierCache('retried')
+      const key = IdentifierCache.persistKey('retried')
+      let failing: ReturnType<typeof failWrites> | undefined
+
+      try {
+        try {
+          failing = failWrites(key, 'ENOSPC')
+          identifierCache.getAID('accessory')
+          void identifierCache.save()
+          await HAPStorage.storage().idle()
+          expect(storedText(key)).toBeUndefined()
+        } finally {
+          failing?.restore()
+        }
+
+        // The cache holds no change since its last save, which leaves the same save made again unchanged: it answers the record's retried write.
+        await identifierCache.save()
+
+        expect(failing!.attempts()).toBe(1)
+        expect(JSON.parse(storedText(key)!)).toEqual({
+          cache: { 'accessory': 2, '|nextAID': 3 },
+        })
+      } finally {
+        await HAPStorage.storage().settled(key)
+      }
     })
 
     it('still saves after an unused id expired', () => {
@@ -194,7 +277,7 @@ describe('IdentifierCache', () => {
       identifierCache.stopTrackingUsageAndExpireUnused()
       identifierCache.save()
 
-      expect(spies.setItemSync).toHaveBeenCalledTimes(1)
+      expect(spies.setItem).toHaveBeenCalledTimes(1)
       expect(IdentifierCache.load('expired')!._cache).toEqual({ 'accessory': 2, '|nextAID': 4 })
     })
   })

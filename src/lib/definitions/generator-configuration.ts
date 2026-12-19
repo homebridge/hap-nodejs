@@ -234,6 +234,9 @@ export const CharacteristicOverriding: Map<string, (generated: GeneratedCharacte
     'setup-data-stream-transport',
     (generated) => {
       generated.properties |= PropertyId.WRITE_RESPONSE
+      // The answer to a Start Session carries the accessory's key salt for that one session, which is why no answer may stay behind as the value for every
+      // controller to read and for the accessory cache to save.
+      generated.transient = true
     },
   ],
   [
@@ -383,12 +386,180 @@ export const CharacteristicOverriding: Map<string, (generated: GeneratedCharacte
     'access-code-control-point',
     (generated) => {
       generated.properties |= PropertyId.WRITE_RESPONSE
+      // Every answer to a list or a read carries the access codes themselves, which is why no answer may stay behind as the value for every controller to read and
+      // for the accessory cache to save.
+      generated.transient = true
+      generated.sensitive = true
     },
   ],
   [
     'nfc-access-control-point',
     (generated) => {
       generated.properties |= PropertyId.WRITE_RESPONSE
+      // A write that adds the reader key carries its private key, and a write nothing answers would stay behind as the value, which is why no request or answer
+      // may stay behind for every controller to read and for the accessory cache to save.
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'network-client-control',
+    (generated) => {
+      // A write that adds or updates a client profile can carry the client's Wi-Fi pre-shared key, and the answer to a Read operation carries the profile itself,
+      // which is why no request or answer may stay behind as the value for every controller to read and for the accessory cache to save.
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'network-client-status-control',
+    (generated) => {
+      // Each answer carries the addresses, and any names, of the connected network clients its request asked about, and a write nothing answers would stay
+      // behind as the value, which is why no request or answer may stay behind for every controller to read and for the accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'network-access-violation-control',
+    (generated) => {
+      // The answer to a list carries the access violations of every managed network client, and a write nothing answers would stay behind as the value, which is
+      // why no request or answer may stay behind for every controller to read and for the accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'setup-transfer-transport',
+    (generated) => {
+      // Setup Transfer Transport has no read and each answer belongs to its own write, which is why no request or answer may stay behind as the value or in the
+      // accessory cache.
+      generated.transient = true
+    },
+  ],
+  [
+    'setup-stream-endpoint',
+    (generated) => {
+      // The answer carries the accessory's SRTP master keys and salts and reaches its writer only through a plain read, which is why it is held per connection.
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'camera-capabilities',
+    (generated) => {
+      // Apple names the characteristic as it names the Camera Capabilities service that carries it, and a class name is unique across the characteristic and
+      // service namespaces, which is why the characteristic's class is CameraCapabilitiesData while its display name stays Apple's.
+      generated.className = 'CameraCapabilitiesData'
+    },
+  ],
+  [
+    'camera-key',
+    (generated) => {
+      // A write carries the key a hub encrypts each clip with, which is why it never stays behind as the value, in the accessory cache or in a log.
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'camera-buffer-command',
+    (generated) => {
+      // Each answer belongs to the upload command its own write carried, which is why no request or answer may stay behind for every controller to read and for
+      // the accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'camera-activity-command',
+    (generated) => {
+      // Buffer Activity Command has no read and each write is a hub's verdict on one fragment, which is why no write may stay behind as the value or in the
+      // accessory cache.
+      generated.transient = true
+    },
+  ],
+  [
+    'camera-buffer-event-command',
+    (generated) => {
+      // Each answer carries the events its own write fetched from the camera's event queue, which is why no request or answer may stay behind for every
+      // controller to read and for the accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'camera-recording-publishing-point',
+    (generated) => {
+      // The compatibility guide's section 4.13 gives the publishing point a paired read beside the write Apple's record gives it. Its value carries a hub's token in
+      // its URL, which is why it never stays behind as the value, in the accessory cache or in a log, and an admin alone reads it as an admin alone writes it.
+      generated.properties |= PropertyId.READ
+      generated.adminOnlyAccess = [Access.READ, Access.WRITE]
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'rtp-streaming-control',
+    (generated) => {
+      // Each answer belongs to the session its own write commanded, which is why no request or answer may stay behind for every controller to read and for the
+      // accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'webrtc-solicit-offer',
+    (generated) => {
+      // The answer carries a session's offer and the SFrame key of its media, which is why it reaches the writer alone and never stays behind as the value, in
+      // the accessory cache or in a log.
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'webrtc-provide-answer',
+    (generated) => {
+      // Each write carries a viewer's answer to its own session's offer, which is why no request or answer may stay behind for every controller to read and for
+      // the accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'webrtc-streaming-control',
+    (generated) => {
+      // Each answer belongs to the session its own write commanded, which is why no request or answer may stay behind for every controller to read and for the
+      // accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'webrtc-reoffer',
+    (generated) => {
+      // A write and its answer carry a session's new offer and answer with the SFrame key of its media, which is why they reach the writer alone and never stay
+      // behind as the value, in the accessory cache or in a log.
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'webrtc-update-session',
+    (generated) => {
+      // A write carries a session's SFrame receive keys, which is why it never stays behind as the value, in the accessory cache or in a log.
+      generated.transient = true
+      generated.sensitive = true
+    },
+  ],
+  [
+    'camera-client-csr',
+    (generated) => {
+      // Each answer is the signing request for the nonce its own write carried, which is why no request or answer may stay behind for every controller to read
+      // and for the accessory cache to save.
+      generated.transient = true
+    },
+  ],
+  [
+    'camera-client-certificate',
+    (generated) => {
+      // A write carries the certificate a hub issued the camera with its authority's, and a read answers the credential in force from the recording's record,
+      // which is why neither stays behind as the value, in the accessory cache or in a log, and an admin alone reads it as an admin alone writes it.
+      generated.adminOnlyAccess = [Access.READ, Access.WRITE]
+      generated.transient = true
+      generated.sensitive = true
     },
   ],
 ])
@@ -409,18 +580,7 @@ export const CharacteristicManualAdditions: Map<string, GeneratedCharacteristic>
       maxValue: 360,
     },
   ],
-  [
-    'version',
-    { // don't know why, but version has notify permission even if it shouldn't have one
-      id: 'version',
-      UUID: '00000037-0000-1000-8000-0026BB765291',
-      name: 'Version',
-      className: 'Version',
-      format: 'string',
-      properties: 2, // paired read
-      maxLength: 64,
-    },
-  ],
+  // Crypto Hash has no read and each answer belongs to its own write, which is why no request or answer may stay behind as the value or in the accessory cache.
   [
     'crypto-hash',
     {
@@ -431,6 +591,7 @@ export const CharacteristicManualAdditions: Map<string, GeneratedCharacteristic>
       since: '14.0',
       format: 'tlv8',
       properties: 132, // write (4) + write_response (128)
+      transient: true,
     },
   ],
   [
@@ -548,6 +709,8 @@ export const CharacteristicManualAdditions: Map<string, GeneratedCharacteristic>
 
 export const ServiceNameOverrides: Map<string, string> = new Map([
   ['accessory-information', 'Accessory Information'],
+  // The compatibility guide's section 3.6 hyphenates the name Apple's record writes as Camera Multi Tier RTP Stream Management. The class name is the same.
+  ['camera-multi-tier-rtp-stream-management', 'Camera Multi-Tier RTP Stream Management'],
   ['camera-rtp-stream-management', 'Camera RTP Stream Management'],
   ['fanv2', 'Fanv2'],
   ['service-label', 'Service Label'],
@@ -573,10 +736,31 @@ export const ServiceCharacteristicConfigurationOverrides: Map<string, Characteri
       removedOptional: ['firmware.revision'],
     },
   ],
+  // The compatibility guide's section 3.1 allows Manually Disabled on the service, which Apple's record leaves out.
+  [
+    'camera-capabilities',
+    {
+      addedOptional: ['manually-disabled'],
+    },
+  ],
+  // The compatibility guide's section 3.6 requires these of the service, which Apple's record leaves out: Status Active tells a hub whether the stream may start,
+  // and Supported RTP Configuration and Setup Endpoints carry the stream's SRTP setup.
+  [
+    'camera-multi-tier-rtp-stream-management',
+    {
+      addedRequired: ['status-active', 'supported-rtp-configuration', 'setup-stream-endpoint'],
+    },
+  ],
   [
     'camera-operating-mode',
     {
       addedOptional: ['diagonal-field-of-view'],
+    },
+  ],
+  [
+    'sensor.motion',
+    {
+      addedOptional: ['contributing-sensors', 'motion-enabled'],
     },
   ],
 ])
@@ -642,6 +826,17 @@ export const ServiceManualAdditions: Map<string, GeneratedService> = new Map([
       ],
     },
   ],
+])
+
+/**
+ * Manual additions that deliberately overlap a plist definition, each mapped to the id of the plist definition it overlaps. Regeneration fails on every
+ * other overlap: a manual id the plist also defines, a manual UUID the plist gives another id, and a UUID repeated within one namespace.
+ */
+export const CharacteristicManualOverlaps: Map<string, string> = new Map([])
+
+export const ServiceManualOverlaps: Map<string, string> = new Map([
+  // The original Speaker service shares its UUID with the plist speaker service, which generates as TelevisionSpeaker.
+  ['og-speaker', 'speaker'],
 ])
 
 export const CharacteristicSinceInformation: Map<string, string> = new Map([

@@ -14,9 +14,20 @@ import type {
   Assistant,
   AudioStreamManagement,
   Battery,
+  CameraAVCStreamManagement,
+  CameraBufferManagement,
+  CameraCapabilities,
+  CameraClientCertificateManagement,
+  CameraGlobalOperatingMode,
+  CameraKeyManagement,
+  CameraMotionZones,
+  CameraMultiTierRTPStreamManagement,
   CameraOperatingMode,
+  CameraPrivacyZones,
   CameraRecordingManagement,
   CameraRTPStreamManagement,
+  CameraSensorOperatingMode,
+  CameraWebRTCStreamManagement,
   CarbonDioxideSensor,
   CarbonMonoxideSensor,
   CloudRelay,
@@ -91,6 +102,7 @@ import createDebug from 'debug'
 import { CharacteristicWarningType } from './Accessory.js'
 import { Characteristic, CharacteristicEventTypes } from './Characteristic.js'
 import { checkName } from './util/checkName.js'
+import { printDeclarationWarning } from './util/declarationWarning.js'
 import { toShortForm } from './util/uuid.js'
 
 const debug = createDebug('HAP-NodeJS:Service')
@@ -221,7 +233,43 @@ export class Service extends EventEmitter {
   /**
    * @group Service Definitions
    */
+  public static CameraAVCStreamManagement: typeof CameraAVCStreamManagement
+  /**
+   * @group Service Definitions
+   */
+  public static CameraBufferManagement: typeof CameraBufferManagement
+  /**
+   * @group Service Definitions
+   */
+  public static CameraCapabilities: typeof CameraCapabilities
+  /**
+   * @group Service Definitions
+   */
+  public static CameraClientCertificateManagement: typeof CameraClientCertificateManagement
+  /**
+   * @group Service Definitions
+   */
+  public static CameraGlobalOperatingMode: typeof CameraGlobalOperatingMode
+  /**
+   * @group Service Definitions
+   */
+  public static CameraKeyManagement: typeof CameraKeyManagement
+  /**
+   * @group Service Definitions
+   */
+  public static CameraMotionZones: typeof CameraMotionZones
+  /**
+   * @group Service Definitions
+   */
+  public static CameraMultiTierRTPStreamManagement: typeof CameraMultiTierRTPStreamManagement
+  /**
+   * @group Service Definitions
+   */
   public static CameraOperatingMode: typeof CameraOperatingMode
+  /**
+   * @group Service Definitions
+   */
+  public static CameraPrivacyZones: typeof CameraPrivacyZones
   /**
    * @group Service Definitions
    */
@@ -230,6 +278,14 @@ export class Service extends EventEmitter {
    * @group Service Definitions
    */
   public static CameraRTPStreamManagement: typeof CameraRTPStreamManagement
+  /**
+   * @group Service Definitions
+   */
+  public static CameraSensorOperatingMode: typeof CameraSensorOperatingMode
+  /**
+   * @group Service Definitions
+   */
+  public static CameraWebRTCStreamManagement: typeof CameraWebRTCStreamManagement
   /**
    * @group Service Definitions
    */
@@ -500,6 +556,9 @@ export class Service extends EventEmitter {
    */
   linkedServices: Service[] = []
 
+  // What takes the service's own listeners off each characteristic it holds, which that characteristic's removal calls.
+  private readonly unlinks = new WeakMap<Characteristic, () => void>()
+
   public constructor(displayName = '', UUID: string, subtype?: string) {
     super()
     assert(UUID, 'Services must be created with a valid UUID.')
@@ -621,6 +680,10 @@ export class Service extends EventEmitter {
     const index = this.characteristics.indexOf(characteristic)
     if (index !== -1) {
       this.characteristics.splice(index, 1)
+
+      // The service takes its own listeners off the characteristic it lets go, and a listener anything else added stays with it. Given no event,
+      // removeAllListeners drops the characteristic's read and write handlers and no listener.
+      this.unlinks.get(characteristic)?.()
       characteristic.removeAllListeners()
 
       this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
@@ -656,8 +719,11 @@ export class Service extends EventEmitter {
       const instance = this.addCharacteristic(name)
       // Not found in optional Characteristics. Adding anyway, but warning about it if it isn't the Name.
       if (name.UUID !== Characteristic.Name.UUID) {
+        // eslint-disable-next-line unicorn/error-message -- only here to capture the stack
+        const { stack } = new Error()
+
         this.emitCharacteristicWarningEvent(instance, CharacteristicWarningType.WARN_MESSAGE,
-          `Characteristic not in required or optional characteristic section for service ${this.constructor.name}. Adding anyway.`)
+          `Characteristic not in required or optional characteristic section for service ${this.constructor.name}. Adding anyway.`, stack, true)
       }
 
       return instance
@@ -792,23 +858,28 @@ export class Service extends EventEmitter {
     }
 
     const foreignCharacteristics: Record<string, Characteristic> = {} // index foreign characteristics by UUID
-    service.characteristics.forEach(characteristic => foreignCharacteristics[characteristic.UUID] = characteristic)
+    for (const characteristic of service.characteristics) {
+      foreignCharacteristics[characteristic.UUID] = characteristic
+    }
 
-    this.characteristics.forEach((characteristic) => {
+    for (const characteristic of this.characteristics) {
       const foreignCharacteristic = foreignCharacteristics[characteristic.UUID]
       if (foreignCharacteristic) {
         delete foreignCharacteristics[characteristic.UUID]
 
         if (!foreignCharacteristic.value && foreignCharacteristic.value !== 0 && foreignCharacteristic.value !== false) {
-          return // ignore falsy values except if it's the number zero or literally false
+          // ignore falsy values except if it's the number zero or literally false
+          continue
         }
 
         characteristic.replaceBy(foreignCharacteristic)
       }
-    })
+    }
 
     // add all additional characteristics which were not present already
-    Object.values(foreignCharacteristics).forEach(characteristic => this.addCharacteristic(characteristic))
+    for (const characteristic of Object.values(foreignCharacteristics)) {
+      this.addCharacteristic(characteristic)
+    }
   }
 
   /**
@@ -843,10 +914,11 @@ export class Service extends EventEmitter {
   }
 
   /**
-   * Returns a JSON representation of this service suitable for delivering to HAP clients.
+   * Returns a JSON representation of this service suitable for delivering to HAP clients, each characteristic the connection may not read, as the
+   * accessory decides, answered with its default value.
    * @private
    */
-  toHAP(connection: HAPConnection, contactGetHandlers = true): Promise<ServiceJsonObject> {
+  toHAP(connection: HAPConnection, contactGetHandlers = true, readable: (characteristic: Characteristic) => boolean = () => true): Promise<ServiceJsonObject> {
     return new Promise((resolve, reject) => {
       assert(this.iid, `iid cannot be undefined for service '${this.displayName}'`)
       assert(this.characteristics.length, `service '${this.displayName}' does not have any characteristics!`)
@@ -890,7 +962,8 @@ export class Service extends EventEmitter {
               this.emitCharacteristicWarningEvent(characteristic, CharacteristicWarningType.TIMEOUT_READ,
                 `The read handler for the characteristic '${characteristic?.displayName
                 }' didn't respond at all! Please check that you properly call the callback!`)
-              service.characteristics.push(characteristic.internalHAPRepresentation()) // value is set to null
+              // The representation's value is null, but for a type whose value states a camera's configuration, whose held value stands.
+              service.characteristics.push(characteristic.internalHAPRepresentation())
             }
           } catch (error) {
             // thrown inside a timer, this would end the process
@@ -907,7 +980,7 @@ export class Service extends EventEmitter {
 
       for (const characteristic of this.characteristics) {
         missingCharacteristics.add(characteristic)
-        characteristic.toHAP(connection, contactGetHandlers).then((value) => {
+        characteristic.toHAP(connection, contactGetHandlers, readable(characteristic)).then((value) => {
           if (!timeout) {
             return // if timeout is undefined, response was already sent out
           }
@@ -975,27 +1048,41 @@ export class Service extends EventEmitter {
    */
   private setupCharacteristicEventHandlers(characteristic: Characteristic): void {
     // listen for changes in characteristics and bubble them up
-    characteristic.on(CharacteristicEventTypes.CHANGE, (change: CharacteristicChange) => {
-      this.emit(ServiceEventTypes.CHARACTERISTIC_CHANGE, { ...change, characteristic })
-    })
-
-    characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, this.emitCharacteristicWarningEvent.bind(this, characteristic))
-
+    const forwardChange = (change: CharacteristicChange): boolean => this.emit(ServiceEventTypes.CHARACTERISTIC_CHANGE, { ...change, characteristic })
+    const forwardWarning = this.emitCharacteristicWarningEvent.bind(this, characteristic)
     // changed properties change the configuration served to HomeKit
-    characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_CONFIGURATION_CHANGE, () => this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE))
+    const forwardConfigurationChange = (): boolean => this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
+
+    characteristic.on(CharacteristicEventTypes.CHANGE, forwardChange)
+      .on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, forwardWarning)
+      .on(CharacteristicEventTypes.CHARACTERISTIC_CONFIGURATION_CHANGE, forwardConfigurationChange)
+
+    // Each listener is held by name, which is what lets the removal take off these and no listener anything else added.
+    this.unlinks.set(characteristic, () => characteristic.off(CharacteristicEventTypes.CHANGE, forwardChange)
+      .off(CharacteristicEventTypes.CHARACTERISTIC_WARNING, forwardWarning)
+      .off(CharacteristicEventTypes.CHARACTERISTIC_CONFIGURATION_CHANGE, forwardConfigurationChange))
   }
 
   /**
+   * Hands a warning about one of the service's characteristics to the service's listeners. A service on no accessory has none, and a warning of how the
+   * plugin declared the characteristic, the characteristic's own, which this service heard, or this service's of one it does not list, would go nowhere:
+   * that warning is printed as the characteristic prints one nothing hears. A warning that quotes a value stays unprinted, since the value can be a
+   * secret.
    * @private
    */
-  private emitCharacteristicWarningEvent(characteristic: Characteristic, type: CharacteristicWarningType, message: string, stack?: string): void {
-    this.emit(ServiceEventTypes.CHARACTERISTIC_WARNING, {
+  private emitCharacteristicWarningEvent(characteristic: Characteristic, type: CharacteristicWarningType, message: string, stack?: string,
+    declaration?: boolean): void {
+    const heard = this.emit(ServiceEventTypes.CHARACTERISTIC_WARNING, {
       characteristic,
       type,
       message,
       originatorChain: [this.displayName, characteristic.displayName],
       stack,
     })
+
+    if (!heard && declaration) {
+      printDeclarationWarning(characteristic, message, stack)
+    }
   }
 
   /**

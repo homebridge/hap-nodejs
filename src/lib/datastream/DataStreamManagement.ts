@@ -4,8 +4,12 @@ import type { DataStreamTransportManagement } from '../definitions/index.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type {
   DataStreamConnection,
+  DataStreamServerEvent,
   GlobalEventHandler,
-  GlobalRequestHandler, Protocols, Topics } from './DataStreamServer.js'
+  GlobalRequestHandler,
+  Protocols,
+  Topics,
+} from './DataStreamServer.js'
 
 import { Buffer } from 'node:buffer'
 
@@ -14,11 +18,12 @@ import createDebug from 'debug'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { DisposableStack } from '../util/disposableStack.js'
+import { errorMessage } from '../util/errors.js'
+import { onCharacteristic } from '../util/onCharacteristic.js'
 import * as tlv from '../util/tlv.js'
-import {
-  DataStreamServer,
-  DataStreamServerEvent,
-} from './DataStreamServer.js'
+import { UnreadableWriteError } from '../util/unreadableWriteError.js'
+import { DataStreamServer } from './DataStreamServer.js'
 
 const debug = createDebug('HAP-NodeJS:DataStream:Management')
 
@@ -73,7 +78,10 @@ export class DataStreamManagement {
   private readonly dataStreamTransportManagementService: DataStreamTransportManagement
 
   private readonly supportedDataStreamTransportConfiguration: string
-  private lastSetupDataStreamTransportResponse = '' // stripped. excludes ACCESSORY_KEY_SALT
+
+  // What destroy releases: the data stream server, adopted last so it is destroyed first and refuses every write still waiting for its port, then its
+  // Setup Data Stream Transport write listener and every answer the characteristic holds for its writers.
+  private readonly stack = new DisposableStack()
 
   constructor(service?: DataStreamTransportManagement) {
     const supportedConfiguration: TransportType[] = [TransportType.HOMEKIT_DATA_STREAM]
@@ -81,14 +89,11 @@ export class DataStreamManagement {
 
     this.dataStreamTransportManagementService = service || this.constructService()
     this.setupServiceHandlers()
+    this.stack.adopt(this.dataStreamServer, server => server.destroy())
   }
 
   public destroy(): void {
-    this.dataStreamServer.destroy() // removes ALL listeners
-    this.dataStreamTransportManagementService.getCharacteristic(Characteristic.SetupDataStreamTransport)
-      .removeOnGet()
-      .removeAllListeners(CharacteristicEventTypes.SET)
-    this.lastSetupDataStreamTransportResponse = ''
+    this.stack.dispose()
   }
 
   /**
@@ -157,12 +162,7 @@ export class DataStreamManagement {
    * @param listener - the event handler
    */
   onServerEvent(event: DataStreamServerEvent, listener: (connection: DataStreamConnection) => void): this {
-    // the server declares one overload per event, which a union of both events matches only once it is narrowed
-    if (event === DataStreamServerEvent.CONNECTION_OPENED) {
-      this.dataStreamServer.on(event, listener)
-    } else {
-      this.dataStreamServer.on(event, listener)
-    }
+    this.dataStreamServer.on(event, listener)
     return this
   }
 
@@ -172,18 +172,36 @@ export class DataStreamManagement {
       return
     }
 
-    const data = Buffer.from(value, 'base64')
-    const objects = tlv.decode(data)
+    /* A value the library cannot read is answered as an invalid value with the library's own kind, which the accessory warns of: one whose TLV does not
+     * decode, one missing its Session Command Type, and a Start Session missing its Transport Type or its Controller Key Salt or carrying a salt of
+     * another length than the 32 bytes the specification fixes, a missing entry and an empty one alike. A value the library reads and refuses for what it
+     * states, a command other than Start Session or a transport other than the data stream, is answered as an invalid value with no warning. The
+     * transport and the salt are read for a Start Session alone, so a command the library does not take is answered alike whatever else it carries.
+     */
+    let objects: Record<number, Buffer>
+    try {
+      objects = tlv.decode(Buffer.from(value, 'base64'))
+    } catch (error) {
+      debug('Received a setup write whose TLV does not decode: %s', errorMessage(error))
+      callback(new UnreadableWriteError())
+      return
+    }
 
-    // a missing entry is a malformed write (answered below), not a TypeError which is logged as a bug of the plugin
     const sessionCommandType = objects[SetupDataStreamSessionTypes.SESSION_COMMAND_TYPE]?.[0]
     const transportType = objects[SetupDataStreamSessionTypes.TRANSPORT_TYPE]?.[0]
     const controllerKeySalt = objects[SetupDataStreamSessionTypes.CONTROLLER_KEY_SALT]
 
     debug('Received setup write with command %s and transport type %s', SessionCommandType[sessionCommandType], TransportType[transportType])
 
+    if (sessionCommandType === undefined
+      || (sessionCommandType === SessionCommandType.START_SESSION && (transportType === undefined || controllerKeySalt?.length !== 32))) {
+      debug('Received a setup write missing an entry its command reads, or with a salt of other than 32 bytes.')
+      callback(new UnreadableWriteError())
+      return
+    }
+
     if (sessionCommandType === SessionCommandType.START_SESSION) {
-      if (transportType !== TransportType.HOMEKIT_DATA_STREAM || controllerKeySalt?.length !== 32) {
+      if (transportType !== TransportType.HOMEKIT_DATA_STREAM) {
         callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
         return
       }
@@ -196,14 +214,9 @@ export class DataStreamManagement {
 
         const listeningPort = tlv.encode(TransportSessionConfiguration.TCP_LISTENING_PORT, tlv.writeUInt16(preparedSession.port))
 
-        let response: Buffer = Buffer.concat([
+        const response = Buffer.concat([
           tlv.encode(SetupDataStreamWriteResponseTypes.STATUS, DataStreamStatus.SUCCESS),
           tlv.encode(SetupDataStreamWriteResponseTypes.TRANSPORT_TYPE_SESSION_PARAMETERS, listeningPort),
-        ])
-        this.lastSetupDataStreamTransportResponse = response.toString('base64') // save last response without accessory key salt
-
-        response = Buffer.concat([
-          response,
           tlv.encode(SetupDataStreamWriteResponseTypes.ACCESSORY_KEY_SALT, preparedSession.accessoryKeySalt),
         ])
         callback(null, response.toString('base64'))
@@ -215,12 +228,12 @@ export class DataStreamManagement {
 
   private buildSupportedDataStreamTransportConfigurationTLV(supportedConfiguration: TransportType[]): string {
     const buffers: Buffer[] = []
-    supportedConfiguration.forEach((type) => {
+    for (const type of supportedConfiguration) {
       const transportType = tlv.encode(TransportTypeTypes.TRANSPORT_TYPE, type)
       const transferTransportConfiguration = tlv.encode(TransferTransportConfigurationTypes.TRANSFER_TRANSPORT_CONFIGURATION, transportType)
 
       buffers.push(transferTransportConfiguration)
-    })
+    }
 
     return Buffer.concat(buffers).toString('base64')
   }
@@ -235,16 +248,16 @@ export class DataStreamManagement {
   }
 
   private setupServiceHandlers() {
-    this.dataStreamTransportManagementService.getCharacteristic(Characteristic.SetupDataStreamTransport)
-      .onGet(() => this.lastSetupDataStreamTransportResponse)
-      .on(CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
-        if (!connection) {
-          debug('Set event handler for SetupDataStreamTransport cannot be called from plugin! Connection undefined!')
-          callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
-          return
-        }
-        this.handleSetupDataStreamTransportWrite(value, callback, connection)
-      })
-      .updateValue(this.lastSetupDataStreamTransportResponse)
+    const setupDataStreamTransport = this.dataStreamTransportManagementService.getCharacteristic(Characteristic.SetupDataStreamTransport)
+
+    this.stack.defer(() => setupDataStreamTransport.releaseTransientAnswers())
+    this.stack.use(onCharacteristic(setupDataStreamTransport, CharacteristicEventTypes.SET, (value, callback, _context, connection) => {
+      if (!connection) {
+        debug('Set event handler for SetupDataStreamTransport cannot be called from plugin! Connection undefined!')
+        callback(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        return
+      }
+      this.handleSetupDataStreamTransportWrite(value, callback, connection)
+    }))
   }
 }

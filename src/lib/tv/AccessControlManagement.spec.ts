@@ -2,9 +2,14 @@ import { Buffer } from 'node:buffer'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { Characteristic } from '../Characteristic.js'
+import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
+import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
+import { Accessory } from '../Accessory.js'
+import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
+import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
 import * as tlv from '../util/tlv.js'
+import * as uuid from '../util/uuid.js'
 import { AccessControlEvent, AccessControlManagement, AccessLevel } from './AccessControlManagement.js'
 
 function passwordSetting(password: string | undefined, required: boolean): string {
@@ -110,6 +115,84 @@ describe('AccessControlManagement', () => {
   })
 
   describe('the password setting', () => {
+    it('should answer a password setting write cut short as an invalid value, with no characteristic warning, the setting as it stood, nothing told and '
+      + 'one warning', async () => {
+      const management = new AccessControlManagement(true)
+      const accessory = new Accessory('Television', uuid.generate('access control spec'))
+      const characteristic = management.getService().getCharacteristic(Characteristic.PasswordSetting)
+      const listener = vi.fn()
+      const warning = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      accessory.addService(management.getService())
+      management.on(AccessControlEvent.PASSWORD_SETTING_UPDATED, listener)
+      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+      try {
+        await writePasswordSetting(management, 'secret', true)
+        vi.runAllTimers()
+        listener.mockClear()
+
+        expect(await hubWrite(accessory, characteristic, Buffer.from(passwordSetting('changed', false), 'base64').subarray(0, -1).toString('base64')))
+          .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        vi.runAllTimers()
+        expect([
+          management.getPassword(),
+          listener.mock.calls,
+          warning.mock.calls,
+          warn.mock.calls,
+        ]).toEqual([
+          'secret',
+          [],
+          [],
+          [
+            [
+              unreadableWriteSentence('Television', characteristic.displayName),
+            ],
+          ],
+        ])
+      } finally {
+        warn.mockRestore()
+      }
+    })
+
+    it('should answer a password setting write whose Password Required entry is empty as an invalid value, with the password and the flag as they stood, '
+      + 'nothing told and one warning', async () => {
+      const management = new AccessControlManagement(true)
+      const accessory = new Accessory('Television', uuid.generate('access control spec empty entry'))
+      const characteristic = management.getService().getCharacteristic(Characteristic.PasswordSetting)
+      const listener = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      accessory.addService(management.getService())
+      management.on(AccessControlEvent.PASSWORD_SETTING_UPDATED, listener)
+
+      try {
+        await writePasswordSetting(management, 'secret', true)
+        vi.runAllTimers()
+        listener.mockClear()
+
+        expect(await hubWrite(accessory, characteristic, withEmptyEntry(Buffer.from(passwordSetting('changed', true), 'base64'), [0x02]).toString('base64')))
+          .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        vi.runAllTimers()
+        expect([
+          management.getPassword(),
+          listener.mock.calls,
+          warn.mock.calls,
+        ]).toEqual([
+          'secret',
+          [],
+          [
+            [
+              unreadableWriteSentence('Television', characteristic.displayName),
+            ],
+          ],
+        ])
+      } finally {
+        warn.mockRestore()
+      }
+    })
+
     it('should store a required password and report it after the write was answered', async () => {
       const management = new AccessControlManagement(true)
       const listener = vi.fn()

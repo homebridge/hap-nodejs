@@ -1,0 +1,546 @@
+import type { MemoryStore } from '../../test-utils/storeFixtures.js'
+import type { HAPStore } from './HAPStorage.js'
+
+import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { deferred, settle } from '../../test-utils/settle.js'
+import { memoryStore } from '../../test-utils/storeFixtures.js'
+import { ApplicationRecordStore } from './ApplicationRecordStore.js'
+
+// The record every row keeps, and the time a damaged record's copy is named by.
+const KEY = 'key.json'
+const NOW = 1767225600000
+const ASIDE = `.${KEY}.corrupt-${NOW}`
+
+// The values the rows keep: one the store holds, one saved over it, and a damaged one and the fresh state saved in its place.
+const STORED = { a: 1 }
+const CHANGED = { a: 2 }
+const DAMAGED = { damaged: true }
+const FRESH = { fresh: true }
+
+// What the store says of a value it cannot use, as its warnings name it.
+const NO_JSON = 'holds a value with no JSON form'
+const NO_RECORD = 'holds no record HAP-NodeJS can use'
+
+// The store's warnings, word for word, as the rows read them.
+const FAILED_WRITE = `HAP-NodeJS WARNING: The entry '${KEY}' of the application's store could not be written (The store is full.). It is written again at the `
+  + 'record\'s next save, or when its accessory is unpublished.'
+
+function ignored(unusable: string): string {
+  return `HAP-NodeJS WARNING: The entry '${KEY}' of the application's store ${unusable} and was ignored. What it stored is treated as missing. It is kept `
+    + 'under a new name before anything is saved in its place.'
+}
+
+function keptAside(unusable: string): string {
+  return `HAP-NodeJS WARNING: The entry '${KEY}' of the application's store, which ${unusable}, was kept as '${ASIDE}'.`
+}
+
+// An application's store holding the given value under the rows' key.
+function holding(value: unknown): MemoryStore {
+  return memoryStore(new Map([
+    [KEY, value],
+  ]))
+}
+
+describe('ApplicationRecordStore', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  describe('reads', () => {
+    it('should ask the store once for a key read twice, and answer each read with a copy of its own', () => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      const first = records.getItem(KEY)
+      const second = records.getItem(KEY)
+
+      expect(store.getItem).toHaveBeenCalledExactlyOnceWith(KEY)
+      expect(first).toEqual(STORED)
+      expect(second).toEqual(STORED)
+      expect(first).not.toBe(STORED)
+      expect(second).not.toBe(STORED)
+      expect(first).not.toBe(second)
+    })
+
+    it('should ask the store once for a key it holds nothing for, read twice', () => {
+      const store = memoryStore()
+      const records = new ApplicationRecordStore(store)
+
+      expect(records.getItem(KEY)).toBeUndefined()
+      expect(records.getItem(KEY)).toBeUndefined()
+      expect(store.getItem).toHaveBeenCalledExactlyOnceWith(KEY)
+    })
+
+    it('should refuse each read a store answers with a promise, leaving the key unread', async () => {
+      // a store of plain functions, as a spy would mark the promise it answers handled itself
+      let reads = 0
+      const store: HAPStore = {
+        getItem: (): unknown => {
+          reads++
+
+          return Promise.reject(new Error('The store reads in the background.'))
+        },
+        removeItem: async (): Promise<void> => undefined,
+        setItem: async (): Promise<void> => undefined,
+      }
+      const records = new ApplicationRecordStore(store)
+
+      expect(() => records.getItem(KEY)).toThrow(new TypeError(`HAPStorage.setStore() was given a store whose getItem answered a promise for "${KEY}", `
+        + 'where a store answers at once.'))
+      expect(() => records.getItem(KEY)).toThrow(TypeError)
+      await settle()
+
+      expect(reads).toBe(2)
+    })
+
+    it('should pass on a throw of the store\'s read and ask the store again at the key\'s next read', () => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+      store.getItem.mockImplementationOnce(() => {
+        throw new Error('The store cannot read.')
+      })
+
+      expect(() => records.getItem(KEY)).toThrow('The store cannot read.')
+      expect(records.getItem(KEY)).toEqual(STORED)
+      expect(store.getItem).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  describe('a key never read', () => {
+    it.each([
+      [
+        'a save',
+        (records: ApplicationRecordStore): Promise<void> => records.setItem(KEY, CHANGED),
+        CHANGED,
+      ],
+      [
+        'a removal',
+        (records: ApplicationRecordStore): Promise<void> => records.removeItem(KEY),
+        undefined,
+      ],
+    ])('should ask the store nothing at %s, read what memory holds and leave the store holding it', async (_, change, expected) => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      void change(records)
+      const read = records.getItem(KEY)
+      await records.idle()
+
+      expect(read).toEqual(expected)
+      expect(store.getItem).not.toHaveBeenCalled()
+      expect(store.values.get(KEY)).toEqual(expected)
+      expect(store.values.has(KEY)).toBe(expected !== undefined)
+    })
+
+    it('should ask the store nothing at a mark', () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      records.markUnreadable(KEY)
+
+      expect(store.getItem).not.toHaveBeenCalled()
+    })
+
+    it('should ask the store nothing at a settlement or an idle', async () => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      await records.settled(KEY)
+      await records.idle()
+
+      expect(store.getItem).not.toHaveBeenCalled()
+    })
+
+    it('should reach the store with a removal, whatever it held', async () => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      await records.removeItem(KEY)
+
+      expect(store.removeItem).toHaveBeenCalledExactlyOnceWith(KEY)
+      expect(store.getItem).not.toHaveBeenCalled()
+      expect(store.values.has(KEY)).toBe(false)
+    })
+
+    it('should reach the store with the removal alone when a save and a removal of the key come in one turn', async () => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      void records.setItem(KEY, CHANGED)
+      await records.removeItem(KEY)
+
+      expect(store.setItem).not.toHaveBeenCalled()
+      expect(store.removeItem).toHaveBeenCalledExactlyOnceWith(KEY)
+      expect(store.values.has(KEY)).toBe(false)
+    })
+
+    it('should leave a key unread by a save refused at the call', () => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      expect(() => records.setItem(KEY, () => undefined)).toThrow(TypeError)
+      expect(records.getItem(KEY)).toEqual(STORED)
+      expect(store.getItem).toHaveBeenCalledExactlyOnceWith(KEY)
+    })
+
+    it('should save a value the store already holds, as it does not know what the store holds', async () => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      await records.setItem(KEY, STORED)
+
+      expect(store.setItem).toHaveBeenCalledExactlyOnceWith(KEY, STORED)
+      expect(store.getItem).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('saves', () => {
+    it('should answer a read from memory while the store holds the save, and settle the save once the store has', async () => {
+      const store = memoryStore()
+      const records = new ApplicationRecordStore(store)
+      const held = deferred()
+      store.setItem.mockImplementationOnce(async (key, value) => {
+        await held.promise
+        store.values.set(key, value)
+      })
+      let saved = false
+
+      const saving = records.setItem(KEY, CHANGED).then(() => {
+        saved = true
+      })
+
+      expect(records.getItem(KEY)).toEqual(CHANGED)
+      await settle()
+      expect(store.setItem).toHaveBeenCalledOnce()
+      expect(saved).toBe(false)
+
+      held.resolve()
+      await saving
+      expect(saved).toBe(true)
+    })
+
+    it('should hand the store the value as it stood at the save, which neither the caller nor the store can change in memory', async () => {
+      const store = memoryStore()
+      const records = new ApplicationRecordStore(store)
+      const value = { a: 1 }
+
+      const saving = records.setItem(KEY, value)
+      value.a = 2
+      await saving
+      const kept = store.values.get(KEY) as { a: number }
+
+      expect(kept).toEqual({ a: 1 })
+      expect(kept).not.toBe(value)
+      kept.a = 3
+      expect(records.getItem(KEY)).toEqual({ a: 1 })
+    })
+
+    it('should make one store call at a time, a burst behind it reaching the store as its newest state', async () => {
+      const store = memoryStore()
+      const records = new ApplicationRecordStore(store)
+      const held = deferred()
+      let calls = 0
+      let inFlight = 0
+      let most = 0
+      store.setItem.mockImplementation(async (key, value) => {
+        calls++
+        inFlight++
+        most = Math.max(most, inFlight)
+
+        if (calls === 1) {
+          await held.promise
+        }
+
+        store.values.set(key, value)
+        inFlight--
+      })
+
+      const first = records.setItem(KEY, 1)
+      await settle()
+      const second = records.setItem(KEY, 2)
+      const last = records.setItem(KEY, 3)
+      held.resolve()
+
+      await expect(first).resolves.toBeUndefined()
+      await expect(second).resolves.toBeUndefined()
+      await expect(last).resolves.toBeUndefined()
+      expect(store.setItem.mock.calls).toEqual([
+        [KEY, 1],
+        [KEY, 3],
+      ])
+      expect(most).toBe(1)
+      expect(store.values.get(KEY)).toBe(3)
+    })
+
+    it('should make no store call for an unchanged save of a key read', async () => {
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+
+      records.getItem(KEY)
+      await records.setItem(KEY, STORED)
+
+      expect(store.setItem).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('failures', () => {
+    it('should reject each save the store rejects, keep memory as wanted and warn once', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const store = memoryStore()
+      const records = new ApplicationRecordStore(store)
+      const full = new Error('The store is full.')
+      store.setItem.mockRejectedValue(full)
+
+      void records.setItem(KEY, 1)
+      await settle()
+
+      await expect(records.setItem(KEY, 2)).rejects.toBe(full)
+      await expect(records.setItem(KEY, 3)).rejects.toBe(full)
+      expect(records.getItem(KEY)).toBe(3)
+      expect(warn.mock.calls).toEqual([
+        [FAILED_WRITE],
+      ])
+    })
+
+    it('should try a rejected save again at the record\'s settlement and answer that call', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const store = memoryStore()
+      const records = new ApplicationRecordStore(store)
+      store.setItem.mockRejectedValueOnce(new Error('The store is full.'))
+
+      await expect(records.setItem(KEY, STORED)).rejects.toThrow('The store is full.')
+      await expect(records.settled(KEY)).resolves.toBeUndefined()
+
+      expect(store.setItem.mock.calls).toEqual([
+        [KEY, STORED],
+        [KEY, STORED],
+      ])
+    })
+
+    it('should reject a save with what the store\'s method threw at its call, and warn once', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const store = memoryStore()
+      const records = new ApplicationRecordStore(store)
+      const thrown = new Error('The store refused the call.')
+      store.setItem.mockImplementationOnce(() => {
+        throw thrown
+      })
+
+      await expect(records.setItem(KEY, 1)).rejects.toBe(thrown)
+      expect(warn).toHaveBeenCalledOnce()
+    })
+  })
+
+  describe('a damaged record', () => {
+    it('should read a value with no JSON form as no record, warn once, and save it under a key of its own before the record is saved over', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      vi.spyOn(Date, 'now').mockReturnValue(NOW)
+      const damaged = (): void => undefined
+      const store = holding(damaged)
+      const records = new ApplicationRecordStore(store)
+
+      expect(records.getItem(KEY)).toBeUndefined()
+      expect(records.getItem(KEY)).toBeUndefined()
+      expect(warn.mock.calls).toEqual([
+        [
+          ignored(NO_JSON),
+        ],
+      ])
+
+      await records.setItem(KEY, FRESH)
+
+      expect(store.setItem.mock.calls.map(([key]) => key)).toEqual([ASIDE, KEY])
+      expect(store.setItem.mock.calls[0][1]).toBe(damaged)
+      expect(store.setItem.mock.calls[1][1]).toEqual(FRESH)
+      expect(warn).toHaveBeenLastCalledWith(keptAside(NO_JSON))
+    })
+
+    it.each([
+      [
+        'saved over',
+        (records: ApplicationRecordStore): Promise<void> => records.setItem(KEY, FRESH),
+        [
+          [ASIDE, DAMAGED],
+          [KEY, FRESH],
+        ],
+        [],
+      ],
+      [
+        'removed',
+        (records: ApplicationRecordStore): Promise<void> => records.removeItem(KEY),
+        [
+          [ASIDE, DAMAGED],
+        ],
+        [
+          [KEY],
+        ],
+      ],
+    ])('should keep a marked record as a copy under a key of its own before it is %s', async (_, change, saves, removals) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      vi.spyOn(Date, 'now').mockReturnValue(NOW)
+      const store = holding(DAMAGED)
+      const records = new ApplicationRecordStore(store)
+
+      expect(records.getItem(KEY)).toEqual(DAMAGED)
+      records.markUnreadable(KEY)
+      expect(records.getItem(KEY)).toBeUndefined()
+      await change(records)
+
+      expect(store.setItem.mock.calls).toEqual(saves)
+      expect(store.removeItem.mock.calls).toEqual(removals)
+      expect(warn.mock.calls).toEqual([
+        [
+          ignored(NO_RECORD),
+        ],
+        [
+          keptAside(NO_RECORD),
+        ],
+      ])
+      expect(store.getItem.mock.calls).toEqual([
+        [KEY],
+      ])
+    })
+
+    it('should keep the mark where the copy\'s save fails, and save the copy again before the record at the next write', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      vi.spyOn(Date, 'now').mockReturnValue(NOW)
+      const store = holding(DAMAGED)
+      const records = new ApplicationRecordStore(store)
+      records.getItem(KEY)
+      records.markUnreadable(KEY)
+      store.setItem.mockRejectedValueOnce(new Error('The store is full.'))
+
+      await expect(records.setItem(KEY, FRESH)).rejects.toThrow('The store is full.')
+      expect(store.values.get(KEY)).toEqual(DAMAGED)
+
+      await records.settled(KEY)
+
+      expect(store.setItem.mock.calls).toEqual([
+        [ASIDE, DAMAGED],
+        [ASIDE, DAMAGED],
+        [KEY, FRESH],
+      ])
+      expect(store.values.get(KEY)).toEqual(FRESH)
+    })
+  })
+
+  describe('the exit', () => {
+    // The repository's root, where the child process resolves the source and tsx.
+    const ROOT = fileURLToPath(new URL('../../../', import.meta.url))
+
+    /* The child's script: a store over an application's store held in a map, and the case the row names run in it before the child ends. A save the
+     * application's store holds is one whose promise never settles.
+     */
+    const SCRIPT = [
+      'import { ApplicationRecordStore } from \'./src/lib/model/ApplicationRecordStore.ts\'',
+      'const values = new Map()',
+      'const store = {',
+      '  getItem: key => values.get(key),',
+      '  removeItem: async key => { values.delete(key) },',
+      '  setItem: async (key, value) => { values.set(key, value) },',
+      '}',
+      'const held = () => new Promise(() => undefined)',
+      'switch (process.env.STORE_CASE) {',
+      '  case \'waiting\': {',
+      '    store.setItem = held',
+      '    const records = new ApplicationRecordStore(store)',
+      '    records.setItem(\'first.json\', 1)',
+      '    records.setItem(\'second.json\', 2)',
+      '    setImmediate(() => process.exit(0))',
+      '    break',
+      '  }',
+      '  case \'returned\': {',
+      '    values.set(\'key.json\', 1)',
+      '    store.setItem = held',
+      '    const records = new ApplicationRecordStore(store)',
+      '    records.getItem(\'key.json\')',
+      '    records.setItem(\'key.json\', 2)',
+      '    setImmediate(() => {',
+      '      records.setItem(\'key.json\', 1)',
+      '      process.exit(0)',
+      '    })',
+      '    break',
+      '  }',
+      '  case \'failed\': {',
+      '    store.setItem = async () => { throw new Error(\'The store is full.\') }',
+      '    const records = new ApplicationRecordStore(store)',
+      '    await records.setItem(\'key.json\', 1).catch(() => undefined)',
+      '    process.exit(0)',
+      '  }',
+      '  case \'saved\': {',
+      '    const records = new ApplicationRecordStore(store)',
+      '    await records.setItem(\'key.json\', 1)',
+      '    process.exit(0)',
+      '  }',
+      '  case \'reverted\': {',
+      '    values.set(\'key.json\', 1)',
+      '    const records = new ApplicationRecordStore(store)',
+      '    records.getItem(\'key.json\')',
+      '    records.setItem(\'key.json\', 2)',
+      '    records.setItem(\'key.json\', 1)',
+      '    process.exit(0)',
+      '  }',
+      '}',
+    ].join('\n')
+
+    // Runs the case in a child process of the Node line the suite runs on, its environment built from nothing but the path, tsx's cache turned off.
+    async function run(name: string): Promise<{ stderr: string, stdout: string }> {
+      return await promisify(execFile)(process.execPath, [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        SCRIPT,
+      ], {
+        cwd: ROOT,
+        env: {
+          PATH: process.env.PATH,
+          STORE_CASE: name,
+          TSX_DISABLE_CACHE: '1',
+        },
+      })
+    }
+
+    // The exit's warning naming the records given, its line's newline closing it.
+    function exitWarning(records: string): string {
+      return `HAP-NodeJS WARNING: The process exited before the ${records} saved in the store given to HAPStorage.setStore(). An application that keeps `
+        + 'HAP-NodeJS\'s records in a store of its own awaits unpublish() before it exits.\n'
+    }
+
+    it('should warn at the exit of every record waiting, the one in the store\'s hands among them', async () => {
+      const { stderr } = await run('waiting')
+
+      expect(stderr).toBe(exitWarning('records \'first.json\' and \'second.json\' were'))
+    }, 30000)
+
+    it('should name the record in the store\'s hands at the exit, though a later save returned memory to the state the store holds', async () => {
+      const { stderr } = await run('returned')
+
+      expect(stderr).toBe(exitWarning('record \'key.json\' was'))
+    }, 30000)
+
+    it('should warn at the exit of a record whose save failed', async () => {
+      const { stderr } = await run('failed')
+
+      expect(stderr).toContain('The process exited before the record \'key.json\' was saved in the store given to HAPStorage.setStore().')
+    }, 30000)
+
+    it('should print nothing at an exit with every record saved', async () => {
+      const { stderr } = await run('saved')
+
+      expect(stderr).toBe('')
+    }, 30000)
+
+    it('should print nothing at an exit in the turn whose saves returned a record to the state it was read in', async () => {
+      const { stderr } = await run('reverted')
+
+      expect(stderr).toBe('')
+    }, 30000)
+  })
+})

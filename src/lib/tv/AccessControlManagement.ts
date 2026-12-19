@@ -3,9 +3,16 @@ import type { AccessControl } from '../definitions/index.js'
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 
+import createDebug from 'debug'
+
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
+import { errorMessage } from '../util/errors.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import * as tlv from '../util/tlv.js'
+import { UnreadableWriteError } from '../util/unreadableWriteError.js'
+
+const debug = createDebug('HAP-NodeJS:Television:AccessControl')
 
 enum AccessControlTypes {
   PASSWORD = 0x01,
@@ -131,12 +138,20 @@ export class AccessControlManagement extends EventEmitter {
     }, 0).unref()
   }
 
+  // The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could
+  // not read, answered as an invalid value with the setting left as it stands and nothing told.
   private handlePasswordChange(value: string) {
-    const data = Buffer.from(value, 'base64')
-    const objects = tlv.decode(data)
+    let password: string | undefined
+    let passwordRequired: boolean
+    try {
+      const objects = tlv.decode(Buffer.from(value, 'base64'))
 
-    const password = objects[AccessControlTypes.PASSWORD]?.toString('utf8')
-    const passwordRequired = !!objects[AccessControlTypes.PASSWORD_REQUIRED][0]
+      password = objects[AccessControlTypes.PASSWORD]?.toString('utf8')
+      passwordRequired = !!objects[AccessControlTypes.PASSWORD_REQUIRED].readUInt8(0)
+    } catch (error) {
+      debug('Received a PasswordSetting write that cannot be read: %s', errorMessage(error))
+      throw new UnreadableWriteError()
+    }
 
     this.password = password
     this.passwordRequired = passwordRequired
@@ -148,14 +163,14 @@ export class AccessControlManagement extends EventEmitter {
   }
 
   private setupServiceHandlers(enabledPasswordCharacteristics?: boolean) {
-    this.accessControlService.getCharacteristic(Characteristic.AccessControlLevel)
+    const accessControlLevel = this.accessControlService.getCharacteristic(Characteristic.AccessControlLevel)
       .onSet(value => this.handleAccessLevelChange(value as number))
-      .updateValue(0)
+    guardedUpdate(accessControlLevel, 0)
 
     if (enabledPasswordCharacteristics) {
-      this.accessControlService.getCharacteristic(Characteristic.PasswordSetting)
+      const passwordSetting = this.accessControlService.getCharacteristic(Characteristic.PasswordSetting)
         .onSet(value => this.handlePasswordChange(value as string))
-        .updateValue('')
+      guardedUpdate(passwordSetting, '')
     }
   }
 }

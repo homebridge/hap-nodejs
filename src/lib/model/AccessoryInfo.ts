@@ -4,7 +4,6 @@ import type { HAPConnection, HAPUsername } from '../util/eventedhttp.js'
 import assert from 'node:assert'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import util from 'node:util'
 
 import createDebug from 'debug'
@@ -12,16 +11,28 @@ import createDebug from 'debug'
 import { Categories } from '../Accessory.js'
 import { EventedHTTPServer } from '../util/eventedhttp.js'
 import { generateEd25519KeyPair } from '../util/hapCrypto.js'
+import { libraryVersion } from '../util/libraryVersion.js'
 import { HAPStorage } from './HAPStorage.js'
+import { isPlainObject } from './plainObject.js'
 
 const debug = createDebug('HAP-NodeJS:AccessoryInfo')
 
-let libraryVersion: string | undefined
+// The sizes signing requires of the accessory's Ed25519 keys: the secret key in tweetnacl's layout, its seed followed by its public key, and the
+// public key alone.
+const SECRET_KEY_BYTES = 64
+const PUBLIC_KEY_BYTES = 32
 
-function getVersion(): string {
-  // the version cannot change while the process runs, so the file is read only once
-  libraryVersion ??= JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf-8')).version as string
-  return libraryVersion
+// Whether a stored key is hex text, lowercase or uppercase, of the given number of bytes.
+function isStoredKey(value: unknown, bytes: number): boolean {
+  return typeof value === 'string' && value.length === 2 * bytes && /^[\da-f]*$/i.test(value)
+}
+
+/* Whether a stored value is a pairing record: a plain object holding the accessory's secret and public keys at the sizes signing requires. Only what an
+ * accessory cannot work without is checked. Every other field keeps the default a load gives it, as a record an older release saved lacks the fields
+ * that came later, and every release saved the keys under these names.
+ */
+function isPairingRecord(value: unknown): boolean {
+  return isPlainObject(value) && isStoredKey(value.signSk, SECRET_KEY_BYTES) && isStoredKey(value.signPk, PUBLIC_KEY_BYTES)
 }
 
 /**
@@ -61,7 +72,7 @@ interface SavedAccessoryInfo {
 
 /**
  * AccessoryInfo is a model class containing a subset of Accessory data relevant to the internal HAP server,
- * such as encryption keys and username. It is persisted to disk.
+ * such as encryption keys and username. It is persisted in the library's files, or in the store an application gave the library.
  * @group Model
  */
 export class AccessoryInfo {
@@ -75,7 +86,6 @@ export class AccessoryInfo {
   signSk: Buffer
   signPk: Buffer
   pairedClients: Record<HAPUsername, PairingInformation>
-  pairedAdminClients: number
   private configVersion = 1
   private configHash: string
   setupID: string
@@ -90,10 +100,17 @@ export class AccessoryInfo {
     this.signSk = Buffer.alloc(0)
     this.signPk = Buffer.alloc(0)
     this.pairedClients = {}
-    this.pairedAdminClients = 0
     this.configHash = ''
 
     this.setupID = ''
+  }
+
+  /**
+   * The count of admin pairings, read from the pairings at each call: every change to the pairings, an undo that puts them back included, changes the
+   * count with it.
+   */
+  get pairedAdminClients(): number {
+    return Object.values(this.pairedClients).filter(({ permission }) => permission === PermissionTypes.ADMIN).length
   }
 
   /**
@@ -103,18 +120,10 @@ export class AccessoryInfo {
    * @param {PermissionTypes} permission
    */
   public addPairedClient(username: HAPUsername, publicKey: Buffer, permission: PermissionTypes): void {
-    if (this.pairedClients[username]?.permission === PermissionTypes.ADMIN) {
-      this.pairedAdminClients-- // paired as admin already: it must not be counted a second time below
-    }
-
     this.pairedClients[username] = {
       username,
       publicKey,
       permission,
-    }
-
-    if (permission === PermissionTypes.ADMIN) {
-      this.pairedAdminClients++
     }
   }
 
@@ -122,14 +131,7 @@ export class AccessoryInfo {
     const pairingInformation = this.pairedClients[username]
 
     if (pairingInformation) {
-      const oldPermission = pairingInformation.permission
       pairingInformation.permission = permission
-
-      if (oldPermission === PermissionTypes.ADMIN && permission !== PermissionTypes.ADMIN) {
-        this.pairedAdminClients--
-      } else if (oldPermission !== PermissionTypes.ADMIN && permission === PermissionTypes.ADMIN) {
-        this.pairedAdminClients++
-      }
     }
   }
 
@@ -159,9 +161,6 @@ export class AccessoryInfo {
   }
 
   private _removePairedClient0(connection: HAPConnection, username: HAPUsername): void {
-    if (this.pairedClients[username] && this.pairedClients[username].permission === PermissionTypes.ADMIN) {
-      this.pairedAdminClients--
-    }
     delete this.pairedClients[username]
 
     EventedHTTPServer.destroyExistingConnectionsAfterUnpair(connection, username)
@@ -200,48 +199,44 @@ export class AccessoryInfo {
 
   /**
    * Checks based on the current accessory configuration if the current configuration number needs to be incremented.
-   * Additionally, if desired, it checks if the firmware version was incremented (aka the HAP-NodeJS version did grow).
+   * Additionally, if desired, it checks whether the HAP-NodeJS version differs from the one stored, which raises the number as well.
    *
    * @param configuration - The current accessory configuration.
-   * @param checkFirmwareIncrement
-   * @returns True if the current configuration number was incremented and thus a new TXT must be advertised.
+   * @param checkFirmwareIncrement - Whether a HAP-NodeJS version that differs from the stored one raises the number, as a publish asks.
+   * @returns True if the configuration number rose, and thus a new TXT record must be advertised.
    */
   public checkForCurrentConfigurationNumberIncrement(configuration: AccessoryJsonObject[], checkFirmwareIncrement?: boolean): boolean {
     const shasum = crypto.createHash('sha1')
     shasum.update(JSON.stringify(AccessoryInfo.canonicalizeConfiguration(configuration)))
     const configHash = shasum.digest('hex')
 
-    let changed = false
+    // The HAP-NodeJS version is the accessory server's firmware, and the specification has an accessory raise its configuration number after a
+    // firmware update, the number being what tells a controller to read the accessory again. A version that differs raises it whether it is newer or
+    // older, because a controller holding what another library served has to read the accessory again all the same.
+    const version = checkFirmwareIncrement
+      ? libraryVersion()
+      : this.lastFirmwareVersion
 
-    if (configHash !== this.configHash) {
-      const previousHash = this.configHash
-      this.configVersion++
-      this.configHash = configHash
-
-      this.ensureConfigVersionBounds()
-      changed = true
-
-      // the increment is otherwise invisible: a bridge whose configuration churns bumps c# (and re-advertises)
-      // with no trace in any log, which is exactly what made homebridge/homebridge#3984 hard to diagnose
-      debug('[%s] Configuration number incremented to %d (configuration hash %s -> %s)',
-        this.username, this.configVersion, previousHash || '<none>', configHash)
+    if (configHash === this.configHash && version === this.lastFirmwareVersion) {
+      return false
     }
 
-    if (checkFirmwareIncrement) {
-      const version = getVersion()
-      if (this.lastFirmwareVersion !== version) {
-        // we only check if it is different and not only if it is incremented
-        // HomeKit spec prohibits firmware downgrades, but with hap-nodejs it's possible lol
-        this.lastFirmwareVersion = version
-        changed = true
-      }
-    }
+    const previousHash = this.configHash
+    const previousVersion = this.lastFirmwareVersion
+    this.configVersion++
+    this.configHash = configHash
+    this.lastFirmwareVersion = version
+    this.ensureConfigVersionBounds()
 
-    if (changed) {
-      this.save()
-    }
+    // the increment is otherwise invisible: a bridge whose configuration churns bumps c# (and re-advertises)
+    // with no trace in any log, which is exactly what made homebridge/homebridge#3984 hard to diagnose
+    debug('[%s] Configuration number incremented to %d (configuration hash %s -> %s, HAP-NodeJS version %s -> %s)',
+      this.username, this.configVersion, previousHash || '<none>', configHash, previousVersion, version)
 
-    return changed
+    // nothing waits on the number reaching the disk: the advertisement carries it from memory
+    void this.save()
+
+    return true
   }
 
   public getConfigVersion(): number {
@@ -286,7 +281,13 @@ export class AccessoryInfo {
     }
   }
 
-  save(): void {
+  /**
+   * Saves the record in the background: the store holds it from this call on, and its write is made off the calling thread.
+   *
+   * @returns The store's promise for this save, which settles once this state or a later one of the record is saved, and rejects where that write
+   * failed. It is marked handled: a caller that does not wait on it never ends the process, and the store warns of a failed write itself.
+   */
+  save(): Promise<void> {
     const saved: SavedAccessoryInfo = {
       displayName: this.displayName,
       category: this.category,
@@ -311,7 +312,7 @@ export class AccessoryInfo {
 
     const key = AccessoryInfo.persistKey(this.username)
 
-    HAPStorage.storage().setItemSync(key, saved)
+    return HAPStorage.records().setItem(key, saved)
   }
 
   // Gets a key for storing this AccessoryInfo in the filesystem, like "AccessoryInfo.CC223DE3CEF3.json"
@@ -323,7 +324,7 @@ export class AccessoryInfo {
     AccessoryInfo.assertValidUsername(username)
     const accessoryInfo = new AccessoryInfo(username)
 
-    accessoryInfo.lastFirmwareVersion = getVersion()
+    accessoryInfo.lastFirmwareVersion = libraryVersion()
 
     // Create a new unique key pair for this accessory.
     const keyPair = generateEd25519KeyPair()
@@ -339,7 +340,14 @@ export class AccessoryInfo {
 
     const key = AccessoryInfo.persistKey(username)
     // a file written by an older version, or one edited by hand, may lack any of the fields
-    const saved: Partial<SavedAccessoryInfo> | undefined = HAPStorage.storage().getItem(key)
+    const saved = HAPStorage.records().getItem(key) as Partial<SavedAccessoryInfo> | undefined
+
+    // a value that parses and is no pairing record is set aside, as a file that does not parse is, and the accessory starts as a new one
+    if (saved && !isPairingRecord(saved)) {
+      HAPStorage.records().markUnreadable(key)
+
+      return null
+    }
 
     if (saved) {
       const info = new AccessoryInfo(username)
@@ -363,9 +371,6 @@ export class AccessoryInfo {
           publicKey: Buffer.from(publicKey, 'hex'),
           permission,
         }
-        if (permission === PermissionTypes.ADMIN) {
-          info.pairedAdminClients++
-        }
       }
 
       info.configVersion = saved.configVersion || 1
@@ -373,7 +378,7 @@ export class AccessoryInfo {
 
       info.setupID = saved.setupID || ''
 
-      info.lastFirmwareVersion = saved.lastFirmwareVersion || getVersion()
+      info.lastFirmwareVersion = saved.lastFirmwareVersion || libraryVersion()
 
       info.ensureConfigVersionBounds()
 
@@ -383,9 +388,14 @@ export class AccessoryInfo {
     }
   }
 
-  static remove(username: MacAddress): void {
+  /**
+   * Removes the record in the background.
+   *
+   * @returns The store's promise for the removal, settled once the record is removed, marked handled as every save's is.
+   */
+  static remove(username: MacAddress): Promise<void> {
     const key = AccessoryInfo.persistKey(username)
-    HAPStorage.storage().removeItemSync(key)
+    return HAPStorage.records().removeItem(key)
   }
 
   static assertValidUsername(username: MacAddress): void {

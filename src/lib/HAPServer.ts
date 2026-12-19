@@ -22,13 +22,13 @@ import { EventEmitter } from 'node:events'
 import { URL } from 'node:url'
 
 import createDebug from 'debug'
-import { SRP, SrpServer } from 'fast-srp-hap'
 
 import { consideredTrue, HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { EventedHTTPServer, EventedHTTPServerEvent, HAPEncryption } from './util/eventedhttp.js'
 import * as hapCrypto from './util/hapCrypto.js'
 import { once } from './util/once.js'
+import { SRPServer } from './util/srp.js'
 import * as tlv from './util/tlv.js'
 
 const debug = createDebug('HAP-NodeJS:HAPServer')
@@ -288,7 +288,7 @@ export declare interface HAPServer {
     event: 'set-characteristics',
     listener: (connection: HAPConnection, request: CharacteristicsWriteRequest, callback: WriteCharacteristicsCallback) => void
   ): this
-  on(event: 'request-resource', listener: (resource: ResourceRequest, callback: ResourceRequestCallback) => void): this
+  on(event: 'request-resource', listener: (resource: ResourceRequest, callback: ResourceRequestCallback, connection: HAPConnection) => void): this
 
   on(event: 'connection-closed', listener: (connection: HAPConnection) => void): this
 
@@ -310,7 +310,7 @@ export declare interface HAPServer {
   emit(event: 'accessories', connection: HAPConnection, callback: AccessoriesCallback): boolean
   emit(event: 'get-characteristics', connection: HAPConnection, request: CharacteristicsReadRequest, callback: ReadCharacteristicsCallback): boolean
   emit(event: 'set-characteristics', connection: HAPConnection, request: CharacteristicsWriteRequest, callback: WriteCharacteristicsCallback): boolean
-  emit(event: 'request-resource', resource: ResourceRequest, callback: ResourceRequestCallback): boolean
+  emit(event: 'request-resource', resource: ResourceRequest, callback: ResourceRequestCallback, connection: HAPConnection): boolean
 
   emit(event: 'connection-closed', connection: HAPConnection): boolean
 }
@@ -565,7 +565,7 @@ export class HAPServer extends EventEmitter {
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
     }
-    if (!tlvData[TLVValues.SEQUENCE_NUM]) {
+    if (!tlvData[TLVValues.SEQUENCE_NUM]?.length) {
       response.writeHead(HAPPairingHTTPCode.BAD_REQUEST, { 'Content-Type': 'application/pairing+tlv8' })
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
@@ -597,26 +597,20 @@ export class HAPServer extends EventEmitter {
     debug('[%s] Pair step 1/5', this.accessoryInfo.username)
     const salt = crypto.randomBytes(16)
 
-    const srpParams = SRP.params.hap
-    const identity = Buffer.from('Pair-Setup')
-    SRP.genKey(32).then((key) => {
-      const verifier = SRP.computeVerifier(srpParams, salt, identity, Buffer.from(this.accessoryInfo.pincode))
-      // B = k*v + g^b, so whoever learns b (and sees B) can work out the verifier v. Hashing the random key with
-      // the verifier means b alone gives nothing away. The controller can not tell the difference.
-      const secret = crypto.createHash('sha512').update(key).update(verifier).digest()
-      // create a new SRP server
-      const srpServer = new SrpServer(srpParams, { username: identity, salt, verifier }, secret)
-      const srpB = srpServer.computeB()
-      // attach it to the current TCP session
-      connection.srpServer = srpServer
-      response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
-      response.end(tlv.encode(TLVValues.SEQUENCE_NUM, PairingStates.M2, TLVValues.SALT, salt, TLVValues.PUBLIC_KEY, srpB))
-      connection._pairSetupState = PairingStates.M2
-    }).catch((error) => {
-      debug('[%s] Error occurred when generating srp key: %s', this.accessoryInfo.username, error.message)
+    let srpServer: SRPServer
+    try {
+      srpServer = new SRPServer(salt, Buffer.from('Pair-Setup'), Buffer.from(this.accessoryInfo.pincode), crypto.randomBytes(32))
+    } catch (error) {
+      debug('[%s] Error occurred when generating srp key: %s', this.accessoryInfo.username, errorMessage(error))
       response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
-    })
+      return
+    }
+    // attach it to the current TCP session
+    connection.srpServer = srpServer
+    response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
+    response.end(tlv.encode(TLVValues.SEQUENCE_NUM, PairingStates.M2, TLVValues.SALT, salt, TLVValues.PUBLIC_KEY, srpServer.computeB()))
+    connection._pairSetupState = PairingStates.M2
   }
 
   private handlePairSetupM3(connection: HAPConnection, response: ServerResponse, tlvData: Record<number, Buffer>): void {
@@ -783,7 +777,7 @@ export class HAPServer extends EventEmitter {
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
     }
-    if (!tlvData[TLVValues.SEQUENCE_NUM]) {
+    if (!tlvData[TLVValues.SEQUENCE_NUM]?.length) {
       response.writeHead(HAPPairingHTTPCode.BAD_REQUEST, { 'Content-Type': 'application/pairing+tlv8' })
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
@@ -949,7 +943,7 @@ export class HAPServer extends EventEmitter {
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
     }
-    if (!objects[TLVValues.METHOD] || !objects[TLVValues.STATE]) {
+    if (!objects[TLVValues.METHOD]?.length || !objects[TLVValues.STATE]?.length) {
       response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
       response.end(tlv.encode(TLVValues.STATE, PairingStates.M2, TLVValues.ERROR_CODE, TLVErrorCode.UNKNOWN))
       return
@@ -1021,7 +1015,7 @@ export class HAPServer extends EventEmitter {
         }
 
         const tlvList: tlv.TLVEncodable[] = []
-        data!.forEach((value: PairingInformation, index: number) => {
+        for (const [index, value] of data!.entries()) {
           if (index > 0) {
             tlvList.push(TLVValues.SEPARATOR, Buffer.alloc(0))
           }
@@ -1031,7 +1025,7 @@ export class HAPServer extends EventEmitter {
             TLVValues.PUBLIC_KEY, value.publicKey,
             TLVValues.PERMISSIONS, value.permission,
           )
-        })
+        }
 
         const list = tlv.encode(TLVValues.STATE, PairingStates.M2, ...tlvList)
         response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': HAPMimeTypes.PAIRING_TLV8 })
@@ -1272,7 +1266,7 @@ export class HAPServer extends EventEmitter {
           response.writeHead(HAPHTTPCode.OK, { 'Content-Type': HAPMimeTypes.IMAGE_JPEG })
           response.end(resource)
         }
-      }))
+      }), connection)
     } else {
       response.writeHead(HAPHTTPCode.BAD_REQUEST, { 'Content-Type': HAPMimeTypes.HAP_JSON }) // method not allowed
       response.end(JSON.stringify({ status: HAPStatus.INVALID_VALUE_IN_REQUEST }))

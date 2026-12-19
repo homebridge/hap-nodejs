@@ -1,3 +1,4 @@
+import type { WithUUID } from '../../types.js'
 import type { Doorbell } from '../definitions/index.js'
 import type { CameraControllerOptions, CameraControllerServiceMap } from './CameraController.js'
 import type { ControllerServiceMap } from './Controller.js'
@@ -7,6 +8,7 @@ import { Buffer } from 'node:buffer'
 import { EventTriggerOption } from '../camera/index.js'
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import * as tlv from '../util/tlv.js'
 import { CameraController } from './CameraController.js'
 
@@ -97,6 +99,8 @@ export interface DoorbellOptions {
  * As the possibility exists, both the CameraController and DoorbellController are written to support migration
  * from one to another. Meaning a serialized CameraController can be initialized as a DoorbellController
  * (on startup in {@link Controller.initWithServices}) and vice versa.
+ * A doorbell whose options change while it runs is constructed again with the new options and handed to {@link Accessory.replaceController}, which
+ * takes a camera to a doorbell and a doorbell to a camera too.
  *
  * @group Doorbell
  */
@@ -104,9 +108,10 @@ export class DoorbellController extends CameraController {
   private doorbellService?: Doorbell
   private doorbellServiceExternallySupplied = false
   /**
-   * Temporary storage. Erased after init.
+   * The doorbell's options, kept for the controller's life, which serve every configure: each builds the Doorbell service under its given name or takes
+   * the external service again, a configure after the controller's removal among them.
    */
-  private doorbellOptions?: DoorbellOptions
+  private readonly doorbellOptions: DoorbellOptions
 
   /**
    * Initializes a new `DoorbellController`.
@@ -131,7 +136,7 @@ export class DoorbellController extends CameraController {
       return
     }
 
-    this.doorbellService.updateCharacteristic(Characteristic.ProgrammableSwitchEvent, Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS)
+    guardedUpdate(this.doorbellService.getCharacteristic(Characteristic.ProgrammableSwitchEvent), Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS)
   }
 
   /**
@@ -160,15 +165,19 @@ export class DoorbellController extends CameraController {
       return
     }
 
-    this.doorbellService.updateCharacteristic(Characteristic.OperatingStateResponse, encodeOperatingStateResponse(state, abnormalReasons))
+    // The state is encoded before the characteristic is read, because the read adds it at the first call and a state the encoder refuses adds nothing.
+    const response = encodeOperatingStateResponse(state, abnormalReasons)
+
+    guardedUpdate(this.doorbellService.getCharacteristic(Characteristic.OperatingStateResponse), response)
   }
 
   override constructServices(): CameraControllerServiceMap {
-    if (this.doorbellOptions?.externalDoorbellService) {
+    if (this.doorbellOptions.externalDoorbellService) {
       this.doorbellService = this.doorbellOptions.externalDoorbellService
       this.doorbellServiceExternallySupplied = true
     } else {
-      this.doorbellService = new Service.Doorbell(this.doorbellOptions?.name ?? '', '')
+      this.doorbellService = new Service.Doorbell(this.doorbellOptions.name ?? '', '')
+      this.doorbellServiceExternallySupplied = false
     }
     this.doorbellService.setPrimaryService()
 
@@ -182,7 +191,7 @@ export class DoorbellController extends CameraController {
   override initWithServices(serviceMap: CameraControllerServiceMap): void | CameraControllerServiceMap {
     const result = super._initWithServices(serviceMap)
 
-    if (this.doorbellOptions?.externalDoorbellService) {
+    if (this.doorbellOptions.externalDoorbellService) {
       this.doorbellService = this.doorbellOptions.externalDoorbellService
       this.doorbellServiceExternallySupplied = true
 
@@ -192,9 +201,10 @@ export class DoorbellController extends CameraController {
       }
     } else {
       this.doorbellService = result.serviceMap.doorbell
+      this.doorbellServiceExternallySupplied = false
 
       if (!this.doorbellService) { // see NOTICE above
-        this.doorbellService = new Service.Doorbell(this.doorbellOptions?.name ?? '', '')
+        this.doorbellService = new Service.Doorbell(this.doorbellOptions.name ?? '', '')
 
         result.serviceMap.doorbell = this.doorbellService
         result.updated = true
@@ -208,8 +218,41 @@ export class DoorbellController extends CameraController {
     }
   }
 
+  /**
+   * The camera's plugin-supplied services and the doorbell service the plugin supplies as its own.
+   * @private
+   */
+  override pluginSuppliedServices(): Service[] {
+    const services = super.pluginSuppliedServices()
+
+    if (this.doorbellServiceExternallySupplied && this.doorbellService) {
+      services.push(this.doorbellService)
+    }
+
+    return services
+  }
+
+  /**
+   * The camera's types and the Doorbell, which the doorbell builds where the plugin supplies none of its own.
+   * @private
+   */
+  override serviceTypesWithoutSubtype(): WithUUID<typeof Service>[] {
+    return this.doorbellOptions.externalDoorbellService
+      ? super.serviceTypesWithoutSubtype()
+      : [
+          ...super.serviceTypesWithoutSubtype(),
+          Service.Doorbell,
+        ]
+  }
+
   // eslint-disable-next-line unused-imports/no-unused-vars
   protected override migrateFromDoorbell(_serviceMap: ControllerServiceMap): boolean {
+    return false
+  }
+
+  // A doorbell with the camera capabilities block needs no motion sensor, since the hubs open and keep a recording at a press alone. The base's constructor
+  // reads this before any field of the doorbell is set, and it reads none.
+  protected override motionSensorRequired(): boolean {
     return false
   }
 
@@ -230,7 +273,5 @@ export class DoorbellController extends CameraController {
 
     this.doorbellService!.getCharacteristic(Characteristic.ProgrammableSwitchEvent)
       .onGet(() => null) // a value of null represents nothing is pressed
-
-    this.doorbellOptions = undefined
   }
 }

@@ -1,5 +1,5 @@
 import type { CharacteristicValue } from '../../types.js'
-import type { CameraRecordingDelegate, StateChangeDelegate } from '../controller/index.js'
+import type { CameraControllerServiceMap, CameraRecordingDelegate, StateChangeDelegate } from '../controller/index.js'
 import type {
   DataStreamConnection,
   DataStreamProtocolHandler,
@@ -8,20 +8,27 @@ import type {
   RequestHandler,
 } from '../datastream/index.js'
 import type { CameraOperatingMode, CameraRecordingManagement } from '../definitions/index.js'
-import type { VideoCodecType } from './index.js'
-import type { H264CodecParameters, H264Level, H264Profile, Resolution } from './RTPStreamManagement.js'
-
 /* global NodeJS */
+import type { DelegateFailureReport } from '../util/promise-utils.js'
+import type { CameraReporter, DebugWriter } from './diagnostics/CameraReporter.js'
+import type { VideoCodecType } from './index.js'
+import type { OperatingModeState } from './OperatingModePolicy.js'
+import type { RecorderLevel, RecorderPacket, RecordingAdmission } from './recording/BufferRecorder.js'
+import type { WrittenPacket } from './recording/ProducerReferenceTimeWriter.js'
+import type { ServedRecording, ServedRecordings } from './recording/ServedRecording.js'
+import type { H264CodecParameters, H264Level, H264Profile, Resolution } from './RTPStreamManagement.js'
+import type { SnapshotFetchRequest, SnapshotRefusal } from './StreamingOptions.js'
+
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 
 import createDebug from 'debug'
 
-import { Access, Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
+import { Access, Characteristic } from '../Characteristic.js'
+import { DataStreamManagement } from '../datastream/DataStreamManagement.js'
 import {
   DataStreamConnectionEvent,
-  DataStreamManagement,
   HDSConnectionError,
   HDSConnectionErrorType,
   HDSProtocolError,
@@ -29,19 +36,45 @@ import {
   HDSStatus,
   Protocols,
   Topics,
-} from '../datastream/index.js'
+} from '../datastream/DataStreamServer.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage, errorStack } from '../util/errors.js'
 import { HapStatusError } from '../util/hapStatusError.js'
+import { callDelegate, logDelegateFailure, logDelegateRejection } from '../util/promise-utils.js'
 import * as tlv from '../util/tlv.js'
+import { UnreadableWriteError } from '../util/unreadableWriteError.js'
+import * as uuid from '../util/uuid.js'
+import { debugChannel } from './diagnostics/debugChannels.js'
 import { AudioBitrate } from './index.js'
+import { OperatingModePolicy, writeSensorStatusActive } from './OperatingModePolicy.js'
+import { ProducerReferenceTimeWriter } from './recording/ProducerReferenceTimeWriter.js'
+import { isPictureSize, ResourceRequestReason } from './StreamingOptions.js'
+import { encodeVideoCodecConfiguration, VideoAttributesTypes, VideoCodecConfigurationTypes } from './videoCodecConfiguration.js'
 
 const debug = createDebug('HAP-NodeJS:Camera:RecordingManagement')
 const hksvDebug = createDebug('HAP-NodeJS:HKSV')
 
+// The channel of a camera's debug events under the management's debug name, which a camera with the capabilities block publishes its snapshots' events on.
+const RECORDING_MANAGEMENT_DEBUG = debugChannel('HAP-NodeJS:Camera:RecordingManagement')
+
+// A data event carries at most 256 KiB of a packet, inside the 1 KiB to 900 KiB a hub takes.
+const MAX_CHUNK = 0x40000
+
+// A stream waits this long for its hub before it closes itself as cancelled: for the hub's ack or close once it has sent all it has, and for a full
+// connection to take more while a recording sends.
+const CLOSE_WAIT = 12000
+
+// The reason a snapshot open is refused with over the data stream for each cause the camera's snapshot gate answers.
+const SNAPSHOT_OPEN_REFUSALS: Readonly<Record<SnapshotRefusal, HDSProtocolSpecificErrorReason>> = {
+  'not allowed': HDSProtocolSpecificErrorReason.NOT_ALLOWED,
+  'out of service': HDSProtocolSpecificErrorReason.BUSY,
+}
+
 /**
- * Describes options passed to the {@link RecordingManagement}.
+ * Describes options passed to the {@link RecordingManagement}: the legacy recording configurations a camera offers for a HomeKit controller to select.
+ * A camera with the camera capabilities block gives none, recording from its camera buffer with no configuration selected.
  *
  * @group Camera
  */
@@ -62,12 +95,14 @@ export interface CameraRecordingOptions {
    * which derives the {@link EventTriggerOption}s from application state.
    *
    * {@link EventTriggerOption}s are derived automatically as follows:
-   * {@link EventTriggerOption.MOTION} is enabled when a {@link Service.MotionSensor} is configured (via {@link CameraControllerOptions.sensors}).
+   * {@link EventTriggerOption.MOTION} is enabled when a {@link Service.MotionSensor} is configured (via the `sensors` option of {@link CameraControllerOptions}).
    * {@link EventTriggerOption.DOORBELL} is enabled when the {@link DoorbellController} is used.
    *
    * Note: This property is **ADDITIVE**. Meaning if the {@link CameraController} decides to add
    * a certain {@link EventTriggerOption} it will still do so. This option can only be used to
    * add **additional** {@link EventTriggerOption}s!
+   *
+   * The triggers are advertised in the supported recording configuration these options describe. A camera that gives no options advertises none.
    */
   overrideEventTriggerOptions?: EventTriggerOption[]
 
@@ -137,6 +172,10 @@ export interface VideoRecordingOptions {
    * The following frame rates are required to be supported:
    * 15 fps
    * 24fps or 30fps
+   *
+   * Apple's devices read only the first 255 bytes of the list as HAP-NodeJS encodes it, which hold 15 or 16 sizes as the profiles and the levels take more
+   * or less of them. HAP-NodeJS sends the list as it is given whatever its length, because its bytes keep a hub's selected recording configuration, and the
+   * camera warns of every size no device reads.
    */
   resolutions: Resolution[]
 }
@@ -219,23 +258,11 @@ export interface SelectedH264CodecParameters {
   iFrameInterval: number
 }
 
-enum VideoCodecConfigurationTypes {
-  CODEC_TYPE = 0x01,
-  CODEC_PARAMETERS = 0x02,
-  ATTRIBUTES = 0x03,
-}
-
 enum VideoCodecParametersTypes {
   PROFILE_ID = 0x01,
   LEVEL = 0x02,
   BITRATE = 0x03,
   IFRAME_INTERVAL = 0x04,
-}
-
-enum VideoAttributesTypes {
-  IMAGE_WIDTH = 0x01,
-  IMAGE_HEIGHT = 0x02,
-  FRAME_RATE = 0x03,
 }
 
 enum SelectedCameraRecordingConfigurationTypes {
@@ -320,7 +347,8 @@ type DataSendDataEvent = {
   packets: {
     data: Buffer
     metadata: {
-      dataType: PacketDataType
+      // A recording's packets carry their type, and a snapshot's carry none.
+      dataType?: PacketDataType
       dataSequenceNumber: number
       isLastDataChunk: boolean
       dataChunkSequenceNumber: number
@@ -339,8 +367,8 @@ export interface RecordingPacket {
    */
   data: Buffer
   /**
-   * Defines if this `RecordingPacket` is the last one in the recording stream.
-   * If `true` this will signal an end of stream and closes the recording stream.
+   * Whether this packet is the recording's last: its last chunk tells the hub the stream has ended, and nothing a delegate yields after it is sent. The
+   * stream then stands until the hub acknowledges or closes it, and the library closes it as cancelled where neither comes within its close wait.
    */
   isLast: boolean
 }
@@ -352,6 +380,70 @@ export interface RecordingManagementServices {
   recordingManagement: CameraRecordingManagement
   operatingMode: CameraOperatingMode
   dataStreamManagement: DataStreamManagement
+}
+
+/**
+ * What the camera controller hands the recording management of a camera with the camera capabilities block, whose recordings carry the library's
+ * producer reference time box.
+ * @private
+ */
+interface RecordingManagementCapabilities {
+  /**
+   * The recordings the camera serves, which each recording stream adds to, each of its own sensor, and the camera's HKSV3 clips upload from.
+   */
+  readonly feed: ServedRecordings
+  /**
+   * The recorder of each video sensor the camera records, by the sensor's UUID in lowercase, in the sensors' order: the delegate every stream of that
+   * sensor calls, for the hub's acknowledgment and every close among them, since two hubs can use one stream ID on two connections, and the decision on
+   * each open of that sensor.
+   */
+  readonly recorders: ReadonlyMap<string, SensorRecorder>
+  /**
+   * The camera's reporter, through which a failed call of a recording delegate, the library's own recorder, is the library's failure.
+   */
+  readonly reporter: CameraReporter
+  /**
+   * Every video sensor the camera lists, each by its UUID in lowercase, which tells an open naming a sensor the camera does not record from one naming a
+   * sensor it does not list.
+   */
+  readonly sensors: readonly string[]
+  /**
+   * The camera's snapshots over the data stream: the cause for which its gate refuses one, read at each open with the request's reason and undefined where
+   * the gate lets it through, the fetch of one picture at the size a hub asks, with the request's reason when it names one, the video sensor the open
+   * names where the camera lists it, and the snapshot stream's signal, which every close of the stream aborts, and the one route by which the management
+   * tells the camera of a size it refuses, with the request's reason, before it answers the open. Without it, a snapshot open meets the recording's checks
+   * as on any other camera.
+   */
+  readonly snapshot?: {
+    readonly refusal: (reason: ResourceRequestReason | undefined) => SnapshotRefusal | undefined
+    readonly fetch: (request: SnapshotFetchRequest & { readonly signal: AbortSignal }) => Promise<Buffer>
+    readonly sizeRefused: (reason: ResourceRequestReason | undefined) => void
+  }
+}
+
+/**
+ * A recorded sensor's recorder as the recording management takes it: the delegate its sensor's streams call, and its decision on a recording open, asked
+ * once the open passes the management's own checks and before the open is answered. A refusal is the open's answer with its reason, and an admission's
+ * serving function serves the stream in place of the delegate's request, its route of the hub's close taking the hub's own close of the stream in place
+ * of the delegate's closeRecordingStream. Without a decision, an open passing those checks is answered success and the stream asks the delegate.
+ * @private
+ */
+type SensorRecorder = CameraRecordingDelegate & { readonly admit?: (streamId: number) => RecordingAdmission }
+
+/**
+ * The video sensor an open's metadata names, read once by one rule: its `sensorUUID` of 16 bytes, as its UUID in lowercase, and undefined where the
+ * metadata holds none or anything but 16 bytes.
+ * @param metadata - The open's metadata, as the hub sent it.
+ * @returns The sensor's UUID in lowercase, or undefined.
+ */
+function namedSensor(metadata: unknown): string | undefined {
+  const named = (typeof metadata === 'object')
+    ? (metadata as Record<string, unknown> | null)?.sensorUUID
+    : undefined
+
+  return (Buffer.isBuffer(named) && (named.length === 16))
+    ? uuid.unparse(named)
+    : undefined
 }
 
 /**
@@ -376,40 +468,61 @@ export interface RecordingManagementState {
   selectedConfiguration?: string
 
   /**
-   * Service `CameraRecordingManagement`; Characteristic `Active`
+   * The operating mode of a layout that keeps it beside the recording state. `deserialize` reads these fields when the camera's state carries no
+   * operating-mode slice, and `serialize` never writes them.
    */
-  recordingActive: boolean
+  recordingActive?: boolean
   /**
-   * Service `CameraRecordingManagement`; Characteristic `RecordingAudioActive`
+   * See {@link RecordingManagementState.recordingActive}.
    */
-  recordingAudioActive: boolean
+  recordingAudioActive?: boolean
+  /**
+   * See {@link RecordingManagementState.recordingActive}.
+   */
+  eventSnapshotsActive?: boolean
+  /**
+   * See {@link RecordingManagementState.recordingActive}.
+   */
+  homeKitCameraActive?: boolean
+  /**
+   * See {@link RecordingManagementState.recordingActive}.
+   */
+  periodicSnapshotsActive?: boolean
+}
 
-  /**
-   * Service `CameraOperatingMode`; Characteristic `EventSnapshotsActive`
-   */
-  eventSnapshotsActive: boolean
-  /**
-   * Service `CameraOperatingMode`; Characteristic `HomeKitCameraActive`
-   */
-  homeKitCameraActive: boolean
-  /**
-   * Service `CameraOperatingMode`; Characteristic `PeriodicSnapshotsActive`
-   */
-  periodicSnapshotsActive: boolean
+// The camera, video and audio recording configurations a camera supports, each base64 TLV8 as its Supported characteristic carries it.
+interface SupportedRecordingConfiguration {
+  readonly audio: string
+  readonly camera: string
+  readonly video: string
 }
 
 /**
  * @group Camera
  */
 export class RecordingManagement {
-  readonly options: CameraRecordingOptions
+  /**
+   * The legacy recording options the plugin gave, absent on a camera with the camera capabilities block, which records from its camera buffer.
+   */
+  readonly options?: CameraRecordingOptions
+
+  /**
+   * The recording delegate the plugin gave a camera without the camera capabilities block, which each recording stream calls. On a camera with the block it
+   * is the first recorded sensor's recorder, which hears the recording state and which no stream calls: each stream calls its own sensor's recorder.
+   */
   readonly delegate: CameraRecordingDelegate
 
   private stateChangeDelegate?: StateChangeDelegate
 
-  private readonly supportedCameraRecordingConfiguration: string
-  private readonly supportedVideoRecordingConfiguration: string
-  private readonly supportedAudioRecordingConfiguration: string
+  // The supported recording configurations the options describe. A management without options has none, which means it also has no selection for a hub to write,
+  // no configuration hash in its stored state and no open handler check that a configuration is selected.
+  private readonly supportedConfiguration?: SupportedRecordingConfiguration
+
+  /**
+   * Each size of the recording's video list no Apple device reads, in the list's order, which a management without options holds none of.
+   * @private
+   */
+  readonly unreadVideoResolutions: readonly Resolution[]
 
   /**
    * 32 bit mask of enabled {@link EventTriggerOption}s.
@@ -421,10 +534,13 @@ export class RecordingManagement {
   readonly dataStreamManagement: DataStreamManagement
 
   /**
-   * The currently active recording stream.
-   * Any camera only supports one stream at a time.
+   * The operating-mode policy this management binds its characteristics to and forwards its state-change delegate to.
    */
-  private recordingStream?: CameraRecordingStream
+  private readonly operatingMode: OperatingModePolicy
+
+  // Each live recording stream by the sensor it records, in lowercase, and a camera without the capabilities block's under no sensor: such a camera runs
+  // one recording at a time, and a camera with the block one at a time for each sensor it records.
+  private readonly recordingStreams = new Map<string | undefined, CameraRecordingStream>()
   private selectedConfiguration?: {
     /**
      * The parsed configuration structure.
@@ -445,18 +561,66 @@ export class RecordingManagement {
   sensorServices: Service[] = []
 
   /**
-   * Defines if recording is enabled for this recording management.
+   * The recording state last reported to the delegate. A write that leaves it unchanged reports nothing.
    */
-  private recordingActive = false
+  private reportedRecordingActive = false
 
+  // Whether each recording stream writes a producer reference time box before every fragment. It is on exactly for a camera with the capabilities block,
+  // and every other camera's recording goes out as its delegate yields it.
+  private producerReferenceTime: boolean
+
+  // The recordings a camera with the capabilities block serves. Each recording stream begins one of its own sensor, which carries the offset its writer
+  // stamps by, and adds to it what that writer read.
+  private readonly feed?: ServedRecordings
+
+  // The recorder of each sensor a camera with the capabilities block records, in the sensors' order, and every sensor it lists.
+  private readonly recorders?: RecordingManagementCapabilities['recorders']
+
+  private readonly sensors: readonly string[]
+
+  // Where every guarded call of the delegate reports its failure, its stream's close among them: the camera's reporter on a camera with the capabilities
+  // block, whose delegate is the library's own recorder, and the console otherwise.
+  private readonly report: DelegateFailureReport
+
+  // The snapshots a camera with the capabilities block answers over the data stream, the camera's reporter, which the capabilities carry beside them and
+  // which every snapshot's debug event goes through, and each open snapshot stream.
+  private readonly snapshot?: RecordingManagementCapabilities['snapshot']
+
+  private readonly reporter?: CameraReporter
+
+  private readonly snapshotStreams = new Set<CameraSnapshotStream>()
+
+  // What destroy releases: the live recording and every open snapshot stream, then the data stream management, then the open request handler. The
+  // characteristic handlers die with their service or are replaced by the next management over it, and the policy releases its subscriptions when it is
+  // disposed itself.
+  private readonly stack = new DisposableStack()
+
+  // The dataSend route of each data stream connection that has passed an open's checks, which leaves the table when its connection closes.
+  private readonly routes = new Map<DataStreamConnection, DataSendRoute>()
+
+  /**
+   * The camera controller alone constructs the management, which is why the constructor is left out of the documentation, along with the policy and the
+   * capabilities it takes.
+   * @hidden
+   */
   constructor(
-    options: CameraRecordingOptions,
+    options: CameraRecordingOptions | undefined,
     delegate: CameraRecordingDelegate,
     eventTriggerOptions: Set<EventTriggerOption>,
     services?: RecordingManagementServices,
+    operatingMode: OperatingModePolicy = new OperatingModePolicy(),
+    capabilities?: RecordingManagementCapabilities,
   ) {
     this.options = options
     this.delegate = delegate
+    this.operatingMode = operatingMode
+    this.producerReferenceTime = capabilities !== undefined
+    this.feed = capabilities?.feed
+    this.recorders = capabilities?.recorders
+    this.sensors = capabilities?.sensors ?? []
+    this.report = capabilities?.reporter.sink('library-failure') ?? logDelegateFailure
+    this.snapshot = capabilities?.snapshot
+    this.reporter = capabilities?.reporter
 
     const recordingServices = services || this.constructService()
     this.recordingManagementService = recordingServices.recordingManagement
@@ -468,13 +632,72 @@ export class RecordingManagement {
       this.eventTriggerOptions |= option // OR
     }
 
-    this.supportedCameraRecordingConfiguration = this._supportedCameraRecordingConfiguration(options)
-    this.supportedVideoRecordingConfiguration = this._supportedVideoRecordingConfiguration(options.video)
-    this.supportedAudioRecordingConfiguration = this._supportedAudioStreamConfiguration(options.audio)
+    if (options) {
+      const camera = this._supportedCameraRecordingConfiguration(options)
+      const video = this._supportedVideoRecordingConfiguration(options.video)
+      const audio = this._supportedAudioStreamConfiguration(options.audio)
+
+      this.supportedConfiguration = { audio, camera, video: video.value }
+      this.unreadVideoResolutions = video.unread
+    } else {
+      this.unreadVideoResolutions = []
+    }
 
     this.setupServiceHandlers()
+    this.stack.adopt(this.dataStreamManagement, dataStreamManagement => dataStreamManagement.destroy())
+
+    // Each live recording and then every open snapshot stream close as cancelled while the data stream server still runs, so the hub reads each close
+    // before its connection ends, and a picture still being fetched is discarded with nothing sent.
+    this.stack.defer(() => {
+      for (const stream of Array.from(this.recordingStreams.values())) {
+        stream.close(HDSProtocolSpecificErrorReason.CANCELLED)
+      }
+
+      for (const stream of this.snapshotStreams) {
+        stream.close(HDSProtocolSpecificErrorReason.CANCELLED)
+      }
+    })
 
     hksvDebug('RecordingManagement created (eventTriggers=0x%s)', this.eventTriggerOptions.toString(16))
+  }
+
+  /**
+   * Reconciles the recording services of a restored service map. They form one set: the management is built over the saved services only when all of them
+   * are saved, and otherwise over a new set written under every key. A camera that does not record deletes each saved recording service.
+   * @param serviceMap - The camera's service map, changed in place.
+   * @param create - Builds the management over the given services, or over new ones when it is given none, and is absent for a camera that does not record.
+   * @returns Whether the map changed.
+   * @private
+   */
+  static reconcile(serviceMap: CameraControllerServiceMap, create?: (services?: RecordingManagementServices) => RecordingManagement): boolean {
+    if (!create) {
+      let modified = false
+
+      for (const key of ['cameraEventRecordingManagement', 'cameraOperatingMode', 'dataStreamTransportManagement'] as const) {
+        if (serviceMap[key]) {
+          delete serviceMap[key]
+          modified = true
+        }
+      }
+
+      return modified
+    }
+
+    const { cameraEventRecordingManagement, cameraOperatingMode, dataStreamTransportManagement } = serviceMap
+    if (cameraEventRecordingManagement && cameraOperatingMode && dataStreamTransportManagement) {
+      create({
+        recordingManagement: cameraEventRecordingManagement,
+        operatingMode: cameraOperatingMode,
+        dataStreamManagement: new DataStreamManagement(dataStreamTransportManagement),
+      })
+      return false
+    }
+
+    const management = create()
+    serviceMap.cameraEventRecordingManagement = management.recordingManagementService
+    serviceMap.cameraOperatingMode = management.operatingModeService
+    serviceMap.dataStreamTransportManagement = management.dataStreamManagement.getService()
+    return true
   }
 
   private constructService(): RecordingManagementServices {
@@ -498,66 +721,93 @@ export class RecordingManagement {
   }
 
   private setupServiceHandlers() {
-    // update the current configuration values to the current state.
-    this.recordingManagementService.setCharacteristic(Characteristic.SupportedCameraRecordingConfiguration, this.supportedCameraRecordingConfiguration)
-    this.recordingManagementService.setCharacteristic(Characteristic.SupportedVideoRecordingConfiguration, this.supportedVideoRecordingConfiguration)
-    this.recordingManagementService.setCharacteristic(Characteristic.SupportedAudioRecordingConfiguration, this.supportedAudioRecordingConfiguration)
+    const { supportedConfiguration } = this
 
-    this.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
-      .onGet(this.handleSelectedCameraRecordingConfigurationRead.bind(this))
-      .onSet(this.handleSelectedCameraRecordingConfigurationWrite.bind(this))
-      .setProps({
-        adminOnlyAccess: [Access.WRITE],
-      })
+    if (supportedConfiguration) {
+      // update the current configuration values to the current state.
+      this.recordingManagementService.setCharacteristic(Characteristic.SupportedCameraRecordingConfiguration, supportedConfiguration.camera)
+      this.recordingManagementService.setCharacteristic(Characteristic.SupportedVideoRecordingConfiguration, supportedConfiguration.video)
+      this.recordingManagementService.setCharacteristic(Characteristic.SupportedAudioRecordingConfiguration, supportedConfiguration.audio)
+
+      this.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
+        .onGet(this.handleSelectedCameraRecordingConfigurationRead.bind(this))
+        .onSet(this.handleSelectedCameraRecordingConfigurationWrite.bind(this))
+        .setProps({
+          adminOnlyAccess: [Access.WRITE],
+        })
+    } else {
+      // A service adopted from a camera that gave the options before drops the configuration characteristics, and the camera advertises no configuration
+      // it does not offer. Each removal raises the service's configuration change, which moves the accessory's configuration number at its next publish.
+      for (const type of [
+        Characteristic.SupportedCameraRecordingConfiguration,
+        Characteristic.SupportedVideoRecordingConfiguration,
+        Characteristic.SupportedAudioRecordingConfiguration,
+        Characteristic.SelectedCameraRecordingConfiguration,
+      ]) {
+        const characteristic = this.recordingManagementService.characteristics.find(candidate => candidate.UUID === type.UUID)
+
+        if (characteristic) {
+          this.recordingManagementService.removeCharacteristic(characteristic)
+        }
+      }
+    }
 
     this.recordingManagementService.getCharacteristic(Characteristic.Active)
       .onSet((value) => {
-        if (!!value === this.recordingActive) {
+        const active = !!value
+        if (active === this.reportedRecordingActive) {
           return // skip delegate call if state didn't change!
         }
 
-        this.recordingActive = !!value
-        hksvDebug('Active onSet: recordingActive -> %s', this.recordingActive)
-        this.delegate.updateRecordingActive(this.recordingActive)
-      })
-      .on(CharacteristicEventTypes.CHANGE, () => this.stateChangeDelegate?.())
-      .setProps({
-        adminOnlyAccess: [Access.WRITE],
-      })
-
-    this.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive)
-      .on(CharacteristicEventTypes.CHANGE, () => this.stateChangeDelegate?.())
-
-    this.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive)
-      .on(CharacteristicEventTypes.CHANGE, (change) => {
-        for (const service of this.sensorServices) {
-          service.setCharacteristic(Characteristic.StatusActive, !!change.newValue)
+        hksvDebug('Active onSet: recordingActive -> %s', active)
+        // A write reports here rather than through reportRecordingActive, because a synchronous throw belongs to the write's handler, which answers HomeKit
+        // with the failure and stores nothing. The report is recorded before the delegate hears it, as reportRecordingActive records it: a delegate that
+        // writes Active from inside its call is told once. The catch puts back the report recorded before this write, and a retry of the same value
+        // reaches the delegate again. A rejection, which nothing awaits, goes to the management's failure report.
+        const previous = this.reportedRecordingActive
+        this.reportedRecordingActive = active
+        try {
+          logDelegateRejection(this.delegate.updateRecordingActive(active), 'CameraRecordingDelegate failed to update state at a write of Active', undefined,
+            this.report)
+        } catch (error) {
+          this.reportedRecordingActive = previous
+          throw error
         }
+      })
 
-        if (!change.newValue && this.recordingStream) {
-          this.recordingStream.close(HDSProtocolSpecificErrorReason.NOT_ALLOWED)
+    // The policy marks its admin-only fields as it binds them: every projection of a field carries the mark.
+    this.operatingMode.bindRecording(this.recordingManagementService, this.operatingModeService)
+    this.operatingMode.subscribe('homeKitCameraActive', (active) => {
+      writeSensorStatusActive(this.sensorServices, active)
+
+      if (!active) {
+        for (const stream of Array.from(this.recordingStreams.values())) {
+          stream.close(HDSProtocolSpecificErrorReason.NOT_ALLOWED)
         }
+      }
+    })
 
-        this.stateChangeDelegate?.()
-      })
-      .setProps({
-        adminOnlyAccess: [Access.WRITE],
-      })
+    // A write that reaches Active around its onSet handler, a plugin's update among them, reports here, and the delegate hears each change once.
+    this.operatingMode.subscribe('recordingActive', (active) => {
+      if (active === this.reportedRecordingActive) {
+        return
+      }
 
-    this.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive)
-      .on(CharacteristicEventTypes.CHANGE, () => this.stateChangeDelegate?.())
-      .setProps({
-        adminOnlyAccess: [Access.WRITE],
-      })
+      hksvDebug('Active change: recordingActive -> %s', active)
+      this.reportRecordingActive(active, 'after an update of Active')
+    })
 
-    this.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive)
-      .on(CharacteristicEventTypes.CHANGE, () => this.stateChangeDelegate?.())
-      .setProps({
-        adminOnlyAccess: [Access.WRITE],
-      })
+    const open = this.handleDataSendOpen.bind(this)
 
-    this.dataStreamManagement
-      .onRequestMessage(Protocols.DATA_SEND, Topics.OPEN, this.handleDataSendOpen.bind(this))
+    this.dataStreamManagement.onRequestMessage(Protocols.DATA_SEND, Topics.OPEN, open)
+    this.stack.defer(() => this.dataStreamManagement.removeRequestHandler(Protocols.DATA_SEND, Topics.OPEN, open))
+  }
+
+  // The report is recorded before the delegate hears it. A delegate that fails is told once, and callDelegate hands its failure to the management's
+  // failure report rather than letting it reach the caller that carried the change.
+  private reportRecordingActive(active: boolean, occasion: string): void {
+    this.reportedRecordingActive = active
+    callDelegate(() => this.delegate.updateRecordingActive(active), `CameraRecordingDelegate failed to update state ${occasion}`, this.report)
   }
 
   private handleDataSendOpen(connection: DataStreamConnection, id: number, message: HDSMessage) {
@@ -576,6 +826,11 @@ export class RecordingManagement {
       return
     }
 
+    if (this.snapshot && target === 'controller' && type === 'ipcamera.snapshot') {
+      this.handleSnapshotOpen(connection, id, message, this.snapshot, this.reporter!)
+      return
+    }
+
     if (target !== 'controller' || type !== 'ipcamera.recording') {
       debug('[HDS %s] Received data send with unexpected target: %s or type: %d. Rejecting...',
         connection.remoteAddress, target, type)
@@ -585,25 +840,47 @@ export class RecordingManagement {
       return
     }
 
-    if (!this.recordingActive) {
-      hksvDebug('[HDS %s] rejecting DATA_SEND OPEN: recordingActive=false', connection.remoteAddress)
+    if (!this.operatingMode.recordingAllowed()) {
+      hksvDebug('[HDS %s] rejecting DATA_SEND OPEN: recording is not allowed (recordingActive=%s HomeKitCameraActive=%s)',
+        connection.remoteAddress, this.operatingMode.recordingActive, this.operatingMode.homeKitCameraActive)
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.NOT_ALLOWED,
       })
       return
     }
 
-    if (!this.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value) {
-      hksvDebug('[HDS %s] rejecting DATA_SEND OPEN: HomeKitCameraActive=false', connection.remoteAddress)
-      connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
-        status: HDSProtocolSpecificErrorReason.NOT_ALLOWED,
-      })
-      return
+    /* A camera with the capabilities block records each sensor it records through that sensor's recorder, and the open's sensor is read once: an open
+     * naming a sensor the camera records goes to its recorder, and one naming none, a sensor the camera does not list, or anything but a sensor's 16 bytes
+     * goes to the first recorded sensor, which is what a hub sends for a camera of one sensor. An open naming a sensor the camera lists and does not record
+     * is refused as busy, the answer a hub was seen to take without asking again. A camera without the block records through its delegate under no sensor.
+     */
+    const named = namedSensor(message.metadata)
+    let sensorUUID: string | undefined
+    let recorder: SensorRecorder = this.delegate
+
+    if (this.recorders !== undefined) {
+      if ((named !== undefined) && !this.recorders.has(named) && this.sensors.includes(named)) {
+        debug('[HDS %s] Rejecting DATA_SEND OPEN of recording stream %d as busy, because the camera does not record the video sensor "%s".',
+          connection.remoteAddress, streamId, named)
+        connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+          status: HDSProtocolSpecificErrorReason.BUSY,
+        })
+        return
+      }
+
+      const [first] = this.recorders.keys()
+
+      sensorUUID = ((named !== undefined) && this.recorders.has(named))
+        ? named
+        : first
+      recorder = this.recorders.get(sensorUUID)!
     }
 
-    if (this.recordingStream) {
+    const running = this.recordingStreams.get(sensorUUID)
+
+    if (running) {
       debug('[HDS %s] Rejecting DATA_SEND OPEN as another stream (%s) is already recording with streamId %d!',
-        connection.remoteAddress, this.recordingStream.connection.remoteAddress, this.recordingStream.streamId)
+        connection.remoteAddress, running.connection.remoteAddress, running.streamId)
       // there is already a recording stream running.
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.BUSY,
@@ -611,7 +888,8 @@ export class RecordingManagement {
       return
     }
 
-    if (!this.selectedConfiguration) {
+    // A camera without the legacy options offers no configuration to select, and its recording is served with none selected.
+    if (this.supportedConfiguration && !this.selectedConfiguration) {
       hksvDebug('[HDS %s] rejecting DATA_SEND OPEN: no selectedConfiguration (homebridge#3928)', connection.remoteAddress)
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION,
@@ -619,16 +897,186 @@ export class RecordingManagement {
       return
     }
 
+    // A recording never takes a stream ID the connection's route holds, a snapshot's among them, and the held stream is left as it is.
+    if (this.routes.get(connection)?.holds(streamId)) {
+      debug('[HDS %s] Rejecting DATA_SEND OPEN of recording stream %d as the connection already runs a stream with that ID.', connection.remoteAddress, streamId)
+      connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+        status: HDSProtocolSpecificErrorReason.BUSY,
+      })
+      return
+    }
+
+    // The connection's route is claimed before the recorder is asked: an open the connection cannot route is refused with nothing asked of anyone, and
+    // nothing claimed needs undoing after a refusal.
+    const route = this.routeOf(connection)
+
+    if (route === undefined) {
+      this.refuseUnrouted(connection, id, streamId)
+      return
+    }
+
+    // A camera with the capabilities block asks the sensor's recorder last, once every check of the management's own has passed. The plugin's shouldRecord
+    // is called only for an open nothing else refuses. The recorder decides once, before the answer: a refusal is the open's answer with its reason, which
+    // means no stream opens and no data event follows, and an admission carries the function the stream serves the recording through.
+    const admission = recorder.admit?.(streamId)
+
+    if (admission?.admitted === false) {
+      connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+        status: admission.reason,
+      })
+      return
+    }
+
+    // A camera can pass every check above before the delegate hears that recording is active, a camera whose accessory has not reported its restore
+    // complete among them, which is why the first request it lets through tells the delegate first, before the recording it asks for starts.
+    if (!this.reportedRecordingActive) {
+      hksvDebug('[HDS %s] DATA_SEND OPEN: recordingActive -> true before the first recording', connection.remoteAddress)
+      this.reportRecordingActive(true, 'before a recording request')
+    }
+
     debug('[HDS %s] HDS DATA_SEND Open with reason \'%s\'.', connection.remoteAddress, reason)
 
+    // The stream calls its sensor's recorder and begins its sensor's served recording, whose offset its writer stamps by.
     // eslint-disable-next-line ts/no-use-before-define
-    this.recordingStream = new CameraRecordingStream(connection, this.delegate, id, streamId)
-    this.recordingStream.on(CameraRecordingStreamEvents.CLOSED, () => {
+    const stream = new CameraRecordingStream(connection, recorder, id, streamId, this.producerReferenceTime, this.report, this.feed?.begin(sensorUUID!), admission)
+
+    // The stream joins its route and becomes its sensor's recording before it starts: a close during its start, such as one a delegate's synchronous
+    // throw causes, clears both.
+    route.add(stream)
+    this.recordingStreams.set(sensorUUID, stream)
+    stream.on(CameraRecordingStreamEvents.CLOSED, () => {
       debug('[HDS %s] Removing active recording session from recording management!', connection.remoteAddress)
-      this.recordingStream = undefined
+      this.recordingStreams.delete(sensorUUID)
     })
 
-    this.recordingStream.startStreaming()
+    stream.startStreaming()
+  }
+
+  /* A snapshot open on a camera with the capabilities block, whose metadata names the picture's size, the request's reason and the video sensor, each read
+   * once: the reason goes to the camera's gate and its fetch alike, and the sensor, read by the rule a recording's open is read by, goes to the fetch
+   * where the camera lists it, whether it records that sensor or not, and goes nowhere otherwise, which has the fetch answer the camera's first sensor. It
+   * is refused while the camera's gate refuses, as not allowed while streaming is not allowed or the kind its reason names is switched off and as busy
+   * while the camera is out of service, then as busy when it names a stream ID the connection's route holds, the held stream left as it is, and as an
+   * unexpected failure, the open's status for a fault no other status names, when its width or height is not a positive whole number. The gate's refusals
+   * and the size's are each told as the camera's `snapshot-refused` event before the open is answered, the gate telling its own and the size's going
+   * through the capability's route, while a held stream ID is a clash of the data stream's own and tells none. Otherwise a snapshot stream joins the
+   * route, answers the open and sends the picture its fetch brings.
+   */
+  private handleSnapshotOpen(
+    connection: DataStreamConnection,
+    id: number,
+    message: Record<any, any>,
+    snapshot: NonNullable<RecordingManagementCapabilities['snapshot']>,
+    reporter: CameraReporter,
+  ): void {
+    const streamId: number = message.streamId
+    const metadata: Record<string, unknown> = message.metadata ?? {}
+    const reason = snapshotReason(metadata.reason)
+    const refusal = snapshot.refusal(reason)
+
+    // Each refusal's debug event names the cause the gate answered: a sentence never names a cause the gate did not read.
+    if (refusal !== undefined) {
+      if (refusal === 'out of service') {
+        reporter.debug(RECORDING_MANAGEMENT_DEBUG, 'snapshot-open-out-of-service', () => ({
+          remoteAddress: connection.remoteAddress,
+          sentence: `[HDS ${connection.remoteAddress}] Rejecting DATA_SEND OPEN of snapshot stream ${streamId} as the camera is out of service.`,
+          streamId,
+        }))
+      } else {
+        reporter.debug(RECORDING_MANAGEMENT_DEBUG, 'snapshot-open-not-allowed', () => ({
+          remoteAddress: connection.remoteAddress,
+          sentence: `[HDS ${connection.remoteAddress}] Rejecting DATA_SEND OPEN of snapshot stream ${streamId} as snapshots are not allowed.`,
+          streamId,
+        }))
+      }
+
+      connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+        status: SNAPSHOT_OPEN_REFUSALS[refusal],
+      })
+      return
+    }
+
+    if (this.routes.get(connection)?.holds(streamId)) {
+      reporter.debug(RECORDING_MANAGEMENT_DEBUG, 'snapshot-open-busy', () => ({
+        remoteAddress: connection.remoteAddress,
+        sentence: `[HDS ${connection.remoteAddress}] Rejecting DATA_SEND OPEN of snapshot stream ${streamId} as the connection already runs a stream with `
+          + 'that ID.',
+        streamId,
+      }))
+      connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+        status: HDSProtocolSpecificErrorReason.BUSY,
+      })
+      return
+    }
+
+    const width = Number(metadata.imageWidth)
+    const height = Number(metadata.imageHeight)
+
+    if (!isPictureSize(width, height)) {
+      reporter.debug(RECORDING_MANAGEMENT_DEBUG, 'snapshot-open-size-refused', () => ({
+        remoteAddress: connection.remoteAddress,
+        sentence: `[HDS ${connection.remoteAddress}] Rejecting DATA_SEND OPEN of snapshot stream ${streamId} as it names no valid picture size.`,
+        streamId,
+      }))
+      snapshot.sizeRefused(reason)
+      connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+        status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+      })
+      return
+    }
+
+    const route = this.routeOf(connection)
+
+    if (route === undefined) {
+      this.refuseUnrouted(connection, id, streamId)
+      return
+    }
+
+    const named = namedSensor(metadata)
+    const sensorUUID = ((named !== undefined) && this.sensors.includes(named))
+      ? named
+      : undefined
+    const stream = new CameraSnapshotStream(connection, id, streamId, reporter)
+
+    route.add(stream)
+    this.snapshotStreams.add(stream)
+    stream.on(CameraRecordingStreamEvents.CLOSED, () => this.snapshotStreams.delete(stream))
+    stream.start(async signal => await snapshot.fetch({
+      height,
+      reason,
+      sensorUUID,
+      signal,
+      width,
+    }))
+  }
+
+  // The connection's route, made at the first open on the connection that passes the management's own checks, which claims the connection's dataSend
+  // handler once. A connection whose dataSend another handler holds answers none, and the management keeps nothing of it.
+  private routeOf(connection: DataStreamConnection): DataSendRoute | undefined {
+    let route = this.routes.get(connection)
+
+    if (route === undefined) {
+      route = DataSendRoute.claim(connection, {
+        onClosed: () => this.routes.delete(connection),
+        open: (id, message) => this.handleDataSendOpen(connection, id, message),
+      })
+
+      if (route === undefined) {
+        return undefined
+      }
+
+      this.routes.set(connection, route)
+    }
+
+    return route
+  }
+
+  // Refuses an open on a connection the management cannot route, as an unexpected failure, the open's status for a fault no other status names.
+  private refuseUnrouted(connection: DataStreamConnection, id: number, streamId: number): void {
+    debug('[HDS %s] Rejecting DATA_SEND OPEN of stream %d as another handler holds the connection\'s dataSend.', connection.remoteAddress, streamId)
+    connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
+      status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+    })
   }
 
   private handleSelectedCameraRecordingConfigurationRead(): string {
@@ -644,7 +1092,15 @@ export class RecordingManagement {
       throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
 
-    const configuration = this.parseSelectedConfiguration(value)
+    // The value is read whole before anything acts on it: one the parse cannot read is a write the library could not read, answered as an invalid value
+    // with the selected configuration left as it stands and the delegate told nothing. The restore reads a stored value through the same parse unguarded.
+    let configuration: CameraRecordingConfiguration
+    try {
+      configuration = this.parseSelectedConfiguration(value)
+    } catch (error) {
+      debug('Received a SelectedCameraRecordingConfiguration write that cannot be read: %s', errorMessage(error))
+      throw new UnreadableWriteError()
+    }
 
     const changed = this.selectedConfiguration?.base64 !== value
 
@@ -653,13 +1109,23 @@ export class RecordingManagement {
       !!this.stateChangeDelegate,
       value.length)
 
-    this.selectedConfiguration = {
-      parsed: configuration,
-      base64: value,
-    }
-
     if (changed) {
-      this.delegate.updateRecordingConfiguration(this.selectedConfiguration.parsed)
+      // The configuration is recorded before the delegate hears it, which is why a delegate that writes it from inside its call is told once. A synchronous throw
+      // belongs to the write's handler, which answers HomeKit with the failure and stores nothing. The catch puts back the configuration recorded before
+      // this write, the write saves nothing and a retry reaches the delegate again. A rejection, which nothing awaits, goes to the management's failure
+      // report.
+      const previous = this.selectedConfiguration
+      this.selectedConfiguration = {
+        parsed: configuration,
+        base64: value,
+      }
+      try {
+        logDelegateRejection(this.delegate.updateRecordingConfiguration(configuration),
+          'CameraRecordingDelegate failed to update state at a write of the selected recording configuration', undefined, this.report)
+      } catch (error) {
+        this.selectedConfiguration = previous
+        throw error
+      }
 
       // notify controller storage about updated values!
       this.stateChangeDelegate?.()
@@ -676,29 +1142,29 @@ export class RecordingManagement {
     const prebufferLength = recording[SupportedCameraRecordingConfigurationTypes.PREBUFFER_LENGTH].readInt32LE(0)
     let eventTriggerOptions = recording[SupportedCameraRecordingConfigurationTypes.EVENT_TRIGGER_OPTIONS].readInt32LE(0)
     const mediaContainerConfiguration = tlv.decode(recording[SupportedCameraRecordingConfigurationTypes.MEDIA_CONTAINER_CONFIGURATIONS])
-    const containerType = mediaContainerConfiguration[MediaContainerConfigurationTypes.MEDIA_CONTAINER_TYPE][0]
+    const containerType = mediaContainerConfiguration[MediaContainerConfigurationTypes.MEDIA_CONTAINER_TYPE].readUInt8(0)
     const mediaContainerParameters = tlv.decode(mediaContainerConfiguration[MediaContainerConfigurationTypes.MEDIA_CONTAINER_PARAMETERS])
     const fragmentLength = mediaContainerParameters[MediaContainerParameterTypes.FRAGMENT_LENGTH].readInt32LE(0)
 
-    const videoCodec = video[VideoCodecConfigurationTypes.CODEC_TYPE][0]
+    const videoCodec = video[VideoCodecConfigurationTypes.CODEC_TYPE].readUInt8(0)
     const videoParameters = tlv.decode(video[VideoCodecConfigurationTypes.CODEC_PARAMETERS])
     const videoAttributes = tlv.decode(video[VideoCodecConfigurationTypes.ATTRIBUTES])
 
-    const profile = videoParameters[VideoCodecParametersTypes.PROFILE_ID][0]
-    const level = videoParameters[VideoCodecParametersTypes.LEVEL][0]
+    const profile = videoParameters[VideoCodecParametersTypes.PROFILE_ID].readUInt8(0)
+    const level = videoParameters[VideoCodecParametersTypes.LEVEL].readUInt8(0)
     const videoBitrate = videoParameters[VideoCodecParametersTypes.BITRATE].readInt32LE(0)
     const iFrameInterval = videoParameters[VideoCodecParametersTypes.IFRAME_INTERVAL].readInt32LE(0)
 
     const width = videoAttributes[VideoAttributesTypes.IMAGE_WIDTH].readInt16LE(0)
     const height = videoAttributes[VideoAttributesTypes.IMAGE_HEIGHT].readInt16LE(0)
-    const framerate = videoAttributes[VideoAttributesTypes.FRAME_RATE][0]
+    const framerate = videoAttributes[VideoAttributesTypes.FRAME_RATE].readUInt8(0)
 
-    const audioCodec = audio[AudioCodecConfigurationTypes.CODEC_TYPE][0]
+    const audioCodec = audio[AudioCodecConfigurationTypes.CODEC_TYPE].readUInt8(0)
     const audioParameters = tlv.decode(audio[AudioCodecConfigurationTypes.CODEC_PARAMETERS])
 
-    const audioChannels = audioParameters[AudioCodecParametersTypes.CHANNEL][0]
-    const samplerate = audioParameters[AudioCodecParametersTypes.SAMPLE_RATE][0]
-    const audioBitrateMode = audioParameters[AudioCodecParametersTypes.BIT_RATE][0]
+    const audioChannels = audioParameters[AudioCodecParametersTypes.CHANNEL].readUInt8(0)
+    const samplerate = audioParameters[AudioCodecParametersTypes.SAMPLE_RATE].readUInt8(0)
+    const audioBitrateMode = audioParameters[AudioCodecParametersTypes.BIT_RATE].readUInt8(0)
     const audioBitrate = audioParameters[AudioCodecParametersTypes.MAX_AUDIO_BITRATE].readUInt32LE(0)
 
     const typedEventTriggers: EventTriggerOption[] = []
@@ -767,7 +1233,10 @@ export class RecordingManagement {
     ).toString('base64')
   }
 
-  private _supportedVideoRecordingConfiguration(videoOptions: VideoRecordingOptions): string {
+  /* The Supported Video Recording Configuration value, and each size of it no Apple device reads. The list is sent in the plugin's order whatever its length,
+   * because the value's bytes feed the hash that keeps a hub's selected recording configuration.
+   */
+  private _supportedVideoRecordingConfiguration(videoOptions: VideoRecordingOptions): { unread: readonly Resolution[], value: string } {
     if (!videoOptions.parameters) {
       throw new Error('Video parameters cannot be undefined')
     }
@@ -780,33 +1249,12 @@ export class RecordingManagement {
       VideoCodecParametersTypes.LEVEL, videoOptions.parameters.levels,
     )
 
-    const videoStreamConfiguration = tlv.encode(
-      VideoCodecConfigurationTypes.CODEC_TYPE, videoOptions.type,
-      VideoCodecConfigurationTypes.CODEC_PARAMETERS, codecParameters,
-      VideoCodecConfigurationTypes.ATTRIBUTES, videoOptions.resolutions.map((resolution) => {
-        if (resolution.length !== 3) {
-          throw new Error('Unexpected video resolution')
-        }
+    const video = encodeVideoCodecConfiguration(videoOptions.type, codecParameters, videoOptions.resolutions)
 
-        const width = Buffer.alloc(2)
-        const height = Buffer.alloc(2)
-        const frameRate = Buffer.alloc(1)
-
-        width.writeUInt16LE(resolution[0], 0)
-        height.writeUInt16LE(resolution[1], 0)
-        frameRate.writeUInt8(resolution[2], 0)
-
-        return tlv.encode(
-          VideoAttributesTypes.IMAGE_WIDTH, width,
-          VideoAttributesTypes.IMAGE_HEIGHT, height,
-          VideoAttributesTypes.FRAME_RATE, frameRate,
-        )
-      }),
-    )
-
-    return tlv.encode(
-      SupportedVideoRecordingConfigurationTypes.VIDEO_CODEC_CONFIGURATION, videoStreamConfiguration,
-    ).toString('base64')
+    return {
+      unread: video.unread,
+      value: tlv.encode(SupportedVideoRecordingConfigurationTypes.VIDEO_CODEC_CONFIGURATION, video.value).toString('base64'),
+    }
   }
 
   private _supportedAudioStreamConfiguration(audioOptions: AudioRecordingOptions): string {
@@ -844,86 +1292,103 @@ export class RecordingManagement {
     ).toString('base64')
   }
 
-  private computeConfigurationHash(algorithm = 'sha256'): string {
+  private computeConfigurationHash(supportedConfiguration: SupportedRecordingConfiguration, algorithm = 'sha256'): string {
     const configurationHash = crypto.createHash(algorithm)
-    configurationHash.update(this.supportedCameraRecordingConfiguration)
-    configurationHash.update(this.supportedVideoRecordingConfiguration)
-    configurationHash.update(this.supportedAudioRecordingConfiguration)
+    configurationHash.update(supportedConfiguration.camera)
+    configurationHash.update(supportedConfiguration.video)
+    configurationHash.update(supportedConfiguration.audio)
     return configurationHash.digest().toString('hex')
   }
 
   /**
+   * The recording state the camera stores: the configuration hash and the selection, or none for a management without the legacy options, whose
+   * recording Active the operating mode's slice keeps.
    * @private
    */
   serialize(): RecordingManagementState | undefined {
+    const { supportedConfiguration } = this
+
+    if (!supportedConfiguration) {
+      return undefined
+    }
+
     return {
       configurationHash: {
         algorithm: 'sha256',
-        hash: this.computeConfigurationHash('sha256'),
+        hash: this.computeConfigurationHash(supportedConfiguration, 'sha256'),
       },
       selectedConfiguration: this.selectedConfiguration?.base64,
-
-      recordingActive: this.recordingActive,
-      recordingAudioActive: !!this.recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).value,
-
-      eventSnapshotsActive: !!this.operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).value,
-      homeKitCameraActive: !!this.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).value,
-      periodicSnapshotsActive: !!this.operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).value,
     }
   }
 
   /**
    * @private
    */
-  deserialize(serialized: RecordingManagementState): void {
+  deserialize(serialized: RecordingManagementState, operatingMode?: OperatingModeState): void {
     let changedState = false
+    // A state without the operating-mode slice keeps the operating mode in the recording state's own fields. Every writer of that layout writes the fields
+    // other than recording active, while an older library that restored the slice holds recording active undefined until Active is next written, and JSON
+    // drops it from the layout that library saves.
+    const state = operatingMode ?? serialized as RecordingManagementState & Omit<OperatingModeState, 'recordingActive'>
+    const { supportedConfiguration } = this
 
-    // we only restore the `selectedConfiguration` if our supported configuration hasn't changed.
-    const currentConfigurationHash = this.computeConfigurationHash(serialized.configurationHash.algorithm)
+    // A management without the options has no configuration to select. It reads neither the stored hash nor the stored selection, which a camera that
+    // gave the options before leaves, and restores the rest of the state below.
+    if (supportedConfiguration) {
+      // we only restore the `selectedConfiguration` if our supported configuration hasn't changed.
+      const currentConfigurationHash = this.computeConfigurationHash(supportedConfiguration, serialized.configurationHash.algorithm)
 
-    hksvDebug('deserialize: hasSavedSelectedConfig=%s savedHash=%s currentHash=%s hashMatch=%s recordingActive=%s',
-      !!serialized.selectedConfiguration,
-      serialized.configurationHash?.hash?.slice(0, 12),
-      currentConfigurationHash.slice(0, 12),
-      currentConfigurationHash === serialized.configurationHash?.hash,
-      serialized.recordingActive)
+      hksvDebug('deserialize: hasSavedSelectedConfig=%s savedHash=%s currentHash=%s hashMatch=%s recordingActive=%s',
+        !!serialized.selectedConfiguration,
+        serialized.configurationHash?.hash?.slice(0, 12),
+        currentConfigurationHash.slice(0, 12),
+        currentConfigurationHash === serialized.configurationHash?.hash,
+        state.recordingActive)
 
-    if (serialized.selectedConfiguration) {
-      if (currentConfigurationHash === serialized.configurationHash.hash) {
-        this.selectedConfiguration = {
-          base64: serialized.selectedConfiguration,
-          parsed: this.parseSelectedConfiguration(serialized.selectedConfiguration),
+      if (serialized.selectedConfiguration) {
+        if (currentConfigurationHash === serialized.configurationHash.hash) {
+          this.selectedConfiguration = {
+            base64: serialized.selectedConfiguration,
+            parsed: this.parseSelectedConfiguration(serialized.selectedConfiguration),
+          }
+        } else {
+          hksvDebug('deserialize: discarding saved selectedConfiguration — supportedConfiguration hash changed since last run')
+          changedState = true
         }
-      } else {
-        hksvDebug('deserialize: discarding saved selectedConfiguration — supportedConfiguration hash changed since last run')
-        changedState = true
       }
     }
 
-    this.recordingActive = serialized.recordingActive
-    this.recordingManagementService.updateCharacteristic(Characteristic.Active, serialized.recordingActive)
-    this.recordingManagementService.updateCharacteristic(Characteristic.RecordingAudioActive, serialized.recordingAudioActive)
+    // The delegate hears a stored recording state only when it differs from the last report, which is why the last report is read here, before the block below records
+    // the stored state as reported to keep Active's write from reporting ahead of the configuration replay.
+    const lastReported = this.reportedRecordingActive
 
-    this.operatingModeService.updateCharacteristic(Characteristic.EventSnapshotsActive, serialized.eventSnapshotsActive)
-    this.operatingModeService.updateCharacteristic(Characteristic.PeriodicSnapshotsActive, serialized.periodicSnapshotsActive)
-
-    this.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, serialized.homeKitCameraActive)
-    for (const service of this.sensorServices) {
-      service.setCharacteristic(Characteristic.StatusActive, serialized.homeKitCameraActive)
+    // A layout without recording active leaves Active as it stands and reports nothing here. The delegate hears of it once the camera's restore
+    // completes, or at the first recording request on a camera no accessory reaches. The policy's restore leaves every field a layout lacks as it stands.
+    if (state.recordingActive !== undefined) {
+      this.reportedRecordingActive = state.recordingActive
     }
 
-    try {
-      if (this.selectedConfiguration) {
-        hksvDebug('deserialize: replaying updateRecordingConfiguration to delegate')
-        this.delegate.updateRecordingConfiguration(this.selectedConfiguration.parsed)
-      } else {
-        hksvDebug('deserialize: no selectedConfiguration to restore')
-      }
-      if (serialized.recordingActive) {
-        this.delegate.updateRecordingActive(serialized.recordingActive)
-      }
-    } catch (error) {
-      console.error(`Failed to properly initialize CameraRecordingDelegate from persistent storage: ${errorStack(error) ?? errorMessage(error)}`)
+    this.operatingMode.restore(state)
+
+    // The policy tells its subscriber of a restored HomeKit Camera Active, which writes the sensors' Status Active, and a layout without one leaves the
+    // sensors to be written here.
+    if (state.homeKitCameraActive === undefined) {
+      writeSensorStatusActive(this.sensorServices, this.operatingMode.homeKitCameraActive)
+    }
+
+    if (this.selectedConfiguration) {
+      hksvDebug('deserialize: replaying updateRecordingConfiguration to delegate')
+      const configuration = this.selectedConfiguration.parsed
+      callDelegate(() => this.delegate.updateRecordingConfiguration(configuration), 'Failed to properly initialize CameraRecordingDelegate from persistent storage',
+        this.report)
+    } else {
+      hksvDebug('deserialize: no selectedConfiguration to restore')
+    }
+
+    // The report follows the configuration replay, the order the delegate's contract documents, and callDelegate keeps a replay that fails from skipping it.
+    if (state.recordingActive !== undefined && state.recordingActive !== lastReported) {
+      hksvDebug('deserialize: recordingActive -> %s', state.recordingActive)
+      this.reportRecordingActive(state.recordingActive, 'after a restore')
     }
 
     if (changedState) {
@@ -936,33 +1401,50 @@ export class RecordingManagement {
    */
   setupStateChangeDelegate(delegate?: StateChangeDelegate): void {
     this.stateChangeDelegate = delegate
+    this.operatingMode.setupStateChangeDelegate(delegate)
+  }
+
+  /**
+   * Reports the recording state to the delegate once the camera's restore has completed, when it differs from the state last reported. A recording
+   * Active the camera adopted from the accessory cache with no stored record reaches the delegate before the first recording request.
+   * @private
+   */
+  handleRestoreComplete(): void {
+    const active = this.operatingMode.recordingActive
+
+    if (active === this.reportedRecordingActive) {
+      return
+    }
+
+    hksvDebug('handleRestoreComplete: recordingActive -> %s', active)
+    this.reportRecordingActive(active, 'after the camera\'s restore')
   }
 
   destroy(): void {
-    this.dataStreamManagement.destroy()
+    this.stack.dispose()
   }
 
   handleFactoryReset(): void {
     hksvDebug('handleFactoryReset: clearing selectedConfiguration and resetting recording state')
-    this.selectedConfiguration = undefined
-    this.recordingActive = false // updateCharacteristic below does not run the set handler which keeps this in step
-    this.recordingManagementService.updateCharacteristic(Characteristic.Active, false)
-    this.recordingManagementService.updateCharacteristic(Characteristic.RecordingAudioActive, false)
 
-    this.operatingModeService.updateCharacteristic(Characteristic.EventSnapshotsActive, true)
-    this.operatingModeService.updateCharacteristic(Characteristic.PeriodicSnapshotsActive, true)
-
-    this.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, true)
-    for (const service of this.sensorServices) {
-      service.setCharacteristic(Characteristic.StatusActive, true)
+    // A live recording its delegate serves closes first, as cancelled, so the hub reads the close and the delegate hears it before the reset's calls. A
+    // camera whose recorders serve its recordings has ended each through its recorder's own reset already.
+    if (this.recorders === undefined) {
+      this.recordingStreams.get(undefined)?.close(HDSProtocolSpecificErrorReason.CANCELLED)
     }
 
-    try {
-      // notifying the delegate about the updated state
-      this.delegate.updateRecordingActive(false)
-      this.delegate.updateRecordingConfiguration(undefined)
-    } catch (error) {
-      console.error(`CameraRecordingDelegate failed to update state after handleFactoryReset: ${errorStack(error) ?? errorMessage(error)}`)
+    this.selectedConfiguration = undefined
+    this.reportedRecordingActive = false
+
+    // The policy tells its subscriber of the reset's HomeKit Camera Active, which writes the sensors' Status Active.
+    this.operatingMode.reset()
+
+    // Each call is guarded on its own: a delegate that fails at the first still hears the second. A management without the options never selects a
+    // configuration, and its delegate hears no configuration call, the reset's included.
+    this.reportRecordingActive(false, 'after handleFactoryReset')
+
+    if (this.supportedConfiguration) {
+      callDelegate(() => this.delegate.updateRecordingConfiguration(undefined), 'CameraRecordingDelegate failed to update state after handleFactoryReset', this.report)
     }
   }
 }
@@ -985,51 +1467,238 @@ declare interface CameraRecordingStream {
   emit(event: 'closed'): boolean
 }
 
+// A delegate's recording as for await accepts it: an async iterable, or a synchronous iterable whose values the language awaits.
+type Recording = AsyncIterable<RecordingPacket> | Iterable<RecordingPacket | PromiseLike<RecordingPacket>>
+
+type RecordingIterator = AsyncIterator<RecordingPacket> | Iterator<RecordingPacket | PromiseLike<RecordingPacket>>
+
+// The library's one sentence for an answer it cannot consume as a recording, whatever the answer's shape.
+const NOT_A_RECORDING = 'The recording delegate answered a value that is neither an async iterable nor an iterable.'
+
+/* Takes a recording's iterator once, as for await takes it, and answers it with an iterable that hands that same iterator back. The loop consumes and
+ * closes the recording exactly as the language would the recording itself while the stream holds the iterator for a close from outside the loop. Each
+ * iterator method is read as for await reads it, a method that reads undefined or null being absent: the async method is taken when present and the
+ * synchronous one otherwise. A primitive answer is refused before either is read, because a string, which for await would iterate by character, is no
+ * recording, and an answer with neither method, a promise among them, is refused too, each inside the loop's error handling.
+ */
+function holdRecording(recording: unknown): { iterable: Recording, iterator: RecordingIterator } {
+  if (recording === null || (typeof recording !== 'object' && typeof recording !== 'function')) {
+    throw new TypeError(NOT_A_RECORDING)
+  }
+
+  const asyncIterator = (recording as Partial<AsyncIterable<RecordingPacket>>)[Symbol.asyncIterator]
+
+  if (asyncIterator != null) {
+    const iterator = asyncIterator.call(recording)
+
+    return {
+      iterable: {
+        [Symbol.asyncIterator]: () => iterator,
+      },
+      iterator,
+    }
+  }
+
+  const syncIterator = (recording as Partial<Iterable<RecordingPacket | PromiseLike<RecordingPacket>>>)[Symbol.iterator]
+
+  if (syncIterator != null) {
+    const iterator = syncIterator.call(recording)
+
+    return {
+      iterable: {
+        [Symbol.iterator]: () => iterator,
+      },
+      iterator,
+    }
+  }
+
+  throw new TypeError(NOT_A_RECORDING)
+}
+
+// A stream a connection's route holds by its ID: a recording or a snapshot, each told the hub's ack and close and its connection's close, and each
+// announcing its own close.
+interface RoutedStream {
+  readonly streamId: number
+  acknowledge: (message: Record<any, any>) => void
+  connectionClosed: () => void
+  hubClose: (message: Record<any, any>) => void
+  on: (event: CameraRecordingStreamEvents.CLOSED, listener: () => void) => unknown
+}
+
+// A data stream snapshot request's reason as a resource request names it: 0 periodic, 1 an event, and any other value none.
+function snapshotReason(reason: unknown): ResourceRequestReason | undefined {
+  switch (reason) {
+    case ResourceRequestReason.PERIODIC:
+      return ResourceRequestReason.PERIODIC
+
+    case ResourceRequestReason.EVENT:
+      return ResourceRequestReason.EVENT
+
+    default:
+      return undefined
+  }
+}
+
+/* One data stream connection's dataSend handler, made at the first open on the connection that passes the management's own checks. Its open goes to the
+ * management's open handler. Every open on the connection meets the same checks whatever runs there, and an ack or a close goes to the stream it
+ * names, a stream the route does not hold being ignored. It holds its streams by ID, each until it closes, and never two under one ID, because every open
+ * naming an ID it holds is refused as busy. The route ends with its connection: it tells each stream the connection closed, releases its handler and its
+ * listener, and leaves the management's table.
+ */
+class DataSendRoute implements DataStreamProtocolHandler {
+  readonly eventHandler: Record<string, EventHandler>
+  readonly requestHandler: Record<string, RequestHandler>
+
+  private readonly streams = new Map<number, RoutedStream>()
+
+  private readonly stack = new DisposableStack()
+
+  private constructor(open: RequestHandler) {
+    this.eventHandler = {
+      [Topics.ACK]: message => this.streamNamed(message)?.acknowledge(message),
+      [Topics.CLOSE]: message => this.streamNamed(message)?.hubClose(message),
+    }
+    this.requestHandler = {
+      [Topics.OPEN]: open,
+    }
+  }
+
+  /**
+   * Claims a connection's dataSend handler for a new route, and answers none where another handler holds it: that connection keeps its handler, and
+   * nothing of the route is made.
+   * @param connection - The connection whose dataSend the route takes.
+   * @param handlers - Where the route's open goes, and what its connection's close tells the management.
+   * @param handlers.onClosed - Lets the route go from the management's table once its connection closes.
+   * @param handlers.open - The management's open handler, which every open on the connection reaches.
+   * @returns The route, or undefined where the connection refused its handler.
+   */
+  static claim(connection: DataStreamConnection, { onClosed, open }: { onClosed: () => void, open: RequestHandler }): DataSendRoute | undefined {
+    const route = new DataSendRoute(open)
+
+    if (!connection.addProtocolHandler(Protocols.DATA_SEND, route)) {
+      return undefined
+    }
+
+    route.attach(connection, onClosed)
+
+    return route
+  }
+
+  // Ties the route to the connection that took its handler, whose close ends it: the handler and the close listener are released at that close.
+  private attach(connection: DataStreamConnection, onClosed: () => void): void {
+    this.stack.defer(() => connection.removeProtocolHandler(Protocols.DATA_SEND, this))
+
+    const closed = (): void => {
+      for (const stream of Array.from(this.streams.values())) {
+        stream.connectionClosed()
+      }
+
+      this.stack.dispose()
+      onClosed()
+    }
+
+    connection.on(DataStreamConnectionEvent.CLOSED, closed)
+    this.stack.defer(() => connection.removeListener(DataStreamConnectionEvent.CLOSED, closed))
+  }
+
+  holds(streamId: number): boolean {
+    return this.streams.has(streamId)
+  }
+
+  // Holds a stream until it closes, under an ID no stream the route holds carries: it replaces nothing.
+  add(stream: RoutedStream): void {
+    this.streams.set(stream.streamId, stream)
+    stream.on(CameraRecordingStreamEvents.CLOSED, () => this.streams.delete(stream.streamId))
+  }
+
+  // The stream a hub's ack or close names, which only a numeric stream ID can name.
+  private streamNamed(message: HDSMessage): RoutedStream | undefined {
+    return typeof message.streamId === 'number'
+      ? this.streams.get(message.streamId)
+      : undefined
+  }
+}
+
 /**
- * A `CameraRecordingStream` represents an ongoing stream request for a HomeKit Secure Video recording.
- * A single camera can only support one ongoing recording at a time.
+ * A `CameraRecordingStream` represents an ongoing stream request for a HomeKit Secure Video recording. A camera without the camera capabilities block runs
+ * one at a time, and a camera with the block one at a time for each video sensor it records.
  *
  * @group Camera
  */
-class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHandler {
+class CameraRecordingStream extends EventEmitter {
   readonly connection: DataStreamConnection
   readonly delegate: CameraRecordingDelegate
   readonly hdsRequestId: number
   readonly streamId: number
-  private abortController?: AbortController
-  private closed = false
 
-  eventHandler?: Record<string, EventHandler> = {
-    [Topics.CLOSE]: this.handleDataSendClose.bind(this),
-    [Topics.ACK]: this.handleDataSendAck.bind(this),
-  }
+  // What the stream releases when it closes: the loop's abort while the loop runs, or the close wait's timer after it, and the end of the recording it
+  // serves. The stream is closed exactly when its stack is disposed, which only the close routine does.
+  private readonly stack = new DisposableStack()
 
-  requestHandler?: Record<string, RequestHandler> = undefined
+  // The loop's abort controller while the loop runs. The loop's exit clears it, and the abort deferred on the stack reaches only a loop still running.
+  private loop?: AbortController
 
-  private readonly closeListener: () => void
-
-  private generator?: AsyncGenerator<RecordingPacket>
+  // The iterator of the delegate's recording while the loop consumes it, which a close from outside the loop asks to stop.
+  private iterator?: RecordingIterator
   /**
-   * This timeout is used to detect non-returning generators.
-   * When we signal the delegate that it is being closed its generator must return within 10s.
+   * The watchdog armed at a close while the loop still holds the recording's iterator, which uncovers a recording that never settles once it is asked to
+   * stop: the held iterator must settle before the watchdog fires.
    */
   private generatorTimeout?: NodeJS.Timeout
-  /**
-   * This timer is used to check if the stream is properly closed when we expect it to do so.
-   * When we expect a close signal from the remote, we wait 12s for it. Otherwise, we abort and close it ourselves.
-   * This ensures memory is freed, and that we recover fast from erroneous states.
-   */
-  private closingTimeout?: NodeJS.Timeout
 
-  constructor(connection: DataStreamConnection, delegate: CameraRecordingDelegate, requestId: number, streamId: number) {
+  // The stream's producer reference time writer on a camera with the capabilities block, which each packet passes before it is chunked.
+  private readonly writer?: ProducerReferenceTimeWriter
+
+  // The recording the stream serves on a camera with the capabilities block, begun with the stream and ended at its close.
+  private readonly served?: ServedRecording
+
+  // Where the guarded call of the delegate at the stream's close reports its failure, its management's.
+  private readonly report: DelegateFailureReport
+
+  // The recorder's admission on a camera with the capabilities block: its serving function, which the stream calls in place of the delegate's request, and
+  // its route of the hub's close, which takes the hub's own close in place of the delegate's closeRecordingStream.
+  private readonly admission?: Extract<RecordingAdmission, { admitted: true }>
+
+  constructor(
+    connection: DataStreamConnection,
+    delegate: CameraRecordingDelegate,
+    requestId: number,
+    streamId: number,
+    producerReferenceTime: boolean,
+    report: DelegateFailureReport,
+    served?: ServedRecording,
+    admission?: Extract<RecordingAdmission, { admitted: true }>,
+  ) {
     super()
     this.connection = connection
     this.delegate = delegate
     this.hdsRequestId = requestId
     this.streamId = streamId
+    this.report = report
+    this.admission = admission
 
-    this.connection.on(DataStreamConnectionEvent.CLOSED, this.closeListener = this.handleDataStreamConnectionClosed.bind(this))
-    this.connection.addProtocolHandler(Protocols.DATA_SEND, this)
+    if (producerReferenceTime) {
+      this.writer = new ProducerReferenceTimeWriter(served?.offset)
+    }
+
+    if (served) {
+      this.served = served
+      this.stack.defer(() => served.end())
+    }
+
+    // The recording's last video level packets pass in the close itself, since the loop's abort, which the stack disposes first, leaves the recording's
+    // queue unread: deferred after the served recording's end and before the loop's abort, the stack takes them between the two.
+    if (admission) {
+      this.stack.defer(() => {
+        for (const { data, level } of admission.closing()) {
+          this.carry(data, level)
+        }
+      })
+    }
+  }
+
+  private get closed(): boolean {
+    return this.stack.disposed
   }
 
   startStreaming() {
@@ -1038,8 +1707,21 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
   }
 
   private async _startStreaming() {
-    // 256 KiB (1KiB to 900 KiB)
-    const maxChunk = 0x40000
+    debug('[HDS %s] Sending DATA_SEND OPEN response for streamId %d', this.connection.remoteAddress, this.streamId)
+
+    // A connection closed earlier in the same read refuses the answer. The stream then ends through the close routine without sending the hub a close,
+    // which the closing connection could not carry, and with nothing told to the delegate, which was never asked for the recording, an admission's serving
+    // function left uncalled with it.
+    try {
+      this.connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, this.hdsRequestId, HDSStatus.SUCCESS, {
+        status: HDSStatus.SUCCESS,
+      })
+    } catch (error) {
+      debug('[HDS %s] Could not answer the open of recording stream %d: %s', this.connection.remoteAddress, this.streamId, errorMessage(error))
+      this.handleClosed()
+
+      return
+    }
 
     // The first buffer which we receive from the generator is always the `mediaInitialization` packet (mp4 `moov` box).
     let initialization = true
@@ -1049,25 +1731,54 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
     let lastFragmentWasMarkedLast = false
 
     try {
-      // Inside the try: nobody waits for this method, so an error thrown here (e.g. the connection is
-      // closing already) would be an unhandled rejection, and the stream would be left marked as recording.
-      debug('[HDS %s] Sending DATA_SEND OPEN response for streamId %d', this.connection.remoteAddress, this.streamId)
-      this.connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, this.hdsRequestId, HDSStatus.SUCCESS, {
-        status: HDSStatus.SUCCESS,
-      })
+      this.loop = new AbortController()
+      this.stack.defer(() => this.loop?.abort())
 
-      this.abortController = new AbortController()
-      this.generator = this.delegate.handleRecordingStreamRequest(this.streamId, this.abortController.signal)
+      // The loop's signal, read once: the loop's exit clears the controller, and a drain wait reads the signal its own close aborts.
+      const { signal } = this.loop
+      const recording = holdRecording(this.admission
+        ? this.admission.serve(signal)
+        : this.delegate.handleRecordingStreamRequest(this.streamId, signal))
 
-      for await (const packet of this.generator) {
+      this.iterator = recording.iterator
+
+      // The wall clock each packet's first picture is stamped at, which the writer anchors the recording at: on the serve path the time the recorder's own
+      // packet says its first picture was taken, and the moment a delegate's packet is written, whatever members a plugin's own object carries.
+      const clockOf: (packet: RecorderPacket) => number = this.admission === undefined
+        ? () => Date.now()
+        : packet => packet.wallClock ?? Date.now()
+      // The video level a packet carries on the serve path, and none for a delegate's packet, whatever members a plugin's own object carries.
+      const levelOf: (packet: RecorderPacket) => RecorderLevel | undefined = this.admission === undefined
+        ? () => undefined
+        : packet => packet.level
+
+      for await (const packet of recording.iterable) {
         if (this.closed) {
           debug('[HDS %s] Delegate yielded fragment after stream %d was already closed.', this.connection.remoteAddress, this.streamId)
           break
         }
 
-        const fragment = packet.data
-        if (fragment.length === 0 && !packet.isLast) {
-          continue // nothing to send, and no sequence number is used up
+        // A video level's packet goes to the served recording alone, never chunked to the hub nor counted in its sequence, which leaves the hub's stream the
+        // served packets alone. It comes ahead of the empty packet's skip, which a level's end packet, carrying no bytes, would otherwise meet.
+        const level = levelOf(packet)
+
+        if (level !== undefined) {
+          this.carry(packet.data, level)
+          continue
+        }
+
+        // An empty packet that is not the last has nothing to send and uses up no sequence number.
+        if (packet.data.length === 0 && !packet.isLast) {
+          continue
+        }
+
+        // The writer walks the packet once, handed the wall clock its first picture is stamped at. The data size and chunks follow the bytes it answers, the
+        // data type still follows the packet's position in the recording, and the served recording takes what that one walk read.
+        const written = this.writer?.writePacket(packet.data, clockOf(packet))
+        const fragment = written?.bytes ?? packet.data
+
+        if (written !== undefined) {
+          this.served?.add(written)
         }
 
         let offset = 0
@@ -1078,7 +1789,7 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
             break
           }
 
-          const data = fragment.subarray(offset, offset + maxChunk)
+          const data = fragment.subarray(offset, offset + MAX_CHUNK)
           offset += data.length
 
           // see https://github.com/Supereg/secure-video-specification#42-binary-data
@@ -1105,15 +1816,25 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
 
           debug('[HDS %s] Sending DATA_SEND DATA for stream %d with metadata: %o and length %d; EoS: %s',
             this.connection.remoteAddress, this.streamId, event.packets[0].metadata, data.length, event.endOfStream)
-          this.connection.sendEvent(Protocols.DATA_SEND, Topics.DATA, event)
+
+          // A full socket holds the next chunk until it drains, which leaves the backlog of a hub that reads slowly in the recording the loop reads, a
+          // delegate's or the recorder's, rather than in the socket's memory. The wait lasts the close wait at most, and any close during it settles it,
+          // the stream's own close at that bound among them, after which the loop's head reads the stream closed.
+          if (!this.connection.sendEvent(Protocols.DATA_SEND, Topics.DATA, event)) {
+            await this.drained(signal)
+          }
 
           dataChunkSequenceNumber++
-          initialization = false
         } while (offset < fragment.length)
+
+        // Every chunk of the first packet is labeled as initialization, an initialization segment past one chunk's size among them.
+        initialization = false
 
         lastFragmentWasMarkedLast = packet.isLast
 
-        if (packet.isLast) {
+        // A delegate's packet marked last ends its stream, and nothing it yields after is sent. The recorder's stream is read on to its end, since the video
+        // level packets it queues behind its last fragment go to the served recording, and it queues nothing for the hub after that fragment.
+        if (packet.isLast && (this.admission === undefined)) {
           break
         }
 
@@ -1126,8 +1847,13 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
           + 'Can\'t notify Controller about endOfStream!')
       }
     } catch (error) {
+      // The loop has already closed the recording as far as the language does, through its break or its error: the close below asks nothing more of
+      // its iterator.
+      this.iterator = undefined
+
       if (this.closed) {
-        console.warn(`[HDS ${this.connection.remoteAddress}] Encountered unexpected error on already closed recording stream ${this.streamId}: ${errorStack(error) ?? errorMessage(error)}`)
+        const thrown = errorStack(error) ?? errorMessage(error)
+        console.warn(`[HDS ${this.connection.remoteAddress}] Encountered unexpected error on already closed recording stream ${this.streamId}: ${thrown}`)
       } else {
         let closeReason = HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE
 
@@ -1139,7 +1865,9 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
           debug('[HDS %s] Exited recording stream due to closed HDS socket: stream id %d.', this.connection.remoteAddress, this.streamId)
           return // execute finally and then exit (we want to skip the `sendEvent` below)
         } else {
-          console.error(`[HDS ${this.connection.remoteAddress}] Encountered unexpected error for recording stream ${this.streamId}: ${errorStack(error) ?? errorMessage(error)}`)
+          console.error(
+            `[HDS ${this.connection.remoteAddress}] Encountered unexpected error for recording stream ${this.streamId}: ${errorStack(error) ?? errorMessage(error)}`,
+          )
         }
 
         // call close to go through standard close routine!
@@ -1147,17 +1875,16 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
       }
       return
     } finally {
-      this.abortController = undefined
-      this.generator = undefined
+      this.loop = undefined
+      this.iterator = undefined
 
       if (this.generatorTimeout) {
         clearTimeout(this.generatorTimeout)
       }
 
       if (!this.closed) {
-        // e.g. when returning with `endOfStream` we rely on the HomeHub to send an ACK event to close the recording.
-        // With this timer we ensure that the HomeHub has the chance to close the stream gracefully but at the same time
-        // ensure that if something fails the recording stream is freed nonetheless.
+        // After a packet marked last the stream stands for the hub's answer: HAP has the hub acknowledge an end of stream, and hubs have been seen to send
+        // none, closing the stream with the reason TIMEOUT instead or leaving it open. The close wait frees a stream the hub leaves open.
         this.kickOffCloseTimeout()
       }
     }
@@ -1165,79 +1892,98 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
     debug('[HDS %s] Finished DATA_SEND transmission for stream %d!', this.connection.remoteAddress, this.streamId)
   }
 
-  private handleDataSendAck(message: HDSMessage) {
+  // The hub's ack, which its route hands the stream it names.
+  acknowledge(message: HDSMessage): void {
     const streamId = message.streamId
     const endOfStream = message.endOfStream
 
-    if (streamId !== this.streamId) {
-      return // an acknowledgment for another stream, like handleDataSendClose checks
-    }
-
-    // The HomeKit Controller will send a DATA_SEND ACK if we set the `endOfStream` flag in the last packet
-    // of our DATA_SEND DATA packet.
-    // In my testing the session is then considered complete and the HomeKit controller will close the HDS Connection after 5 seconds.
+    // HAP has the hub acknowledge a data event marked as the end of the stream, though hubs have been seen to send none, closing such a stream with the
+    // reason TIMEOUT instead or leaving it open until the close wait closes it.
 
     debug('[HDS %s] Received DATA_SEND ACK packet for streamId %s. Acknowledged %s.', this.connection.remoteAddress, streamId, endOfStream)
 
     this.handleClosed(() => this.delegate.acknowledgeStream?.(this.streamId))
   }
 
-  private handleDataSendClose(message: HDSMessage) {
+  // The hub's close, which its route hands the stream it names.
+  hubClose(message: HDSMessage): void {
     // see https://github.com/Supereg/secure-video-specification#43-close
-    const streamId = message.streamId
     // a reason which is not a number is handled like a missing one
     const reason: HDSProtocolSpecificErrorReason | undefined = typeof message.reason === 'number'
       ? message.reason
       : undefined
 
-    if (streamId !== this.streamId) {
-      return
-    }
-
+    // The route hands a stream the closes that name it alone, which is why the stream's own ID is the close's.
     debug('[HDS %s] Received DATA_SEND CLOSE for streamId %d with reason %s',
-      this.connection.remoteAddress, streamId, reason !== undefined
+      this.connection.remoteAddress, this.streamId, reason !== undefined
         ? HDSProtocolSpecificErrorReason[reason]
         : reason)
 
-    this.handleClosed(() => this.delegate.closeRecordingStream(streamId, reason))
+    // On the serve path the hub's own close takes the admission's route, which tells the recording's end the reason the hub named, while the library's own
+    // closes and the connection's reach the delegate's closeRecordingStream as on every other path.
+    const { admission } = this
+
+    this.handleClosed(admission === undefined
+      ? () => this.delegate.closeRecordingStream(this.streamId, reason)
+      : () => admission.hubClosed(reason))
   }
 
-  private handleDataStreamConnectionClosed() {
+  // The close of the stream's connection, which its route hands each stream it holds.
+  connectionClosed(): void {
     debug('[HDS %s] The HDS connection of the stream %d closed.', this.connection.remoteAddress, this.streamId)
 
     this.handleClosed(() => this.delegate.closeRecordingStream(this.streamId, undefined))
   }
 
-  private handleClosed(closure: () => void): void {
+  /* Hands a video level's packet to the writer's level stamp and the served recording, as the loop and the close do, never to the hub. A packet the stamp
+   * refuses is dropped with one library-failure naming its tier and is never thrown into the loop, whose catch would close the hub's stream: nothing a level
+   * does ends a hub's recording.
+   */
+  private carry(data: Buffer, level: RecorderLevel): void {
+    const { admission, served, writer } = this
+
+    if ((admission === undefined) || (served === undefined) || (writer === undefined)) {
+      return
+    }
+
+    let written: WrittenPacket
+
+    try {
+      written = writer.writeLevel(level.tierId, data)
+    } catch (error) {
+      admission.levelRefused(level.tierId, error)
+
+      return
+    }
+
+    served.add(written, level)
+  }
+
+  /* The one close routine, which every close takes, its first step disposing the stack, which is why it runs once. The stack releases what the stream holds: the
+   * loop's abort, which lets a delegate with abortable work stop at once rather than yield to a closed stream, or the close wait's timer once the loop
+   * has exited, the recording's last video level packets, and the end of the recording it serves. Then the recording is asked to stop if the loop still
+   * runs, the delegate hears the close, unless the stream ends before the delegate was asked for anything, and the route and the management let the
+   * stream go.
+   */
+  private handleClosed(closure?: () => void): void {
     if (this.closed) {
       return
     }
 
-    this.closed = true
+    this.stack.dispose()
 
-    // Signal the delegate's generator to stop immediately. This allows delegates with abortable async operations (e.g. pacing delays) to interrupt them and
-    // return without yielding to a closed stream.
-    this.abortController?.abort()
+    if (this.iterator) {
+      const iterator = this.iterator
 
-    if (this.closingTimeout) {
-      clearTimeout(this.closingTimeout)
-      this.closingTimeout = undefined
-    }
+      /* Ask the recording to stop through its iterator's optional return. A generator queues the return until its current await completes, and with the
+       * abort above it stops promptly even when the delegate ignores the signal. Whatever the return does, throw, reject, answer a plain value or be
+       * absent, settles this one promise, whose rejection is logged. The close always reaches the delegate's call and frees the camera.
+       */
+      void new Promise(resolve => resolve(iterator.return?.())).catch((error: Error | undefined) =>
+        debug('[HDS %s] Error while closing the recording of stream %d: %s',
+          this.connection.remoteAddress, this.streamId, error?.stack ?? String(error)))
 
-    this.connection.removeProtocolHandler(Protocols.DATA_SEND, this)
-    this.connection.removeListener(DataStreamConnectionEvent.CLOSED, this.closeListener)
-
-    if (this.generator) {
-      // Signal the generator to terminate via the async generator protocol. The return is queued and takes effect
-      // after the generator's current await completes. Combined with the AbortSignal above, this ensures the
-      // generator terminates promptly even if the delegate doesn't check the signal. We catch rejections
-      // to prevent unhandled promise warnings if the generator's cleanup throws.
-      void this.generator.return(undefined).catch((error: Error) =>
-        debug('[HDS %s] Error while closing recording generator for stream %d: %s',
-          this.connection.remoteAddress, this.streamId, error.stack ?? String(error)))
-
-      // when this variable is defined, the generator hasn't returned yet.
-      // we start a timeout to uncover potential programming mistakes where we await forever and can't free resources.
+      // While the iterator is held, the loop has not exited, which is why the watchdog uncovers a recording that awaits forever and never frees its resources.
       this.generatorTimeout = setTimeout(() => {
         console.error('[HDS %s] Recording download stream %d is still awaiting generator although stream was closed 10s ago! '
           + 'This is a programming mistake by the camera implementation which prevents freeing up resources.', this.connection.remoteAddress, this.streamId)
@@ -1245,10 +1991,8 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
       this.generatorTimeout.unref() // only reports a mistake, so it must not keep the process alive
     }
 
-    try {
-      closure()
-    } catch (error) {
-      console.error(`[HDS ${this.connection.remoteAddress}] CameraRecordingDelegate failed to handle closing the stream ${this.streamId}: ${errorStack(error) ?? errorMessage(error)}`)
+    if (closure) {
+      callDelegate(closure, `[HDS ${this.connection.remoteAddress}] CameraRecordingDelegate failed to handle closing the stream ${this.streamId}`, this.report)
     }
 
     this.emit(CameraRecordingStreamEvents.CLOSED)
@@ -1277,19 +2021,231 @@ class CameraRecordingStream extends EventEmitter implements DataStreamProtocolHa
     this.handleClosed(() => this.delegate.closeRecordingStream(this.streamId, reason))
   }
 
+  // Once the loop has exited, the hub has the close wait to acknowledge or close the stream before the stream closes itself as cancelled, and an exchange
+  // that fails still frees the camera. Its clear is on the stack: the timer never fires after a close.
   private kickOffCloseTimeout(): void {
-    if (this.closingTimeout) {
-      clearTimeout(this.closingTimeout)
+    const closingTimeout = setTimeout(() => {
+      debug('[HDS %s] Recording stream %d took longer than expected to fully close. Force closing now!', this.connection.remoteAddress, this.streamId)
+      this.close(HDSProtocolSpecificErrorReason.CANCELLED)
+    }, CLOSE_WAIT)
+
+    // The wait only frees a stream the hub left open, which is no reason to keep the process alive.
+    closingTimeout.unref()
+    this.stack.defer(() => clearTimeout(closingTimeout))
+  }
+
+  /* Waits for a full connection to take more, for the close wait at most. A hub that reads nothing for that long is treated as a hub that leaves a
+   * finished stream open is: the stream closes itself as cancelled, which frees the camera and tells the delegate. That close aborts the loop's signal,
+   * which settles the wait, and the timer is cleared as the wait settles, however it settles, which is why it never fires after its wait.
+   */
+  private async drained(signal: AbortSignal): Promise<void> {
+    const limit = setTimeout(() => {
+      debug('[HDS %s] Recording stream %d waited the close wait on a full connection. Force closing now!', this.connection.remoteAddress, this.streamId)
+      this.close(HDSProtocolSpecificErrorReason.CANCELLED)
+    }, CLOSE_WAIT)
+
+    // The limit only frees a stream whose hub reads nothing, which is no reason to keep the process alive.
+    limit.unref()
+
+    try {
+      await this.connection.drained(signal)
+    } finally {
+      clearTimeout(limit)
+    }
+  }
+}
+
+/* One snapshot a hub asks over a data stream connection, on a camera with the capabilities block. It answers the open, fetches the picture and sends it
+ * as one data sequence of chunks carrying no data type, the last ending the stream, then waits for the hub's ack or close, closing itself as cancelled
+ * once the wait passes; a failed fetch closes it as an unexpected failure. Its one close routine runs once whatever closes it, the hub, its connection,
+ * its own wait or the management's destroy, and a picture that arrives after the close is discarded with nothing sent.
+ */
+class CameraSnapshotStream extends EventEmitter {
+  readonly streamId: number
+
+  private readonly connection: DataStreamConnection
+
+  private readonly requestId: number
+
+  // The camera's reporter's debug events on the management's debug name.
+  private readonly debug: DebugWriter
+
+  // What the stream releases when it closes, the fetch's signal, which it aborts, and the wait for the hub once the picture is sent. The stream is closed
+  // exactly when its stack is disposed.
+  private readonly stack = new DisposableStack()
+
+  constructor(connection: DataStreamConnection, requestId: number, streamId: number, reporter: CameraReporter) {
+    super()
+    this.connection = connection
+    this.requestId = requestId
+    this.streamId = streamId
+    this.debug = reporter.writer(RECORDING_MANAGEMENT_DEBUG)
+  }
+
+  private get closed(): boolean {
+    return this.stack.disposed
+  }
+
+  /* Answers the open, then sends the picture the fetch brings, or closes as an unexpected failure when the fetch fails. The fetch is handed a signal of the
+   * stream's own, whose abort the stack holds: every close aborts it, and a fetch still waiting on the picture hears that no hub waits on it.
+   */
+  start(fetch: (signal: AbortSignal) => Promise<Buffer>): void {
+    try {
+      this.connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, this.requestId, HDSStatus.SUCCESS, {
+        status: HDSStatus.SUCCESS,
+      })
+    } catch (error) {
+      this.debug('snapshot-open-unanswered', () => {
+        const message = errorMessage(error)
+
+        return {
+          message,
+          remoteAddress: this.connection.remoteAddress,
+          sentence: `[HDS ${this.connection.remoteAddress}] Could not answer the open of snapshot stream ${this.streamId}: ${message}`,
+          streamId: this.streamId,
+        }
+      })
+      this.handleClosed()
+
+      return
     }
 
-    this.closingTimeout = setTimeout(() => {
+    const fetching = new AbortController()
+
+    this.stack.defer(() => fetching.abort())
+
+    void fetch(fetching.signal).then(picture => this.send(picture), (error) => {
       if (this.closed) {
         return
       }
 
-      debug('[HDS %s] Recording stream %d took longer than expected to fully close. Force closing now!', this.connection.remoteAddress, this.streamId)
+      this.debug('snapshot-fetch-failed', () => {
+        const message = errorMessage(error)
+
+        return {
+          message,
+          remoteAddress: this.connection.remoteAddress,
+          sentence: `[HDS ${this.connection.remoteAddress}] The snapshot of stream ${this.streamId} could not be fetched: ${message}`,
+          streamId: this.streamId,
+        }
+      })
+      this.close(HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE)
+    })
+  }
+
+  // Sends the picture as chunks of one data sequence and waits for the hub, unless the stream closed while the picture was fetched.
+  private send(picture: Buffer): void {
+    if (this.closed) {
+      this.debug('snapshot-discarded', () => ({
+        remoteAddress: this.connection.remoteAddress,
+        sentence: `[HDS ${this.connection.remoteAddress}] Discarding the snapshot of stream ${this.streamId}, which closed while its picture was fetched.`,
+        streamId: this.streamId,
+      }))
+
+      return
+    }
+
+    try {
+      for (let offset = 0, dataChunkSequenceNumber = 1; offset < picture.length; dataChunkSequenceNumber++) {
+        const data = picture.subarray(offset, offset + MAX_CHUNK)
+
+        offset += data.length
+
+        const last = offset >= picture.length
+        const event: DataSendDataEvent = {
+          streamId: this.streamId,
+          packets: [
+            {
+              data,
+              metadata: {
+                dataSequenceNumber: 1,
+                dataChunkSequenceNumber,
+                isLastDataChunk: last,
+                dataTotalSize: dataChunkSequenceNumber === 1
+                  ? picture.length
+                  : undefined,
+              },
+            },
+          ],
+          endOfStream: last || undefined,
+        }
+
+        this.connection.sendEvent(Protocols.DATA_SEND, Topics.DATA, event)
+      }
+    } catch (error) {
+      this.debug('snapshot-send-failed', () => {
+        const message = errorMessage(error)
+
+        return {
+          message,
+          remoteAddress: this.connection.remoteAddress,
+          sentence: `[HDS ${this.connection.remoteAddress}] Could not send the snapshot of stream ${this.streamId}: ${message}`,
+          streamId: this.streamId,
+        }
+      })
+      this.handleClosed()
+
+      return
+    }
+
+    const wait = setTimeout(() => {
+      this.debug('snapshot-unacknowledged', () => ({
+        remoteAddress: this.connection.remoteAddress,
+        sentence: `[HDS ${this.connection.remoteAddress}] Snapshot stream ${this.streamId} was not acknowledged in time. Closing it now.`,
+        streamId: this.streamId,
+      }))
       this.close(HDSProtocolSpecificErrorReason.CANCELLED)
-    }, 12000)
-    this.closingTimeout.unref()
+    }, CLOSE_WAIT)
+
+    // The wait only frees a stream the hub left open, which is no reason to keep the process alive.
+    wait.unref()
+    this.stack.defer(() => clearTimeout(wait))
+  }
+
+  // The hub's ack, which its route hands the stream it names.
+  acknowledge(): void {
+    this.handleClosed()
+  }
+
+  // The hub's close, which its route hands the stream it names.
+  hubClose(): void {
+    this.handleClosed()
+  }
+
+  // The close of the stream's connection, which its route hands each stream it holds.
+  connectionClosed(): void {
+    this.handleClosed()
+  }
+
+  // Closes the stream from the camera's side, telling the hub its reason while the connection stands.
+  close(reason: HDSProtocolSpecificErrorReason): void {
+    if (this.closed) {
+      return
+    }
+
+    this.debug('snapshot-closed', () => ({
+      reason: HDSProtocolSpecificErrorReason[reason],
+      remoteAddress: this.connection.remoteAddress,
+      sentence: `[HDS ${this.connection.remoteAddress}] Snapshot stream ${this.streamId} was closed with reason ${HDSProtocolSpecificErrorReason[reason]}.`,
+      streamId: this.streamId,
+    }))
+
+    if (!this.connection.isConsideredClosed()) {
+      this.connection.sendEvent(Protocols.DATA_SEND, Topics.CLOSE, {
+        streamId: this.streamId,
+        reason,
+      })
+    }
+
+    this.handleClosed()
+  }
+
+  private handleClosed(): void {
+    if (this.closed) {
+      return
+    }
+
+    this.stack.dispose()
+    this.emit(CameraRecordingStreamEvents.CLOSED)
   }
 }

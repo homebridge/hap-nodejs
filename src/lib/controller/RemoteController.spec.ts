@@ -1,14 +1,22 @@
+import type { Mock } from 'vitest'
+
 import type { ErrorHandler, FrameHandler, SiriAudioStreamProducer } from './RemoteController.js'
 
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { Characteristic } from '../Characteristic.js'
+import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
+import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
+import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
+import { Accessory } from '../Accessory.js'
+import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
+import { Protocols, Topics } from '../datastream/index.js'
 import { HAPStatus } from '../HAPServer.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import * as tlv from '../util/tlv.js'
+import * as uuid from '../util/uuid.js'
 import { ButtonType, RemoteController, RemoteControllerEvents, SiriAudioSession, TargetUpdates } from './RemoteController.js'
 
 const Operation = {
@@ -157,11 +165,182 @@ describe('RemoteController', () => {
     })
   })
 
+  describe('a hub\'s write it cannot read', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    class Producer implements SiriAudioStreamProducer {
+      startAudioProduction = vi.fn()
+      stopAudioProduction = vi.fn()
+    }
+
+    // A remote with Siri configured on an accessory of its own, which a row writes through as a hub does.
+    function servedRemote(): { accessory: Accessory, controller: RemoteController } {
+      const accessory = new Accessory('Remote', uuid.generate('remote controller spec'))
+      const controller = new RemoteController(Producer)
+
+      accessory.configureController(controller)
+
+      return { accessory, controller }
+    }
+
+    it('answers a target control write cut short as an invalid value, with no characteristic warning, no target kept and one warning', async () => {
+      const { accessory, controller } = servedRemote()
+      // @ts-expect-error: private access
+      const characteristic = controller.targetControlManagementService!.getCharacteristic(Characteristic.TargetControlList)
+      const warning = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const value = tlv.encode(0x01, Operation.ADD, 0x02, targetTLV(1, 'Living Room', [
+        buttonTLV(101, 1),
+      ]))
+
+      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+      expect(await hubWrite(accessory, characteristic, value.subarray(0, -1).toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        warning.mock.calls,
+        controller.isConfigured(1),
+        warn.mock.calls,
+      ]).toEqual([
+        [],
+        false,
+        [
+          [
+            unreadableWriteSentence('Remote', characteristic.displayName),
+          ],
+        ],
+      ])
+    })
+
+    it('answers a selected audio configuration write cut short as an invalid value, with no characteristic warning, its configuration as it stood and '
+      + 'one warning', async () => {
+      const { accessory, controller } = servedRemote()
+      // @ts-expect-error: private access
+      const characteristic = controller.audioStreamManagementService!.getCharacteristic(Characteristic.SelectedAudioStreamConfiguration)
+      // @ts-expect-error: private access
+      const before: string = controller.selectedAudioConfigurationString
+      const warning = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+      expect(await hubWrite(accessory, characteristic, Buffer.from(before, 'base64').subarray(0, -1).toString('base64')))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        warning.mock.calls,
+        // @ts-expect-error: private access
+        controller.selectedAudioConfigurationString,
+        warn.mock.calls,
+      ]).toEqual([
+        [],
+        before,
+        [
+          [
+            unreadableWriteSentence('Remote', characteristic.displayName),
+          ],
+        ],
+      ])
+    })
+
+    it('answers a target control add whose button carries an empty Button ID as an invalid value, with the new target not configured, the first kept, a '
+      + 'later list answered, no characteristic warning and one warning', async () => {
+      const { accessory, controller } = servedRemote()
+      // @ts-expect-error: private access
+      const characteristic = controller.targetControlManagementService!.getCharacteristic(Characteristic.TargetControlList)
+      const warning = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const add = (identifier: number, name: string): Buffer => tlv.encode(0x01, Operation.ADD, 0x02, targetTLV(identifier, name, [
+        buttonTLV(101, 1),
+      ]))
+
+      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+      expect(await hubWrite(accessory, characteristic, add(1, 'Living Room').toString('base64'))).toBe(HAPStatus.SUCCESS)
+      expect(await hubWrite(accessory, characteristic, withEmptyEntry(add(2, 'Bedroom'), [0x02, 0x04, 0x01]).toString('base64')))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(await hubWrite(accessory, characteristic, tlv.encode(0x01, Operation.LIST).toString('base64'))).toBe(HAPStatus.SUCCESS)
+      expect([
+        controller.isConfigured(2),
+        controller.isConfigured(1),
+        warning.mock.calls,
+        warn.mock.calls,
+      ]).toEqual([
+        false,
+        true,
+        [],
+        [
+          [
+            unreadableWriteSentence('Remote', characteristic.displayName),
+          ],
+        ],
+      ])
+    })
+
+    it('answers a target control write whose Operation entry is empty as an invalid value, with its target kept and one warning', async () => {
+      const { accessory, controller } = servedRemote()
+      // @ts-expect-error: private access
+      const characteristic = controller.targetControlManagementService!.getCharacteristic(Characteristic.TargetControlList)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      expect(await hubWrite(accessory, characteristic, tlv.encode(0x01, Operation.ADD, 0x02, targetTLV(1, 'Living Room', [
+        buttonTLV(101, 1),
+      ])).toString('base64'))).toBe(HAPStatus.SUCCESS)
+      expect(await hubWrite(accessory, characteristic, withEmptyEntry(tlv.encode(0x01, Operation.REMOVE, 0x02, targetTLV(1)), [0x01]).toString('base64')))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        controller.isConfigured(1),
+        warn.mock.calls,
+      ]).toEqual([
+        true,
+        [
+          [
+            unreadableWriteSentence('Remote', characteristic.displayName),
+          ],
+        ],
+      ])
+    })
+
+    it('answers a selected audio configuration write whose Codec Type entry is empty as an invalid value, with the selection as it stood and one '
+      + 'warning', async () => {
+      const { accessory, controller } = servedRemote()
+      // @ts-expect-error: private access
+      const characteristic = controller.audioStreamManagementService!.getCharacteristic(Characteristic.SelectedAudioStreamConfiguration)
+      // @ts-expect-error: private access
+      const selection: string = controller.selectedAudioConfigurationString
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      expect(await hubWrite(accessory, characteristic, selection)).toBe(HAPStatus.SUCCESS)
+
+      // @ts-expect-error: private access
+      const before: unknown = structuredClone(controller.selectedAudioConfiguration)
+
+      expect(await hubWrite(accessory, characteristic, withEmptyEntry(Buffer.from(selection, 'base64'), [0x01, 0x01]).toString('base64')))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        // @ts-expect-error: private access
+        controller.selectedAudioConfigurationString,
+        // @ts-expect-error: private access
+        controller.selectedAudioConfiguration,
+        warn.mock.calls,
+      ]).toEqual([
+        selection,
+        before,
+        [
+          [
+            unreadableWriteSentence('Remote', characteristic.displayName),
+          ],
+        ],
+      ])
+    })
+  })
+
   describe('whoami message', () => {
     it('should ignore a message without a numeric target identifier', () => {
       const controller = createController()
       const connection = {
-        addProtocolHandler: vi.fn(),
+        addProtocolHandler: vi.fn(() => true),
+        removeProtocolHandler: vi.fn(),
       }
 
       // @ts-expect-error: private access, and the connection is a minimal fake
@@ -178,13 +357,71 @@ describe('RemoteController', () => {
       expect(controller.dataStreamConnections.get(1)).toBe(connection)
       expect(connection.addProtocolHandler).toHaveBeenCalledOnce()
     })
+
+    // A data stream connection's handler calls as a remote reaches them, its registration answered as the row asks.
+    function handlerConnection(registers = true): { addProtocolHandler: Mock<() => boolean>, removeProtocolHandler: Mock<() => void> } {
+      return {
+        addProtocolHandler: vi.fn(() => registers),
+        removeProtocolHandler: vi.fn(),
+      }
+    }
+
+    it('keeps no target on a connection whose dataSend another handler holds', () => {
+      const controller = createController()
+      const connection = handlerConnection(false)
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(connection, { identifier: 1 })
+
+      // @ts-expect-error: private access
+      expect(controller.dataStreamConnections.size).toBe(0)
+      expect(connection.addProtocolHandler).toHaveBeenCalledOnce()
+    })
+
+    it('registers its handler once on a connection that carries a target of its own already', () => {
+      const controller = createController()
+      const connection = handlerConnection()
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(connection, { identifier: 1 })
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(connection, { identifier: 2 })
+
+      // @ts-expect-error: private access
+      expect(Array.from(controller.dataStreamConnections.keys())).toEqual([1, 2])
+      expect(connection.addProtocolHandler).toHaveBeenCalledOnce()
+    })
+
+    it('takes its handler off a connection a target left once no target of its own is on it, and keeps it there while one is', () => {
+      const controller = createController()
+      const first = handlerConnection()
+      const second = handlerConnection()
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(first, { identifier: 1 })
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(first, { identifier: 2 })
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(second, { identifier: 1 })
+
+      expect(first.removeProtocolHandler).not.toHaveBeenCalled()
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(second, { identifier: 2 })
+
+      expect(first.removeProtocolHandler.mock.calls).toEqual([
+        [Protocols.DATA_SEND, controller],
+      ])
+      expect(second.addProtocolHandler).toHaveBeenCalledOnce()
+    })
   })
 
   describe('a data stream connection which closes', () => {
     it('should forget every target the connection announced, not only the first', () => {
       const controller = createController()
       const connection = {
-        addProtocolHandler: vi.fn(),
+        addProtocolHandler: vi.fn(() => true),
+        removeProtocolHandler: vi.fn(),
       }
       // @ts-expect-error: private access, and the connection is a minimal fake
       controller.handleTargetControlWhoAmI(connection, { identifier: 1 })
@@ -654,6 +891,85 @@ describe('RemoteController', () => {
 
       expect(startAudioProduction).toHaveBeenCalledTimes(1)
       expect(stopAudioProduction).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps the handler on a connection its target left while a Siri session runs there, and takes it off at the session\'s close', async () => {
+      class Producer implements SiriAudioStreamProducer {
+        startAudioProduction = vi.fn()
+        stopAudioProduction = vi.fn()
+      }
+
+      let answerOpen: (error?: Error, status?: number, message?: Record<string, unknown>) => void = () => undefined
+      // A data stream connection a Siri session runs on, its events on an emitter, its open answered by the row.
+      const sessionConnection = () => Object.assign(new EventEmitter(), {
+        addProtocolHandler: vi.fn(() => true),
+        removeProtocolHandler: vi.fn(),
+        sendEvent: vi.fn(),
+        sendRequest: vi.fn((_protocol, _topic, _message, callback) => answerOpen = callback),
+      })
+      const controller = new RemoteController(Producer)
+      const first = sessionConnection()
+      const second = sessionConnection()
+
+      controller.constructServices()
+      controller.configureServices()
+      await writeTargetControl(controller, Operation.ADD, targetTLV(1, 'Living Room', [
+        buttonTLV(101, 1),
+      ]))
+      // @ts-expect-error: private access
+      await controller.targetControlService!.getCharacteristic(Characteristic.Active).handleSetRequest(1, buildEmitterConnection())
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(first, { identifier: 1 })
+      // @ts-expect-error: private access
+      controller.handleSiriAudioStart()
+      answerOpen(undefined, 0, { streamId: 1 })
+      // @ts-expect-error: private access
+      controller.handleSiriAudioStop()
+
+      // @ts-expect-error: private access
+      const session: SiriAudioSession = controller.activeAudioSession
+
+      // @ts-expect-error: private access, and the connection is a minimal fake
+      controller.handleTargetControlWhoAmI(second, { identifier: 1 })
+
+      expect([
+        session.isClosing(),
+        first.removeProtocolHandler.mock.calls,
+      ]).toEqual([true, []])
+
+      controller.eventHandler![Topics.ACK]({ endOfStream: true, streamId: 1 })
+
+      expect(session.state).toBe(3) // SiriAudioSessionState.CLOSED
+      expect(first.removeProtocolHandler.mock.calls).toEqual([
+        [Protocols.DATA_SEND, controller],
+      ])
+    })
+  })
+
+  describe('a change listener that throws under the remote\'s own update', () => {
+    it('reports an Active listener\'s throw at the active connection\'s close as its warning, and tells that the remote went inactive', async () => {
+      const controller = createController()
+      const connection = buildEmitterConnection()
+      // @ts-expect-error: private access
+      const active = controller.targetControlService!.getCharacteristic(Characteristic.Active)
+      const changes: boolean[] = []
+      const warnings: string[] = []
+
+      await writeTargetControl(controller, Operation.ADD, targetTLV(1, 'Living Room', [
+        buttonTLV(101, 1),
+      ]))
+      await active.handleSetRequest(1, connection)
+      active.on(CharacteristicEventTypes.CHANGE, () => {
+        throw new Error('The listener failed.')
+      })
+      active.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
+      controller.on(RemoteControllerEvents.ACTIVE_CHANGE, value => changes.push(value))
+
+      expect(() => connection.emit(HAPConnectionEvent.CLOSED)).not.toThrow()
+      await nextTick()
+
+      expect(warnings).toEqual(['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
+      expect(changes).toEqual([false])
     })
   })
 })

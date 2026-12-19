@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events'
 
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
+import { guardedUpdate } from '../util/guardedUpdate.js'
 import * as tlv from '../util/tlv.js'
 
 enum NFCAccessSupportedConfigurationTypes {
@@ -306,11 +307,14 @@ export class NFCAccessManagement extends EventEmitter {
    * This destroys the NFCAccessManagement.
    * It unregisters the SET handler it has associated with the given NFCAccess service.
    * It removes all event handlers which were registered to this object.
+   * It releases the answers the control point holds for its writers.
    */
   public destroy(): void {
     this.removeAllListeners()
 
-    this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint).removeOnSet()
+    this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint)
+      .removeOnSet()
+      .releaseTransientAnswers()
   }
 
   private handleControlPointWrite(value: string): string {
@@ -534,19 +538,17 @@ export class NFCAccessManagement extends EventEmitter {
   }
 
   private setupServiceHandlers() {
-    this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessSupportedConfiguration)
-      .updateValue(Buffer.concat([
-        tlv.encode(NFCAccessSupportedConfigurationTypes.MAXIMUM_ISSUER_KEYS, this.maximumIssuerKeys),
-        tlv.encode(NFCAccessSupportedConfigurationTypes.MAXIMUM_SUSPENDED_DEVICE_CREDENTIAL_KEYS, this.maximumSuspendedDeviceCredentialKeys),
-      ]).toString('base64'))
+    guardedUpdate(this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessSupportedConfiguration), Buffer.concat([
+      tlv.encode(NFCAccessSupportedConfigurationTypes.MAXIMUM_ISSUER_KEYS, this.maximumIssuerKeys),
+      tlv.encode(NFCAccessSupportedConfigurationTypes.MAXIMUM_SUSPENDED_DEVICE_CREDENTIAL_KEYS, this.maximumSuspendedDeviceCredentialKeys),
+    ]).toString('base64'))
 
     // Kept at 0, as the plugin homebridge-fake-homekey does, which works with the Home app.
     // AccessCodeManagement counts up instead. Which of the two the Home app needs is not confirmed.
-    this.nfcAccessService.getCharacteristic(Characteristic.ConfigurationState)
-      .updateValue(0)
+    guardedUpdate(this.nfcAccessService.getCharacteristic(Characteristic.ConfigurationState), 0)
 
-    this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint)
+    const controlPoint = this.nfcAccessService.getCharacteristic(Characteristic.NFCAccessControlPoint)
       .onSet(value => this.handleControlPointWrite(value as string))
-      .updateValue('')
+    guardedUpdate(controlPoint, '')
   }
 }

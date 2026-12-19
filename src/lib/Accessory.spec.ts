@@ -1,5 +1,7 @@
+import type { Server } from 'node:net'
 import type { Mock, MockInstance } from 'vitest'
 
+import type { HeldWrites } from '../test-utils/storeFixtures.js'
 import type {
   AccessoriesResponse,
   CharacteristicJsonObject,
@@ -19,15 +21,37 @@ import type {
   CharacteristicGetCallback,
   CharacteristicSetCallback,
 } from './Characteristic.js'
-import type { Controller, ControllerIdentifier, ControllerServiceMap } from './controller/index.js'
+import type { Controller, ControllerAccessoryContext, ControllerIdentifier, ControllerServiceMap, SerializableController } from './controller/index.js'
 import type { IdentifyCallback } from './HAPServer.js'
 import type { PairingInformation } from './model/AccessoryInfo.js'
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { format } from 'node:util'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import createDebug from 'debug'
+import tweetnacl from 'tweetnacl'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import {
+  bufferCamera,
+  capabilitiesCameraOptions,
+  createCameraControllerOptions,
+  FIRST_VIDEO_SENSOR,
+  idleStreaming,
+  MOCK_IMAGE,
+  snapshotFunction,
+} from '../test-utils/cameraFixtures.js'
+import { CertificateAuthority } from '../test-utils/certificateAuthority.js'
+import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
+import { setupWrite } from '../test-utils/dataStreamClient.js'
+import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
+import { hubWrite, unreadableWriteSentence } from '../test-utils/hubWrite.js'
+import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
+import { deferred, settle, until } from '../test-utils/settle.js'
+import { failedWriteWarning, failWrites, holdWrites, storeDirectory, storedText } from '../test-utils/storeFixtures.js'
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -42,13 +66,16 @@ import {
   Perms,
   Units,
 } from './Characteristic.js'
-import { createCameraControllerOptions, MOCK_IMAGE } from './controller/CameraController.spec.js'
-import { CameraController } from './controller/index.js'
+import { CameraController, DoorbellController } from './controller/index.js'
 import { HAPHTTPCode, HAPServer, HAPStatus, TLVErrorCode } from './HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from './model/AccessoryInfo.js'
+import { ControllerStorage } from './model/ControllerStorage.js'
+import { HAPStorage } from './model/HAPStorage.js'
 import { IdentifierCache } from './model/IdentifierCache.js'
+import { RecordingProvisioning } from './model/RecordingProvisioning.js'
 import { Service } from './Service.js'
-import { EventedHTTPServer, HAPConnection } from './util/eventedhttp.js'
+import { AccessControlManagement } from './tv/AccessControlManagement.js'
+import { EventedHTTPServer, HAPConnection, HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { awaitEventOnce, PromiseTimeout } from './util/promise-utils.js'
 import * as uuid from './util/uuid.js'
@@ -519,6 +546,829 @@ describe('Accessory', () => {
       expect(restoredAccessory.getService(Service.Outlet)).toBeDefined()
       expect(restoredAccessory.getService(Service.Switch)).toBeUndefined()
     })
+
+    it('should remove a service a restored controller drops from the accessory and from every link to it, though another of its services linked it', () => {
+      accessory.configureController(new LinkedDropController())
+
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      restoredAccessory.configureController(new LinkedDropController())
+
+      expect(restoredAccessory.getService(Service.LightSensor)).toBeUndefined()
+      expect(restoredAccessory.getService(Service.Lightbulb)!.linkedServices).toEqual([])
+      expect(restoredAccessory.getService(Service.Switch)).toBeUndefined()
+    })
+
+    it('should keep a cached camera sensor which the plugin supplies as its own, linked to the recording management', () => {
+      accessory.configureController(new CameraController(createCameraControllerOptions()))
+
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      const cached = restoredAccessory.getService(Service.MotionSensor)!
+      const options = createCameraControllerOptions()
+      options.sensors = { motion: cached }
+      const controller = new CameraController(options)
+      restoredAccessory.configureController(controller)
+
+      expect(restoredAccessory.services).toContain(cached)
+      expect(controller.recordingManagement!.recordingManagementService.linkedServices).toContain(cached)
+    })
+
+    it('should remove a cached camera sensor which the plugin replaces with a new one, linking the new one to the recording management', () => {
+      accessory.configureController(new CameraController(createCameraControllerOptions()))
+
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      const cached = restoredAccessory.getService(Service.MotionSensor)!
+      const replacement = restoredAccessory.addService(Service.MotionSensor, 'Replacement', 'replacement')
+      const options = createCameraControllerOptions()
+      options.sensors = { motion: replacement, occupancy: true }
+      const controller = new CameraController(options)
+      restoredAccessory.configureController(controller)
+
+      const linked = controller.recordingManagement!.recordingManagementService.linkedServices
+      expect(restoredAccessory.services).not.toContain(cached)
+      expect(restoredAccessory.services).toContain(replacement)
+      expect(linked).toContain(replacement)
+      expect(linked).not.toContain(cached)
+    })
+
+    it('should keep a cached camera occupancy sensor the plugin supplies as its own, alone or beside the motion sensor, each linked to the recording management', () => {
+      accessory.configureController(new CameraController(createCameraControllerOptions()))
+
+      const serialized = Accessory.serialize(accessory)
+      const handBacks = [
+        (_motion: Service, occupancy: Service) => ({ motion: true, occupancy }),
+        (motion: Service, occupancy: Service) => ({ motion, occupancy }),
+      ]
+
+      for (const handBack of handBacks) {
+        const restoredAccessory = Accessory.deserialize(serialized)
+        const motion = restoredAccessory.getService(Service.MotionSensor)!
+        const occupancy = restoredAccessory.getService(Service.OccupancySensor)!
+        const options = createCameraControllerOptions()
+        options.sensors = handBack(motion, occupancy)
+        const controller = new CameraController(options)
+        restoredAccessory.configureController(controller)
+
+        const linked = controller.recordingManagement!.recordingManagementService.linkedServices
+        expect(restoredAccessory.services).toEqual(expect.arrayContaining([motion, occupancy]))
+        expect(linked).toEqual(expect.arrayContaining([motion, occupancy]))
+      }
+    })
+
+    it('should keep a cached doorbell service which the plugin supplies as its own as the accessory\'s primary service', () => {
+      accessory.configureController(new DoorbellController(createCameraControllerOptions()))
+
+      const restoredAccessory = Accessory.deserialize(Accessory.serialize(accessory))
+      const cached = restoredAccessory.getService(Service.Doorbell)!
+      restoredAccessory.configureController(new DoorbellController({
+        ...createCameraControllerOptions(),
+        externalDoorbellService: cached,
+      }))
+
+      expect(restoredAccessory.services).toContain(cached)
+      expect(cached.isPrimaryService).toBe(true)
+      // @ts-expect-error: private access
+      expect(restoredAccessory.primaryService).toBe(cached)
+    })
+
+    it('resets each controller and then purges its data, controller by controller, at an unpairing whose first reset throws, logging that once', () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const log: string[] = []
+      const target = new Accessory('Lights', uuid.generate('unpaired controller resets'))
+
+      target.configureController(new LoggedController('first', log, true))
+      target.configureController(new LoggedController('second', log))
+      vi.spyOn(target.controllerStorage, 'purgeControllerData').mockImplementation((controller) => {
+        log.push(`purge ${controller.controllerId()}`)
+      })
+
+      try {
+        // @ts-expect-error: private access
+        target.handleAccessoryUnpairedForControllers()
+
+        expect(log).toEqual([
+          'reset first',
+          'purge first',
+          'reset second',
+          'purge second',
+        ])
+        expect(error).toHaveBeenCalledOnce()
+        expect(error.mock.calls[0][0]).toContain('[Lights] A controller failed its factory reset')
+      } finally {
+        error.mockRestore()
+      }
+    })
+  })
+
+  // The rows that follow publish under usernames of their own, every one cleaned after its row with whatever the row published.
+  const usernames: string[] = []
+  const published: Accessory[] = []
+
+  afterEach(async () => {
+    for (const target of published.splice(0)) {
+      await target.unpublish()
+      await target.destroy()
+    }
+
+    for (const username of usernames.splice(0)) {
+      Accessory.cleanupAccessoryData(username)
+    }
+  })
+
+  function username(last: number): string {
+    const name = `AB:CD:EF:00:33:${last.toString(16).padStart(2, '0').toUpperCase()}`
+
+    usernames.push(name)
+    return name
+  }
+
+  // Publishes an accessory through the advertiser the suite mocks, and nothing is announced.
+  async function publish(target: Accessory, name: string): Promise<void> {
+    if (!published.includes(target)) {
+      published.push(target)
+    }
+
+    await target.publish({
+      advertiser: MDNSAdvertiser.BONJOUR,
+      category: Categories.CAMERA,
+      pincode: '031-45-154',
+      username: name,
+    })
+  }
+
+  describe('a controller\'s accessory context', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    // A camera whose every handed context is recorded as its UUID, whether it reads published and its username, the method itself still running.
+    function recordedCamera(): { camera: CameraController, contexts: { accessoryUUID: string, published: boolean, username?: string }[] } {
+      const camera = new CameraController(createCameraControllerOptions())
+      const contexts: { accessoryUUID: string, published: boolean, username?: string }[] = []
+      const handle = camera.handleAccessoryContext.bind(camera)
+
+      vi.spyOn(camera, 'handleAccessoryContext').mockImplementation((context) => {
+        contexts.push({ accessoryUUID: context.accessoryUUID, published: context.published, username: context.username })
+        handle(context)
+      })
+
+      return { camera, contexts }
+    }
+
+    function heldContext(camera: CameraController): unknown {
+      // @ts-expect-error: private access
+      return camera.accessoryContext
+    }
+
+    it('hands a published accessory\'s camera a context with its username and UUID once the restore has run', async () => {
+      const name = username(1)
+      const target = new Accessory('Camera', uuid.generate('context published'))
+      const source = new CameraController(createCameraControllerOptions())
+      source.constructServices()
+      source.configureServices()
+      HAPStorage.storage().setItemSync(ControllerStorage.persistKey(name), {
+        accessories: {
+          [target.UUID]: [
+            {
+              type: 'camera',
+              controllerData: {
+                data: source.serialize(),
+              },
+            },
+          ],
+        },
+      })
+      source.handleControllerRemoved()
+      const { camera, contexts } = recordedCamera()
+      const restore = camera.deserialize.bind(camera)
+      const handedBeforeRestore: number[] = []
+      vi.spyOn(camera, 'deserialize').mockImplementation((state) => {
+        handedBeforeRestore.push(contexts.length)
+        restore(state)
+      })
+      target.configureController(camera)
+
+      await publish(target, name)
+
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: true, username: name },
+      ])
+      expect(handedBeforeRestore).toEqual([1])
+      expect(heldContext(camera)).toEqual({
+        accessoryInformation: target.getService(Service.AccessoryInformation),
+        accessoryUUID: target.UUID,
+        published: true,
+        username: name,
+      })
+    })
+
+    it('hands an unpublished accessory\'s camera a context without a username', () => {
+      const target = new Accessory('Camera', uuid.generate('context unpublished'))
+      const { camera, contexts } = recordedCamera()
+
+      target.configureController(camera)
+
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+      ])
+    })
+
+    it('hands a bridged camera its bridge\'s username, and none once it leaves the bridge', async () => {
+      const name = username(2)
+      const bridge = new Bridge('Bridge', uuid.generate('context bridge'))
+      await publish(bridge, name)
+      const target = new Accessory('Camera', uuid.generate('context bridged'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+
+      bridge.addBridgedAccessory(target)
+      bridge.removeBridgedAccessory(target)
+
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: true, username: name },
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+      ])
+    })
+
+    it('hands a camera the new username when its accessory is published again under another', async () => {
+      const first = username(3)
+      const second = username(4)
+      const target = new Accessory('Camera', uuid.generate('context renamed'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+      await publish(target, first)
+      await target.unpublish()
+
+      await publish(target, second)
+
+      expect(contexts.map(context => context.username)).toEqual([
+        undefined,
+        first,
+        first,
+        first,
+        second,
+        second,
+      ])
+      expect((heldContext(camera) as { username: string }).username).toBe(second)
+    })
+
+    it('hands a controller that is not serializable no context', async () => {
+      const target = new Accessory('Switch', uuid.generate('context plain'))
+      const controller = Object.assign(new TestController(), {
+        handleAccessoryContext: vi.fn(),
+      })
+      target.configureController(controller)
+
+      await publish(target, username(5))
+
+      expect(controller.handleAccessoryContext).not.toHaveBeenCalled()
+    })
+
+    it('hands a camera the same context again at a second publish, alone and behind a bridge, holding one equal to the first and loading or writing no '
+      + 'record', async () => {
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const load = vi.spyOn(RecordingProvisioning, 'load')
+      const name = username(6)
+      const target = new Accessory('Camera', uuid.generate('context repeated'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+      await publish(target, name)
+      const held = heldContext(camera)
+
+      await target.unpublish()
+      await publish(target, name)
+
+      const bridgeName = username(7)
+      const bridge = new Bridge('Bridge', uuid.generate('context repeated bridge'))
+      const bridged = new Accessory('Camera', uuid.generate('context repeated bridged'))
+      const behind = recordedCamera()
+      bridged.configureController(behind.camera)
+      bridge.addBridgedAccessory(bridged)
+      await publish(bridge, bridgeName)
+      const heldBehind = heldContext(behind.camera)
+
+      await bridge.unpublish()
+      await publish(bridge, bridgeName)
+
+      expect(contexts.map(context => context.username)).toEqual([
+        undefined,
+        name,
+        name,
+        name,
+        name,
+        name,
+      ])
+      expect(heldContext(camera)).toEqual(held)
+      expect(heldContext(camera)).not.toBe(held)
+      expect(behind.contexts.map(context => context.username)).toEqual([
+        undefined,
+        undefined,
+        bridgeName,
+        bridgeName,
+        bridgeName,
+        bridgeName,
+        bridgeName,
+      ])
+      expect(heldContext(behind.camera)).toEqual(heldBehind)
+      expect(heldContext(behind.camera)).not.toBe(heldBehind)
+      expect(setItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+      expect(load).not.toHaveBeenCalled()
+    })
+
+    it('hands a standalone accessory\'s camera a context reading not published at its configure and after its first publish\'s restore, published at '
+      + 'the publish\'s end and not published at its unpublish', async () => {
+      const name = username(8)
+      const target = new Accessory('Camera', uuid.generate('context published standalone'))
+      const { camera, contexts } = recordedCamera()
+
+      target.configureController(camera)
+      await publish(target, name)
+      await target.unpublish()
+
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: true, username: name },
+        { accessoryUUID: target.UUID, published: false, username: name },
+      ])
+    })
+
+    it('hands a bridged camera a context reading published at its link to a published bridge, not published at its unlink and at the bridge\'s '
+      + 'unpublish, and published at the end of the bridge\'s publish', async () => {
+      const name = username(9)
+      const bridge = new Bridge('Bridge', uuid.generate('context published bridge'))
+      const target = new Accessory('Camera', uuid.generate('context published bridged'))
+      const { camera, contexts } = recordedCamera()
+
+      await publish(bridge, name)
+      target.configureController(camera)
+      bridge.addBridgedAccessory(target)
+      bridge.removeBridgedAccessory(target)
+      bridge.addBridgedAccessory(target)
+      await bridge.unpublish()
+      await publish(bridge, name)
+
+      // The configure, the link, the unlink, the link again, the bridge's unpublish, and the bridge's publish after its restore and at its end.
+      expect(contexts).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: true, username: name },
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+        { accessoryUUID: target.UUID, published: true, username: name },
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: true, username: name },
+      ])
+    })
+
+    it('hands a context reading not published at a destroy to its own camera and to each bridged camera, a bridged accessory\'s own destroy among '
+      + 'them', async () => {
+      const name = username(10)
+      const bridgeName = username(11)
+      const target = new Accessory('Camera', uuid.generate('context destroyed'))
+      const bridge = new Bridge('Bridge', uuid.generate('context destroyed bridge'))
+      const bridged = new Accessory('Camera', uuid.generate('context destroyed bridged'))
+      const leaving = new Accessory('Camera', uuid.generate('context destroyed leaving'))
+      const own = recordedCamera()
+      const behind = recordedCamera()
+      const left = recordedCamera()
+      target.configureController(own.camera)
+      bridged.configureController(behind.camera)
+      leaving.configureController(left.camera)
+      bridge.addBridgedAccessory(bridged)
+      bridge.addBridgedAccessory(leaving)
+      await publish(target, name)
+      await publish(bridge, bridgeName)
+      const ownHanded = own.contexts.length
+      const behindHanded = behind.contexts.length
+      const leftHanded = left.contexts.length
+
+      await leaving.destroy()
+      const leftAtOwnDestroy = left.contexts.slice(leftHanded)
+      await target.destroy()
+      await bridge.destroy()
+
+      // A destroy unpublishes first, and then hands its own context once its data is removed. A bridged accessory's own destroy takes it off its bridge
+      // before that, and its controllers are handed the context the removal hands, reading no username, once at the removal and again at the destroy.
+      expect(leftAtOwnDestroy).toEqual([
+        { accessoryUUID: leaving.UUID, published: false, username: undefined },
+        { accessoryUUID: leaving.UUID, published: false, username: undefined },
+      ])
+      expect(own.contexts.slice(ownHanded)).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: name },
+        { accessoryUUID: target.UUID, published: false, username: undefined },
+      ])
+      expect(behind.contexts.slice(behindHanded)).toEqual([
+        { accessoryUUID: bridged.UUID, published: false, username: bridgeName },
+        { accessoryUUID: bridged.UUID, published: false, username: undefined },
+      ])
+    })
+
+    it('hands a bridged camera no context at its bridge\'s publish after its own destroy', async () => {
+      const bridge = new Bridge('Bridge', uuid.generate('context destroyed off bridge'))
+      const target = new Accessory('Camera', uuid.generate('context destroyed off bridge camera'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+      bridge.addBridgedAccessory(target)
+      await target.destroy()
+      const handed = contexts.length
+
+      await publish(bridge, username(24))
+
+      expect(bridge.bridgedAccessories).toEqual([])
+      expect(contexts.slice(handed)).toEqual([])
+    })
+
+    it('hands a camera being removed a context reading not published, after its untrack and before its factory reset', async () => {
+      const name = username(12)
+      const target = new Accessory('Camera', uuid.generate('context removed'))
+      const { camera, contexts } = recordedCamera()
+      target.configureController(camera)
+      await publish(target, name)
+      const untrack = vi.spyOn(ControllerStorage.prototype, 'untrackController')
+      const reset = vi.spyOn(camera, 'handleFactoryReset')
+      const handle = vi.mocked(camera.handleAccessoryContext)
+      const handed = contexts.length
+
+      target.removeController(camera)
+
+      expect(contexts.slice(handed)).toEqual([
+        { accessoryUUID: target.UUID, published: false, username: name },
+      ])
+      expect(untrack.mock.invocationCallOrder[0]).toBeLessThan(handle.mock.invocationCallOrder[handed])
+      expect(handle.mock.invocationCallOrder[handed]).toBeLessThan(reset.mock.invocationCallOrder[0])
+    })
+
+    it('replaces the context a camera holds with one differing in whether it reads published alone, its clip path loading and writing no provisioning '
+      + 'record', async () => {
+      const name = username(13)
+      const target = new Accessory('Camera', uuid.generate('context published alone'))
+      const camera = new CameraController(capabilitiesCameraOptions({
+        streaming: idleStreaming(),
+        videoSensors: [FIRST_VIDEO_SENSOR],
+      }))
+      target.configureController(camera)
+      await publish(target, name)
+      const held = heldContext(camera) as ControllerAccessoryContext
+      const load = vi.spyOn(RecordingProvisioning, 'load')
+      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
+      const moved = { ...held, published: !held.published }
+
+      camera.handleAccessoryContext(moved)
+
+      expect(heldContext(camera)).toBe(moved)
+      // @ts-expect-error: private access
+      expect(camera.cmafRecordingManagement.identity).toEqual({ accessoryUUID: target.UUID, username: name })
+      expect(load).not.toHaveBeenCalled()
+      expect(setItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+      expect(removeItem.mock.calls.filter(([key]) => key.startsWith('RecordingProvisioning.'))).toEqual([])
+    })
+
+    it('logs a controller\'s failure to take its accessory\'s context and goes on with the hand and its caller, a bridge\'s unpublish destroying its '
+      + 'advertiser and telling every later controller, and a publish, an unlink and the controller\'s own removal each running to its end', async () => {
+      const name = username(14)
+      const bridge = new Bridge('Bridge', uuid.generate('context guarded bridge'))
+      const failing = new Accessory('Failing Camera', uuid.generate('context guarded failing'))
+      const later = new Accessory('Camera', uuid.generate('context guarded later'))
+      const own = recordedCamera()
+      const after = recordedCamera()
+      const thrower = new CameraController(createCameraControllerOptions())
+      const handle = thrower.handleAccessoryContext.bind(thrower)
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      // The first line of each logged failure: the accessory's name, the sentence and the thrown error's own first line.
+      const failures = (): string[] => error.mock.calls.map(([line]) => String(line).split('\n')[0])
+      const FAILED = '[Failing Camera] A controller failed to take its accessory\'s context: Error: A listener of the plugin\'s failed.'
+      let throwing = false
+
+      // Once armed, the controller throws out of its handler, as a listener a plugin attached to a characteristic the handler writes would.
+      vi.spyOn(thrower, 'handleAccessoryContext').mockImplementation((context) => {
+        if (throwing) {
+          throw new Error('A listener of the plugin\'s failed.')
+        }
+
+        handle(context)
+      })
+
+      bridge.configureController(own.camera)
+      failing.configureController(thrower)
+      later.configureController(after.camera)
+      bridge.addBridgedAccessory(failing)
+      bridge.addBridgedAccessory(later)
+      await publish(bridge, name)
+
+      const destroy = vi.spyOn(bridge._advertiser!, 'destroy')
+      const ownHanded = own.contexts.length
+      const laterHanded = after.contexts.length
+
+      throwing = true
+
+      await expect(bridge.unpublish()).resolves.toBeUndefined()
+      expect(destroy).toHaveBeenCalledOnce()
+      expect(own.contexts.slice(ownHanded)).toEqual([
+        { accessoryUUID: bridge.UUID, published: false, username: name },
+      ])
+      expect(after.contexts.slice(laterHanded)).toEqual([
+        { accessoryUUID: later.UUID, published: false, username: name },
+      ])
+      expect(failures()).toEqual([FAILED])
+
+      error.mockClear()
+      await publish(bridge, name)
+
+      // A publish hands its context once its controller storage has restored what it holds and again at its end, and the controller fails at each.
+      expect(after.contexts.at(-1)).toEqual({ accessoryUUID: later.UUID, published: true, username: name })
+      expect(failures()).toEqual([FAILED, FAILED])
+
+      error.mockClear()
+      bridge.removeBridgedAccessory(failing)
+
+      expect(bridge.bridgedAccessories).toEqual([later])
+      expect(failures()).toEqual([FAILED])
+
+      const reset = vi.spyOn(thrower, 'handleFactoryReset')
+      const removed = vi.spyOn(thrower, 'handleControllerRemoved')
+
+      error.mockClear()
+      failing.removeController(thrower)
+
+      // The removal's own factory reset, its one reset of the camera, runs before handleControllerRemoved.
+      expect(removed).toHaveBeenCalledOnce()
+      expect(reset.mock.invocationCallOrder[0]).toBeLessThan(removed.mock.invocationCallOrder[0])
+      expect(failures()).toEqual([FAILED])
+    })
+  })
+
+  describe('the recording provisioning record', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    const CAMERA_KEY = {
+      key: Buffer.alloc(32, 0x5A),
+      keyNumber: 1n,
+    }
+    const PUBLISHING_POINT = {
+      serverCACertificates: [
+        {
+          certificate: Buffer.from('3082a1', 'hex'),
+        },
+      ],
+      url: 'https://ingest.example/v1/token/',
+    }
+
+    // A camera's entry with a hub's Camera Key and publishing point beside its marks.
+    function provisioned(name: string, accessoryUUID: string): void {
+      RecordingProvisioning.save(name, accessoryUUID, {
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+    }
+
+    it('clears the camera\'s entry to its marks at the last pairing\'s removal before the camera resets', async () => {
+      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      const name = username(16)
+      const target = new Accessory('Camera', uuid.generate('record unpaired'))
+      const camera = new CameraController(createCameraControllerOptions())
+      target.configureController(camera)
+      const pairings = AccessoryInfo.create(name)
+      pairings.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
+      pairings.save = vi.fn()
+      target._accessoryInfo = pairings
+      provisioned(name, target.UUID)
+      const readAtReset: unknown[] = []
+      const reset = camera.handleFactoryReset.bind(camera)
+      vi.spyOn(camera, 'handleFactoryReset').mockImplementation(() => {
+        readAtReset.push(RecordingProvisioning.load(name, target.UUID))
+        reset()
+      })
+
+      // @ts-expect-error: private access
+      target.handleRemovePairing(connection, clientUsername0, callback)
+      await settle()
+
+      expect(callback).toHaveBeenCalledWith(0)
+      expect(readAtReset).toEqual([
+        { clipMark: 9n, sequenceMark: 5n },
+      ])
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+    })
+
+    it('clears every bridged camera\'s entry to its marks at the bridge\'s last pairing\'s removal before the camera resets', async () => {
+      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      const name = username(19)
+      const bridge = new Bridge('Bridge', uuid.generate('record unpaired bridge'))
+      const target = new Accessory('Camera', uuid.generate('record unpaired bridged'))
+      const camera = new CameraController(createCameraControllerOptions())
+      target.configureController(camera)
+      bridge.addBridgedAccessory(target)
+      await publish(bridge, name)
+      bridge._accessoryInfo!.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
+      provisioned(name, target.UUID)
+      const readAtReset: unknown[] = []
+      const reset = camera.handleFactoryReset.bind(camera)
+      vi.spyOn(camera, 'handleFactoryReset').mockImplementation(() => {
+        readAtReset.push(RecordingProvisioning.load(name, target.UUID))
+        reset()
+      })
+
+      // @ts-expect-error: private access
+      bridge.handleRemovePairing(connection, clientUsername0, callback)
+      // the removal is answered once the bridge's pairing record is on disk
+      await HAPStorage.storage().idle()
+
+      expect(callback).toHaveBeenCalledWith(0)
+      expect(readAtReset).toEqual([
+        { clipMark: 9n, sequenceMark: 5n },
+      ])
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+    })
+
+    it('keeps the record as stored and warns once per failed write at a bridged camera\'s removal, a first publish and the last pairing\'s removal', async () => {
+      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const removedName = username(20)
+      const removedBridge = new Bridge('Front Bridge', uuid.generate('record failed removal bridge'))
+      const removed = new Accessory('Front Camera', uuid.generate('record failed removal'))
+      const earlyName = username(21)
+      const earlyBridge = new Bridge('Back Bridge', uuid.generate('record failed early bridge'))
+      const early = new Accessory('Back Camera', uuid.generate('record failed early'))
+      const unpairedName = username(22)
+      const unpaired = new Accessory('Side Camera', uuid.generate('record failed unpaired'))
+      const pairings = AccessoryInfo.create(unpairedName)
+      const keyOnly = { cameraKey: CAMERA_KEY, publishingPoint: PUBLISHING_POINT }
+      await publish(removedBridge, removedName)
+      removedBridge.addBridgedAccessory(removed)
+      provisioned(removedName, removed.UUID)
+      provisioned(earlyName, early.UUID)
+      earlyBridge.addBridgedAccessory(early)
+      earlyBridge.removeBridgedAccessory(early)
+      pairings.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
+      pairings.save = vi.fn()
+      unpaired._accessoryInfo = pairings
+      RecordingProvisioning.save(unpairedName, unpaired.UUID, keyOnly)
+      await HAPStorage.storage().idle()
+
+      // Only the records' own writes fail. The publish still stores the accessory's pairing data.
+      const keys = [removedName, earlyName, unpairedName].map(name => RecordingProvisioning.persistKey(name))
+      const stored = keys.map(key => storedText(key))
+      // The unpaired camera's clear leaves its entry with no mark, which removes the record.
+      const acts = ['written', 'written', 'removed'] as const
+      let failing: ReturnType<typeof failWrites> | undefined
+
+      try {
+        failing = failWrites(keys, 'ENOSPC')
+        expect(() => removedBridge.removeBridgedAccessory(removed)).not.toThrow()
+        await expect(publish(earlyBridge, earlyName)).resolves.toBeUndefined()
+        // @ts-expect-error: private access
+        expect(() => unpaired.handleRemovePairing(connection, clientUsername0, callback)).not.toThrow()
+        await settle()
+        await HAPStorage.storage().idle()
+
+        expect(callback).toHaveBeenCalledWith(0)
+        // Each failed write is the store's to warn of, once for its record, naming its file.
+        expect(warn.mock.calls).toEqual(keys.map((key, index) => [
+          expect.stringContaining(`${failedWriteWarning(key, acts[index])}ENOSPC: `),
+        ]))
+        // Each file keeps the record as stored, the hubs' Camera Key and publishing point beside the marks.
+        expect(keys.map(key => storedText(key))).toEqual(stored)
+        expect([removed, early, unpaired].map((camera, index) => Object.keys(JSON.parse(stored[index]!).accessories[camera.UUID]).sort())).toEqual([
+          [
+            'cameraKey',
+            'clipMark',
+            'keyNumber',
+            'sequenceMark',
+            'serverCAs',
+            'url',
+          ],
+          [
+            'cameraKey',
+            'clipMark',
+            'keyNumber',
+            'sequenceMark',
+            'serverCAs',
+            'url',
+          ],
+          [
+            'cameraKey',
+            'keyNumber',
+            'serverCAs',
+            'url',
+          ],
+        ])
+        // Memory holds each failed clear's wanted state: the removed and the early camera's entries cleared to their marks, the unpaired camera's gone.
+        expect(RecordingProvisioning.load(removedName, removed.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+        expect(RecordingProvisioning.load(earlyName, early.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+        expect(RecordingProvisioning.load(unpairedName, unpaired.UUID)).toBeUndefined()
+      } finally {
+        failing?.restore()
+        await Promise.all(keys.map(key => HAPStorage.storage().settled(key)))
+      }
+    })
+
+    it('clears a camera\'s entry to its marks when it leaves a published bridge and keeps its neighbor\'s whole', async () => {
+      const name = username(17)
+      const bridge = new Bridge('Bridge', uuid.generate('record bridge'))
+      const target = new Accessory('Camera', uuid.generate('record bridged'))
+      const neighbor = uuid.generate('record neighbor')
+      await publish(bridge, name)
+      provisioned(name, target.UUID)
+      provisioned(name, neighbor)
+      bridge.addBridgedAccessory(target)
+
+      bridge.removeBridgedAccessory(target)
+
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+    })
+
+    it('takes a camera off its published bridge at its own destroy as a removal does, its link, its bridge\'s listeners and its entry\'s credentials gone '
+      + 'and its neighbor\'s entry whole', async () => {
+      const name = username(23)
+      const bridge = new Bridge('Bridge', uuid.generate('record destroyed bridge'))
+      const target = new Accessory('Camera', uuid.generate('record destroyed bridged'))
+      const neighbor = uuid.generate('record destroyed neighbor')
+      await publish(bridge, name)
+      provisioned(name, target.UUID)
+      provisioned(name, neighbor)
+      bridge.addBridgedAccessory(target)
+
+      await target.destroy()
+
+      expect(bridge.bridgedAccessories).toEqual([])
+      expect(target.bridged).toBe(false)
+      expect(target.bridge).toBeUndefined()
+      // @ts-expect-error: private access
+      expect(bridge.bridgedAccessoryListeners.has(target)).toBe(false)
+      // @ts-expect-error: private access
+      expect(bridge.controllerStorage.linkedAccessories).toEqual([])
+      // @ts-expect-error: private access
+      expect(target.controllerStorage.parent).toBeUndefined()
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+    })
+
+    it('clears the entry of a camera that left a bridge before its first publish to its marks once that publish loads storage, before the camera hears it', async () => {
+      const name = username(18)
+      const bridge = new Bridge('Bridge', uuid.generate('record unpublished bridge'))
+      const target = new Accessory('Camera', uuid.generate('record removed early'))
+      const neighbor = uuid.generate('record early neighbor')
+      const camera = new CameraController(createCameraControllerOptions())
+      target.configureController(camera)
+      provisioned(name, target.UUID)
+      provisioned(name, neighbor)
+      bridge.addBridgedAccessory(target)
+      bridge.removeBridgedAccessory(target)
+
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+
+      // The camera is added back before the publish: the publish hands it the username, which it must hear only after its entry is cleared.
+      bridge.addBridgedAccessory(target)
+      const load = vi.spyOn(bridge.controllerStorage, 'load')
+      const clearProvisioning = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+      const handleAccessoryContext = vi.spyOn(camera, 'handleAccessoryContext')
+
+      await publish(bridge, name)
+
+      const heard = handleAccessoryContext.mock.calls.findIndex(([context]) => context.username === name)
+
+      expect(handleAccessoryContext.mock.invocationCallOrder[heard]).toBeGreaterThan(clearProvisioning.mock.invocationCallOrder[0])
+
+      expect(RecordingProvisioning.load(name, target.UUID)).toStrictEqual({ clipMark: 9n, sequenceMark: 5n })
+      expect(RecordingProvisioning.load(name, neighbor)).toStrictEqual({
+        cameraKey: CAMERA_KEY,
+        clipMark: 9n,
+        publishingPoint: PUBLISHING_POINT,
+        sequenceMark: 5n,
+      })
+
+      // The accessory's clear comes first, and the camera, which starts without the capabilities block, then clears its own entry inside the context it
+      // hears, finding it cleared already and writing nothing.
+      expect(clearProvisioning.mock.calls).toEqual([
+        [name, target.UUID],
+        [name, target.UUID],
+      ])
+      expect(clearProvisioning.mock.invocationCallOrder[1]).toBeGreaterThan(handleAccessoryContext.mock.invocationCallOrder[heard])
+      expect(clearProvisioning.mock.invocationCallOrder[0]).toBeGreaterThan(load.mock.invocationCallOrder[0])
+    })
   })
 
   describe('publish', () => {
@@ -585,6 +1435,347 @@ describe('Accessory', () => {
       expect(first).toMatch(/^X-HM:\/\/.*ABCD$/)
       expect(second).toMatch(/^X-HM:\/\/.*WXYZ$/)
       expect(second).not.toEqual(first)
+    })
+
+    it('should add the identifying tag to the name once when a publish that failed after adding it is called again', async () => {
+      // This row holds the tag on the name alone. It does not say that a publish called again after a failed one is supported: what else a failed
+      // first publish leaves behind is not read here.
+      const publishInfo: PublishInfo = {
+        username: serverUsername,
+        pincode: '123-45-678',
+        category: Categories.SWITCH,
+        advertiser: MDNSAdvertiser.BONJOUR,
+      }
+      const load = vi.spyOn(AccessoryInfo, 'load').mockImplementationOnce(() => {
+        throw new Error('the stored record could not be read')
+      })
+
+      try {
+        await expect(accessory.publish(publishInfo)).rejects.toThrow('the stored record could not be read')
+        const tagged = accessory.displayName
+        expect(tagged).toMatch(new RegExp(`^${TEST_DISPLAY_NAME} [0-9A-F]{4}$`))
+
+        await accessory.publish(publishInfo)
+
+        expect(accessory.displayName).toEqual(tagged)
+        expect(accessory.getService(Service.AccessoryInformation)!.getCharacteristic(Characteristic.Name).value).toEqual(tagged)
+      } finally {
+        load.mockRestore()
+      }
+    })
+
+    it.each([
+      ['the same username', serverUsername],
+      ['another username', 'AB:CD:EF:00:11:9D'],
+    ])('should publish again under %s after a publish that an unpublish stopped, its controller storage loaded once', async (_under, username) => {
+      // This row holds a publish that follows one an unpublish stopped. A publish that follows one that failed for another reason may meet more, which
+      // is not read here.
+      const publishInfo: PublishInfo = {
+        username: serverUsername,
+        pincode: '123-45-678',
+        category: Categories.SWITCH,
+        advertiser: MDNSAdvertiser.BONJOUR,
+      }
+      const read = vi.spyOn(HAPStorage.storage(), 'getItem')
+
+      try {
+        const stopped = accessory.publish(publishInfo)
+
+        await accessory.unpublish()
+        await expect(stopped).resolves.toBeUndefined()
+        expect(accessory._server).toBeUndefined()
+
+        await accessory.publish({ ...publishInfo, username })
+        await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
+
+        // The controller storage was read under the first publish's username, once, and under no other.
+        const loads = read.mock.calls.map(([key]) => key).filter(key => key.startsWith('ControllerStorage.'))
+
+        expect(accessory._server).toBeDefined()
+        expect(loads).toEqual([
+          ControllerStorage.persistKey(serverUsername),
+        ])
+      } finally {
+        read.mockRestore()
+      }
+    })
+
+    it.each([
+      ['holds no cache', 'AB:CD:EF:00:11:9A', {}],
+      [
+        'holds a cache which is an array',
+        'AB:CD:EF:00:11:9B',
+        { cache: [] },
+      ],
+    ])('should warn once naming the file of a stored identifier record that %s, read it as absent and publish with fresh ids, setting it aside '
+      + 'before the new cache is saved', async (_, username, value) => {
+      const key = IdentifierCache.persistKey(username)
+      const store = HAPStorage.storage()
+      await store.setItem(key, value)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      let warnings: string[]
+
+      try {
+        expect(IdentifierCache.load(username)).toBeNull()
+        expect(IdentifierCache.load(username)).toBeNull()
+        expect(warn).toHaveBeenCalledOnce()
+
+        await accessory.publish({
+          username,
+          pincode: '123-45-678',
+          category: Categories.SWITCH,
+          advertiser: MDNSAdvertiser.BONJOUR,
+        })
+        await store.idle()
+      } finally {
+        warnings = warn.mock.calls.map(([message]) => String(message)).filter(message => message.includes(key))
+        warn.mockRestore()
+      }
+
+      const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
+      expect(asideNames).toHaveLength(1)
+      expect(storedText(asideNames[0])).toBe(JSON.stringify(value))
+      expect(warnings).toEqual([
+        expect.stringContaining(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`),
+        expect.stringContaining(`was kept as '${path.join(storeDirectory(), asideNames[0])}'.`),
+      ])
+
+      // the publish handed out fresh ids, one after another from the first, and the file holds the cache it saved
+      const iids = accessory.services.flatMap(service => [
+        service.iid!,
+        ...service.characteristics.map(characteristic => characteristic.iid!),
+      ])
+      expect(iids.toSorted((a, b) => a - b)).toEqual(iids.map((_, index) => index + 1))
+      expect(JSON.parse(storedText(key)!)).toEqual({ cache: accessory._identifierCache!._cache })
+    })
+
+    describe('the records it waits for', () => {
+      // The persist key of each record the library stores under a username.
+      const recordKeys = (name: string): string[] => [
+        AccessoryInfo,
+        IdentifierCache,
+        ControllerStorage,
+        RecordingProvisioning,
+      ].map(record => record.persistKey(name))
+
+      it('should start no server while the identity record\'s write is held, and reject when that write fails', async () => {
+        const name = username(40)
+        const target = new Accessory('Identity', uuid.generate('identity held'))
+        const key = AccessoryInfo.persistKey(name)
+        const held = holdWrites(key)
+
+        try {
+          const publishing = publish(target, name)
+          await held.reached
+          await settle()
+
+          expect(target._server).toBeUndefined()
+
+          held.release()
+          await publishing
+
+          expect(target._server).toBeDefined()
+        } finally {
+          held.restore()
+        }
+
+        const failedName = username(41)
+        const failing = failWrites(AccessoryInfo.persistKey(failedName), 'EIO')
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        try {
+          await expect(publish(new Accessory('Identity', uuid.generate('identity failed')), failedName)).rejects.toMatchObject({ code: 'EIO' })
+        } finally {
+          failing.restore()
+          warn.mockRestore()
+          await HAPStorage.storage().settled(AccessoryInfo.persistKey(failedName))
+        }
+      })
+
+      it('should write no identifier cache back after a destroy made while the identity record\'s write is held', async () => {
+        const name = username(42)
+        const target = new Accessory('Identity', uuid.generate('identity destroyed'))
+        const held = holdWrites(AccessoryInfo.persistKey(name))
+        let destroyed: Promise<void>
+
+        try {
+          const publishing = publish(target, name)
+          await held.reached
+          destroyed = target.destroy()
+          held.release()
+
+          await expect(publishing).rejects.toThrow('The accessory was destroyed while it was being published')
+          await destroyed
+        } finally {
+          held.restore()
+        }
+
+        await HAPStorage.storage().idle()
+
+        expect(target._server).toBeUndefined()
+        expect(recordKeys(name).map(key => storedText(key))).toEqual([
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ])
+      })
+
+      it('should leave none of the records of the username it was last published under once the store is idle after a publish under another', async () => {
+        const previous = username(43)
+        const store = HAPStorage.storage()
+        const keys = recordKeys(previous)
+
+        await AccessoryInfo.create(previous).save()
+        await new IdentifierCache(previous).save()
+        await store.setItem(ControllerStorage.persistKey(previous), { accessories: {} })
+        await store.setItem(RecordingProvisioning.persistKey(previous), { accessories: {} })
+        expect(keys.map(key => storedText(key) === undefined)).toEqual([false, false, false, false])
+
+        const target = new Accessory('Renamed', uuid.generate('username changed'))
+        target.lastKnownUsername = previous
+        await publish(target, username(44))
+        await store.idle()
+
+        expect(keys.map(key => storedText(key))).toEqual([
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ])
+      })
+
+      it('should settle an unpublish only once its username\'s records are on disk, and never reject it for a store failure', async () => {
+        const name = username(45)
+        const target = new Accessory('Unpublished', uuid.generate('unpublish waits'))
+        const key = AccessoryInfo.persistKey(name)
+        await publish(target, name)
+        const held = holdWrites(key)
+
+        try {
+          target._accessoryInfo!.displayName = 'Renamed'
+          void target._accessoryInfo!.save()
+          await held.reached
+          let unpublished = false
+          const unpublishing = target.unpublish().then(() => {
+            unpublished = true
+          })
+          await settle()
+
+          expect(unpublished).toBe(false)
+
+          held.release()
+          await unpublishing
+        } finally {
+          held.restore()
+        }
+
+        expect(JSON.parse(storedText(key)!)).toMatchObject({ displayName: 'Renamed' })
+
+        const failing = failWrites(key, 'EIO')
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        try {
+          target._accessoryInfo!.displayName = 'Renamed again'
+          void target._accessoryInfo!.save()
+
+          await expect(target.unpublish()).resolves.toBeUndefined()
+          expect(failing.attempts()).toBe(1)
+        } finally {
+          failing.restore()
+          warn.mockRestore()
+          await HAPStorage.storage().settled(key)
+        }
+      })
+
+      it('should reject an unpublish over an advertiser whose goodbye fails with that failure only once its username\'s records are on disk', async () => {
+        const name = username(46)
+        const target = new Accessory('Unpublished', uuid.generate('unpublish goodbye fails'))
+        const key = AccessoryInfo.persistKey(name)
+        const failure = new Error('The goodbye could not be sent.')
+        await publish(target, name)
+        const goodbye = vi.spyOn(target._advertiser!, 'destroy').mockRejectedValue(failure)
+        const held = holdWrites(key)
+        const outcome = vi.fn()
+
+        try {
+          target._accessoryInfo!.displayName = 'Renamed'
+          void target._accessoryInfo!.save()
+          await held.reached
+          const unpublishing = target.unpublish().catch(outcome)
+          await settle()
+
+          expect(outcome).not.toHaveBeenCalled()
+
+          held.release()
+          await unpublishing
+        } finally {
+          held.restore()
+          goodbye.mockRestore()
+        }
+
+        expect(outcome.mock.calls).toEqual([
+          [failure],
+        ])
+        expect(JSON.parse(storedText(key)!)).toMatchObject({ displayName: 'Renamed' })
+      })
+
+      it('should reject a destroy over an advertiser whose goodbye fails with that failure only once the store is idle', async () => {
+        const store = HAPStorage.storage()
+        const failure = new Error('The goodbye could not be sent.')
+        const target = new Accessory('Destroyed', uuid.generate('destroy goodbye fails'))
+        const internals = target as any
+        // a record never saved: the destroy's removals find nothing on disk, which leaves the store's idle as what the destroy waits for
+        internals._accessoryInfo = AccessoryInfo.create(username(47))
+        internals._advertiser = {
+          destroy: vi.fn(async () => {
+            throw failure
+          }),
+        }
+        const held = holdWrites('unrelated.json')
+        const outcome = vi.fn()
+
+        try {
+          const unrelated = store.setItem('unrelated.json', 1)
+          await held.reached
+          const destroying = target.destroy().catch(outcome)
+          await settle()
+
+          expect(outcome).not.toHaveBeenCalled()
+
+          held.release()
+          await Promise.all([destroying, unrelated])
+        } finally {
+          held.restore()
+          await store.removeItem('unrelated.json')
+        }
+
+        expect(outcome.mock.calls).toEqual([
+          [failure],
+        ])
+      })
+
+      it('should settle a destroy with every record it removed off the disk', async () => {
+        const name = username(48)
+        const target = new Accessory('Destroyed', uuid.generate('destroy removes'))
+        const store = HAPStorage.storage()
+        const keys = recordKeys(name)
+        await publish(target, name)
+        await store.setItem(ControllerStorage.persistKey(name), { accessories: {} })
+        await store.setItem(RecordingProvisioning.persistKey(name), { accessories: {} })
+        await store.idle()
+        expect(keys.map(key => storedText(key) === undefined)).toEqual([false, false, false, false])
+
+        await target.unpublish()
+        await target.destroy()
+
+        expect(keys.map(key => storedText(key))).toEqual([
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ])
+      })
     })
 
     describe('a configuration change that is still pending at destroy', () => {
@@ -1389,6 +2580,7 @@ describe('Accessory', () => {
       const callback = vi.fn()
       // @ts-expect-error: private access
       accessory.handleInitialPairSetupFinished(clientUsername0, publicKey, callback)
+      await settle()
 
       expect(accessoryInfoUnpaired.addPairedClient).toHaveBeenCalledTimes(1)
       expect(accessoryInfoUnpaired.addPairedClient).toHaveBeenCalledWith(clientUsername0, publicKey, PermissionTypes.ADMIN)
@@ -1401,25 +2593,28 @@ describe('Accessory', () => {
     })
 
     describe('handleAddPairing', () => {
-      it('unavailable', () => {
+      it('unavailable', async () => {
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNAVAILABLE)
       })
 
-      it('missing admin permissions', () => {
+      it('missing admin permissions', async () => {
         accessory._accessoryInfo = accessoryInfoUnpaired
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
       })
 
       it.each([PermissionTypes.USER, PermissionTypes.ADMIN])(
-        'adding pairing: %p', (type) => {
+        'adding pairing: %p', async (type) => {
           accessory._accessoryInfo = accessoryInfoPaired
 
           // @ts-expect-error: private access
           accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, type, callback)
+          await settle()
           expect(callback).toHaveBeenCalledWith(0)
 
           const expectedPairings: PairingInformation[] = [
@@ -1442,7 +2637,7 @@ describe('Accessory', () => {
         { previous: PermissionTypes.USER, update: PermissionTypes.USER },
         { previous: PermissionTypes.ADMIN, update: PermissionTypes.ADMIN },
       ])(
-        'update pairing: %p', (type) => {
+        'update pairing: %p', async (type) => {
           accessory._accessoryInfo = accessoryInfoPaired
           accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, type.previous)
           expect(accessoryInfoPaired.pairedAdminClients)
@@ -1452,6 +2647,7 @@ describe('Accessory', () => {
 
           // @ts-expect-error: private access
           accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, type.update, callback)
+          await settle()
           expect(callback).toHaveBeenCalledWith(0)
 
           const expectedPairings: PairingInformation[] = [
@@ -1468,16 +2664,17 @@ describe('Accessory', () => {
           expect(saveMock).toHaveBeenCalledTimes(1)
         })
 
-      it('update permission with non-matching public key', () => {
+      it('update permission with non-matching public key', async () => {
         accessory._accessoryInfo = accessoryInfoPaired
         accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, PermissionTypes.USER)
 
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, crypto.randomBytes(32), PermissionTypes.ADMIN, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNKNOWN)
       })
 
-      it('update permission with a public key which only differs in bytes that are not valid UTF-8', () => {
+      it('update permission with a public key which only differs in bytes that are not valid UTF-8', async () => {
         // 0x80 and 0x81 are both a lone UTF-8 continuation byte, so toString() turns both into the same U+FFFD
         const existingKey = Buffer.alloc(32, 0x80)
         accessory._accessoryInfo = accessoryInfoPaired
@@ -1485,6 +2682,7 @@ describe('Accessory', () => {
 
         // @ts-expect-error: private access
         accessory.handleAddPairing(connection, clientUsername1, Buffer.alloc(32, 0x81), PermissionTypes.ADMIN, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNKNOWN)
         expect(accessoryInfoPaired.pairedClients[clientUsername1].permission).toBe(PermissionTypes.USER)
       })
@@ -1502,21 +2700,23 @@ describe('Accessory', () => {
         EventedHTTPServer.destroyExistingConnectionsAfterUnpair = storage
       })
 
-      it('unavailable', () => {
+      it('unavailable', async () => {
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername1, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.UNAVAILABLE)
       })
 
-      it('missing admin permissions', () => {
+      it('missing admin permissions', async () => {
         accessory._accessoryInfo = accessoryInfoUnpaired
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername1, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
       })
 
       it.each([PermissionTypes.ADMIN, PermissionTypes.USER])(
-        'remove pairing: %s', (type) => {
+        'remove pairing: %s', async (type) => {
           const count = type === PermissionTypes.ADMIN
             ? 2
             : 1
@@ -1526,6 +2726,7 @@ describe('Accessory', () => {
 
           // @ts-expect-error: private access
           accessory.handleRemovePairing(connection, clientUsername1, callback)
+          await settle()
           expect(callback).toHaveBeenCalledWith(0)
 
           expect(accessoryInfoPaired.listPairings())
@@ -1537,7 +2738,7 @@ describe('Accessory', () => {
             .toHaveBeenCalledWith(connection, clientUsername1)
         })
 
-      it('remove last ADMIN pairing', () => {
+      it('remove last ADMIN pairing', async () => {
         accessory._accessoryInfo = accessoryInfoPaired
         accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, PermissionTypes.USER)
 
@@ -1559,6 +2760,7 @@ describe('Accessory', () => {
 
         // @ts-expect-error: private access
         accessory.handleRemovePairing(connection, clientUsername0, callback)
+        await settle()
         expect(callback).toHaveBeenCalledWith(0)
 
         expect(accessoryInfoPaired.listPairings()).toEqual([])
@@ -1605,6 +2807,501 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         accessory.handleListPairings(connection, callback)
         expect(callback).toHaveBeenCalledWith(0, [defaultPairingInfo])
+      })
+    })
+
+    describe('answered once the pairing record is on disk', () => {
+      const key = AccessoryInfo.persistKey(serverUsername)
+      const thirdUsername = 'AB:CD:EF:00:11:25'
+      let info: AccessoryInfo
+      let advertiser: { destroy: Mock, updateAdvertisement: Mock }
+      let paired: Mock
+      let closed: MockInstance
+
+      // An accessory serving a pairing record of its own, which holds the admin pairing of the controller the connection speaks for.
+      beforeEach(async () => {
+        info = AccessoryInfo.create(serverUsername)
+        info.addPairedClient(clientUsername0, clientPublicKey0, PermissionTypes.ADMIN)
+        await info.save()
+        advertiser = {
+          destroy: vi.fn(async () => undefined),
+          updateAdvertisement: vi.fn(),
+        }
+        const internals = accessory as any
+        internals._accessoryInfo = info
+        internals._advertiser = advertiser
+        paired = vi.fn()
+        accessory.on(AccessoryEventTypes.PAIRED, paired)
+        closed = vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      })
+
+      afterEach(() => {
+        vi.restoreAllMocks()
+      })
+
+      // Stores the record a change starts from, with the second controller's pairing beside the admin's where its permission is given, and answers the
+      // record's text as the disk then holds it.
+      async function stored(permission?: PermissionTypes): Promise<string> {
+        if (permission !== undefined) {
+          info.addPairedClient(clientUsername1, clientPublicKey1, permission)
+        }
+
+        await info.save()
+
+        return storedText(key)!
+      }
+
+      // The record's pairings as each controller's username, public key and permission, which a later change to a pairing object leaves as read.
+      function pairingsOf(record: AccessoryInfo): [string, string, PermissionTypes][] {
+        return record.listPairings().map(({ permission, publicKey, username }) => [
+          username,
+          publicKey.toString('hex'),
+          permission,
+        ])
+      }
+
+      /* Has the advertiser behave as ciao's service does once an unpublish begins its destroy: the destroy marks the service destroyed at its start and
+       * waits for its goodbye, and an update of a destroyed service throws. Answers the function that lets the goodbye go.
+       */
+      function goodbyeHeld(): () => void {
+        const goodbye = deferred()
+        let destroyed = false
+
+        advertiser.destroy.mockImplementation(async () => {
+          destroyed = true
+          await goodbye.promise
+        })
+        advertiser.updateAdvertisement.mockImplementation(() => {
+          if (destroyed) {
+            throw new Error('Cannot update destroyed service!')
+          }
+        })
+
+        return () => goodbye.resolve()
+      }
+
+      it.each([
+        [
+          'pair-setup\'s M6',
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          [],
+          1,
+        ],
+        [
+          'an add\'s M2',
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.USER, answer),
+          [0],
+          0,
+        ],
+        [
+          'a removal\'s M2',
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          [0],
+          0,
+        ],
+      ])('should write %s only once the pairing record\'s held write is released, pair-setup emitting PAIRED once after it', async (
+        _,
+        call,
+        answered,
+        pairedEvents,
+      ) => {
+        const held = holdWrites(key)
+        const answer = vi.fn()
+
+        try {
+          call(answer)
+          await held.reached
+          await settle()
+
+          expect(answer).not.toHaveBeenCalled()
+          expect(paired).not.toHaveBeenCalled()
+
+          held.release()
+          await until(() => answer.mock.calls.length > 0)
+        } finally {
+          held.restore()
+        }
+
+        expect(answer.mock.calls).toEqual([answered])
+        expect(paired).toHaveBeenCalledTimes(pairedEvents)
+      })
+
+      it.each([
+        {
+          change: 'pair-setup',
+          pairing: undefined,
+          // @ts-expect-error: private access
+          call: (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          refused: [
+            expect.any(Error),
+          ],
+        },
+        {
+          change: 'an add',
+          pairing: undefined,
+          // @ts-expect-error: private access
+          call: (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.ADMIN, answer),
+          refused: [TLVErrorCode.UNKNOWN],
+        },
+        {
+          change: 'a permission update',
+          pairing: PermissionTypes.USER,
+          // @ts-expect-error: private access
+          call: (answer: Mock) => accessory.handleAddPairing(connection, clientUsername1, clientPublicKey1, PermissionTypes.ADMIN, answer),
+          refused: [TLVErrorCode.UNKNOWN],
+        },
+        {
+          change: 'the last admin\'s removal',
+          pairing: PermissionTypes.USER,
+          // @ts-expect-error: private access
+          call: (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          refused: [TLVErrorCode.UNKNOWN],
+        },
+      ] as { call: (answer: Mock) => void, change: string, pairing?: PermissionTypes, refused: unknown[] }[])(
+        'should refuse $change whose save fails, memory, the store and the file reading as before it, with no event, advertisement, clear or reset',
+        async ({ call, pairing, refused }) => {
+          const before = await stored(pairing)
+          const pairingsBefore = pairingsOf(info)
+          const store = HAPStorage.storage()
+          const emit = vi.spyOn(accessory, 'emit')
+          const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+          const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+          const failing = failWrites(key, 'ENOSPC')
+          const answer = vi.fn()
+
+          try {
+            call(answer)
+            await until(() => answer.mock.calls.length > 0)
+            await store.idle()
+
+            expect(answer.mock.calls).toEqual([refused])
+            expect(pairingsOf(info)).toEqual(pairingsBefore)
+            expect(store.getItem(key)).toEqual(JSON.parse(before))
+            expect(storedText(key)).toBe(before)
+          } finally {
+            failing.restore()
+            await store.settled(key)
+          }
+
+          expect(storedText(key)).toBe(before)
+          expect(emit).not.toHaveBeenCalled()
+          expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+          expect(clear).not.toHaveBeenCalled()
+          expect(reset).not.toHaveBeenCalled()
+        },
+      )
+
+      it('should leave the connections a failed removal closed closed', async () => {
+        await stored(PermissionTypes.USER)
+        const failing = failWrites(key, 'ENOSPC')
+        const answer = vi.fn()
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing(connection, clientUsername0, answer)
+          await until(() => answer.mock.calls.length > 0)
+        } finally {
+          failing.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        // the removal of the last admin closed every controller's connections, and putting the pairings back opens none of them again
+        expect(closed.mock.calls).toEqual([
+          [connection, clientUsername0],
+          [connection, clientUsername1],
+        ])
+        expect(info.isPaired(clientUsername0)).toBe(true)
+        expect(info.isPaired(clientUsername1)).toBe(true)
+      })
+
+      it.each([
+        [
+          'lands',
+          (held: HeldWrites) => held.release(),
+          0,
+        ],
+        [
+          'fails',
+          (held: HeldWrites) => held.fail('EIO'),
+          TLVErrorCode.UNKNOWN,
+        ],
+      ])('should only answer the hub of a removal whose accessory a destroy took while its save was held and then %s', async (_, settleWrite, refused) => {
+        await stored(PermissionTypes.USER)
+        const held = holdWrites(key)
+        const save = vi.spyOn(info, 'save')
+        const emit = vi.spyOn(accessory, 'emit')
+        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+        const unhandled = vi.fn()
+        const answer = vi.fn()
+        process.on('unhandledRejection', unhandled)
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing(connection, clientUsername0, answer)
+          await held.reached
+          const destroyed = accessory.destroy()
+          settleWrite(held)
+          await until(() => answer.mock.calls.length > 0)
+          await destroyed
+          await settle()
+        } finally {
+          process.off('unhandledRejection', unhandled)
+          held.restore()
+        }
+
+        expect(answer.mock.calls).toEqual([
+          [refused],
+        ])
+        expect(save).toHaveBeenCalledOnce()
+        expect(info.listPairings()).toEqual([])
+        expect(emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED)).toEqual([])
+        expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+        expect(clear).not.toHaveBeenCalled()
+        expect(reset).not.toHaveBeenCalled()
+        expect(unhandled).not.toHaveBeenCalled()
+      })
+
+      it('should refuse two adds from two admins whose shared write is held and then fails, the pairings as they stood before both', async () => {
+        const before = await stored(PermissionTypes.ADMIN)
+        const pairingsBefore = pairingsOf(info)
+        const store = HAPStorage.storage()
+        const held = holdWrites(key)
+        const first = vi.fn()
+        const second = vi.fn()
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleAddPairing({ username: clientUsername0 } as HAPConnection, thirdUsername, crypto.randomBytes(32), PermissionTypes.USER, first)
+          // @ts-expect-error: private access
+          accessory.handleAddPairing({ username: clientUsername1 } as HAPConnection, 'AB:CD:EF:00:11:26', crypto.randomBytes(32), PermissionTypes.ADMIN, second)
+          await held.reached
+          held.fail('EIO')
+          await until(() => first.mock.calls.length > 0 && second.mock.calls.length > 0)
+          await store.idle()
+        } finally {
+          held.restore()
+        }
+
+        expect(first.mock.calls).toEqual([
+          [TLVErrorCode.UNKNOWN],
+        ])
+        expect(second.mock.calls).toEqual([
+          [TLVErrorCode.UNKNOWN],
+        ])
+        expect(pairingsOf(info)).toEqual(pairingsBefore)
+        expect(store.getItem(key)).toEqual(JSON.parse(before))
+        expect(storedText(key)).toBe(before)
+      })
+
+      it('should keep a pairing made again while a removal of it waited for its save, which then fails, its undo putting back nothing over it', async () => {
+        await stored(PermissionTypes.ADMIN)
+        const held = holdWrites(key)
+        const publicKey = crypto.randomBytes(32)
+        const removal = vi.fn()
+        const add = vi.fn()
+
+        // The removal's write is held, the pairing is added again with another key while it waits, and the held write then fails, the stand-in taken off
+        // before the add's write reaches its rename.
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing(connection, clientUsername1, removal)
+          await held.reached
+          // @ts-expect-error: private access
+          accessory.handleAddPairing(connection, clientUsername1, publicKey, PermissionTypes.USER, add)
+          held.fail('EIO')
+          held.restore()
+          await HAPStorage.storage().idle()
+          await settle()
+        } finally {
+          held.restore()
+        }
+
+        expect({
+          add: add.mock.calls,
+          removal: removal.mock.calls,
+        }).toEqual({
+          add: [
+            [0],
+          ],
+          removal: [
+            [TLVErrorCode.UNKNOWN],
+          ],
+        })
+        expect(pairingsOf(info)).toEqual([
+          [
+            clientUsername0,
+            clientPublicKey0.toString('hex'),
+            PermissionTypes.ADMIN,
+          ],
+          [
+            clientUsername1,
+            publicKey.toString('hex'),
+            PermissionTypes.USER,
+          ],
+        ])
+      })
+
+      it('should answer a last removal whose save lands while an unpublish sends its goodbye, then tell UNPAIRED, clear the provisioning and reset the '
+        + 'controllers once each', async () => {
+        await stored(PermissionTypes.USER)
+        const sendGoodbye = goodbyeHeld()
+        const held = holdWrites(key)
+        const emit = vi.spyOn(accessory, 'emit')
+        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+        const answer = vi.fn()
+        let unpublished: Promise<void> | undefined
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing(connection, clientUsername0, answer)
+          await held.reached
+          unpublished = accessory.unpublish()
+          held.release()
+          await HAPStorage.storage().settled(key)
+          await settle()
+        } finally {
+          sendGoodbye()
+          held.restore()
+          await unpublished
+        }
+
+        expect(answer.mock.calls).toEqual([
+          [0],
+        ])
+        expect(info.listPairings()).toEqual([])
+        expect({
+          clears: clear.mock.calls.length,
+          resets: reset.mock.calls.length,
+          unpaired: emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED).length,
+        }).toEqual({ clears: 1, resets: 1, unpaired: 1 })
+      })
+
+      it('should answer pair-setup whose save lands while an unpublish sends its goodbye, then tell PAIRED once', async () => {
+        const sendGoodbye = goodbyeHeld()
+        const held = holdWrites(key)
+        const answer = vi.fn()
+        let unpublished: Promise<void> | undefined
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer)
+          await held.reached
+          unpublished = accessory.unpublish()
+          held.release()
+          await HAPStorage.storage().settled(key)
+          await settle()
+        } finally {
+          sendGoodbye()
+          held.restore()
+          await unpublished
+        }
+
+        expect(info.isPaired(thirdUsername)).toBe(true)
+        expect(answer.mock.calls).toEqual([[]])
+        expect(paired).toHaveBeenCalledOnce()
+      })
+
+      it('should answer two admins each removing its own pairing at once over one held write, telling UNPAIRED, clearing the provisioning and resetting '
+        + 'the controllers once', async () => {
+        await stored(PermissionTypes.ADMIN)
+        const held = holdWrites(key)
+        const emit = vi.spyOn(accessory, 'emit')
+        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+        const first = vi.fn()
+        const second = vi.fn()
+
+        try {
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing({ username: clientUsername0 } as HAPConnection, clientUsername0, first)
+          // @ts-expect-error: private access
+          accessory.handleRemovePairing({ username: clientUsername1 } as HAPConnection, clientUsername1, second)
+          await held.reached
+          held.release()
+          await HAPStorage.storage().settled(key)
+          await settle()
+        } finally {
+          held.restore()
+        }
+
+        expect({
+          first: first.mock.calls,
+          second: second.mock.calls,
+        }).toEqual({
+          first: [
+            [0],
+          ],
+          second: [
+            [0],
+          ],
+        })
+        expect(info.listPairings()).toEqual([])
+        expect({
+          clears: clear.mock.calls.length,
+          resets: reset.mock.calls.length,
+          unpaired: emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED).length,
+        }).toEqual({ clears: 1, resets: 1, unpaired: 1 })
+      })
+
+      it('should answer pair-setup before it updates the advertisement', async () => {
+        const answer = vi.fn()
+
+        // @ts-expect-error: private access
+        accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer)
+        await HAPStorage.storage().settled(key)
+        await settle()
+
+        expect(answer.mock.invocationCallOrder[0]).toBeLessThan(advertiser.updateAdvertisement.mock.invocationCallOrder[0])
+      })
+
+      it.each([
+        [
+          AccessoryEventTypes.PAIRED,
+          (listener: () => void) => accessory.on(AccessoryEventTypes.PAIRED, listener),
+          undefined,
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+          [],
+          `the pairing of ${thirdUsername}`,
+        ],
+        [
+          AccessoryEventTypes.UNPAIRED,
+          (listener: () => void) => accessory.on(AccessoryEventTypes.UNPAIRED, listener),
+          PermissionTypes.USER,
+          // @ts-expect-error: private access
+          (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
+          [0],
+          `the removal of the pairing of ${clientUsername0}`,
+        ],
+      ])('should warn once of a listener of the %s event that throws, naming the accessory, the change and the failure, the hub answered first', async (
+        _,
+        listen,
+        pairing,
+        call,
+        answered,
+        change,
+      ) => {
+        await stored(pairing)
+        const warn = vi.mocked(console.warn)
+        const answer = vi.fn()
+
+        listen(() => {
+          throw new Error('The listener failed.')
+        })
+        call(answer)
+        await HAPStorage.storage().settled(key)
+        await settle()
+
+        expect(answer.mock.calls).toEqual([answered])
+        expect(warn).toHaveBeenCalledOnce()
+        expect(String(warn.mock.calls[0][0])).toMatch(new RegExp(`^\\[${TEST_DISPLAY_NAME}\\] Answering ${change} threw an error: Error: The listener failed\\.`))
+        expect(answer.mock.invocationCallOrder[0]).toBeLessThan(warn.mock.invocationCallOrder[0])
       })
     })
   })
@@ -2233,6 +3930,243 @@ describe('Accessory', () => {
         })
       })
 
+      it('answers a transient write response to its write and to a read on the writing connection, and the default value to another connection', async () => {
+        onCharacteristic.setProps({
+          format: Formats.TLV8,
+          perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+          transient: true,
+        })
+        onCharacteristic.onSet(() => 'AQEB')
+
+        // The write and the reads run on emitter connections, because the hold reads the writer's connection and the shared one carries none of its methods.
+        connection = buildEmitterConnection()
+        const other = buildEmitterConnection()
+
+        await testRequestResponse({
+          characteristics: [
+            {
+              aid,
+              iid: iids.on,
+              value: 'AQEC',
+              r: true,
+            },
+          ],
+        }, {
+          aid,
+          iid: iids.on,
+          status: HAPStatus.SUCCESS,
+          value: 'AQEB',
+        })
+
+        const readRequest = {
+          ids: [
+            { aid, iid: iids.on },
+          ],
+          includeMeta: false,
+          includeEvent: false,
+          includeType: false,
+          includePerms: false,
+        }
+
+        // @ts-expect-error: private access
+        accessory.handleGetCharacteristics(connection, readRequest, callback)
+
+        await callbackPromise
+
+        const writerResponse: CharacteristicsReadResponse = {
+          characteristics: [
+            { aid, iid: iids.on, value: 'AQEB' },
+          ],
+        }
+
+        expect(callback).toHaveBeenCalledTimes(1)
+        expect(callback).toHaveBeenCalledWith(undefined, writerResponse)
+
+        callback.mockReset()
+
+        // @ts-expect-error: private access
+        accessory.handleGetCharacteristics(other, readRequest, callback)
+
+        await callbackPromise
+
+        const otherResponse: CharacteristicsReadResponse = {
+          characteristics: [
+            { aid, iid: iids.on, value: '' },
+          ],
+        }
+
+        expect(callback).toHaveBeenCalledTimes(1)
+        expect(callback).toHaveBeenCalledWith(undefined, otherResponse)
+      })
+
+      /* Captures each debug line the accessory prints during a row of the describe that calls it, rendered as it would reach the log, which lets a row read the
+       * value each line carries. The hooks it registers put the debug module back after each row.
+       */
+      function captureAccessoryDebugLines(): (needle: string) => string[] {
+        let originalEnable: string
+        let originalLog: (...args: unknown[]) => unknown
+        let captured: string[]
+
+        beforeEach(() => {
+          captured = []
+          originalEnable = createDebug.disable()
+          originalLog = createDebug.log
+          createDebug.log = (...args: unknown[]) => {
+            captured.push(format(...args))
+          }
+          createDebug.enable('HAP-NodeJS:Accessory')
+        })
+
+        afterEach(() => {
+          createDebug.log = originalLog
+          createDebug.disable()
+          if (originalEnable) {
+            createDebug.enable(originalEnable)
+          }
+        })
+
+        return needle => captured.filter(line => line.includes(needle))
+      }
+
+      describe('write debug lines', () => {
+        const SECRET = 'U0VDUkVU'
+
+        // Each debug line the accessory prints during a row, which lets a row read the value each line carries.
+        const linesWith = captureAccessoryDebugLines()
+
+        // One successful write and one the handler refuses: the processing, setting and error lines each print the written value once or twice.
+        const writeSuccessThenRefusal = async (): Promise<void> => {
+          onCharacteristic.onSet(() => {})
+
+          await testRequestResponse({
+            characteristics: [
+              { aid, iid: iids.on, value: SECRET },
+            ],
+          }, {
+            aid,
+            iid: iids.on,
+            status: HAPStatus.SUCCESS,
+          })
+
+          onCharacteristic.onSet(() => {
+            throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
+          })
+
+          await testRequestResponse({
+            characteristics: [
+              { aid, iid: iids.on, value: SECRET },
+            ],
+          }, {
+            aid,
+            iid: iids.on,
+            status: HAPStatus.RESOURCE_BUSY,
+          })
+        }
+
+        it('print a marker in place of a value written to a sensitive characteristic', async () => {
+          onCharacteristic.setProps({
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+            transient: true,
+            sensitive: true,
+          })
+
+          await writeSuccessThenRefusal()
+
+          expect(linesWith('Processing characteristic set')).toEqual([
+            expect.stringContaining('"value":"<value>"'),
+            expect.stringContaining('"value":"<value>"'),
+          ])
+          expect(linesWith('Setting Characteristic')).toEqual([
+            expect.stringContaining('to value <redacted>'),
+          ])
+          expect(linesWith('Error setting Characteristic')).toEqual([
+            expect.stringContaining('to value <redacted>'),
+          ])
+          expect(linesWith(SECRET)).toEqual([])
+        })
+
+        it('print a TLV8 value written to a characteristic without the flag as its size, and the request with each value hidden', async () => {
+          onCharacteristic.setProps({
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+            transient: true,
+          })
+
+          await writeSuccessThenRefusal()
+
+          expect(linesWith('Processing characteristic set')).toEqual([
+            expect.stringContaining('"value":"<value>"'),
+            expect.stringContaining('"value":"<value>"'),
+          ])
+          expect(linesWith('Setting Characteristic')).toEqual([
+            expect.stringContaining('to value <TLV8 value of 6 bytes>'),
+          ])
+          expect(linesWith('Error setting Characteristic')).toEqual([
+            expect.stringContaining('to value <TLV8 value of 6 bytes>'),
+          ])
+          expect(linesWith('<redacted>')).toEqual([])
+          expect(linesWith(SECRET)).toEqual([])
+        })
+      })
+
+      describe('read debug lines', () => {
+        const SECRET = 'U0VDUkVU'
+
+        // Each debug line the accessory prints during a row, which lets a row read the value each line carries.
+        const linesWith = captureAccessoryDebugLines()
+
+        // One read the read handler answers with the secret.
+        const readSecret = async (): Promise<void> => {
+          onCharacteristic.onGet(() => SECRET)
+
+          // @ts-expect-error: private access
+          accessory.handleGetCharacteristics(connection, {
+            ids: [
+              { aid, iid: iids.on },
+            ],
+            includeMeta: false,
+            includeEvent: false,
+            includeType: false,
+            includePerms: false,
+          }, callback)
+
+          await callbackPromise
+        }
+
+        it('print a marker in place of a value read from a sensitive characteristic', async () => {
+          onCharacteristic.setProps({
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+            transient: true,
+            sensitive: true,
+          })
+
+          await readSecret()
+
+          expect(linesWith('Got Characteristic')).toEqual([
+            expect.stringContaining('value: "<redacted>"'),
+          ])
+          expect(linesWith(SECRET)).toEqual([])
+        })
+
+        it('print a TLV8 value read from a characteristic without the flag as its size', async () => {
+          onCharacteristic.setProps({
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+            transient: true,
+          })
+
+          await readSecret()
+
+          expect(linesWith('Got Characteristic')).toEqual([
+            expect.stringContaining('value: "<TLV8 value of 6 bytes>"'),
+          ])
+          expect(linesWith('<redacted>')).toEqual([])
+          expect(linesWith(SECRET)).toEqual([])
+        })
+      })
+
       it('write non-existent characteristic', async () => {
         await testRequestResponse({
           characteristics: [
@@ -2769,21 +4703,21 @@ describe('Accessory', () => {
         accessory.configureController(cameraController)
       })
 
-      const testRequestResponse = async (partial: Partial<ResourceRequest> = {}) => {
+      const testRequestResponse = async (partial: Partial<ResourceRequest> = {}, requestConnection = buildEmitterConnection()) => {
         // @ts-expect-error: private access
         accessory.handleResource({
           'resource-type': ResourceRequestType.IMAGE,
           'image-width': 200,
           'image-height': 200,
           ...partial,
-        }, callback)
+        }, callback, requestConnection)
 
         await callbackPromise
       }
 
       it('unknown resource type', () => {
         // @ts-expect-error: private access
-        accessory.handleResource({ 'resource-type': 'unknown' }, callback)
+        accessory.handleResource({ 'resource-type': 'unknown' }, callback, buildEmitterConnection())
 
         expect(callback).toHaveBeenCalledWith({
           httpCode: HAPHTTPCode.NOT_FOUND,
@@ -2799,7 +4733,7 @@ describe('Accessory', () => {
           'resource-type': ResourceRequestType.IMAGE,
           'image-width': 200,
           'image-height': 200,
-        }, callback)
+        }, callback, buildEmitterConnection())
 
         expect(callback).toHaveBeenCalledWith({
           httpCode: HAPHTTPCode.NOT_FOUND,
@@ -2860,6 +4794,36 @@ describe('Accessory', () => {
         await testRequestResponse()
         expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
       })
+
+      it('takes back the close listener and the max-listener slot a snapshot adds to a connection that stays open once it settles, answered and refused',
+        async () => {
+          const open = buildEmitterConnection()
+          const held = (): number[] => [
+            open.listenerCount(HAPConnectionEvent.CLOSED),
+            open.getMaxListeners(),
+          ]
+          const before = held()
+          const pending = testRequestResponse({}, open)
+
+          expect(held()).toEqual([before[0] + 1, before[1] + 1])
+
+          await pending
+
+          expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
+          expect(held()).toEqual(before)
+
+          callback.mockReset()
+          cameraController.recordingManagement!.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
+
+          const refused = testRequestResponse({}, open)
+
+          expect(held()).toEqual([before[0] + 1, before[1] + 1])
+
+          await refused
+
+          expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
+          expect(held()).toEqual(before)
+        })
     })
 
     describe('characteristic read/write characteristicWarning', () => {
@@ -3039,6 +5003,266 @@ describe('Accessory', () => {
     })
   })
 
+  /* Publishes the accessory with a camera over a record that pairs each client given with its permission, the record the accessory loads in place of a
+   * stored one, and connects each client and pair-verifies it, as a hub's connection to a paired camera stands. A bridge given holds the accessory bridged
+   * and publishes in its place, over the same record.
+   */
+  async function pairedCameraClients(
+    camera: CameraController,
+    pairings: readonly { permission: PermissionTypes, username: string }[],
+    bridge?: Bridge,
+  ): Promise<HAPHTTPClient[]> {
+    const clients = pairings.map(({ permission, username }) => {
+      const keyPair = tweetnacl.sign.keyPair()
+
+      return {
+        info: {
+          privateKey: Buffer.from(keyPair.secretKey),
+          publicKey: Buffer.from(keyPair.publicKey),
+          username,
+        },
+        permission,
+      }
+    })
+    const paired = AccessoryInfo.create(serverUsername)
+
+    // @ts-expect-error: private access
+    paired.setupID = Accessory._generateSetupID()
+    paired.displayName = 'Camera'
+    paired.category = Categories.IP_CAMERA
+    paired.pincode = '031-45-154'
+    paired.save = saveMock
+    for (const { info, permission } of clients) {
+      paired.addPairedClient(info.username, info.publicKey, permission)
+    }
+    vi.spyOn(AccessoryInfo, 'load').mockReturnValue(paired)
+    accessory.configureController(camera)
+    bridge?.addBridgedAccessory(accessory)
+
+    const published = bridge ?? accessory
+    const listening: Promise<[port: number, hostname: string]> = awaitEventOnce(published, AccessoryEventTypes.LISTENING)
+
+    await published.publish({
+      advertiser: MDNSAdvertiser.BONJOUR,
+      category: bridge ? Categories.BRIDGE : Categories.IP_CAMERA,
+      pincode: paired.pincode,
+      port: 0,
+      username: serverUsername,
+    })
+
+    const [port] = await listening
+
+    return Promise.all(clients.map(async ({ info }) => {
+      const client = new HAPHTTPClient('127.0.0.1', port)
+
+      await client.connect()
+      client.enableEncryption(await new PairVerifyClient(client).sendPairVerify({
+        publicKey: Buffer.from(paired.signPk),
+        username: serverUsername,
+      }, info))
+
+      return client
+    }))
+  }
+
+  // Publishes the accessory with a camera over a record that pairs one client as an admin, and connects that client and pair-verifies it.
+  async function pairedCameraClient(camera: CameraController, clientUsername: string): Promise<HAPHTTPClient> {
+    const [client] = await pairedCameraClients(camera, [
+      { permission: PermissionTypes.ADMIN, username: clientUsername },
+    ])
+
+    return client
+  }
+
+  describe('the attribute database over paired connections', () => {
+    const adminUsername = 'CA:FE:00:00:00:07'
+    const userUsername = 'CA:FE:00:00:00:08'
+
+    it.each(['alone', 'bridged'] as const)('answers the publishing point, the client certificate and Target Control List in /accessories to an admin pairing '
+      + 'alone, a user pairing\'s fetch answered empty without their read handlers inside five seconds of another fetch and past them, and refuses a user '
+      + 'pairing\'s read of them, the camera %s', async (topology) => {
+      // A bridged camera is served by its bridge, whose pairing record decides who reads and whose clock times the stored values.
+      const bridge = (topology === 'bridged')
+        ? new Bridge('Test Bridge', uuid.generate('HAP-NODEJS-TEST-PAIRED-BRIDGE'))
+        : undefined
+      const published = bridge ?? accessory
+
+      if (bridge) {
+        onTestFinished(async () => {
+          await bridge.unpublish()
+          await bridge.destroy()
+        })
+      }
+
+      const day = 24 * 60 * 60 * 1000
+      const authority = new CertificateAuthority()
+      const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' })
+
+      // The record a hub's provisioning left the camera, which its read handlers answer the publishing point and the certificate from.
+      await RecordingProvisioning.save(serverUsername, accessory.UUID, {
+        cameraKey: {
+          key: Buffer.alloc(32, 0x5A),
+          keyNumber: 7n,
+        },
+        clipMark: 9n,
+        credential: {
+          ca: authority.certificate,
+          certificate: authority.issue(publicKey, new Date(Date.now() - day), new Date(Date.now() + 60 * day)),
+          privateKey,
+        },
+        publishingPoint: {
+          serverCACertificates: [
+            {
+              certificate: Buffer.from('3082a1', 'hex'),
+            },
+          ],
+          url: 'https://ingest.example/v1/token/',
+        },
+        sequenceMark: 5n,
+      })
+
+      // Target Control List is read by an admin alone and holds its value, which is why the stored values a fetch inside five seconds is served carry it.
+      const targetList = accessory.addService(Service.TargetControlManagement).getCharacteristic(Characteristic.TargetControlList)
+
+      targetList.updateValue('AQEB')
+
+      const [admin, user] = await pairedCameraClients(new CameraController(bufferCamera().options), [
+        { permission: PermissionTypes.ADMIN, username: adminUsername },
+        { permission: PermissionTypes.USER, username: userUsername },
+      ], bridge)
+      const point = accessory.getService(Service.CameraBufferManagement)!.getCharacteristic(Characteristic.CameraRecordingPublishingPoint)
+      const certificate = accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificate)
+      const handlerReads = [
+        vi.spyOn(point, 'handleGetRequest'),
+        vi.spyOn(certificate, 'handleGetRequest'),
+        vi.spyOn(targetList, 'handleGetRequest'),
+      ]
+      const ids = [point, certificate, targetList].map(({ iid }) => ({ aid: accessory.aid!, iid: iid! }))
+      const fetched = async (client: HAPHTTPClient): Promise<unknown[]> => {
+        const { accessories } = await client.sendAccessoriesRequest()
+        const characteristics = accessories.find(({ aid }) => aid === accessory.aid)!.services.flatMap(({ characteristics }) => characteristics)
+
+        return ids.map(({ iid }) => characteristics.find(characteristic => characteristic.iid === iid)!.value)
+      }
+
+      // The admin's fetch contacts the read handlers, and the user's fetch inside five seconds of it is served the stored values.
+      const adminFirst = await fetched(admin)
+      const userInside = await fetched(user)
+
+      // Five seconds on, as the accessory reads them, the user's fetch would contact the read handlers, and the admin's fetch inside five seconds of it is
+      // served the stored values, a transient characteristic's being its default and Target Control List's its value.
+      // @ts-expect-error: private access
+      published.lastAccessoriesRequest -= 5001
+
+      const userPast = await fetched(user)
+      const adminInside = await fetched(admin)
+
+      expect(adminFirst.every(value => (typeof value === 'string') && (value.length > 0))).toBe(true)
+      expect(adminFirst[2]).toBe('AQEB')
+      for (const values of [userInside, userPast]) {
+        expect(values).toEqual(['', '', ''])
+      }
+      expect(adminInside).toEqual(['', '', 'AQEB'])
+      expect(handlerReads.map(read => read.mock.calls.length)).toEqual([1, 1, 1])
+
+      const userRead = await user.sendCharacteristicRead(ids)
+      const adminRead = await admin.sendCharacteristicRead(ids)
+
+      expect(userRead.body.characteristics.map(({ status }) => status)).toEqual(ids.map(() => HAPStatus.INSUFFICIENT_PRIVILEGES))
+      // A read answers its characteristics in the order their reads settle, which is why each is looked for whatever its place.
+      expect(adminRead.body.characteristics).toHaveLength(ids.length)
+      expect(adminRead.body.characteristics).toEqual(expect.arrayContaining(ids.map(({ aid, iid }, index) => ({ aid, iid, value: adminFirst[index] }))))
+
+      admin.destroy()
+      user.destroy()
+    })
+  })
+
+  describe('a snapshot over a paired connection', () => {
+    const clientUsername = 'CA:FE:00:00:00:05'
+
+    it('aborts the signal of a pending snapshot of a camera with the block as the connection its resource request arrived on is destroyed', async () => {
+      const snapshot = snapshotFunction()
+
+      snapshot.mockImplementation(async () => await deferred<Buffer>().promise)
+
+      const client = await pairedCameraClient(new CameraController(capabilitiesCameraOptions({
+        snapshot,
+        streaming: idleStreaming(),
+        videoSensors: [FIRST_VIDEO_SENSOR],
+      })), clientUsername)
+
+      // The request is never answered, since its asker is gone. The row waits on the function's signal and not on the request.
+      void client.sendResourceRequest({
+        'image-height': 360,
+        'image-width': 640,
+        'resource-type': ResourceRequestType.IMAGE,
+      }).catch(() => undefined)
+
+      await until(() => snapshot.mock.calls.length === 1)
+
+      const [[, signal]] = snapshot.mock.calls
+
+      expect(signal.aborted).toBe(false)
+
+      client.destroy()
+      await until(() => signal.aborted)
+
+      expect(signal.aborted).toBe(true)
+    })
+  })
+
+  describe('a data stream session over a paired connection', () => {
+    const clientUsername = 'CA:FE:00:00:00:06'
+
+    // The data stream server's own handles, which the server keeps to itself.
+    interface DataStreamServerHandles {
+      readonly connections: readonly unknown[]
+      readonly preparedSessions: readonly unknown[]
+      readonly tcpServer?: Server
+    }
+
+    it('closes the data stream server a prepared session started once an unpublish closes the session\'s HAP connection', async () => {
+      // The servers, sockets and referenced timers the process holds before the row pairs: once the row's handles are gone, nothing it opened holds the
+      // process. The worker holds handles of its own and of earlier rows, which is why each count is read against its reading here.
+      const kinds = ['TCPServerWrap', 'TCPSocketWrap', 'Timeout']
+      const handles = (): number[] => kinds.map(kind => process.getActiveResourcesInfo().filter(resource => resource === kind).length)
+      const before = handles()
+      const camera = new CameraController(createCameraControllerOptions())
+      const client = await pairedCameraClient(camera, clientUsername)
+      const management = camera.recordingManagement!.dataStreamManagement
+      const server = (management as unknown as { dataStreamServer: DataStreamServerHandles }).dataStreamServer
+      const setup = management.getService().getCharacteristic(Characteristic.SetupDataStreamTransport)
+
+      // The hub's Setup Data Stream Transport write prepares a session, which starts the server's TCP server and is answered once it listens.
+      const salt = crypto.randomBytes(32)
+      const written = await client.sendCharacteristicWrite({
+        characteristics: [
+          {
+            aid: accessory.aid!,
+            iid: setup.iid!,
+            r: true,
+            value: setupWrite({ salt }),
+          },
+        ],
+      })
+      const tcpServer = server.tcpServer!
+
+      expect(written.body!.characteristics[0].status).toBe(HAPStatus.SUCCESS)
+      expect(server.preparedSessions).toHaveLength(1)
+      expect(tcpServer.listening).toBe(true)
+
+      await accessory.unpublish()
+      await client.waitForClose()
+      await until(() => !tcpServer.listening)
+
+      expect(server.preparedSessions).toEqual([])
+      expect(server.connections).toEqual([])
+      expect(server.tcpServer).toBeUndefined()
+      await until(() => handles().every((count, index) => count <= before[index]))
+    })
+  })
+
   describe('characteristicWarning', () => {
     let consoleWarnSpy: MockInstance
 
@@ -3082,6 +5306,104 @@ describe('Accessory', () => {
       const on = service.getCharacteristic(Characteristic.On)
 
       expect(() => on.updateValue({})).not.toThrow()
+    })
+  })
+
+  describe('a hub\'s write the library cannot read', () => {
+    const HOUR = 60 * 60 * 1000
+    // A password setting cut short: its required flag's type and declared length, and no value after them.
+    const CUT_SHORT = Buffer.from([0x02, 0x01]).toString('base64')
+    let warn: MockInstance
+
+    beforeEach(() => {
+      warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    })
+
+    afterEach(() => {
+      warn.mockRestore()
+      vi.useRealTimers()
+    })
+
+    // A television of the name given, its access control's password setting on.
+    function television(name: string): { accessory: Accessory, password: Characteristic } {
+      const television = new Accessory(name, uuid.generate(`unreadable write ${name}`))
+      const management = new AccessControlManagement(true)
+
+      television.addService(management.getService())
+
+      return {
+        accessory: television,
+        password: management.getService().getCharacteristic(Characteristic.PasswordSetting),
+      }
+    }
+
+    it('prints nothing for a write the plugin\'s own handler refuses as an invalid value, answering that status', async () => {
+      const on = accessory.addService(Service.Switch, 'Switch').getCharacteristic(Characteristic.On)
+
+      on.onSet(() => {
+        throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      })
+
+      expect(await hubWrite(accessory, on, true)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(warn).not.toHaveBeenCalled()
+    })
+
+    it('warns of a characteristic\'s unreadable writes at the first, and after it only once an hour has passed, counting every such write since', async () => {
+      vi.useFakeTimers({
+        toFake: ['Date'],
+      })
+
+      const { accessory: watched, password } = television('Television')
+      const start = Date.now()
+      const sentence = unreadableWriteSentence('Television', password.displayName)
+
+      // At the first refusal, a millisecond on, a millisecond before the hour, at the hour, and with the clock set back to an hour before the first.
+      for (const at of [0, 1, HOUR - 1, HOUR, -HOUR]) {
+        vi.setSystemTime(start + at)
+
+        expect(await hubWrite(watched, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      }
+
+      expect(warn.mock.calls).toEqual([
+        [sentence],
+        [`${sentence} HAP-NodeJS has refused 3 such writes since the last warning.`],
+        [`${sentence} HAP-NodeJS has refused 1 such write since the last warning.`],
+      ])
+    })
+
+    it('warns at once of each characteristic\'s first unreadable write, counting each characteristic apart', async () => {
+      const bridge = new Bridge('Bridge', uuid.generate('unreadable write two televisions'))
+      const first = television('Television')
+      const second = television('Second Television')
+
+      bridge.addBridgedAccessories([first.accessory, second.accessory])
+
+      for (const { password } of [first, second, first]) {
+        expect(await hubWrite(bridge, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      }
+
+      expect(warn.mock.calls).toEqual([
+        [
+          unreadableWriteSentence('Television', first.password.displayName),
+        ],
+        [
+          unreadableWriteSentence('Second Television', second.password.displayName),
+        ],
+      ])
+    })
+
+    it('names the bridged accessory an unreadable write of its password setting names, written through its bridge, and not the bridge', async () => {
+      const bridge = new Bridge('Bridge', uuid.generate('unreadable write bridge'))
+      const { accessory: bridged, password } = television('Television')
+
+      bridge.addBridgedAccessory(bridged)
+
+      expect(await hubWrite(bridge, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(warn.mock.calls).toEqual([
+        [
+          unreadableWriteSentence('Television', password.displayName),
+        ],
+      ])
     })
   })
 
@@ -3183,7 +5505,9 @@ describe('Accessory', () => {
       accessory.addService(Service.Switch, 'Alpha', 'a')
       accessory.addService(Service.Switch, 'Beta', 'b')
       const json = Accessory.serialize(accessory)
-      json.services.filter(service => service.subtype).forEach(service => service.primaryService = true)
+      for (const service of json.services.filter(service => service.subtype)) {
+        service.primaryService = true
+      }
 
       const restored = Accessory.deserialize(json)
       expect(restored.services.filter(service => service.isPrimaryService)).toEqual([
@@ -3390,5 +5714,94 @@ class TestController implements Controller {
 
   handleControllerRemoved(): void {
     // do nothing
+  }
+}
+
+/**
+ * Drops on restore the light sensor its light links to, and its switch, as a controller of a plugin's own may drop a service it built.
+ */
+class LinkedDropController implements Controller {
+  controllerId(): ControllerIdentifier {
+    return 'linked-drop-id'
+  }
+
+  constructServices(): ControllerServiceMap {
+    const lightService = new Service.Lightbulb('', '')
+    const sensorService = new Service.LightSensor('', '')
+    lightService.addLinkedService(sensorService)
+
+    return {
+      light: lightService,
+      sensor: sensorService,
+      switch: new Service.Switch('', ''),
+    }
+  }
+
+  initWithServices(serviceMap: ControllerServiceMap): void | ControllerServiceMap {
+    delete serviceMap.sensor
+    delete serviceMap.switch
+
+    return serviceMap
+  }
+
+  configureServices(): void {
+    // do nothing
+  }
+
+  handleControllerRemoved(): void {
+    // do nothing
+  }
+}
+
+// A serializable controller with no services, whose factory reset writes its id into the log it is given, and throws once written where it is made to.
+class LoggedController implements SerializableController {
+  private readonly id: string
+  private readonly log: string[]
+  private readonly throws: boolean
+
+  constructor(id: string, log: string[], throws = false) {
+    this.id = id
+    this.log = log
+    this.throws = throws
+  }
+
+  controllerId(): ControllerIdentifier {
+    return this.id
+  }
+
+  constructServices(): ControllerServiceMap {
+    return {}
+  }
+
+  initWithServices(): void | ControllerServiceMap {
+    return undefined
+  }
+
+  configureServices(): void {
+    // nothing to configure
+  }
+
+  handleControllerRemoved(): void {
+    // nothing to clean up
+  }
+
+  handleFactoryReset(): void {
+    this.log.push(`reset ${this.id}`)
+
+    if (this.throws) {
+      throw new Error('The plugin failed to take the reset.')
+    }
+  }
+
+  serialize(): undefined {
+    return undefined
+  }
+
+  deserialize(): void {
+    // nothing to restore
+  }
+
+  setupStateChangeDelegate(): void {
+    // nothing to report
   }
 }

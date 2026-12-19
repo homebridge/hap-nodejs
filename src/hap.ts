@@ -1,12 +1,10 @@
-import { readFileSync } from 'node:fs'
-
 import createDebug from 'debug'
 
 // only used as types, for the documentation namespace at the end of this file. The definitions themselves are loaded by the import of definitions/index.js below
 import * as Characteristics from './lib/definitions/CharacteristicDefinitions.js'
 import * as Services from './lib/definitions/ServiceDefinitions.js'
+import { libraryVersion } from './lib/util/libraryVersion.js'
 
-import 'source-map-support/register.js' // registering node-source-map-support for typescript stack traces
 import './lib/definitions/index.js'
 
 /**
@@ -37,7 +35,22 @@ export * from './lib/util/eventedhttp.js'
 export * from './lib/util/hapStatusError.js'
 export * from './lib/util/once.js'
 export * from './lib/util/time.js'
-export * from './lib/util/tlv.js'
+// The TLV module's helpers are named one by one: the 64-bit helpers the camera's fields read stay the library's own.
+export type { TLVEncodable } from './lib/util/tlv.js'
+export {
+  decode,
+  decodeList,
+  decodeWithLists,
+  encode,
+  readUInt16,
+  readUInt32,
+  readUInt64LE,
+  readVariableUIntLE,
+  writeFloat32LE,
+  writeUInt16,
+  writeUInt32,
+  writeVariableUIntLE,
+} from './lib/util/tlv.js'
 
 /**
  * @group Utils
@@ -47,8 +60,6 @@ export * from './types.js'
 
 const debug = createDebug('HAP-NodeJS:Init')
 
-let libraryVersion: string | undefined
-
 /**
  * This method can be used to retrieve the current running library version of the HAP-NodeJS framework.
  * @returns The SemVer version string.
@@ -56,9 +67,7 @@ let libraryVersion: string | undefined
  * @group Utils
  */
 export function HAPLibraryVersion(): string {
-  // the version cannot change while the process runs, so the file is read only once
-  libraryVersion ??= JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8')).version as string
-  return libraryVersion
+  return libraryVersion()
 }
 
 function printInit() {

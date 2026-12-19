@@ -1,3 +1,5 @@
+import type { MacAddress } from '../../types.js'
+import type { AccessoryInformation } from '../definitions/index.js'
 import type { Service } from '../Service.js'
 
 /**
@@ -50,9 +52,36 @@ export interface ControllerConstructor {
 }
 
 /**
+ * The context of the accessory a {@link SerializableController} is configured on, which the accessory hands the controller through
+ * {@link SerializableController.handleAccessoryContext}.
+ *
+ * @group Controller API
+ */
+export interface ControllerAccessoryContext {
+  /**
+   * The accessory's Accessory Information service.
+   */
+  readonly accessoryInformation: AccessoryInformation
+  /**
+   * The accessory's UUID.
+   */
+  readonly accessoryUUID: string
+  /**
+   * Whether the accessory the controller is configured on is published, which for a bridged accessory is whether its bridge is published. It reads false in
+   * every context a destroy of the accessory, or of its bridge, hands, and in the context a controller being removed or replaced is handed.
+   */
+  readonly published: boolean
+  /**
+   * The username the accessory is published under, which for a bridged accessory is its bridge's username. It is absent before the accessory, or its bridge, is first
+   * published and after it is destroyed.
+   */
+  readonly username?: MacAddress
+}
+
+/**
  * A Controller represents a somewhat more complex arrangement of multiple services which together form an accessory
  * like for example cameras, remotes, tvs or routers.
- * Controllers implementing this interface are capable of being serialized and thus stored on and recreated from disk.
+ * Controllers implementing this interface are capable of being serialized and thus saved and recreated from what was saved.
  * Meaning services, characteristic configurations and optionally additional controller states can be persistently saved.
  * As a result, implementors of this interface need to follow strict guidelines on how to initialize their
  * services and characteristics.
@@ -64,7 +93,7 @@ export interface ControllerConstructor {
  * The constructor of a Controller should only initialize controller specific configuration and states
  * and MUST NOT create any services or characteristics.
  * Additionally, it must implement all necessary methods as noted below. Those methods will get called
- * when the controller gets added to an Accessory or an Accessory is restored from disk.
+ * when the controller gets added to an Accessory or an Accessory is restored from its saved state.
  * @group Controller API
  */
 export interface Controller<M extends ControllerServiceMap = ControllerServiceMap> {
@@ -82,7 +111,7 @@ export interface Controller<M extends ControllerServiceMap = ControllerServiceMa
 
   /**
    * This method is called by the accessory the controller is added to. This method is only called if a new controller
-   * is constructed (aka the controller is not restored from disk {@link initWithServices}).
+   * is constructed (aka the controller is not restored from its saved state {@link initWithServices}).
    * It MUST create all needed services and characteristics.
    * It MAY create links between services or mark them as hidden or primary.
    * It MUST NOT configure any event handlers.
@@ -123,15 +152,17 @@ export interface Controller<M extends ControllerServiceMap = ControllerServiceMa
   configureServices(): void
 
   /**
-   * This method is called once the Controller is removed from the accessory.
+   * This method is called once the Controller is removed from the accessory, or replaced by another through {@link Accessory.replaceController}.
    * The controller MUST reset everything to its initial state (just as it would have been constructed freshly)
    * from the constructor.
    * Adding the Controller back to an accessory after it was removed MUST be supported!
    * If the controller is a {@link SerializableController} it MUST NOT call the {@link StateChangeDelegate}
    * as a result of a call to this method.
    *
-   * All services contained in the {@link ControllerServiceMap} returned by {@link constructServices}
-   * will be automatically removed from the Accessory. The Controller MUST remove any references to those services.
+   * At a removal, all services contained in the {@link ControllerServiceMap} returned by {@link constructServices}
+   * will be automatically removed from the Accessory. A camera's controller, the only one a replacement reaches, leaves them at a replacement to the
+   * controller that takes its place, which is why it MUST release every listener it added to them. Either way the Controller MUST remove any references to
+   * those services.
    */
   handleControllerRemoved(): void
 
@@ -139,7 +170,8 @@ export interface Controller<M extends ControllerServiceMap = ControllerServiceMa
    * This method is called to signal a factory reset of the controller and its services and characteristics.
    * A controller MUST reset any configuration or states to default values.
    *
-   * This method is called once the accessory gets unpaired or the Controller gets removed from the Accessory.
+   * This method is called once the accessory gets unpaired or the Controller gets removed from the Accessory. A replacement through
+   * {@link Accessory.replaceController} resets nothing.
    */
   handleFactoryReset?(): void
 
@@ -150,7 +182,7 @@ export interface Controller<M extends ControllerServiceMap = ControllerServiceMa
  * which needs to be persistently stored. For example current target configuration for an AppleTV remote.
  *
  * `S` is the type of the data the controller saves. Name it, as otherwise the data is typed as `unknown`.
- * What is read back from disk was written by an earlier version of the controller, so {@link deserialize}
+ * What is read back was written by an earlier version of the controller, which is why {@link deserialize}
  * should check it before relying on it.
  * @group Controller API
  */
@@ -164,8 +196,8 @@ export interface SerializableController<M extends ControllerServiceMap = Control
   serialize(): S | undefined
 
   /**
-   * This method is called to restore the controller state from disk.
-   * This is only called once, when the data was loaded from disk and the Accessory is to be published.
+   * This method is called to restore the controller's saved state.
+   * This is only called once, when the data was loaded and the Accessory is to be published.
    * A controller MUST provide backwards compatibility for any configuration layout exposed at any time.
    * A Controller MUST NOT depend on any specific calling order.
    *
@@ -181,13 +213,25 @@ export interface SerializableController<M extends ControllerServiceMap = Control
   /**
    * This method is called once upon setup. It supplies a function used by the Controller to signal state changes.
    * The implementing controller SHOULD store the function and call it every time the internal controller state changes.
-   * It should be expected that the {@link serialize} method will be called next and that the state will be stored
-   * to disk.
+   * It should be expected that the {@link serialize} method will be called next and that the state will be saved.
    * The delegate parameter can be undefined when the controller is removed and the state change delegate is reset.
    *
    * @param delegate - The {@link StateChangeDelegate} to call when controller state has changed
    */
   setupStateChangeDelegate(delegate?: StateChangeDelegate): void
+
+  /**
+   * This method is called with the context of the accessory the controller is configured on: at every configure of a controller on the accessory; at every
+   * publish of the accessory, or of its bridge, once its controller storage has restored what it holds, and again at the end of that publish; at the
+   * unpublish that follows it; at every link to or unlink from a bridge; at a destroy; at the controller's own removal, before its factory reset; and at its
+   * replacement through {@link Accessory.replaceController}, reading not published as at a removal.
+   * Because the calls repeat, a context whose username, UUID and `published` are unchanged means no change.
+   * A context carrying a username is handed only once the accessory's controller storage has restored the controller, which means the first one is the point at
+   * which the controller's restore has completed. A bridged accessory's context carries its bridge's username.
+   *
+   * @param context - The {@link ControllerAccessoryContext} of the accessory.
+   */
+  handleAccessoryContext?(context: ControllerAccessoryContext): void
 }
 
 /**

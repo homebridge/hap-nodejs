@@ -1,9 +1,9 @@
-import type { SrpServer } from 'fast-srp-hap'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 
 import type { CharacteristicEventNotification, EventNotification, PairingStates } from '../../internal-types.js'
 import type { CharacteristicValue, Nullable, SessionIdentifier } from '../../types.js'
+import type { SRPServer } from './srp.js'
 
 /* global NodeJS */
 import assert from 'node:assert'
@@ -473,7 +473,10 @@ export class HAPConnection extends EventEmitter {
 
   username?: HAPUsername // username is unique to every user in the home, basically identifies an Apple ID
   encryption?: HAPEncryption // created in handlePairVerifyM1
-  srpServer?: SrpServer
+  /**
+   * @private
+   */
+  srpServer?: SRPServer
   _pairSetupState?: PairingStates
   _pairVerifyState?: PairingStates
 
@@ -583,6 +586,15 @@ export class HAPConnection extends EventEmitter {
 
   public isAuthenticated(): boolean {
     return this.state === HAPConnectionState.AUTHENTICATED
+  }
+
+  /**
+   * Whether the connection is alive: connecting, set up or authenticated, and not yet to be torn down, closing or closed. It decides no access, which
+   * the server's own checks decide: a connection a server in insecure mode lets through is alive and never authenticated.
+   * @returns Whether the connection is alive.
+   */
+  public isAlive(): boolean {
+    return this.state <= HAPConnectionState.AUTHENTICATED
   }
 
   public close(): void {

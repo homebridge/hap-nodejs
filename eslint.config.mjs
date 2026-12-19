@@ -14,6 +14,16 @@ export default antfu(
       'new-cap': 'off',
       // HAP-NodeJS has no logger of its own; the console is where its warnings are meant to go
       'no-console': 'off',
+      // The disposal stack globals arrive with Node 24 and the library shares its process with every plugin, which is why every site imports the internal stacks by
+      // name. The preset's own restrictions stay beside them, because this entry replaces its list.
+      'no-restricted-globals': [
+        'error',
+        { message: 'Use `globalThis` instead.', name: 'global' },
+        { message: 'Use `globalThis` instead.', name: 'self' },
+        { message: 'Import DisposableStack from src/lib/util/disposableStack.ts, because Node 22 has no such global.', name: 'DisposableStack' },
+        { message: 'Import AsyncDisposableStack from src/lib/util/asyncDisposableStack.ts, because Node 22 has no such global.', name: 'AsyncDisposableStack' },
+        { message: 'Import SuppressedError from src/lib/util/disposableStack.ts, because Node 22 has no such global.', name: 'SuppressedError' },
+      ],
       'no-undef': 'error',
       'perfectionist/sort-exports': 'error',
       'perfectionist/sort-imports': [
@@ -62,9 +72,10 @@ export default antfu(
           variables: true,
         },
       ],
+      // A `using` binding that nothing reads after its declaration is still used: its scope's end disposes what it holds.
       'unused-imports/no-unused-vars': [
         'error',
-        { caughtErrors: 'none' },
+        { caughtErrors: 'none', ignoreUsingDeclarations: true },
       ],
     },
     typescript: true,
@@ -83,6 +94,16 @@ export default antfu(
       'perfectionist/sort-imports': 'off',
       'perfectionist/sort-named-exports': 'off',
       'perfectionist/sort-named-imports': 'off',
+    },
+  })
+  .append({
+    // A code sample in a guide shows a few lines of a plugin: the names around them are the reader's own, and its lines are laid out to be read.
+    files: ['guides/**/*.md/**'],
+    rules: {
+      'antfu/reasonable-newline': 'off',
+      'no-undef': 'off',
+      'node/prefer-global/buffer': 'off',
+      'unused-imports/no-unused-vars': 'off',
     },
   })
   .append({
@@ -137,5 +158,109 @@ export default antfu(
       'test/valid-expect': 'error',
       'test/valid-expect-in-promise': 'error',
       'test/valid-title': 'error',
+    },
+  })
+  .append({
+    // The number-based 64-bit helpers lose precision above 2^53, which is why none of these modules reaches them: the Camera Capabilities codecs carry every uint64 wire
+    // value as a bigint, the MP4 box readers carry decode times as bigints, the recording modules carry sequence numbers, key numbers and session identifiers
+    // as bigints, the camera session helpers hold the sessions that carry those values, the SRTP context keeps its packet index exact as Numbers and reaches
+    // none of these helpers, the multi-tier stream management carries every session value as a Number or a Buffer and reaches no number-based 64-bit helper,
+    // the WebRTC stream management hands SFrame key IDs to its delegate as the bigints the codecs decode, the DER writer takes every INTEGER as a bigint, the
+    // NTP conversion answers its 64-bit fixed-point time as a bigint, and the recording provisioning record keeps the Camera Key's number and its high-water
+    // marks as bigints.
+    files: [
+      'src/lib/camera/capabilities/**/*.ts',
+      'src/lib/camera/mp4/**/*.ts',
+      'src/lib/camera/recording/**/*.ts',
+      'src/lib/camera/session/**/*.ts',
+      'src/lib/camera/srtp/**/*.ts',
+      'src/lib/camera/MultiTierStreamManagement.ts',
+      'src/lib/camera/WebRTCStreamManagement.ts',
+      'src/lib/util/der.ts',
+      'src/lib/util/ntp.ts',
+      'src/lib/model/RecordingProvisioning.ts',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              regex: '(?:^|/)util/tlv\\.js$',
+              importNames: ['readUInt64LE', 'readVariableUIntLE', 'writeVariableUIntLE'],
+              message: 'Read and write 64-bit integers as bigint through readBigUInt64LE and writeBigUInt64LE.',
+            },
+            {
+              regex: '(?:^|/)util/hapCrypto\\.js$',
+              importNames: ['writeUInt64LE'],
+              message: 'Write 64-bit integers as bigint through writeBigUInt64LE from tlv.js.',
+            },
+            {
+              regex: '(?:^|/)util/time\\.js$',
+              importNames: ['epochMillisFromMillisSince2001_01_01Buffer'],
+              message: 'Read 64-bit integers as bigint through readBigUInt64LE from tlv.js.',
+            },
+            {
+              regex: '(?:^|/)datastream/(?:index|DataStreamParser)\\.js$',
+              importNames: ['Int64'],
+              message: 'Carry 64-bit integers as bigint, which Int64 cannot hold exactly.',
+            },
+          ],
+        },
+      ],
+    },
+  })
+  .append({
+    // Every characteristic update the library makes itself goes through the guarded update, which reports a change listener's throw as the characteristic's
+    // warning and returns. The classes that define the update and the guarded update itself make the bare call, and so does a generated service constructor,
+    // whose Name it writes on a service no listener can hold yet. The preset's own restrictions stay beside this one, because this entry replaces its list.
+    files: ['src/lib/**/*.ts'],
+    ignores: [
+      'src/lib/**/*.spec.ts',
+      'src/lib/Characteristic.ts',
+      'src/lib/definitions/ServiceDefinitions.ts',
+      'src/lib/Service.ts',
+      'src/lib/util/guardedUpdate.ts',
+    ],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        'TSEnumDeclaration[const=true]',
+        'TSExportAssignment',
+        {
+          selector: 'CallExpression[callee.property.name=/^(updateValue|updateCharacteristic|sendEventNotification)$/]',
+          message: 'Update a characteristic through guardedUpdate or guardedEventNotification, which report a change listener\'s throw as its warning.',
+        },
+      ],
+    },
+  })
+  .append({
+    // A constant set and the type derived from it share one name, which this rule reads as a redeclaration. The rule is off only where the library declares
+    // such a set, and stays on for every other file.
+    files: ['src/lib/camera/capabilities/**/*.ts', 'src/lib/camera/recording/clipPackaging.ts', 'src/lib/lock/AccessCodeManagement.ts'],
+    rules: {
+      'ts/no-redeclare': 'off',
+    },
+  })
+  .append({
+    files: ['package.json'],
+    rules: {
+      // npm reads `files` in order and a negated entry keeps a file out only when it comes after the entry it narrows, which is why negated entries come last.
+      'jsonc/sort-array-values': [
+        'error',
+        {
+          order: [
+            {
+              order: { type: 'asc' },
+              valuePattern: '^[^!]',
+            },
+            {
+              order: { type: 'asc' },
+              valuePattern: '^!',
+            },
+          ],
+          pathPattern: '^files$',
+        },
+      ],
     },
   })

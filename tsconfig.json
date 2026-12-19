@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2023"],
+    "lib": ["ES2023", "ESNext.Disposable"],
     "rootDir": "./src",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
@@ -11,7 +11,9 @@
     "noUnusedParameters": true,
     "declaration": true,
     "outDir": "./dist",
-    "sourceMap": true
+    "sourceMap": true,
+    // The setting leaves every declaration file unchecked, because werift's published declaration files do not compile on their own.
+    "skipLibCheck": true
   },
   "include": [
     "src/"
@@ -23,6 +25,7 @@
     "src/accessories/*_accessory.ts",
     "src/accessories/gstreamer-audioProducer.ts",
     "src/lib/definitions/generate-definitions.ts",
-    "src/lib/definitions/generator-configuration.ts"
+    "src/lib/definitions/generator-configuration.ts",
+    "src/lib/definitions/generator-spans.ts"
   ]
 }

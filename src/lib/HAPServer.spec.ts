@@ -17,7 +17,6 @@ import crypto from 'node:crypto'
 import net from 'node:net'
 
 import createDebug from 'debug'
-import { SRP, SrpServer } from 'fast-srp-hap'
 import tweetnacl from 'tweetnacl'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -260,26 +259,6 @@ describe('HAPServer', () => {
     const objectsM4 = tlv.decode(response.body)
     expect(objectsM4[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M6)
     expect(objectsM4[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
-  })
-
-  it('pair-setup does not use the random key as the srp secret as it is, and still pairs', async () => {
-    const key = crypto.randomBytes(32)
-    vi.spyOn(SRP, 'genKey').mockResolvedValueOnce(key)
-    server = new HAPServer(accessoryInfoUnpaired)
-    const [port] = await bindServer(server)
-
-    const pairSetup = new PairSetupClient(await connectClient(port))
-    const responseM1 = await pairSetup.sendM1()
-    const M2 = pairSetup.parseM2(responseM1.body)
-
-    // the B a server would send if it used the random key as b. From that B and the key, the verifier can be worked out
-    const plainB = new SrpServer(SRP.params.hap, M2.salt, Buffer.from('Pair-Setup'), Buffer.from(accessoryInfoUnpaired.pincode), key).computeB()
-    expect(M2.serverPublicKey.equals(plainB)).toBe(false)
-
-    // the controller does not see a difference: the setup code is accepted and the server proves it knows it too
-    const M3 = await pairSetup.prepareM3(M2, accessoryInfoUnpaired.pincode)
-    const responseM3 = await pairSetup.sendM3(M3)
-    pairSetup.parseM4(responseM3.body, M3) // checks there is no error and the proof of the server is right
   })
 
   describe('the srp session of a pair-setup', () => {
@@ -896,6 +875,42 @@ describe('HAPServer', () => {
       expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
       expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
     })
+
+    it('/pair-setup should reject an empty SEQUENCE_NUM TLV as it rejects a missing one', async () => {
+      server = new HAPServer(accessoryInfoUnpaired)
+      const [port] = await bindServer(server)
+
+      const client = await connectClient(port)
+
+      const response = await client.writeHTTPRequest(
+        'POST',
+        '/pair-setup',
+        tlv.encode(TLVValues.METHOD, PairMethods.PAIR_SETUP, TLVValues.SEQUENCE_NUM, Buffer.alloc(0)),
+        { contentType: HAPMimeTypes.PAIRING_TLV8 },
+      )
+      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+      const objects = tlv.decode(response.body)
+      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+    })
+
+    it('/pair-verify should reject an empty SEQUENCE_NUM TLV as it rejects a missing one', async () => {
+      server = new HAPServer(accessoryInfoPaired)
+      const [port] = await bindServer(server)
+
+      const client = await connectClient(port)
+
+      const response = await client.writeHTTPRequest(
+        'POST',
+        '/pair-verify',
+        tlv.encode(TLVValues.SEQUENCE_NUM, Buffer.alloc(0), TLVValues.PUBLIC_KEY, Buffer.alloc(32)),
+        { contentType: HAPMimeTypes.PAIRING_TLV8 },
+      )
+      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+      const objects = tlv.decode(response.body)
+      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+    })
   })
 
   describe('required TLV fields validation in pairing handlers', () => {
@@ -1078,6 +1093,23 @@ describe('HAPServer', () => {
 
       it('should reject when STATE is missing', async () => {
         const malformed = tlv.encode(TLVValues.METHOD, PairMethods.LIST_PAIRINGS)
+        const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+        expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
+        const objects = tlv.decode(httpResponse.body)
+        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      })
+
+      it.each([
+        [
+          'METHOD',
+          tlv.encode(TLVValues.METHOD, Buffer.alloc(0), TLVValues.STATE, PairingStates.M1),
+        ],
+        [
+          'STATE',
+          tlv.encode(TLVValues.METHOD, PairMethods.LIST_PAIRINGS, TLVValues.STATE, Buffer.alloc(0)),
+        ],
+      ])('should reject an empty %s as it rejects a missing one', async (_field, malformed) => {
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
         expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
         const objects = tlv.decode(httpResponse.body)
@@ -1524,13 +1556,26 @@ describe('HAPServer', () => {
         'resource-type': ResourceRequestType.IMAGE,
       }
 
-      server.on(HAPServerEventTypes.REQUEST_RESOURCE, (resource, callback) => {
+      const connections: HAPConnection[] = []
+
+      server.on(HAPServerEventTypes.ACCESSORIES, (connection, callback) => {
+        connections.push(connection)
+        callback(undefined, { accessories: [] })
+      })
+      server.on(HAPServerEventTypes.REQUEST_RESOURCE, (resource, callback, connection) => {
         expect(resource).toEqual(request)
+        connections.push(connection)
         callback(undefined, image)
       })
 
+      await client.sendAccessoriesRequest()
+
       const result = await client.sendResourceRequest(request)
       expect(result).toEqual(image)
+
+      // The listener is handed the connection the request arrived on, the one the client's earlier request reached.
+      expect(connections).toHaveLength(2)
+      expect(connections[1]).toBe(connections[0])
     })
   })
 

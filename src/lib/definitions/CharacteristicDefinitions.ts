@@ -14,6 +14,8 @@ export class AccessCodeControlPoint extends Characteristic {
     super('Access Code Control Point', AccessCodeControlPoint.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+      sensitive: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -299,6 +301,54 @@ export class AudioFeedback extends Characteristic {
 Characteristic.AudioFeedback = AudioFeedback
 
 /**
+ * Characteristic "AVC Streaming Control"
+ */
+export class AVCStreamingControl extends Characteristic {
+  public static readonly UUID: string = '0000805F-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('AVC Streaming Control', AVCStreamingControl.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.AVCStreamingControl = AVCStreamingControl
+
+/**
+ * Characteristic "AVC Stream Negotiation"
+ */
+export class AVCStreamNegotiation extends Characteristic {
+  public static readonly UUID: string = '0000805D-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('AVC Stream Negotiation', AVCStreamNegotiation.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.AVCStreamNegotiation = AVCStreamNegotiation
+
+/**
+ * Characteristic "AVC Viewer Registration"
+ */
+export class AVCViewerRegistration extends Characteristic {
+  public static readonly UUID: string = '0000805E-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('AVC Viewer Registration', AVCViewerRegistration.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.AVCViewerRegistration = AVCViewerRegistration
+
+/**
  * Characteristic "Battery Level"
  */
 export class BatteryLevel extends Characteristic {
@@ -339,6 +389,79 @@ export class Brightness extends Characteristic {
 Characteristic.Brightness = Brightness
 
 /**
+ * Characteristic "Buffer Activity Command"
+ */
+export class BufferActivityCommand extends Characteristic {
+  public static readonly UUID: string = '00008017-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Buffer Activity Command', BufferActivityCommand.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_WRITE],
+      adminOnlyAccess: [Access.WRITE],
+      transient: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.BufferActivityCommand = BufferActivityCommand
+
+/**
+ * Characteristic "Buffer Event Command"
+ */
+export class BufferEventCommand extends Characteristic {
+  public static readonly UUID: string = '00008014-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Buffer Event Command', BufferEventCommand.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      adminOnlyAccess: [Access.WRITE],
+      transient: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.BufferEventCommand = BufferEventCommand
+
+/**
+ * Characteristic "Buffer Event Sequence Number"
+ */
+export class BufferEventSequenceNumber extends Characteristic {
+  public static readonly UUID: string = '00008015-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Buffer Event Sequence Number', BufferEventSequenceNumber.UUID, {
+      format: Formats.UINT32,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+      minValue: 0,
+      maxValue: 4294967295,
+      minStep: 1,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.BufferEventSequenceNumber = BufferEventSequenceNumber
+
+/**
+ * Characteristic "Buffer Upload Command"
+ */
+export class BufferUploadCommand extends Characteristic {
+  public static readonly UUID: string = '00008013-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Buffer Upload Command', BufferUploadCommand.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      adminOnlyAccess: [Access.WRITE],
+      transient: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.BufferUploadCommand = BufferUploadCommand
+
+/**
  * Characteristic "Button Event"
  */
 export class ButtonEvent extends Characteristic {
@@ -354,6 +477,126 @@ export class ButtonEvent extends Characteristic {
   }
 }
 Characteristic.ButtonEvent = ButtonEvent
+
+/**
+ * Characteristic "Camera Capabilities"
+ */
+export class CameraCapabilitiesData extends Characteristic {
+  public static readonly UUID: string = '00008011-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera Capabilities', CameraCapabilitiesData.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraCapabilitiesData = CameraCapabilitiesData
+
+/**
+ * Characteristic "Camera Client Certificate"
+ */
+export class CameraClientCertificate extends Characteristic {
+  public static readonly UUID: string = '00008082-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera Client Certificate', CameraClientCertificate.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.TIMED_WRITE],
+      adminOnlyAccess: [Access.READ, Access.WRITE],
+      transient: true,
+      sensitive: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraClientCertificate = CameraClientCertificate
+
+/**
+ * Characteristic "Camera Client Certificate Status"
+ */
+export class CameraClientCertificateStatus extends Characteristic {
+  public static readonly UUID: string = '00008083-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera Client Certificate Status', CameraClientCertificateStatus.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraClientCertificateStatus = CameraClientCertificateStatus
+
+/**
+ * Characteristic "Camera Client CSR"
+ */
+export class CameraClientCSR extends Characteristic {
+  public static readonly UUID: string = '00008081-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera Client CSR', CameraClientCSR.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      adminOnlyAccess: [Access.WRITE],
+      transient: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraClientCSR = CameraClientCSR
+
+/**
+ * Characteristic "Camera ICE Candidates"
+ */
+export class CameraICECandidates extends Characteristic {
+  public static readonly UUID: string = '00008055-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera ICE Candidates', CameraICECandidates.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraICECandidates = CameraICECandidates
+
+/**
+ * Characteristic "Camera Key"
+ */
+export class CameraKey extends Characteristic {
+  public static readonly UUID: string = '00008051-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera Key', CameraKey.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_WRITE, Perms.TIMED_WRITE],
+      adminOnlyAccess: [Access.WRITE],
+      transient: true,
+      sensitive: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraKey = CameraKey
+
+/**
+ * Characteristic "Camera Key ID"
+ */
+export class CameraKeyID extends Characteristic {
+  public static readonly UUID: string = '00008052-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera Key ID', CameraKeyID.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraKeyID = CameraKeyID
 
 /**
  * Characteristic "Camera Operating Mode Indicator"
@@ -377,11 +620,48 @@ export class CameraOperatingModeIndicator extends Characteristic {
       maxValue: 1,
       minStep: 1,
       validValues: [0, 1],
+      adminOnlyAccess: [Access.WRITE],
     })
     this.value = this.getDefaultValue()
   }
 }
 Characteristic.CameraOperatingModeIndicator = CameraOperatingModeIndicator
+
+/**
+ * Characteristic "Camera Recording Publishing Point"
+ */
+export class CameraRecordingPublishingPoint extends Characteristic {
+  public static readonly UUID: string = '00008016-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera Recording Publishing Point', CameraRecordingPublishingPoint.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+      adminOnlyAccess: [Access.READ, Access.WRITE],
+      transient: true,
+      sensitive: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraRecordingPublishingPoint = CameraRecordingPublishingPoint
+
+/**
+ * Characteristic "Camera Zones"
+ */
+export class CameraZones extends Characteristic {
+  public static readonly UUID: string = '00008022-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Camera Zones', CameraZones.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+      adminOnlyAccess: [Access.WRITE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.CameraZones = CameraZones
 
 /**
  * Characteristic "Carbon Dioxide Detected"
@@ -712,6 +992,22 @@ export class ContactSensorState extends Characteristic {
 Characteristic.ContactSensorState = ContactSensorState
 
 /**
+ * Characteristic "Contributing Sensors"
+ */
+export class ContributingSensors extends Characteristic {
+  public static readonly UUID: string = '00008086-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Contributing Sensors', ContributingSensors.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.ContributingSensors = ContributingSensors
+
+/**
  * Characteristic "Cooling Threshold Temperature"
  */
 export class CoolingThresholdTemperature extends Characteristic {
@@ -742,6 +1038,7 @@ export class CryptoHash extends Characteristic {
     super('Crypto Hash', CryptoHash.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -1160,6 +1457,28 @@ export class DataStreamHAPTransportInterrupt extends Characteristic {
 Characteristic.DataStreamHAPTransportInterrupt = DataStreamHAPTransportInterrupt
 
 /**
+ * Characteristic "Dewarp"
+ */
+export class Dewarp extends Characteristic {
+  public static readonly UUID: string = '00008088-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Dewarp', Dewarp.UUID, {
+      format: Formats.BOOL,
+      perms: [
+        Perms.NOTIFY,
+        Perms.PAIRED_READ,
+        Perms.PAIRED_WRITE,
+        Perms.TIMED_WRITE,
+      ],
+      adminOnlyAccess: [Access.WRITE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.Dewarp = Dewarp
+
+/**
  * Characteristic "Diagonal Field Of View"
  * @since iOS 13.2
  */
@@ -1261,6 +1580,7 @@ export class EventSnapshotsActive extends Characteristic {
       minValue: 0,
       maxValue: 1,
       validValues: [0, 1],
+      adminOnlyAccess: [Access.WRITE],
     })
     this.value = this.getDefaultValue()
   }
@@ -1352,6 +1672,7 @@ export class FirmwareUpdateEnabled extends Characteristic {
     super('Firmware Update Enabled', FirmwareUpdateEnabled.UUID, {
       format: Formats.BOOL,
       perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+      adminOnlyAccess: [Access.WRITE],
     })
     this.value = this.getDefaultValue()
   }
@@ -1509,6 +1830,7 @@ export class HomeKitCameraActive extends Characteristic {
       maxValue: 1,
       minStep: 1,
       validValues: [0, 1],
+      adminOnlyAccess: [Access.WRITE],
     })
     this.value = this.getDefaultValue()
   }
@@ -1981,6 +2303,7 @@ export class ManuallyDisabled extends Characteristic {
       maxValue: 1,
       minStep: 1,
       validValues: [0, 1],
+      adminOnlyAccess: [Access.WRITE],
     })
     this.value = this.getDefaultValue()
   }
@@ -2122,6 +2445,28 @@ export class MotionDetected extends Characteristic {
 Characteristic.MotionDetected = MotionDetected
 
 /**
+ * Characteristic "Motion Enabled"
+ */
+export class MotionEnabled extends Characteristic {
+  public static readonly UUID: string = '00008087-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Motion Enabled', MotionEnabled.UUID, {
+      format: Formats.BOOL,
+      perms: [
+        Perms.NOTIFY,
+        Perms.PAIRED_READ,
+        Perms.PAIRED_WRITE,
+        Perms.TIMED_WRITE,
+      ],
+      adminOnlyAccess: [Access.WRITE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.MotionEnabled = MotionEnabled
+
+/**
  * Characteristic "Multifunction Button"
  */
 export class MultifunctionButton extends Characteristic {
@@ -2188,6 +2533,7 @@ export class NetworkAccessViolationControl extends Characteristic {
         Perms.TIMED_WRITE,
         Perms.WRITE_RESPONSE,
       ],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -2210,6 +2556,8 @@ export class NetworkClientProfileControl extends Characteristic {
         Perms.TIMED_WRITE,
         Perms.WRITE_RESPONSE,
       ],
+      transient: true,
+      sensitive: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -2226,6 +2574,7 @@ export class NetworkClientStatusControl extends Characteristic {
     super('Network Client Status Control', NetworkClientStatusControl.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -2243,6 +2592,8 @@ export class NFCAccessControlPoint extends Characteristic {
     super('NFC Access Control Point', NFCAccessControlPoint.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+      sensitive: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -2508,6 +2859,7 @@ export class PeriodicSnapshotsActive extends Characteristic {
       format: Formats.UINT8,
       perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       validValues: [0, 1],
+      adminOnlyAccess: [Access.WRITE],
     })
     this.value = this.getDefaultValue()
   }
@@ -2769,6 +3121,7 @@ export class ProximityControlEnabled extends Characteristic {
     super('Proximity Control Enabled', ProximityControlEnabled.UUID, {
       format: Formats.BOOL,
       perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+      adminOnlyAccess: [Access.WRITE],
     })
     this.value = this.getDefaultValue()
   }
@@ -2828,6 +3181,7 @@ export class RecordingAudioActive extends Characteristic {
         Perms.TIMED_WRITE,
       ],
       validValues: [0, 1],
+      adminOnlyAccess: [Access.WRITE],
     })
     this.value = this.getDefaultValue()
   }
@@ -3088,6 +3442,23 @@ export class RouterStatus extends Characteristic {
 Characteristic.RouterStatus = RouterStatus
 
 /**
+ * Characteristic "RTP Streaming Control"
+ */
+export class RTPStreamingControl extends Characteristic {
+  public static readonly UUID: string = '00008045-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('RTP Streaming Control', RTPStreamingControl.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.RTPStreamingControl = RTPStreamingControl
+
+/**
  * Characteristic "Saturation"
  */
 export class Saturation extends Characteristic {
@@ -3283,6 +3654,22 @@ export class SelectedSleepConfiguration extends Characteristic {
 Characteristic.SelectedSleepConfiguration = SelectedSleepConfiguration
 
 /**
+ * Characteristic "Sensor UUID"
+ */
+export class SensorUUID extends Characteristic {
+  public static readonly UUID: string = '0000805B-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Sensor UUID', SensorUUID.UUID, {
+      format: Formats.DATA,
+      perms: [Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.SensorUUID = SensorUUID
+
+/**
  * Characteristic "Serial Number"
  */
 export class SerialNumber extends Characteristic {
@@ -3387,6 +3774,7 @@ export class SetupDataStreamTransport extends Characteristic {
     super('Setup Data Stream Transport', SetupDataStreamTransport.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -3403,6 +3791,8 @@ export class SetupEndpoints extends Characteristic {
     super('Setup Endpoints', SetupEndpoints.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+      transient: true,
+      sensitive: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -3420,6 +3810,7 @@ export class SetupTransferTransport extends Characteristic {
     super('Setup Transfer Transport', SetupTransferTransport.UUID, {
       format: Formats.TLV8,
       perms: [Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
     })
     this.value = this.getDefaultValue()
   }
@@ -3797,6 +4188,28 @@ export class StatusTampered extends Characteristic {
 Characteristic.StatusTampered = StatusTampered
 
 /**
+ * Characteristic "Streaming Enabled"
+ */
+export class StreamingEnabled extends Characteristic {
+  public static readonly UUID: string = '00008041-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Streaming Enabled', StreamingEnabled.UUID, {
+      format: Formats.BOOL,
+      perms: [
+        Perms.NOTIFY,
+        Perms.PAIRED_READ,
+        Perms.PAIRED_WRITE,
+        Perms.TIMED_WRITE,
+      ],
+      adminOnlyAccess: [Access.WRITE],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.StreamingEnabled = StreamingEnabled
+
+/**
  * Characteristic "Streaming Status"
  */
 export class StreamingStatus extends Characteristic {
@@ -3878,6 +4291,22 @@ export class SupportedAudioStreamConfiguration extends Characteristic {
   }
 }
 Characteristic.SupportedAudioStreamConfiguration = SupportedAudioStreamConfiguration
+
+/**
+ * Characteristic "Supported Audio Stream Tiers"
+ */
+export class SupportedAudioStreamTiers extends Characteristic {
+  public static readonly UUID: string = '00008044-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Supported Audio Stream Tiers', SupportedAudioStreamTiers.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.SupportedAudioStreamTiers = SupportedAudioStreamTiers
 
 /**
  * Characteristic "Supported Camera Recording Configuration"
@@ -4105,6 +4534,22 @@ export class SupportedVideoStreamConfiguration extends Characteristic {
   }
 }
 Characteristic.SupportedVideoStreamConfiguration = SupportedVideoStreamConfiguration
+
+/**
+ * Characteristic "Supported Video Stream Tiers"
+ */
+export class SupportedVideoStreamTiers extends Characteristic {
+  public static readonly UUID: string = '00008043-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('Supported Video Stream Tiers', SupportedVideoStreamTiers.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.SupportedVideoStreamTiers = SupportedVideoStreamTiers
 
 /**
  * Characteristic "Swing Mode"
@@ -4964,6 +5409,145 @@ export class WaterLevel extends Characteristic {
   }
 }
 Characteristic.WaterLevel = WaterLevel
+
+/**
+ * Characteristic "WebRTC Number Of Active Sessions"
+ */
+export class WebRTCNumberOfActiveSessions extends Characteristic {
+  public static readonly UUID: string = '00008057-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('WebRTC Number Of Active Sessions', WebRTCNumberOfActiveSessions.UUID, {
+      format: Formats.UINT8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+      minValue: 0,
+      maxValue: 255,
+      minStep: 1,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.WebRTCNumberOfActiveSessions = WebRTCNumberOfActiveSessions
+
+/**
+ * Characteristic "WebRTC Provide Answer"
+ */
+export class WebRTCProvideAnswer extends Characteristic {
+  public static readonly UUID: string = '00008054-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('WebRTC Provide Answer', WebRTCProvideAnswer.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.WebRTCProvideAnswer = WebRTCProvideAnswer
+
+/**
+ * Characteristic "WebRTC Reoffer"
+ */
+export class WebRTCReoffer extends Characteristic {
+  public static readonly UUID: string = '00008058-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('WebRTC Reoffer', WebRTCReoffer.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+      sensitive: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.WebRTCReoffer = WebRTCReoffer
+
+/**
+ * Characteristic "WebRTC Solicit Offer"
+ */
+export class WebRTCSolicitOffer extends Characteristic {
+  public static readonly UUID: string = '00008053-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('WebRTC Solicit Offer', WebRTCSolicitOffer.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+      sensitive: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.WebRTCSolicitOffer = WebRTCSolicitOffer
+
+/**
+ * Characteristic "WebRTC Streaming Control"
+ */
+export class WebRTCStreamingControl extends Characteristic {
+  public static readonly UUID: string = '00008056-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('WebRTC Streaming Control', WebRTCStreamingControl.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.WebRTCStreamingControl = WebRTCStreamingControl
+
+/**
+ * Characteristic "WebRTC Supported Audio Stream Tiers"
+ */
+export class WebRTCSupportedAudioStreamTiers extends Characteristic {
+  public static readonly UUID: string = '0000805A-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('WebRTC Supported Audio Stream Tiers', WebRTCSupportedAudioStreamTiers.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.WebRTCSupportedAudioStreamTiers = WebRTCSupportedAudioStreamTiers
+
+/**
+ * Characteristic "WebRTC Supported Video Stream Tiers"
+ */
+export class WebRTCSupportedVideoStreamTiers extends Characteristic {
+  public static readonly UUID: string = '00008059-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('WebRTC Supported Video Stream Tiers', WebRTCSupportedVideoStreamTiers.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.NOTIFY, Perms.PAIRED_READ],
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.WebRTCSupportedVideoStreamTiers = WebRTCSupportedVideoStreamTiers
+
+/**
+ * Characteristic "WebRTC Update Session"
+ */
+export class WebRTCUpdateSession extends Characteristic {
+  public static readonly UUID: string = '0000805C-0000-1000-8000-0026BB765291'
+
+  constructor() {
+    super('WebRTC Update Session', WebRTCUpdateSession.UUID, {
+      format: Formats.TLV8,
+      perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+      transient: true,
+      sensitive: true,
+    })
+    this.value = this.getDefaultValue()
+  }
+}
+Characteristic.WebRTCUpdateSession = WebRTCUpdateSession
 
 /**
  * Characteristic "Wi-Fi Capabilities"

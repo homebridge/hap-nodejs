@@ -9,6 +9,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AvahiAdvertiser, BonjourHAPAdvertiser, CiaoAdvertiser, DBusInvokeError, PairingFeatureFlag, ResolvedAdvertiser, StatusFlag } from './Advertiser.js'
 import { AccessoryInfo } from './model/AccessoryInfo.js'
 
+/* The ciao rows here hold what the real library does, advertisers sharing one responder and a destroyed service reading destroyed, and none of them
+ * advertises, which is why this file takes the real library over the mock every other suite gets. The suite's setup file imports the definitions, whose
+ * graph evaluates the advertisers over the mock before this file's unmock is in place. The module registry is reset first, which is why this file's import
+ * evaluates them over the real library. The reset also gives this file a store of its own with no temporary directory, which is why no row here saves a
+ * record.
+ */
+vi.hoisted(() => vi.resetModules())
+vi.unmock('@homebridge/ciao')
+
 type InvokeHandler = (msg: any) => unknown
 
 const buses: { connection: EventEmitter, invoke: Mock }[] = []
@@ -108,6 +117,28 @@ describe('CiaoAdvertiser destroy', () => {
 
     expect(destroyService).toHaveBeenCalledTimes(1)
     expect(shutdown).toHaveBeenCalledTimes(1)
+  })
+
+  it('should release the shared responder when the destroy of its service rejects, and reject its own destroy with that failure', async () => {
+    const advertiser = new CiaoAdvertiser(accessoryInfo('AA:BB:CC:DD:EE:04', 'Destroy Test Four'))
+    const service = (advertiser as any).advertisedService
+    const failure = new Error('The service could not send its goodbye.')
+    const destroyService = vi.spyOn(service, 'destroy').mockRejectedValue(failure)
+    const shutdown = vi.spyOn((advertiser as any).responder, 'shutdown')
+
+    try {
+      await expect(advertiser.destroy()).rejects.toBe(failure)
+
+      expect(shutdown).toHaveBeenCalledTimes(1)
+
+      await expect(advertiser.destroy()).rejects.toBe(failure)
+
+      expect(destroyService).toHaveBeenCalledTimes(1)
+      expect(shutdown).toHaveBeenCalledTimes(1)
+    } finally {
+      destroyService.mockRestore()
+      await service.destroy()
+    }
   })
 })
 

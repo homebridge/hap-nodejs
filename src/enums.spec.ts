@@ -11,6 +11,7 @@ const IGNORED = [
   'test-utils/',
   'lib/definitions/generate-definitions.ts',
   'lib/definitions/generator-configuration.ts',
+  'lib/definitions/generator-spans.ts',
 ]
 
 function listModules(): string[] {
