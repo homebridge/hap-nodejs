@@ -3278,7 +3278,13 @@ export class CameraController extends EventEmitter implements SerializableContro
       this.reporter?.holdProblems()
     }
 
-    for (const streamManagementState of serialized.streamManagements) {
+    // A stored state whose stream managements are no array restores no stream, and an entry that is no object is passed over, which leaves the rest of the
+    // state to be restored below.
+    const streamManagementStates = Array.isArray(serialized.streamManagements)
+      ? serialized.streamManagements.filter(isPlainObject)
+      : []
+
+    for (const streamManagementState of streamManagementStates) {
       const streamManagement = this.streamManagements[streamManagementState.id]
       if (streamManagement) {
         streamManagement.deserialize(streamManagementState)
