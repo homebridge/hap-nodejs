@@ -73,7 +73,7 @@ import { ControllerStorage } from './model/ControllerStorage.js'
 import { HAPStorage } from './model/HAPStorage.js'
 import { IdentifierCache } from './model/IdentifierCache.js'
 import { RecordingProvisioning } from './model/RecordingProvisioning.js'
-import { Service } from './Service.js'
+import { Service, ServiceEventTypes } from './Service.js'
 import { AccessControlManagement } from './tv/AccessControlManagement.js'
 import { EventedHTTPServer, HAPConnection, HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
@@ -572,6 +572,36 @@ describe('Accessory', () => {
         expect(outcomeOf(() => data.updateValue('AQEE', { omitEventUpdate: true }))).toEqual({ asked: 1, raised: 1 })
         expect(outcomeOf(() => data.updateValue('AQEE'))).toEqual({ asked: 0, raised: 0 })
         expect(outcomeOf(() => brightness.updateValue(40))).toEqual({ asked: 0, raised: 0 })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('a removed service draws a configuration change from the service that linked it alone and increments the configuration number once', () => {
+      vi.useFakeTimers()
+
+      try {
+        const light = new Accessory('Light', uuid.generate('configuration of a removed service'))
+        const removed = light.addService(Service.Switch, 'Switch')
+        const linking = light.addService(Service.Lightbulb, 'Light')
+        light.addService(Service.Outlet, 'Outlet')
+        linking.addLinkedService(removed)
+
+        const updateAdvertisement = setUp(light)
+        const configVersion = light._accessoryInfo!.getConfigVersion()
+        const reporting: Service[] = []
+
+        for (const service of light.services) {
+          service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, () => reporting.push(service))
+        }
+
+        vi.advanceTimersByTime(1000) // the update queued by adding the services changes nothing
+        light.removeService(removed)
+        expect(reporting).toEqual([linking])
+
+        vi.advanceTimersByTime(1000)
+        expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
+        expect(updateAdvertisement).toHaveBeenCalledTimes(1)
       } finally {
         vi.useRealTimers()
       }

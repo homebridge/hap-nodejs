@@ -631,27 +631,34 @@ export class Service extends EventEmitter {
    * Any currently active primary service will be reset to be not primary.
    * This will happen immediately, if the service was already added to an accessory, or later
    * when the service gets added to an accessory.
+   * Only a moved flag is reported as a configuration change: where the flag already holds the value given, nothing is reported.
    *
    * @param isPrimary - optional boolean (default true) if the service should be the primary service
    */
   public setPrimaryService(isPrimary = true): void {
-    this.isPrimaryService = isPrimary
-    this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
+    if (isPrimary !== this.isPrimaryService) {
+      this.isPrimaryService = isPrimary
+      this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
+    }
   }
 
   /**
-   * Marks the service as hidden
+   * Marks the service as hidden.
+   * Only a moved flag is reported as a configuration change: where the flag already holds the value given, nothing is reported.
    *
    * @param isHidden - optional boolean (default true) if the service should be marked hidden
    */
   public setHiddenService(isHidden = true): void {
-    this.isHiddenService = isHidden
-    this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
+    if (isHidden !== this.isHiddenService) {
+      this.isHiddenService = isHidden
+      this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
+    }
   }
 
   /**
    * Adds a new link to the specified service. The service MUST be already added to
-   * the SAME accessory.
+   * the SAME accessory. Only a new link is reported as a configuration change: a
+   * service this service already links stays linked and nothing is reported.
    *
    * @param service - The service this service should link to
    */
@@ -659,12 +666,13 @@ export class Service extends EventEmitter {
     // TODO: Add a check if the service is on the same accessory.
     if (!this.linkedServices.includes(service)) {
       this.linkedServices.push(service)
+      this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
     }
-    this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
   }
 
   /**
-   * Removes a link to the specified service which was previously added with {@link addLinkedService}
+   * Removes a link to the specified service which was previously added with {@link addLinkedService}.
+   * Only a removed link is reported as a configuration change: for a service this service does not link, nothing is reported.
    *
    * @param service - Previously linked service
    */
@@ -672,8 +680,8 @@ export class Service extends EventEmitter {
     const index = this.linkedServices.indexOf(service)
     if (index !== -1) {
       this.linkedServices.splice(index, 1)
+      this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
     }
-    this.emit(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE)
   }
 
   public removeCharacteristic(characteristic: Characteristic): void {
