@@ -1335,18 +1335,23 @@ export class RecordingManagement {
     // A management without the options has no configuration to select. It reads neither the stored hash nor the stored selection, which a camera that
     // gave the options before leaves, and restores the rest of the state below.
     if (supportedConfiguration) {
-      // we only restore the `selectedConfiguration` if our supported configuration hasn't changed.
-      const currentConfigurationHash = this.computeConfigurationHash(supportedConfiguration, serialized.configurationHash.algorithm)
+      // We only restore the `selectedConfiguration` if our supported configuration hasn't changed. A stored hash that is missing, names another algorithm
+      // or holds anything but the current hash reads as a changed configuration, which drops the selection and restores the rest of the state below.
+      const currentConfigurationHash = this.computeConfigurationHash(supportedConfiguration, 'sha256')
+      const { algorithm, hash }: Partial<RecordingManagementState['configurationHash']> = serialized.configurationHash ?? {}
+      const hashMatch = algorithm === 'sha256' && hash === currentConfigurationHash
 
       hksvDebug('deserialize: hasSavedSelectedConfig=%s savedHash=%s currentHash=%s hashMatch=%s recordingActive=%s',
         !!serialized.selectedConfiguration,
-        serialized.configurationHash?.hash?.slice(0, 12),
+        typeof hash === 'string'
+          ? hash.slice(0, 12)
+          : hash,
         currentConfigurationHash.slice(0, 12),
-        currentConfigurationHash === serialized.configurationHash?.hash,
+        hashMatch,
         state.recordingActive)
 
       if (serialized.selectedConfiguration) {
-        if (currentConfigurationHash === serialized.configurationHash.hash) {
+        if (hashMatch) {
           this.selectedConfiguration = {
             base64: serialized.selectedConfiguration,
             parsed: this.parseSelectedConfiguration(serialized.selectedConfiguration),

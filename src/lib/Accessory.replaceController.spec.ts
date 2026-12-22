@@ -912,9 +912,7 @@ describe('Accessory.replaceController', () => {
         accessories: {
           [unreadable.UUID]: [
             {
-              controllerData: {
-                data: { streamManagements: 5 },
-              },
+              controllerData: { data: null },
               type: 'camera',
             },
           ],

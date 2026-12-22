@@ -1196,6 +1196,114 @@ describe('camera controller characterization', () => {
         },
       })
     })
+
+    // The state a camera switched off with a recording configuration selected stores.
+    function storedState(): CameraControllerState {
+      const state = configured().serialize()!
+
+      return {
+        ...state,
+        operatingMode: { ...state.operatingMode!, homeKitCameraActive: false },
+        recordingManagement: { ...state.recordingManagement!, selectedConfiguration: SELECTED_CONFIGURATION },
+      }
+    }
+
+    // What a camera stores once its accessory's storage has restored the given state over it, as the disk holds that state, and the warnings the restore printed.
+    function restoredOver(data: unknown): { state: CameraControllerState, warnings: unknown[][] } {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const storage = new ControllerStorage(new Accessory('Camera', uuid.generate('camera-characterization-partial')))
+      const camera = configured()
+      storage.trackController(camera)
+
+      // @ts-expect-error: private access
+      storage.init([
+        {
+          type: 'camera',
+          controllerData: {
+            data: JSON.parse(JSON.stringify(data)),
+          },
+        },
+      ])
+
+      return {
+        state: camera.serialize()!,
+        warnings: warn.mock.calls,
+      }
+    }
+
+    it.each([
+      {
+        label: 'absent',
+        streamManagements: undefined,
+        active: [true, true],
+      },
+      {
+        label: 'null',
+        streamManagements: null,
+        active: [true, true],
+      },
+      {
+        label: 'an object',
+        streamManagements: {
+          1: { id: 1, active: false },
+        },
+        active: [true, true],
+      },
+      {
+        label: 'a null entry beside a whole one',
+        streamManagements: [
+          null,
+          { id: 1, active: false },
+        ],
+        active: [true, false],
+      },
+    ])('restores the operating mode and the selected configuration of a stored state whose stream managements are $label', ({ streamManagements, active }) => {
+      const { state, warnings } = restoredOver({
+        ...storedState(),
+        streamManagements,
+      })
+
+      expect(warnings).toEqual([])
+      expect(state.operatingMode!.homeKitCameraActive).toBe(false)
+      expect(state.recordingManagement!.selectedConfiguration).toBe(SELECTED_CONFIGURATION)
+      expect(state.streamManagements.map(stream => stream.active)).toEqual(active)
+    })
+
+    it.each([
+      {
+        label: 'is absent',
+        change: () => undefined,
+      },
+      {
+        label: 'is null',
+        change: () => null,
+      },
+      {
+        label: 'names an unknown algorithm',
+        change: (hash: string) => ({ algorithm: 'unknown', hash }),
+      },
+      {
+        label: 'names a number as its algorithm',
+        change: (hash: string) => ({ algorithm: 256, hash }),
+      },
+      {
+        label: 'holds a number as its hash',
+        change: () => ({ algorithm: 'sha256', hash: 256 }),
+      },
+    ])('restores the operating mode and drops the selected configuration of a stored state whose configuration hash $label', ({ change }) => {
+      const stored = storedState()
+      const { state, warnings } = restoredOver({
+        ...stored,
+        recordingManagement: {
+          ...stored.recordingManagement!,
+          configurationHash: change(stored.recordingManagement!.configurationHash.hash),
+        },
+      })
+
+      expect(warnings).toEqual([])
+      expect(state.operatingMode!.homeKitCameraActive).toBe(false)
+      expect(state.recordingManagement!.selectedConfiguration).toBeUndefined()
+    })
   })
 
   describe('reset and unpair', () => {
@@ -1366,9 +1474,7 @@ describe('camera controller characterization', () => {
       storage.init([
         {
           type: 'camera',
-          controllerData: {
-            data: { recordingManagement: {} },
-          },
+          controllerData: { data: null },
         },
       ])
 
