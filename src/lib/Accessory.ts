@@ -1350,8 +1350,8 @@ export class Accessory extends EventEmitter {
 
   /**
    * Searches this accessory for the first characteristic whose permissions HomeKit would reject, ignoring any bridged accessories (each one is asked
-   * about itself). The permissions are read from the model on every call rather than remembered, because a plugin can assign `props.perms` directly at
-   * any time, which reaches neither {@link Characteristic.setProps} nor any event.
+   * about itself). The permissions are read from the model on every call rather than remembered, because a plugin written in JavaScript, or built against
+   * an earlier version of HAP-NodeJS, can assign `props.perms` directly at any time, which reaches neither {@link Characteristic.setProps} nor any event.
    *
    * @returns the offending characteristic and its service, or undefined if every characteristic on this accessory is well-formed.
    */

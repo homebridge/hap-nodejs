@@ -1494,7 +1494,7 @@ describe('Accessory', () => {
     it('blocks a standalone accessory containing invalid characteristic permissions', async () => {
       const service = accessory.addService(Service.Switch)
       const characteristic = service.getCharacteristic(Characteristic.On)
-      characteristic.props.perms = [null as unknown as Perms, Perms.NOTIFY]
+      ;(characteristic.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
       const publishInfo: PublishInfo = {
         username: serverUsername,
         pincode: '000-00-000',
@@ -2477,8 +2477,9 @@ describe('Accessory', () => {
         return response.accessories.map(served => served.aid)
       }
 
+      // The rows assign permissions directly, as a plugin written in JavaScript can, which reaches neither setProps nor any event.
       const corruptPermissions = (): void => {
-        offendingCharacteristic.props.perms = [null as unknown as Perms, Perms.NOTIFY]
+        (offendingCharacteristic.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
       }
 
       beforeEach(() => {
@@ -2541,7 +2542,7 @@ describe('Accessory', () => {
 
         const quarantinedAid = offendingAccessory.aid
         warningHandler.mockClear()
-        offendingCharacteristic.props.perms = [Perms.PAIRED_READ, Perms.NOTIFY]
+        ;(offendingCharacteristic.props as { perms: unknown }).perms = [Perms.PAIRED_READ, Perms.NOTIFY]
 
         expect(await servedAids()).toEqual([bridge.aid, validAccessory.aid, offendingAccessory.aid])
         expect(offendingAccessory.aid).toEqual(quarantinedAid)
@@ -2556,7 +2557,7 @@ describe('Accessory', () => {
         await servedAids()
         expect(enqueueSpy).toHaveBeenCalledTimes(1)
 
-        offendingCharacteristic.props.perms = [Perms.PAIRED_READ, Perms.NOTIFY]
+        ;(offendingCharacteristic.props as { perms: unknown }).perms = [Perms.PAIRED_READ, Perms.NOTIFY]
         await servedAids()
         expect(enqueueSpy).toHaveBeenCalledTimes(2)
       })
@@ -2573,7 +2574,7 @@ describe('Accessory', () => {
       })
 
       it('quarantines an accessory whose permissions cannot be JSON-serialized, without failing the request', async () => {
-        offendingCharacteristic.props.perms = [1n] as unknown as Perms[]
+        (offendingCharacteristic.props as { perms: unknown }).perms = [1n]
 
         expect(await servedAids()).toEqual([bridge.aid, validAccessory.aid])
         expect(warningHandler).toHaveBeenCalledTimes(1)
@@ -2637,7 +2638,7 @@ describe('Accessory', () => {
         expect(getHandler).not.toHaveBeenCalled()
 
         // back in the accessory database, back in reach
-        offendingCharacteristic.props.perms = [Perms.PAIRED_READ, Perms.NOTIFY]
+        ;(offendingCharacteristic.props as { perms: unknown }).perms = [Perms.PAIRED_READ, Perms.NOTIFY]
         expect((await read()).characteristics).toContainEqual({ aid: offendingAccessory.aid, iid: name.iid, value: 'Secret Name' })
       })
 
@@ -2668,7 +2669,7 @@ describe('Accessory', () => {
         await servedAids() // assigns the ids
 
         // the fault is on another characteristic, so this one is still well-formed and would take the write
-        offendingService.getCharacteristic(Characteristic.Name).props.perms = [null as unknown as Perms]
+        ;(offendingService.getCharacteristic(Characteristic.Name).props as { perms: unknown }).perms = [null]
         expect(await servedAids()).not.toContain(offendingAccessory.aid)
 
         const failed = { aid: offendingAccessory.aid, iid: offendingCharacteristic.iid, status: HAPStatus.INVALID_VALUE_IN_REQUEST }
@@ -4400,7 +4401,12 @@ describe('Accessory', () => {
 
       it.each([true, false])(
         'write-response characteristic with requesting r: %s', async (rValue) => {
-          onCharacteristic.props.perms.push(Perms.WRITE_RESPONSE)
+          onCharacteristic.setProps({
+            perms: [
+              ...onCharacteristic.props.perms,
+              Perms.WRITE_RESPONSE,
+            ],
+          })
 
           onCharacteristic.on(CharacteristicEventTypes.SET, (value, callback) => {
             expect(value).toEqual(false)
@@ -4425,7 +4431,12 @@ describe('Accessory', () => {
         })
 
       it('should return a write response of false', async () => {
-        onCharacteristic.props.perms.push(Perms.WRITE_RESPONSE)
+        onCharacteristic.setProps({
+          perms: [
+            ...onCharacteristic.props.perms,
+            Perms.WRITE_RESPONSE,
+          ],
+        })
         onCharacteristic.onSet(() => false)
 
         await testRequestResponse({
@@ -5043,7 +5054,12 @@ describe('Accessory', () => {
       it.each([false, true])(
         'timed write with timed write being required: %s', async (timedWriteRequired) => {
           if (timedWriteRequired) {
-            onCharacteristic.props.perms.push(Perms.TIMED_WRITE)
+            onCharacteristic.setProps({
+              perms: [
+                ...onCharacteristic.props.perms,
+                Perms.TIMED_WRITE,
+              ],
+            })
 
             await testRequestResponse({
               characteristics: [

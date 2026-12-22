@@ -465,7 +465,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const offending = second.addService(Service.Switch, 'Offending', 'offending').getCharacteristic(Characteristic.On)
 
       await vi.advanceTimersByTimeAsync(PASS_WAIT)
-      offending.props.perms = [null as unknown as Perms, Perms.NOTIFY]
+      ;(offending.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
 
       await read(host)
@@ -958,7 +958,9 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
       const { accessories: [first, second], host } = await run.build(legacy(), legacy())
 
-      second.addService(Service.Switch, 'Offending', 'offending').getCharacteristic(Characteristic.On).props.perms = [null as unknown as Perms, Perms.NOTIFY]
+      const offending = second.addService(Service.Switch, 'Offending', 'offending').getCharacteristic(Characteristic.On)
+
+      ;(offending.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
       await run.publish(host)
 

@@ -152,7 +152,7 @@ describe('Characteristic', () => {
       expect(warnings[0].type).toEqual(CharacteristicWarningType.ERROR_MESSAGE)
       expect(warnings[0].message).toMatch(/contains invalid permissions/)
       // An array the plugin declared is what the model carries, which is what the serving boundary quarantines the accessory over. A non-array
-      // becomes an empty array instead, because everything downstream indexes, iterates and pushes into this - see the test below.
+      // becomes an empty array instead, because everything downstream indexes and iterates this - see the test below.
       expect(characteristic.props.perms).toEqual(Array.isArray(perms)
         ? perms
         : [])
@@ -163,7 +163,7 @@ describe('Characteristic', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
 
       // A bare string is the dangerous shape: String.prototype.includes substring-matches, so `props.perms.includes(Perms.PAIRED_READ)`
-      // would answer true and silently grant read access, while `props.perms.push(...)` would throw.
+      // would answer true and silently grant read access.
       characteristic.setProps({ perms: Perms.PAIRED_READ as unknown as Perms[] })
 
       expect(Array.isArray(characteristic.props.perms)).toBe(true)
@@ -662,6 +662,156 @@ describe('Characteristic', () => {
       expect(changedMock).toHaveBeenCalledTimes(0)
       expect(warningMock).toHaveBeenCalledTimes(0)
       expect(buttonEvent.value).toEqual('0000')
+    })
+  })
+
+  // Nothing refuses such a write at runtime, where a plugin written in JavaScript, or built against an earlier version of HAP-NodeJS, makes it.
+  describe('a direct write to the properties, which the types refuse', () => {
+    it('lands where it assigns a property', () => {
+      const characteristic = createCharacteristic(Formats.INT)
+
+      // @ts-expect-error: the property is read-only
+      characteristic.props.minStep = 5
+
+      expect(characteristic.props.minStep).toBe(5)
+    })
+
+    it('lands where it changes a list', () => {
+      const characteristic = createCharacteristic(Formats.INT)
+
+      // @ts-expect-error: the list is read-only
+      characteristic.props.perms.push(Perms.NOTIFY)
+
+      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.NOTIFY])
+    })
+
+    it('lands where it assigns a list', () => {
+      const characteristic = createCharacteristic(Formats.INT)
+
+      // @ts-expect-error: the property is read-only
+      characteristic.props.perms = [Perms.NOTIFY]
+
+      expect(characteristic.props.perms).toEqual([Perms.NOTIFY])
+    })
+  })
+
+  describe('#setupAdditionalAuthorization()', () => {
+    // Each warning a characteristic gives: its type, its message and whether it is a declaration's.
+    function warningsOf(characteristic: Characteristic): unknown[][] {
+      const warnings: unknown[][] = []
+      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (type, message, _stack, declaration) => {
+        warnings.push([type, message, declaration])
+      })
+
+      return warnings
+    }
+
+    it.each([
+      { perms: 'pr', described: '"pr"' },
+      { perms: 'aa', described: '"aa"' },
+      { perms: undefined, described: 'undefined' },
+    ])('reports $described assigned to the permissions once as a declaration, sets up the handler and leaves an empty array', ({ perms, described }) => {
+      const characteristic = createCharacteristic(Formats.BOOL)
+      const warnings = warningsOf(characteristic)
+      const handler = vi.fn(() => true)
+      ;(characteristic.props as { perms: unknown }).perms = perms
+
+      characteristic.setupAdditionalAuthorization(handler)
+
+      expect(warnings).toEqual([
+        [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${described}`, true],
+      ])
+      expect(characteristic.additionalAuthorizationHandler).toBe(handler)
+      expect(characteristic.props.perms).toEqual([])
+    })
+
+    it.each([
+      {
+        label: 'the empty array setProps leaves',
+        declare: (characteristic: Characteristic) => characteristic.setProps({ perms: 'pr' as unknown as Perms[] }),
+        left: [],
+      },
+      {
+        label: 'the empty array an earlier call leaves',
+        declare: (characteristic: Characteristic) => {
+          (characteristic.props as { perms: unknown }).perms = 'pr'
+          characteristic.setupAdditionalAuthorization(() => true)
+        },
+        left: [],
+      },
+      {
+        label: 'a declared empty array',
+        declare: (characteristic: Characteristic) => characteristic.setProps({ perms: [] }),
+        left: [],
+      },
+      {
+        label: 'an array HomeKit rejects',
+        declare: (characteristic: Characteristic) => characteristic.setProps({
+          perms: [null, Perms.NOTIFY] as unknown as Perms[],
+        }),
+        left: [null, Perms.NOTIFY],
+      },
+    ])('adds nothing to $label, reports it and sets up the handler', ({ declare, left }) => {
+      const characteristic = createCharacteristic(Formats.BOOL)
+      const warnings = warningsOf(characteristic)
+      const handler = vi.fn(() => true)
+      declare(characteristic)
+      warnings.length = 0
+
+      characteristic.setupAdditionalAuthorization(handler)
+
+      expect(characteristic.additionalAuthorizationHandler).toBe(handler)
+      expect(characteristic.props.perms).toEqual(left)
+      expect(warnings).toEqual([
+        [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${JSON.stringify(left)}`, true],
+      ])
+    })
+
+    it('adds the permission once to valid permissions and reports nothing', () => {
+      const characteristic = createCharacteristic(Formats.BOOL)
+      const warnings = warningsOf(characteristic)
+
+      characteristic.setupAdditionalAuthorization(() => true)
+      characteristic.setupAdditionalAuthorization(() => true)
+
+      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
+      expect(warnings).toEqual([])
+    })
+
+    it('adds nothing to declared permissions which hold the permission', () => {
+      const characteristic = createCharacteristicWithProps({
+        format: Formats.BOOL,
+        perms: [Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION],
+      })
+
+      characteristic.setupAdditionalAuthorization(() => true)
+
+      expect(characteristic.props.perms).toEqual([Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
+    })
+
+    it('leaves the list a characteristic was given, and another characteristic given the same one, without the permission', () => {
+      const perms = [Perms.PAIRED_READ, Perms.PAIRED_WRITE]
+      const characteristic = createCharacteristicWithProps({ format: Formats.BOOL, perms })
+      const other = createCharacteristicWithProps({ format: Formats.BOOL, perms })
+
+      characteristic.setupAdditionalAuthorization(() => true)
+
+      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
+      expect(other.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE])
+      expect(perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE])
+    })
+
+    it('adds the permission where the list the characteristic was given is frozen, and sets up the handler', () => {
+      const characteristic = createCharacteristicWithProps({
+        format: Formats.BOOL,
+        perms: Object.freeze([Perms.PAIRED_READ, Perms.PAIRED_WRITE]),
+      })
+      const handler = vi.fn(() => true)
+
+      characteristic.setupAdditionalAuthorization(handler)
+
+      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
+      expect(characteristic.additionalAuthorizationHandler).toBe(handler)
     })
   })
 
@@ -1424,8 +1574,8 @@ describe('Characteristic', () => {
 
     replacement.replaceBy(original)
     replacement.setProps({ maxValue: 5 })
-    replacement.props.perms.push(Perms.PAIRED_WRITE)
-    replacement.props.validValues?.push(4)
+    ;(replacement.props.perms as Perms[]).push(Perms.PAIRED_WRITE)
+    ;(replacement.props.validValues as number[]).push(4)
 
     expect(replacement.props.maxValue).toBe(5)
     expect(original.props.maxValue).toBe(100)
