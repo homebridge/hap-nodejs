@@ -70,7 +70,7 @@
   },
   "dependencies": {
     "@homebridge/bonjour": "4.0.0",
-    "@homebridge/ciao": "1.4.2",
+    "@homebridge/ciao": "1.4.3-beta.0",
     "dbus-native": "0.16.3",
     "debug": "4.4.3",
     "werift": "0.29.4"
