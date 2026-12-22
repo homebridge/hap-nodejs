@@ -812,8 +812,7 @@ interface TransientAnswer {
 
 /* The types whose value states a camera's configuration, which the hashed representation writes where it writes `null` for every other value: a hub
  * learns a camera's capabilities and its stream tiers from these values alone. A change to one must raise the configuration number as a change to a
- * service does. Each is named by its class on `Characteristic` and read at the call, since the generated definitions attach the classes after this module
- * loads, and the names are held to the class's own: a misspelled one fails the compile.
+ * service does. Each is named by its class on `Characteristic`, and the names are held to the class's own: a misspelled one fails the compile.
  */
 const CONFIGURATION_VALUE_TYPES = [
   'CameraCapabilitiesData',
@@ -822,6 +821,27 @@ const CONFIGURATION_VALUE_TYPES = [
   'WebRTCSupportedVideoStreamTiers',
   'WebRTCSupportedAudioStreamTiers',
 ] as const satisfies readonly (keyof typeof Characteristic)[]
+
+// The UUIDs of those types, which {@link isConfigurationValueType} builds at its first call, since the generated definitions attach the classes to
+// `Characteristic` after this module loads.
+let configurationValueUUIDs: ReadonlySet<string> | undefined
+
+/**
+ * Checks that a characteristic type is one whose value states a camera's configuration, which the configuration number is hashed from.
+ *
+ * The question is asked of the UUID and never of the characteristic, because a plugin can build a characteristic from its own copy of HAP-NodeJS, which
+ * has that copy's members alone. The accessory asks it at each changed value, which is why the answer is one lookup.
+ *
+ * @param uuid - the UUID of the characteristic type to check.
+ * @returns true if the type's value states a camera's configuration.
+ *
+ * @private
+ */
+export function isConfigurationValueType(uuid: string): boolean {
+  configurationValueUUIDs ??= new Set(CONFIGURATION_VALUE_TYPES.map(name => Characteristic[name].UUID))
+
+  return configurationValueUUIDs.has(uuid)
+}
 
 /**
  * Characteristic represents a particular typed variable that can be assigned to a Service. For instance, a
@@ -3620,7 +3640,7 @@ export class Characteristic extends EventEmitter {
     return {
       'type': toShortForm(this.UUID),
       'iid': this.iid,
-      'value': CONFIGURATION_VALUE_TYPES.some(name => Characteristic[name].UUID === this.UUID)
+      'value': isConfigurationValueType(this.UUID)
         ? this.value
         : null,
       'perms': this.props.perms,

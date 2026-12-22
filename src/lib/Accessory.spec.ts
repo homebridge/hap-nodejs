@@ -1,6 +1,7 @@
 import type { Server } from 'node:net'
 import type { Mock, MockInstance } from 'vitest'
 
+import type { Deferred } from '../test-utils/settle.js'
 import type { HeldWrites } from '../test-utils/storeFixtures.js'
 import type {
   AccessoriesResponse,
@@ -73,7 +74,7 @@ import { ControllerStorage } from './model/ControllerStorage.js'
 import { HAPStorage } from './model/HAPStorage.js'
 import { IdentifierCache } from './model/IdentifierCache.js'
 import { RecordingProvisioning } from './model/RecordingProvisioning.js'
-import { Service } from './Service.js'
+import { Service, ServiceEventTypes } from './Service.js'
 import { AccessControlManagement } from './tv/AccessControlManagement.js'
 import { EventedHTTPServer, HAPConnection, HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
@@ -527,6 +528,121 @@ describe('Accessory', () => {
         vi.useRealTimers()
       }
     })
+
+    it.each([
+      ['alone', false],
+      ['bridged', true],
+    ])('a changed value that states a camera\'s configuration increments the configuration number once, one made before the server runs and one made with '
+      + 'omitEventUpdate included, and an unchanged value and another type\'s changed value ask for no pass, the accessory %s', (_, bridged) => {
+      vi.useFakeTimers()
+
+      try {
+        const camera = new Accessory('Camera', uuid.generate('configuration value'))
+        const host = bridged
+          ? new Bridge('TestBridge', uuid.generate('bridge of a configuration value'))
+          : camera
+        const passes = vi.spyOn(host, 'enqueueConfigurationUpdate')
+        const data = camera.addService(Service.CameraCapabilities, 'Capabilities').getCharacteristic(Characteristic.CameraCapabilitiesData)
+        const brightness = camera.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.Brightness)
+        // What a change asks for and what it leads to: the passes it asks for, and by how much the pass raises the number.
+        const outcomeOf = (change: () => void) => {
+          const configVersion = host._accessoryInfo!.getConfigVersion()
+          passes.mockClear()
+          change()
+          const asked = passes.mock.calls.length
+          vi.advanceTimersByTime(1000)
+
+          return { asked, raised: host._accessoryInfo!.getConfigVersion() - configVersion }
+        }
+
+        data.updateValue('AQEB')
+
+        if (bridged) {
+          host.addBridgedAccessory(camera)
+        }
+
+        setUp(host)
+        vi.advanceTimersByTime(1000) // the update queued by adding the services changes nothing
+
+        // As while a publish waits for its server.
+        expect(outcomeOf(() => data.updateValue('AQEC'))).toEqual({ asked: 1, raised: 1 })
+
+        host._server = new HAPServer(host._accessoryInfo!)
+
+        expect(outcomeOf(() => data.updateValue('AQED'))).toEqual({ asked: 1, raised: 1 })
+        expect(outcomeOf(() => data.updateValue('AQEE', { omitEventUpdate: true }))).toEqual({ asked: 1, raised: 1 })
+        expect(outcomeOf(() => data.updateValue('AQEE'))).toEqual({ asked: 0, raised: 0 })
+        expect(outcomeOf(() => brightness.updateValue(40))).toEqual({ asked: 0, raised: 0 })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('a removed service draws a configuration change from the service that linked it alone and increments the configuration number once', () => {
+      vi.useFakeTimers()
+
+      try {
+        const light = new Accessory('Light', uuid.generate('configuration of a removed service'))
+        const removed = light.addService(Service.Switch, 'Switch')
+        const linking = light.addService(Service.Lightbulb, 'Light')
+        light.addService(Service.Outlet, 'Outlet')
+        linking.addLinkedService(removed)
+
+        const updateAdvertisement = setUp(light)
+        const configVersion = light._accessoryInfo!.getConfigVersion()
+        const reporting: Service[] = []
+
+        for (const service of light.services) {
+          service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, () => reporting.push(service))
+        }
+
+        vi.advanceTimersByTime(1000) // the update queued by adding the services changes nothing
+        light.removeService(removed)
+        expect(reporting).toEqual([linking])
+
+        vi.advanceTimersByTime(1000)
+        expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
+        expect(updateAdvertisement).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('a changed value throws nothing where its characteristic comes from another copy of HAP-NodeJS, which has that copy\'s members alone', () => {
+      const camera = new Accessory('Camera', uuid.generate('configuration value of another copy'))
+      const data = camera.addService(Service.CameraCapabilities, 'Capabilities').getCharacteristic(Characteristic.CameraCapabilitiesData)
+
+      // The stand-in for such a characteristic: whether its type states a camera's configuration is a question it has no member to answer.
+      Object.defineProperty(data, 'statesConfiguration', { value: undefined })
+
+      expect(() => data.updateValue('AQEB')).not.toThrow()
+      expect(data.value).toBe('AQEB')
+    })
+
+    it('a changed value increments the configuration number once where its characteristic is of the base class and its UUID alone names a type that '
+      + 'states a camera\'s configuration', () => {
+      vi.useFakeTimers()
+
+      try {
+        const camera = new Accessory('Camera', uuid.generate('configuration value of the base class'))
+        const data = camera.addService(new Service('Capabilities', uuid.generate('service of the base class')))
+          .addCharacteristic(new Characteristic('Capabilities Data', Characteristic.CameraCapabilitiesData.UUID, {
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+          }))
+        const updateAdvertisement = setUp(camera)
+        const configVersion = camera._accessoryInfo!.getConfigVersion()
+        vi.advanceTimersByTime(1000) // the update queued by adding the service changes nothing
+        expect(camera._accessoryInfo!.getConfigVersion()).toBe(configVersion)
+
+        data.updateValue('AQEB')
+        vi.advanceTimersByTime(1000)
+        expect(camera._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
+        expect(updateAdvertisement).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
   })
 
   describe('accessory controllers', () => {
@@ -681,14 +797,14 @@ describe('Accessory', () => {
     return name
   }
 
-  // Publishes an accessory through the advertiser the suite mocks, and nothing is announced.
-  async function publish(target: Accessory, name: string): Promise<void> {
+  // Publishes an accessory through an advertiser the suite mocks, and nothing is announced.
+  async function publish(target: Accessory, name: string, advertiser = MDNSAdvertiser.BONJOUR): Promise<void> {
     if (!published.includes(target)) {
       published.push(target)
     }
 
     await target.publish({
-      advertiser: MDNSAdvertiser.BONJOUR,
+      advertiser,
       category: Categories.CAMERA,
       pincode: '031-45-154',
       username: name,
@@ -1372,6 +1488,9 @@ describe('Accessory', () => {
   })
 
   describe('publish', () => {
+    // A service HomeKit is never served: without a name it does not even get a Name characteristic.
+    const emptyService = (): Service => new Service('', uuid.generate('a service without characteristics'))
+
     it('blocks a standalone accessory containing invalid characteristic permissions', async () => {
       const service = accessory.addService(Service.Switch)
       const characteristic = service.getCharacteristic(Characteristic.On)
@@ -1404,8 +1523,7 @@ describe('Accessory', () => {
         internals._identifierCache = new IdentifierCache(serverUsername)
         internals._advertiser = advertiser
 
-        // without a name the service does not even get a Name characteristic
-        accessory.addService(new Service('', uuid.generate('a service without characteristics')))
+        accessory.addService(emptyService())
 
         expect(() => vi.advanceTimersByTime(1500)).not.toThrow()
         expect(error).toHaveBeenCalledWith(expect.stringMatching(/\[Test Accessory\].*does not have any characteristics/))
@@ -1778,6 +1896,228 @@ describe('Accessory', () => {
       })
     })
 
+    describe('a configuration change made while it waits', () => {
+      let name: string
+      let camera: Accessory
+      let held: HeldWrites
+
+      beforeEach(() => {
+        name = username(49)
+        camera = new Accessory('Camera', uuid.generate('changed while it waits'))
+        camera.addService(Service.CameraCapabilities, 'Capabilities').updateCharacteristic(Characteristic.CameraCapabilitiesData, 'AQEB')
+      })
+
+      afterEach(() => {
+        held.restore()
+        vi.useRealTimers()
+      })
+
+      /* An accessory's second publish, held at its wait for the identity record's write, which it makes only where the record changed: a new display name
+       * changes it. A second publish starts from the hash the first one stored, where a first publish raises the number whatever a row does. The clock the
+       * passes run on is faked and nothing else is, which leaves the store its own turns of the event loop. Answers the publish, and a function that reads
+       * by how much the configuration number has risen since the last run.
+       */
+      async function secondPublish(
+        target: Accessory,
+        { advertiser, sinceLastRun }: { advertiser?: MDNSAdvertiser, sinceLastRun?: () => void } = {},
+      ): Promise<{ publishing: Promise<void>, raised: () => number }> {
+        await publish(target, name)
+        await target.unpublish()
+
+        const lastRun = target._accessoryInfo!.getConfigVersion()
+
+        vi.useFakeTimers({
+          toFake: ['clearTimeout', 'setTimeout'],
+        })
+        sinceLastRun?.()
+        target.displayName = 'Renamed'
+        held = holdWrites(AccessoryInfo.persistKey(name))
+        const publishing = publish(target, name, advertiser)
+        await held.reached
+
+        return {
+          publishing,
+          raised: () => target._accessoryInfo!.getConfigVersion() - lastRun,
+        }
+      }
+
+      it.each<[string, () => void]>([
+        [
+          'an added service',
+          () => camera.addService(Service.MotionSensor, 'Motion'),
+        ],
+        [
+          'a changed value that states a camera\'s configuration',
+          () => camera.getService(Service.CameraCapabilities)!.updateCharacteristic(Characteristic.CameraCapabilitiesData, 'AQEC'),
+        ],
+      ])('should have raised the number once as the publish settles, the pass the change asked for announcing nothing: %s', async (_, change) => {
+        const { publishing, raised } = await secondPublish(camera)
+
+        change()
+        held.release()
+        await publishing
+
+        expect(raised()).toBe(1)
+
+        const updateAdvertisement = vi.spyOn(camera._advertiser!, 'updateAdvertisement')
+        vi.advanceTimersByTime(1000)
+
+        expect(raised()).toBe(1)
+        expect(updateAdvertisement).not.toHaveBeenCalled()
+      })
+
+      it.each<[string, (bridge: Bridge, light: Accessory) => void]>([
+        [
+          'a service added to a bridged accessory',
+          (_, light) => light.addService(Service.MotionSensor, 'Motion'),
+        ],
+        [
+          'an added bridged accessory',
+          (bridge) => {
+            const other = new Accessory('Other', uuid.generate('bridged while it waits'))
+            other.addService(Service.Switch, 'Other')
+            bridge.addBridgedAccessory(other)
+          },
+        ],
+        [
+          'a removed bridged accessory',
+          (bridge, light) => bridge.removeBridgedAccessory(light),
+        ],
+      ])('should have raised a bridge\'s number once as its publish settles, where the pass the change asked for came due in the wait: %s', async (_, change) => {
+        const bridge = new Bridge('Bridge', uuid.generate('a bridge changed while it waits'))
+        const light = new Accessory('Light', uuid.generate('bridged before it waits'))
+
+        light.addService(Service.Lightbulb, 'Light')
+        bridge.addBridgedAccessory(light)
+
+        const { publishing, raised } = await secondPublish(bridge)
+
+        change(bridge, light)
+        vi.advanceTimersByTime(1000)
+
+        expect(raised()).toBe(0)
+
+        held.release()
+        await publishing
+
+        expect(raised()).toBe(1)
+
+        vi.advanceTimersByTime(1000)
+
+        expect(raised()).toBe(1)
+      })
+
+      it('should raise the number once in all with a change made since the last run', async () => {
+        const { publishing, raised } = await secondPublish(camera, {
+          sinceLastRun: () => camera.addService(Service.Switch, 'Since the last run'),
+        })
+
+        camera.addService(Service.MotionSensor, 'Motion')
+        held.release()
+        await publishing
+        vi.advanceTimersByTime(1000)
+
+        expect(raised()).toBe(1)
+      })
+
+      it('should be in the number the first advertisement carries', async () => {
+        const { publishing, raised } = await secondPublish(camera, { advertiser: MDNSAdvertiser.CIAO })
+        const createTxt = vi.spyOn(CiaoAdvertiser, 'createTxt')
+
+        try {
+          camera.addService(Service.MotionSensor, 'Motion')
+          held.release()
+          await publishing
+
+          expect(raised()).toBe(1)
+          expect(createTxt.mock.results[0].value).toMatchObject({
+            'c#': camera._accessoryInfo!.getConfigVersion(),
+          })
+        } finally {
+          createTxt.mockRestore()
+        }
+      })
+
+      it('should leave the number as it stands where nothing changed', async () => {
+        const { publishing, raised } = await secondPublish(camera)
+
+        held.release()
+        await publishing
+        const updateAdvertisement = vi.spyOn(camera._advertiser!, 'updateAdvertisement')
+        vi.advanceTimersByTime(1000)
+
+        expect(raised()).toBe(0)
+        expect(updateAdvertisement).not.toHaveBeenCalled()
+      })
+
+      it('should raise and save nothing, and leave no pass armed, where an unpublish came in the wait as well', async () => {
+        const { publishing, raised } = await secondPublish(camera)
+        const save = vi.spyOn(camera._accessoryInfo!, 'save')
+
+        camera.addService(Service.MotionSensor, 'Motion')
+        const unpublishing = camera.unpublish()
+        held.release()
+        await Promise.all([publishing, unpublishing])
+
+        expect(raised()).toBe(0)
+        expect(save).not.toHaveBeenCalled()
+        expect(camera._advertiser).toBeUndefined()
+        expect(vi.getTimerCount()).toBe(0)
+      })
+
+      it('should reject the publish, with no advertiser and no server, where it adds a service with no characteristics, and publish once that is gone', async () => {
+        const { publishing } = await secondPublish(camera)
+        const empty = camera.addService(emptyService())
+
+        held.release()
+
+        await expect(publishing).rejects.toThrow(/does not have any characteristics/)
+        expect([camera._advertiser, camera._server]).toEqual([undefined, undefined])
+
+        camera.removeService(empty)
+        await publish(camera, name)
+
+        expect(camera._advertiser).toBeDefined()
+        expect(camera._server).toBeDefined()
+      })
+    })
+
+    it('should reject over a service with no characteristics that stands at the call, with no advertiser and no server', async () => {
+      const target = new Accessory('Empty', uuid.generate('empty at the call'))
+      target.addService(emptyService())
+
+      await expect(publish(target, username(50))).rejects.toThrow(/does not have any characteristics/)
+      expect([target._advertiser, target._server]).toEqual([undefined, undefined])
+    })
+
+    it('should raise nothing and ask for no pass of its own at a second publish of an unchanged accessory', async () => {
+      const name = username(51)
+      const target = new Accessory('Unchanged', uuid.generate('unchanged since its last run'))
+      await publish(target, name)
+      await target.unpublish()
+
+      const lastRun = target._accessoryInfo!.getConfigVersion()
+      await publish(target, name)
+
+      expect(target._accessoryInfo!.getConfigVersion()).toBe(lastRun)
+      // @ts-expect-error: private access
+      expect(target.configurationChangeDebounceTimeout).toBeUndefined()
+    })
+
+    it('should raise the number where another version of HAP-NodeJS stored the record', async () => {
+      const name = username(52)
+      const key = AccessoryInfo.persistKey(name)
+      const target = new Accessory('Updated', uuid.generate('published by another version'))
+      await publish(target, name)
+      await target.unpublish()
+
+      const stored = JSON.parse(storedText(key)!) as { configVersion: number }
+      await HAPStorage.storage().setItem(key, { ...stored, lastFirmwareVersion: '0.0.1' })
+      await publish(target, name)
+
+      expect(target._accessoryInfo!.getConfigVersion()).toBe(stored.configVersion + 1)
+    })
+
     describe('a configuration change that is still pending at destroy', () => {
       // an advertiser whose goodbye takes longer than the one second the configuration update waits
       function publishedWithSlowAdvertiser(): { updateAdvertisement: Mock } {
@@ -1830,6 +2170,165 @@ describe('Accessory', () => {
         await vi.advanceTimersByTimeAsync(5000)
         await destroyed
       })
+    })
+
+    describe('while an unpublish ends its advertisement', () => {
+      let name: string
+      let target: Accessory
+      let ending: Deferred
+      let end: MockInstance
+      let updateAdvertisement: MockInstance
+
+      // A published accessory whose advertisement ends only once the row settles its end, its advertiser refusing an update as one that is ending does.
+      beforeEach(async () => {
+        name = username(53)
+        target = new Accessory('Unpublished', uuid.generate('an advertisement that takes its time to end'))
+        await publish(target, name)
+        ending = deferred()
+        end = vi.spyOn(target._advertiser!, 'destroy').mockReturnValue(ending.promise)
+        updateAdvertisement = vi.spyOn(target._advertiser!, 'updateAdvertisement').mockImplementation(() => {
+          throw new Error('Cannot update destroyed service!')
+        })
+      })
+
+      afterEach(() => {
+        ending.resolve()
+        vi.useRealTimers()
+        vi.restoreAllMocks()
+      })
+
+      // Settles once the records are saved and every call that waits for nothing else has settled.
+      async function recordsSaved(): Promise<void> {
+        await HAPStorage.storage().idle()
+        await settle()
+      }
+
+      it('should end it once and settle with that end, the accessory left with no advertiser', async () => {
+        const settled = vi.fn()
+        const unpublishing = target.unpublish().then(settled)
+        await recordsSaved()
+
+        expect(end).toHaveBeenCalledOnce()
+        expect(settled).not.toHaveBeenCalled()
+
+        ending.resolve()
+        await unpublishing
+
+        expect(end).toHaveBeenCalledOnce()
+        expect(target._advertiser).toBeUndefined()
+      })
+
+      it('should leave a publish begun meanwhile the advertiser it made, and announce a later change on it', async () => {
+        vi.useFakeTimers({
+          toFake: ['clearTimeout', 'setTimeout'],
+        })
+
+        const ended = target._advertiser
+        const unpublishing = target.unpublish()
+        await publish(target, name)
+        const own = target._advertiser
+        const ownEnd = vi.spyOn(own!, 'destroy')
+
+        ending.resolve()
+        await unpublishing
+
+        expect(own).toBeInstanceOf(BonjourHAPAdvertiser)
+        expect(own).not.toBe(ended)
+        expect(target._advertiser).toBe(own)
+        expect(ownEnd).not.toHaveBeenCalled()
+
+        const announced = vi.spyOn(own!, 'updateAdvertisement')
+        target.addService(Service.MotionSensor, 'Motion')
+        vi.advanceTimersByTime(1000)
+
+        expect(announced).toHaveBeenCalledOnce()
+        expect(updateAdvertisement).not.toHaveBeenCalled()
+      })
+
+      it.each(['destroy', 'unpublish'] as const)('should run a configuration pass that comes due in the wait of %s over nothing, printing nothing', async (call) => {
+        vi.useFakeTimers({
+          toFake: ['clearTimeout', 'setTimeout'],
+        })
+
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const record = target._accessoryInfo!
+        const configVersion = record.getConfigVersion()
+        const made = target[call]()
+        const added = target.addService(Service.MotionSensor, 'Motion')
+
+        vi.advanceTimersByTime(1000)
+
+        expect(updateAdvertisement).not.toHaveBeenCalled()
+        expect(error).not.toHaveBeenCalled()
+        expect(record.getConfigVersion()).toBe(configVersion)
+        // a pass that reads the configuration assigns an ID to what was added since the last one
+        expect(added.iid).toBeNull()
+
+        ending.resolve()
+        await made
+      })
+
+      it.each(['destroy', 'unpublish'] as const)('should settle a call of %s made meanwhile before that end', async (call) => {
+        const first = vi.fn()
+        const second = vi.fn()
+        const unpublishing = target.unpublish().then(first)
+        const made = target[call]().then(second)
+        await recordsSaved()
+
+        expect(second).toHaveBeenCalledOnce()
+        expect(first).not.toHaveBeenCalled()
+
+        ending.resolve()
+        await Promise.all([made, unpublishing])
+
+        expect(end).toHaveBeenCalledOnce()
+      })
+
+      it('should resolve an unpublish made after one whose advertisement failed to end', async () => {
+        const failure = new Error('The goodbye could not be sent.')
+        ending.reject(failure)
+
+        await expect(target.unpublish()).rejects.toBe(failure)
+        await expect(target.unpublish()).resolves.toBeUndefined()
+        expect(end).toHaveBeenCalledOnce()
+      })
+    })
+
+    it.each(['destroy', 'unpublish'] as const)('should announce nothing and print no failure where a pass\'s own warning has a listener call %s', async (call) => {
+      // The clock is faked before the accessories are made, as each arms a pass of its own.
+      vi.useFakeTimers({
+        toFake: ['clearTimeout', 'setTimeout'],
+      })
+      const bridge = new Bridge('Bridge', uuid.generate('taken off the network inside a pass'))
+      const light = new Accessory('Light', uuid.generate('warned of inside a pass'))
+      const on = light.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.On)
+      bridge.addBridgedAccessory(light)
+      await publish(bridge, username(54))
+      vi.advanceTimersByTime(1000)
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const updateAdvertisement = vi.spyOn(bridge._advertiser!, 'updateAdvertisement')
+      const record = bridge._accessoryInfo!
+      const configVersion = record.getConfigVersion()
+      let made: Promise<void> | undefined
+
+      try {
+        light.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, () => {
+          made = bridge[call]()
+        })
+        ;(on.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
+        bridge.addService(Service.MotionSensor, 'Motion')
+        vi.advanceTimersByTime(1000)
+
+        expect(made).toBeDefined()
+        expect(updateAdvertisement).not.toHaveBeenCalled()
+        expect(record.getConfigVersion()).toBe(configVersion)
+        expect(error.mock.calls.filter(([line]) => String(line).includes('was not announced'))).toEqual([])
+
+        await made
+      } finally {
+        error.mockRestore()
+        vi.useRealTimers()
+      }
     })
 
     describe('event registrations of removed services and characteristics', () => {
@@ -3205,6 +3704,43 @@ describe('Accessory', () => {
         expect(info.isPaired(thirdUsername)).toBe(true)
         expect(answer.mock.calls).toEqual([[]])
         expect(paired).toHaveBeenCalledOnce()
+      })
+
+      it.each<[string, (answer: Mock) => void]>([
+        [
+          'the last pairing\'s removal',
+          // @ts-expect-error: private access
+          answer => accessory.handleRemovePairing(connection, clientUsername0, answer),
+        ],
+        [
+          'pair-setup',
+          // @ts-expect-error: private access
+          answer => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
+        ],
+      ])('should update no advertiser and print nothing for %s whose save lands while an unpublish sends its goodbye', async (_, change) => {
+        const sendGoodbye = goodbyeHeld()
+        const held = holdWrites(key)
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const answer = vi.fn()
+        let unpublished: Promise<void> | undefined
+
+        try {
+          change(answer)
+          await held.reached
+          unpublished = accessory.unpublish()
+          held.release()
+          await HAPStorage.storage().settled(key)
+          await settle()
+
+          expect(answer).toHaveBeenCalledOnce()
+          expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+          expect(error).not.toHaveBeenCalled()
+          expect(console.warn).not.toHaveBeenCalled()
+        } finally {
+          sendGoodbye()
+          held.restore()
+          await unpublished
+        }
       })
 
       it('should answer two admins each removing its own pairing at once over one held write, telling UNPAIRED, clearing the provisioning and resetting '

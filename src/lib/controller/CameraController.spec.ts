@@ -1071,6 +1071,17 @@ describe('CameraController', () => {
       return camera
     }
 
+    // The accessory's debounce of a configuration pass, one second, and a margin past it.
+    async function passRun(): Promise<void> {
+      await new Promise(resolve => setTimeout(resolve, 1100))
+    }
+
+    // Whether the accessory has a configuration pass queued.
+    function passQueued(accessory: Accessory): boolean {
+      // @ts-expect-error: private access
+      return accessory.configurationChangeDebounceTimeout !== undefined
+    }
+
     // Each characteristic of a numbered accessory: its type, the value it holds and the value its hashed representation writes.
     function hashedValuesOf(camera: CameraController): { hashed: unknown, held: unknown, UUID: string }[] {
       return numberedAccessory(removedAfter(camera)).services.flatMap(service => service.characteristics.map(characteristic => ({
@@ -1080,9 +1091,11 @@ describe('CameraController', () => {
       })))
     }
 
-    // The two-sensor camera with the block, the first sensor's second tier at the given bitrate.
-    function cameraAt(bitrate: number): CameraController {
-      return new CameraController(capabilitiesCameraOptions({
+    // The two-sensor camera with the block, or a doorbell of the same options, the first sensor's second tier at the given bitrate, which records unless
+    // the row states recording false.
+    function cameraAt(bitrate: number, recording?: false, Controller: typeof CameraController = CameraController): CameraController {
+      return new Controller(capabilitiesCameraOptions({
+        recording,
         videoSensors: [
           videoSensor(FIRST_VIDEO_SENSOR.uuid, {
             tiers: FIRST_VIDEO_SENSOR.tiers.map((tier, index) => (index === 1)
@@ -1125,6 +1138,50 @@ describe('CameraController', () => {
           : [first.afterPass, raised])
         expect([again.atPublish, again.afterPass]).toEqual([raised, raised])
       }, 20000)
+
+    it.each([
+      ['camera', CameraController],
+      ['doorbell', DoorbellController],
+    ])('asks for a pass and raises its number once at a changed tier\'s bitrate, and asks for none at the same tier lists, where a cached %s that '
+      + 'records nothing and draws no zones is configured after the pass its accessory\'s construction queued', async (_, Controller) => {
+      // A restore of such a camera changes no service, moves no flag and sets no property, which leaves a changed tier list the one thing that asks for
+      // a pass.
+      const silentAt = (bitrate: number): CameraController => removedAfter(cameraAt(bitrate, false, Controller))
+      const { username, run } = restartHarness()
+      let { accessory: saved } = await run(silentAt(768), 'before')
+      // A restart that configures the camera once no pass is queued: whether the configure asks for one, and by how much the number rises.
+      const restartAt = async (bitrate: number): Promise<{ asked: boolean, raised: number }> => {
+        const accessory = Accessory.deserialize(Accessory.serialize(saved))
+
+        onTestFinished(() => accessory.unpublish())
+        await accessory.publish({
+          advertiser: MDNSAdvertiser.BONJOUR,
+          category: Categories.CAMERA,
+          pincode: '031-45-154',
+          username,
+        })
+        await passRun()
+        expect(passQueued(accessory)).toBe(false)
+
+        const atPublish = accessory._accessoryInfo!.getConfigVersion()
+
+        accessory.configureController(silentAt(bitrate))
+
+        const asked = passQueued(accessory)
+
+        await passRun()
+
+        const raised = accessory._accessoryInfo!.getConfigVersion() - atPublish
+
+        await accessory.unpublish()
+        saved = accessory
+
+        return { asked, raised }
+      }
+
+      expect(await restartAt(768)).toEqual({ asked: false, raised: 0 })
+      expect(await restartAt(900)).toEqual({ asked: true, raised: 1 })
+    }, 20000)
 
     it('keeps its number at a restart that adds a tier whose use is \'record\', which no list advertises, and raises it once at a restart that gives an '
       + 'offered tier the use \'record\'', async () => {

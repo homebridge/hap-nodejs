@@ -67,6 +67,63 @@ describe('Service', () => {
     })
   })
 
+  describe('#setPrimaryService() and #setHiddenService()', () => {
+    it.each([
+      ['setPrimaryService', 'isPrimaryService'],
+      ['setHiddenService', 'isHiddenService'],
+    ] as const)('reports a configuration change once where %s sets the flag and once where it clears it, and none where the flag already holds the value '
+      + 'given', (setter, flag) => {
+      const service = createService()
+      const reported = vi.fn()
+      service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, reported)
+
+      service[setter](false)
+      expect(reported).not.toHaveBeenCalled()
+
+      service[setter]()
+      expect(reported).toHaveBeenCalledTimes(1)
+      expect(service[flag]).toBe(true)
+
+      service[setter]()
+      expect(reported).toHaveBeenCalledTimes(1)
+      expect(service[flag]).toBe(true)
+
+      service[setter](false)
+      expect(reported).toHaveBeenCalledTimes(2)
+      expect(service[flag]).toBe(false)
+
+      service[setter](false)
+      expect(reported).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  describe('#addLinkedService() and #removeLinkedService()', () => {
+    it('reports a configuration change once for a first link and once for a held link\'s removal, and none for a repeated link or an unlinked removal', () => {
+      const service = createService()
+      const linked = new Service('Linked', uuid.generate('Bar'), 'linked')
+      const reported = vi.fn()
+      service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, reported)
+
+      service.removeLinkedService(linked)
+      expect(reported).not.toHaveBeenCalled()
+
+      service.addLinkedService(linked)
+      expect(reported).toHaveBeenCalledTimes(1)
+      expect(service.linkedServices).toEqual([linked])
+
+      service.addLinkedService(linked)
+      expect(reported).toHaveBeenCalledTimes(1)
+      expect(service.linkedServices).toEqual([linked])
+
+      service.removeLinkedService(linked)
+      expect(reported).toHaveBeenCalledTimes(2)
+      expect(service.linkedServices).toEqual([])
+
+      service.removeLinkedService(linked)
+      expect(reported).toHaveBeenCalledTimes(2)
+    })
+  })
+
   describe('a characteristic\'s warning', () => {
     // The console's warning and error lines, each spied on and quiet until the row finishes.
     function spiedConsole(): { error: MockInstance<typeof console.error>, warn: MockInstance<typeof console.warn> } {
