@@ -438,7 +438,7 @@ const VALID_PERMS: ReadonlySet<string> = new Set<string>([
  *
  * @private
  */
-export function isValidPerms(perms: unknown): perms is Perms[] {
+export function isValidPerms(perms: unknown): perms is readonly Perms[] {
   if (!Array.isArray(perms) || perms.length === 0) {
     return false
   }
@@ -477,7 +477,7 @@ export function describePerms(perms: unknown): string {
  */
 export interface CharacteristicProps {
   format: Formats | (string & {}) // written this way, not as "| string", so that editors still suggest the known formats
-  perms: Perms[]
+  perms: readonly Perms[]
   unit?: Units | (string & {})
   description?: string
   /**
@@ -502,13 +502,13 @@ export interface CharacteristicProps {
   /**
    * Defines an array of valid values to be used for the characteristic.
    */
-  validValues?: number[]
+  validValues?: readonly number[]
   /**
    * Two element array where the first value specifies the lowest valid value and
    * the second element specifies the highest valid value.
    */
-  validValueRanges?: [min: number, max: number]
-  adminOnlyAccess?: Access[]
+  validValueRanges?: readonly [min: number, max: number]
+  adminOnlyAccess?: readonly Access[]
   /**
    * Marks a control point whose values are transient: a value a HAP request carries never lingers in {@link Characteristic.value}, and it cannot
    * reach another controller. The value the set handler returns for a write, Write Response or not, is held for the connection that wrote it and
@@ -2063,7 +2063,11 @@ export class Characteristic extends EventEmitter {
    * @private
    */
   statusCode: HAPStatus = HAPStatus.SUCCESS
-  props: CharacteristicProps
+  /**
+   * The properties of this characteristic. They are read-only, and so is each list they hold: a change goes through {@link setProps}, which checks what it
+   * is given and tells the accessory that its configuration changed.
+   */
+  readonly props: Readonly<CharacteristicProps>
 
   /**
    * The {@link Characteristic.onGet} handler
@@ -2169,12 +2173,15 @@ export class Characteristic extends EventEmitter {
 
     props = { ...props } // values are corrected below, and that must not change the object of the caller
 
+    // The field's type is read-only, which sends every caller's change through this method. The method itself writes through a name of the writable type.
+    const own: CharacteristicProps = this.props
+
     let formatDidChange = false
 
     // for every value "null" can be used to reset props, except for required props
     if (props.format) {
-      formatDidChange = this.props.format !== props.format
-      this.props.format = props.format
+      formatDidChange = own.format !== props.format
+      own.format = props.format
     }
 
     /* A malformed permissions array is reported through the characteristic warning channel and assigned anyway, so the model holds exactly what the plugin
@@ -2191,25 +2198,25 @@ export class Characteristic extends EventEmitter {
        * method would throw out of the check. An empty array fails {@link isValidPerms} exactly as the declared value does, so the accessory is still
        * quarantined - it just fails closed on the way there. The warning above quotes what the plugin actually declared.
        */
-      this.props.perms = Array.isArray(props.perms)
+      own.perms = Array.isArray(props.perms)
         ? props.perms
         : []
     }
 
     if (props.unit !== undefined) {
-      this.props.unit = props.unit ?? undefined
+      own.unit = props.unit ?? undefined
     }
     if (props.description !== undefined) {
-      this.props.description = props.description ?? undefined
+      own.description = props.description ?? undefined
     }
 
     // check minValue is valid for the format type
     if (props.minValue !== undefined) {
       if (props.minValue === null) {
         props.minValue = undefined
-      } else if (!isNumericFormat(this.props.format)) {
+      } else if (!isNumericFormat(own.format)) {
         this.characteristicWarning(
-          `Characteristic Property 'minValue' can only be set for characteristics with numeric format, but not for ${this.props.format}`,
+          `Characteristic Property 'minValue' can only be set for characteristics with numeric format, but not for ${own.format}`,
           CharacteristicWarningType.ERROR_MESSAGE,
         )
         props.minValue = undefined
@@ -2220,33 +2227,33 @@ export class Characteristic extends EventEmitter {
         )
         props.minValue = undefined
       } else {
-        if (props.minValue < numericLowerBound(this.props.format)) {
+        if (props.minValue < numericLowerBound(own.format)) {
           this.characteristicWarning(
             `Characteristic Property 'minValue' was set to ${props.minValue}, but for numeric format ${
-              this.props.format} minimum possible is ${numericLowerBound(this.props.format)}`,
+              own.format} minimum possible is ${numericLowerBound(own.format)}`,
             CharacteristicWarningType.ERROR_MESSAGE,
           )
-          props.minValue = numericLowerBound(this.props.format)
-        } else if (props.minValue > numericUpperBound(this.props.format)) {
+          props.minValue = numericLowerBound(own.format)
+        } else if (props.minValue > numericUpperBound(own.format)) {
           this.characteristicWarning(
             `Characteristic Property 'minValue' was set to ${props.minValue}, but for numeric format ${
-              this.props.format} maximum possible is ${numericUpperBound(this.props.format)}`,
+              own.format} maximum possible is ${numericUpperBound(own.format)}`,
             CharacteristicWarningType.ERROR_MESSAGE,
           )
-          props.minValue = numericLowerBound(this.props.format)
+          props.minValue = numericLowerBound(own.format)
         }
       }
 
-      this.props.minValue = props.minValue
+      own.minValue = props.minValue
     }
 
     // check maxValue is valid for the format type
     if (props.maxValue !== undefined) {
       if (props.maxValue === null) {
         props.maxValue = undefined
-      } else if (!isNumericFormat(this.props.format)) {
+      } else if (!isNumericFormat(own.format)) {
         this.characteristicWarning(
-          `Characteristic Property 'maxValue' can only be set for characteristics with numeric format, but not for ${this.props.format}`,
+          `Characteristic Property 'maxValue' can only be set for characteristics with numeric format, but not for ${own.format}`,
           CharacteristicWarningType.ERROR_MESSAGE,
         )
         props.maxValue = undefined
@@ -2257,32 +2264,32 @@ export class Characteristic extends EventEmitter {
         )
         props.maxValue = undefined
       } else {
-        if (props.maxValue > numericUpperBound(this.props.format)) {
+        if (props.maxValue > numericUpperBound(own.format)) {
           this.characteristicWarning(
             `Characteristic Property 'maxValue' was set to ${props.maxValue}, but for numeric format ${
-              this.props.format} maximum possible is ${numericUpperBound(this.props.format)}`,
+              own.format} maximum possible is ${numericUpperBound(own.format)}`,
             CharacteristicWarningType.ERROR_MESSAGE,
           )
-          props.maxValue = numericUpperBound(this.props.format)
-        } else if (props.maxValue < numericLowerBound(this.props.format)) {
+          props.maxValue = numericUpperBound(own.format)
+        } else if (props.maxValue < numericLowerBound(own.format)) {
           this.characteristicWarning(
             `Characteristic Property 'maxValue' was set to ${props.maxValue}, but for numeric format ${
-              this.props.format} minimum possible is ${numericLowerBound(this.props.format)}`,
+              own.format} minimum possible is ${numericLowerBound(own.format)}`,
             CharacteristicWarningType.ERROR_MESSAGE,
           )
-          props.maxValue = numericUpperBound(this.props.format)
+          props.maxValue = numericUpperBound(own.format)
         }
       }
 
-      this.props.maxValue = props.maxValue
+      own.maxValue = props.maxValue
     }
 
     if (props.minStep !== undefined) {
       if (props.minStep === null) {
-        this.props.minStep = undefined
-      } else if (!isNumericFormat(this.props.format)) {
+        own.minStep = undefined
+      } else if (!isNumericFormat(own.format)) {
         this.characteristicWarning(
-          `Characteristic Property \`minStep\` can only be set for characteristics with numeric format, but not for ${this.props.format}`,
+          `Characteristic Property \`minStep\` can only be set for characteristics with numeric format, but not for ${own.format}`,
           CharacteristicWarningType.ERROR_MESSAGE,
         )
       } else if (typeof props.minStep !== 'number' || !Number.isFinite(props.minStep) || props.minStep <= 0) {
@@ -2290,20 +2297,20 @@ export class Characteristic extends EventEmitter {
           `Characteristic Property \`minStep\` must be a number above 0, but ${JSON.stringify(props.minStep)} was supplied. It is ignored.`,
           CharacteristicWarningType.ERROR_MESSAGE,
         )
-      } else if (isIntegerNumericFormat(this.props.format) && !Number.isInteger(props.minStep)) {
+      } else if (isIntegerNumericFormat(own.format) && !Number.isInteger(props.minStep)) {
         // published, a step of 0.5 lets the Home app write 21.5, which an integer format refuses
-        this.characteristicWarning(`Characteristic Property \`minStep\` must be a whole number for format \`${this.props.format}\`, `
+        this.characteristicWarning(`Characteristic Property \`minStep\` must be a whole number for format \`${own.format}\`, `
           + `but ${props.minStep} was supplied. It is ignored.`)
       } else {
-        this.props.minStep = props.minStep
+        own.minStep = props.minStep
       }
     }
     if (props.maxLen !== undefined) {
       if (props.maxLen === null) {
-        this.props.maxLen = undefined
-      } else if (this.props.format !== Formats.STRING) {
+        own.maxLen = undefined
+      } else if (own.format !== Formats.STRING) {
         this.characteristicWarning(
-          `Characteristic Property \`maxLen\` can only be set for characteristics with format \`STRING\`, but not for ${this.props.format}`,
+          `Characteristic Property \`maxLen\` can only be set for characteristics with format \`STRING\`, but not for ${own.format}`,
           CharacteristicWarningType.ERROR_MESSAGE,
         )
       } else {
@@ -2311,55 +2318,55 @@ export class Characteristic extends EventEmitter {
           this.characteristicWarning('Characteristic Property string `maxLen` cannot be bigger than 256')
           props.maxLen = 256
         }
-        this.props.maxLen = props.maxLen
+        own.maxLen = props.maxLen
       }
     }
     if (props.maxDataLen !== undefined) {
       if (props.maxDataLen === null) {
-        this.props.maxDataLen = undefined
-      } else if (this.props.format !== Formats.DATA) {
+        own.maxDataLen = undefined
+      } else if (own.format !== Formats.DATA) {
         this.characteristicWarning(
-          `Characteristic Property \`maxDataLen\` can only be set for characteristics with format \`DATA\`, but not for ${this.props.format}`,
+          `Characteristic Property \`maxDataLen\` can only be set for characteristics with format \`DATA\`, but not for ${own.format}`,
           CharacteristicWarningType.ERROR_MESSAGE,
         )
       } else {
-        this.props.maxDataLen = props.maxDataLen
+        own.maxDataLen = props.maxDataLen
       }
     }
     if (props.validValues !== undefined) {
       if (props.validValues === null) {
-        this.props.validValues = undefined
-      } else if (!isNumericFormat(this.props.format)) {
-        this.characteristicWarning(`Characteristic Property \`validValues\` was supplied for non numeric format ${this.props.format}`)
+        own.validValues = undefined
+      } else if (!isNumericFormat(own.format)) {
+        this.characteristicWarning(`Characteristic Property \`validValues\` was supplied for non numeric format ${own.format}`)
       } else {
         assert(props.validValues.length, 'characteristic prop validValues cannot be empty array')
-        this.props.validValues = props.validValues
+        own.validValues = props.validValues
       }
     }
     if (props.validValueRanges !== undefined) {
       if (props.validValueRanges === null) {
-        this.props.validValueRanges = undefined
-      } else if (!isNumericFormat(this.props.format)) {
-        this.characteristicWarning(`Characteristic Property \`validValueRanges\` was supplied for non numeric format ${this.props.format}`)
+        own.validValueRanges = undefined
+      } else if (!isNumericFormat(own.format)) {
+        this.characteristicWarning(`Characteristic Property \`validValueRanges\` was supplied for non numeric format ${own.format}`)
       } else {
         assert(props.validValueRanges.length === 2, 'characteristic prop validValueRanges must have a length of 2')
-        this.props.validValueRanges = props.validValueRanges
+        own.validValueRanges = props.validValueRanges
       }
     }
     if (props.adminOnlyAccess !== undefined) {
-      this.props.adminOnlyAccess = props.adminOnlyAccess ?? undefined
+      own.adminOnlyAccess = props.adminOnlyAccess ?? undefined
     }
     if (props.transient !== undefined) {
-      this.props.transient = props.transient ?? undefined
+      own.transient = props.transient ?? undefined
     }
     if (props.sensitive !== undefined) {
-      this.props.sensitive = props.sensitive ?? undefined
+      own.sensitive = props.sensitive ?? undefined
     }
 
-    if (this.props.minValue != null && this.props.maxValue != null) { // the eqeq instead of eqeqeq is important here
-      if (this.props.minValue > this.props.maxValue) { // see https://github.com/homebridge/HAP-NodeJS/issues/690
-        this.props.minValue = undefined
-        this.props.maxValue = undefined
+    if (own.minValue != null && own.maxValue != null) { // the eqeq instead of eqeqeq is important here
+      if (own.minValue > own.maxValue) { // see https://github.com/homebridge/HAP-NodeJS/issues/690
+        own.minValue = undefined
+        own.maxValue = undefined
         throw new Error(`Error setting CharacteristicsProps for '${this.displayName}': 'minValue' cannot be greater than 'maxValue'!`)
       }
     }
@@ -2368,7 +2375,7 @@ export class Characteristic extends EventEmitter {
     // a call that changes nothing leaves the configuration hash and therefore the number as it was
     this.emit(CharacteristicEventTypes.CHARACTERISTIC_CONFIGURATION_CHANGE)
 
-    if ((isNumericFormat(this.props.format) || this.props.format === Formats.STRING)
+    if ((isNumericFormat(own.format) || own.format === Formats.STRING)
       && this.value != null
       && !formatDidChange
       && this.statusCode === HAPStatus.SUCCESS
@@ -2445,8 +2452,10 @@ export class Characteristic extends EventEmitter {
    * @param handler - Handler called to check additional authorization data.
    */
   public setupAdditionalAuthorization(handler: AdditionalAuthorizationHandler): void {
-    // A plugin can assign `props.perms` directly, which nothing has checked before this reads it.
-    const { perms } = this.props
+    const own: CharacteristicProps = this.props
+    // A plugin written in JavaScript, or built against an earlier version of HAP-NodeJS, can assign `props.perms` directly, which nothing has checked before
+    // this reads it.
+    const { perms } = own
 
     if (!isValidPerms(perms)) {
       this.warnInvalidPerms(perms)
@@ -2455,12 +2464,12 @@ export class Characteristic extends EventEmitter {
        * pass {@link isValidPerms}, and the accessory would be served with a characteristic no controller can read or write.
        */
       if (!Array.isArray(perms)) {
-        this.props.perms = []
+        own.perms = []
       }
     } else if (!perms.includes(Perms.ADDITIONAL_AUTHORIZATION)) {
       // The permission goes into a list of the characteristic's own, because {@link setProps} holds the very list it is given, which the caller may have
       // frozen or given to another characteristic as well.
-      this.props.perms = [...perms, Perms.ADDITIONAL_AUTHORIZATION]
+      own.perms = [...perms, Perms.ADDITIONAL_AUTHORIZATION]
     }
 
     this.additionalAuthorizationHandler = handler
@@ -3578,7 +3587,7 @@ export class Characteristic extends EventEmitter {
    */
   replaceBy(characteristic: Characteristic): void {
     // a copy, lists included: otherwise a later setProps() on one of the two would change the other as well
-    this.props = {
+    (this as { props: CharacteristicProps }).props = {
       ...characteristic.props,
       perms: [...characteristic.props.perms],
       validValues: characteristic.props.validValues && [...characteristic.props.validValues],

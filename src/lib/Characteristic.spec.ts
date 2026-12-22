@@ -665,6 +665,36 @@ describe('Characteristic', () => {
     })
   })
 
+  // Nothing refuses such a write at runtime, where a plugin written in JavaScript, or built against an earlier version of HAP-NodeJS, makes it.
+  describe('a direct write to the properties, which the types refuse', () => {
+    it('lands where it assigns a property', () => {
+      const characteristic = createCharacteristic(Formats.INT)
+
+      // @ts-expect-error: the property is read-only
+      characteristic.props.minStep = 5
+
+      expect(characteristic.props.minStep).toBe(5)
+    })
+
+    it('lands where it changes a list', () => {
+      const characteristic = createCharacteristic(Formats.INT)
+
+      // @ts-expect-error: the list is read-only
+      characteristic.props.perms.push(Perms.NOTIFY)
+
+      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.NOTIFY])
+    })
+
+    it('lands where it assigns a list', () => {
+      const characteristic = createCharacteristic(Formats.INT)
+
+      // @ts-expect-error: the property is read-only
+      characteristic.props.perms = [Perms.NOTIFY]
+
+      expect(characteristic.props.perms).toEqual([Perms.NOTIFY])
+    })
+  })
+
   describe('#setupAdditionalAuthorization()', () => {
     // Each warning a characteristic gives: its type, its message and whether it is a declaration's.
     function warningsOf(characteristic: Characteristic): unknown[][] {
@@ -684,7 +714,7 @@ describe('Characteristic', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
       const warnings = warningsOf(characteristic)
       const handler = vi.fn(() => true)
-      characteristic.props.perms = perms as unknown as Perms[]
+      ;(characteristic.props as { perms: unknown }).perms = perms
 
       characteristic.setupAdditionalAuthorization(handler)
 
@@ -704,7 +734,7 @@ describe('Characteristic', () => {
       {
         label: 'the empty array an earlier call leaves',
         declare: (characteristic: Characteristic) => {
-          characteristic.props.perms = 'pr' as unknown as Perms[]
+          (characteristic.props as { perms: unknown }).perms = 'pr'
           characteristic.setupAdditionalAuthorization(() => true)
         },
         left: [],
@@ -774,7 +804,7 @@ describe('Characteristic', () => {
     it('adds the permission where the list the characteristic was given is frozen, and sets up the handler', () => {
       const characteristic = createCharacteristicWithProps({
         format: Formats.BOOL,
-        perms: Object.freeze([Perms.PAIRED_READ, Perms.PAIRED_WRITE]) as Perms[],
+        perms: Object.freeze([Perms.PAIRED_READ, Perms.PAIRED_WRITE]),
       })
       const handler = vi.fn(() => true)
 
@@ -1544,8 +1574,8 @@ describe('Characteristic', () => {
 
     replacement.replaceBy(original)
     replacement.setProps({ maxValue: 5 })
-    replacement.props.perms.push(Perms.PAIRED_WRITE)
-    replacement.props.validValues?.push(4)
+    ;(replacement.props.perms as Perms[]).push(Perms.PAIRED_WRITE)
+    ;(replacement.props.validValues as number[]).push(4)
 
     expect(replacement.props.maxValue).toBe(5)
     expect(original.props.maxValue).toBe(100)

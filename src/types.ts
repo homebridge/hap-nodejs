@@ -90,7 +90,7 @@ export interface CharacteristicJsonObject {
   'iid': number
   'value'?: Nullable<CharacteristicValue> // undefined for non-readable characteristics
 
-  'perms': Perms[]
+  'perms': readonly Perms[]
   'format': Formats | string
 
   'description'?: string
@@ -101,8 +101,8 @@ export interface CharacteristicJsonObject {
   'minStep'?: number
   'maxLen'?: number
   'maxDataLen'?: number
-  'valid-values'?: number[]
-  'valid-values-range'?: [min: number, max: number]
+  'valid-values'?: readonly number[]
+  'valid-values-range'?: readonly [min: number, max: number]
 }
 
 /**
@@ -170,12 +170,12 @@ export interface PartialCharacteristicReadDataValue {
   'minStep'?: number
   'maxLen'?: number
   'maxDataLen'?: number
-  'valid-values'?: number[]
-  'valid-values-range'?: [min: number, max: number]
+  'valid-values'?: readonly number[]
+  'valid-values-range'?: readonly [min: number, max: number]
   'description'?: string
 
   // perms
-  'perms'?: Perms[]
+  'perms'?: readonly Perms[]
 
   // event
   'ev'?: boolean
