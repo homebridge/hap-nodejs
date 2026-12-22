@@ -43,8 +43,7 @@ You may start by having a look at our [Wiki][wiki], especially have a look at th
 [Important HomeKit Terminology][hk-terminology] used in this project.
 
 There is also a pretty detailed guide on [how to start developing with HAP-NodeJS][dev-guide].
-Or you may just have a look at our [examples][examples-repo] repository
-(or some of the old [accessory examples][example-accessories]).
+Or you may just have a look at our [examples][examples-repo] repository.
 
 The example camera in `src/accessories/ModernCamera_example.ts` streams and records ffmpeg's test pattern with the camera features Apple introduced with iOS 27.
 It needs ffmpeg with `libx265` and `libopus`: run `npm run build`, then `node dist/accessories/ModernCamera_example.js`, and add it with the setup code it prints.
@@ -84,7 +83,6 @@ If you are interested in HAP over BTLE, you might want to check [this][link-hap-
 [dev-guide]: https://github.com/homebridge/HAP-NodeJS/wiki/Using-HAP-NodeJS-as-a-library
 [faq-debug]: https://github.com/homebridge/HAP-NodeJS/wiki/FAQ#debug-mode
 [examples-repo]: https://github.com/homebridge/HAP-NodeJS-examples
-[example-accessories]: https://github.com/homebridge/HAP-NodeJS/tree/latest/src/accessories
 [project-homebridge]: https://github.com/homebridge/homebridge
 [project-openhab-homekit-bridge]: https://github.com/htreu/OpenHAB-HomeKit-Bridge
 [project-homekit2mqtt]: https://github.com/hobbyquaker/homekit2mqtt
