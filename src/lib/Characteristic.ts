@@ -2184,17 +2184,12 @@ export class Characteristic extends EventEmitter {
      */
     if (props.perms) {
       if (!isValidPerms(props.perms)) {
-        this.characteristicWarning(
-          `characteristic contains invalid permissions: ${describePerms(props.perms)}`,
-          CharacteristicWarningType.ERROR_MESSAGE,
-          undefined,
-          true, // a declaration, not a value - safe to print, and nothing else will report it during construction
-        )
+        this.warnInvalidPerms(props.perms)
       }
       /* Everything downstream treats `props.perms` as an array. A non-array is the dangerous shape rather than merely an invalid one: on a string
-       * `includes` substring-matches, so a declared `"pr"` would answer true to a paired-read check and quietly grant access, and `push` would throw
-       * out of {@link setupAdditionalAuthorization}. An empty array fails {@link isValidPerms} exactly as the declared value does, so the accessory is
-       * still quarantined - it just fails closed on the way there. The warning above quotes what the plugin actually declared.
+       * `includes` substring-matches, so a declared `"pr"` would answer true to a paired-read check and quietly grant access, and a value without that
+       * method would throw out of the check. An empty array fails {@link isValidPerms} exactly as the declared value does, so the accessory is still
+       * quarantined - it just fails closed on the way there. The warning above quotes what the plugin actually declared.
        */
       this.props.perms = Array.isArray(props.perms)
         ? props.perms
@@ -2437,6 +2432,9 @@ export class Characteristic extends EventEmitter {
    * Additionally, an {@link AdditionalAuthorizationHandler} is set up which is called
    * before a write request is performed.
    *
+   * The permission is only added to permissions which HomeKit accepts. Any others, an empty array among them, are reported
+   * as {@link setProps} reports them and gain nothing, and the handler is set up all the same.
+   *
    * Additional Authorization Data can be added to SET request via a custom iOS App.
    * Before hap-nodejs executes a write request it will call the {@link AdditionalAuthorizationHandler}
    * with 'authData' supplied in the write request. The 'authData' is a base64 encoded string
@@ -2447,9 +2445,24 @@ export class Characteristic extends EventEmitter {
    * @param handler - Handler called to check additional authorization data.
    */
   public setupAdditionalAuthorization(handler: AdditionalAuthorizationHandler): void {
-    if (!this.props.perms.includes(Perms.ADDITIONAL_AUTHORIZATION)) {
-      this.props.perms.push(Perms.ADDITIONAL_AUTHORIZATION)
+    // A plugin can assign `props.perms` directly, which nothing has checked before this reads it.
+    const { perms } = this.props
+
+    if (!isValidPerms(perms)) {
+      this.warnInvalidPerms(perms)
+
+      /* A value that is no array becomes an empty one, as {@link setProps} leaves it, and an empty array gains nothing: the permission alone in it would
+       * pass {@link isValidPerms}, and the accessory would be served with a characteristic no controller can read or write.
+       */
+      if (!Array.isArray(perms)) {
+        this.props.perms = []
+      }
+    } else if (!perms.includes(Perms.ADDITIONAL_AUTHORIZATION)) {
+      // The permission goes into a list of the characteristic's own, because {@link setProps} holds the very list it is given, which the caller may have
+      // frozen or given to another characteristic as well.
+      this.props.perms = [...perms, Perms.ADDITIONAL_AUTHORIZATION]
     }
+
     this.additionalAuthorizationHandler = handler
   }
 
@@ -3539,6 +3552,12 @@ export class Characteristic extends EventEmitter {
     if (!heard && reportWhenUnheard) {
       printDeclarationWarning(this, message, stack)
     }
+  }
+
+  // Reports permissions HomeKit would reject, as a declaration's warning: the message quotes the declaration and never a value, which makes it safe to
+  // print, and nothing else reports permissions given during construction.
+  private warnInvalidPerms(perms: unknown): void {
+    this.characteristicWarning(`characteristic contains invalid permissions: ${describePerms(perms)}`, CharacteristicWarningType.ERROR_MESSAGE, undefined, true)
   }
 
   /**
