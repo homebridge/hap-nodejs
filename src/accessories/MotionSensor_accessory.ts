@@ -1,7 +1,9 @@
 // here's a fake hardware device that we'll expose to HomeKit
 import type {
   CharacteristicValue,
-  NodeCallback, VoidCallback } from '../index.js'
+  NodeCallback,
+  VoidCallback,
+} from '../index.js'
 
 import {
   Accessory,

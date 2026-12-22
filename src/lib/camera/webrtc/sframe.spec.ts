@@ -315,33 +315,32 @@ describe('sframe', () => {
     }
   })
 
-  it('reads back every key ID and counter sframeHeader writes, each in its config byte\'s bits and in the octets after it, reading no octet past the header',
-    () => {
-      const values = [
-        0n,
-        7n,
-        8n,
-        255n,
-        256n,
-        0x8000n,
-        0xFEDCBA9876548000n,
-        2n ** 64n - 1n,
-      ]
+  it('reads back every key ID and counter sframeHeader writes, each in its config byte\'s bits and in the octets after it, reading no octet past the header', () => {
+    const values = [
+      0n,
+      7n,
+      8n,
+      255n,
+      256n,
+      0x8000n,
+      0xFEDCBA9876548000n,
+      2n ** 64n - 1n,
+    ]
 
-      for (const keyId of values) {
-        for (const counter of values) {
-          const header = sframeHeader(keyId, counter)
+    for (const keyId of values) {
+      for (const counter of values) {
+        const header = sframeHeader(keyId, counter)
 
-          expect(readSFrameHeader(Buffer.concat([
-            header,
-            Buffer.from([0xFF, 0xFF]),
-          ]))).toEqual({ counter, keyId, length: header.length })
-        }
+        expect(readSFrameHeader(Buffer.concat([
+          header,
+          Buffer.from([0xFF, 0xFF]),
+        ]))).toEqual({ counter, keyId, length: header.length })
       }
+    }
 
-      expect(sframeHeader(7n, 7n)).toHaveLength(1)
-      expect(sframeHeader(2n ** 64n - 1n, 2n ** 64n - 1n)).toHaveLength(17)
-    })
+    expect(sframeHeader(7n, 7n)).toHaveLength(1)
+    expect(sframeHeader(2n ** 64n - 1n, 2n ** 64n - 1n)).toHaveLength(17)
+  })
 
   it('opens what the sealer seals under the module\'s own opener and the suite\'s own opener alike, each frame in a buffer of its own', () => {
     const sessionKey = randomBytes(32)

@@ -206,12 +206,16 @@ export type SetupEndpointsResponse = {
 
 function encodeAddress(address: SetupEndpointsAddress): Buffer {
   return encode(
-    AddressTypes.ADDRESS_VERSION, writeUInt8(address.addressVersion === 'ipv6'
+    AddressTypes.ADDRESS_VERSION,
+    writeUInt8(address.addressVersion === 'ipv6'
       ? IPAddressVersion.IPV6
       : IPAddressVersion.IPV4),
-    AddressTypes.ADDRESS, writeString(address.address),
-    AddressTypes.VIDEO_RTP_PORT, writeUInt16(address.videoRTPPort),
-    AddressTypes.AUDIO_RTP_PORT, writeUInt16(address.audioRTPPort),
+    AddressTypes.ADDRESS,
+    writeString(address.address),
+    AddressTypes.VIDEO_RTP_PORT,
+    writeUInt16(address.videoRTPPort),
+    AddressTypes.AUDIO_RTP_PORT,
+    writeUInt16(address.audioRTPPort),
   )
 }
 
@@ -231,9 +235,12 @@ function decodeAddress(buffer: Buffer): SetupEndpointsAddress {
 
 function encodeSRTPParameters(parameters: SRTPParameters): Buffer {
   return encode(
-    SRTPParametersTypes.SRTP_CRYPTO_SUITE, writeUInt8(parameters.cryptoSuite),
-    SRTPParametersTypes.MASTER_KEY, parameters.masterKey,
-    SRTPParametersTypes.MASTER_SALT, parameters.masterSalt,
+    SRTPParametersTypes.SRTP_CRYPTO_SUITE,
+    writeUInt8(parameters.cryptoSuite),
+    SRTPParametersTypes.MASTER_KEY,
+    parameters.masterKey,
+    SRTPParametersTypes.MASTER_SALT,
+    parameters.masterSalt,
   )
 }
 
@@ -288,11 +295,16 @@ export function encodeSetupEndpointsResponse(response: SetupEndpointsResponse): 
     session,
     status,
     encode(
-      SetupEndpointsResponseTypes.ACCESSORY_ADDRESS, encodeAddress(response.accessoryAddress),
-      SetupEndpointsResponseTypes.VIDEO_SRTP_PARAMETERS, encodeSRTPParameters(response.videoSRTPParameters),
-      SetupEndpointsResponseTypes.AUDIO_SRTP_PARAMETERS, encodeSRTPParameters(response.audioSRTPParameters),
-      SetupEndpointsResponseTypes.VIDEO_SSRC, writeUInt32(response.videoSSRC),
-      SetupEndpointsResponseTypes.AUDIO_SSRC, writeUInt32(response.audioSSRC),
+      SetupEndpointsResponseTypes.ACCESSORY_ADDRESS,
+      encodeAddress(response.accessoryAddress),
+      SetupEndpointsResponseTypes.VIDEO_SRTP_PARAMETERS,
+      encodeSRTPParameters(response.videoSRTPParameters),
+      SetupEndpointsResponseTypes.AUDIO_SRTP_PARAMETERS,
+      encodeSRTPParameters(response.audioSRTPParameters),
+      SetupEndpointsResponseTypes.VIDEO_SSRC,
+      writeUInt32(response.videoSSRC),
+      SetupEndpointsResponseTypes.AUDIO_SSRC,
+      writeUInt32(response.audioSSRC),
     ),
   ]).toString('base64')
 }
@@ -308,10 +320,14 @@ export const SETUP_ENDPOINTS_ERROR = encodeSetupEndpointsResponse({ status: Setu
  */
 export function encodeSetupEndpointsRequest(request: SetupEndpointsRequest): string {
   return encode(
-    SetupEndpointsTypes.SESSION_ID, writeUUID(request.sessionIdentifier, 'Session ID'),
-    SetupEndpointsTypes.CONTROLLER_ADDRESS, encodeAddress(request.controllerAddress),
-    SetupEndpointsTypes.VIDEO_SRTP_PARAMETERS, encodeSRTPParameters(request.videoSRTPParameters),
-    SetupEndpointsTypes.AUDIO_SRTP_PARAMETERS, encodeSRTPParameters(request.audioSRTPParameters),
+    SetupEndpointsTypes.SESSION_ID,
+    writeUUID(request.sessionIdentifier, 'Session ID'),
+    SetupEndpointsTypes.CONTROLLER_ADDRESS,
+    encodeAddress(request.controllerAddress),
+    SetupEndpointsTypes.VIDEO_SRTP_PARAMETERS,
+    encodeSRTPParameters(request.videoSRTPParameters),
+    SetupEndpointsTypes.AUDIO_SRTP_PARAMETERS,
+    encodeSRTPParameters(request.audioSRTPParameters),
   ).toString('base64')
 }
 

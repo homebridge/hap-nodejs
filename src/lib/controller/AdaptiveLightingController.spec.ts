@@ -69,9 +69,12 @@ function buildUpdateTransition(
 
   const transitionEntries = entries.map((entry) => {
     let buffer = tlv.encode(
-      0x01, tlv.writeFloat32LE(entry.adjustmentFactor),
-      0x02, tlv.writeFloat32LE(entry.temperature),
-      0x03, tlv.writeVariableUIntLE(entry.transitionOffset),
+      0x01,
+      tlv.writeFloat32LE(entry.adjustmentFactor),
+      0x02,
+      tlv.writeFloat32LE(entry.temperature),
+      0x03,
+      tlv.writeVariableUIntLE(entry.transitionOffset),
     )
     if (entry.duration !== undefined) {
       buffer = Buffer.concat([
@@ -82,9 +85,12 @@ function buildUpdateTransition(
     return buffer
   })
   const transitionCurve = tlv.encode(
-    0x01, transitionEntries,
-    0x02, tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.Brightness).iid!),
-    0x03, tlv.encode(0x01, tlv.writeUInt32(10), 0x02, tlv.writeUInt32(100)),
+    0x01,
+    transitionEntries,
+    0x02,
+    tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.Brightness).iid!),
+    0x03,
+    tlv.encode(0x01, tlv.writeUInt32(10), 0x02, tlv.writeUInt32(100)),
   )
 
   const updateIntervalBuffer = typeof updateInterval === 'number'
@@ -92,12 +98,18 @@ function buildUpdateTransition(
     : updateInterval
 
   const configuration = tlv.encode(
-    0x01, tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!),
-    0x02, parameters,
-    0x03, 1,
-    0x05, transitionCurve,
-    0x06, updateIntervalBuffer,
-    0x08, notifyIntervalThreshold,
+    0x01,
+    tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!),
+    0x02,
+    parameters,
+    0x03,
+    1,
+    0x05,
+    transitionCurve,
+    0x06,
+    updateIntervalBuffer,
+    0x08,
+    notifyIntervalThreshold,
   )
 
   return tlv.encode(0x02, tlv.encode(0x01, configuration)).toString('base64')

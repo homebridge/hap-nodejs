@@ -836,9 +836,12 @@ export class HAPServer extends EventEmitter {
 
     response.writeHead(HAPPairingHTTPCode.OK, { 'Content-Type': 'application/pairing+tlv8' })
     response.end(tlv.encode(
-      TLVValues.SEQUENCE_NUM, PairingStates.M2,
-      TLVValues.ENCRYPTED_DATA, Buffer.concat([encrypted.ciphertext, encrypted.authTag]),
-      TLVValues.PUBLIC_KEY, publicKey,
+      TLVValues.SEQUENCE_NUM,
+      PairingStates.M2,
+      TLVValues.ENCRYPTED_DATA,
+      Buffer.concat([encrypted.ciphertext, encrypted.authTag]),
+      TLVValues.PUBLIC_KEY,
+      publicKey,
     ))
     connection._pairVerifyState = PairingStates.M2
   }
@@ -1021,9 +1024,12 @@ export class HAPServer extends EventEmitter {
           }
 
           tlvList.push(
-            TLVValues.IDENTIFIER, value.username,
-            TLVValues.PUBLIC_KEY, value.publicKey,
-            TLVValues.PERMISSIONS, value.permission,
+            TLVValues.IDENTIFIER,
+            value.username,
+            TLVValues.PUBLIC_KEY,
+            value.publicKey,
+            TLVValues.PERMISSIONS,
+            value.permission,
           )
         }
 

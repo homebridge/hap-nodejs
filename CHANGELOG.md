@@ -2,6 +2,17 @@
 
 All notable changes to `@homebridge/hap-nodejs` will be documented in this file. This project tries to adhere to [Semantic Versioning](http://semver.org/).
 
+## v2.4.1 (Pending Release)
+
+### Changes
+
+- chore(deps): dependency updates
+
+### Homebridge Dependencies
+
+- `@homebridge/bonjour` @ `v4.0.1-beta`
+- `@homebridge/ciao` @ `v1.4.3-beta`
+
 ## v2.4.0 (2026-12-19)
 
 ### ⚠️ Upgrade notes

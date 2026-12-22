@@ -724,8 +724,7 @@ describe('webRTCEngine over the loopback interface', () => {
     const solicit = encodeWebRTCSolicitOfferRequest({
       options: { sframeEnabled: false },
     })
-    const solicited = decodeWebRTCSolicitOfferResponse(await service.getCharacteristic(Characteristic.WebRTCSolicitOffer).handleSetRequest(solicit,
-      connection) as string)
+    const solicited = decodeWebRTCSolicitOfferResponse(await service.getCharacteristic(Characteristic.WebRTCSolicitOffer).handleSetRequest(solicit, connection) as string)
     const { sdpOffer, sessionIdentifier } = solicited as Extract<typeof solicited, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>
     const far = await farEnd()
 
@@ -802,8 +801,7 @@ describe('webRTCEngine over the loopback interface', () => {
     const solicit = encodeWebRTCSolicitOfferRequest({
       options: { sframeEnabled: false },
     })
-    const solicited = decodeWebRTCSolicitOfferResponse(await service.getCharacteristic(Characteristic.WebRTCSolicitOffer).handleSetRequest(solicit,
-      connection) as string)
+    const solicited = decodeWebRTCSolicitOfferResponse(await service.getCharacteristic(Characteristic.WebRTCSolicitOffer).handleSetRequest(solicit, connection) as string)
     const { sdpOffer, sessionIdentifier } = solicited as Extract<typeof solicited, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>
     const far = await farEnd()
 
@@ -1194,21 +1192,20 @@ describe('webRTCEngine over the loopback interface', () => {
     await end()
   }, 20000)
 
-  it('ends a plain view whose viewer\'s answer refuses every video section at its connected report, with one view-failed warning and no tier started',
-    async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const { delegate, near, offerRequest } = await loopback({
-        answer: videoRefused,
-        demands: 0,
-        paired: false,
-      })
+  it('ends a plain view whose viewer\'s answer refuses every video section at its connected report, with one view-failed warning and no tier started', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { delegate, near, offerRequest } = await loopback({
+      answer: videoRefused,
+      demands: 0,
+      paired: false,
+    })
 
-      await until(() => near.connectionState === 'closed', realTimePause)
+    await until(() => near.connectionState === 'closed', realTimePause)
 
-      expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
-      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`The viewer of WebRTC session ${offerRequest.sessionIdentifier} accepted none `
-        + 'of its video sections. The session ends.'))
-    }, 20000)
+    expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`The viewer of WebRTC session ${offerRequest.sessionIdentifier} accepted none `
+      + 'of its video sections. The session ends.'))
+  }, 20000)
 
   it('serves a plain view whose answer comes through a camera\'s webrtc service on an unpaired connection other than its asker\'s, sending on past both '
     + 'connections\' close and ending through that service at its far end\'s close', async () => {
@@ -1252,8 +1249,7 @@ describe('webRTCEngine over the loopback interface', () => {
     camera.configureServices()
     handPublishedContext(camera)
 
-    const solicited = decodeWebRTCSolicitOfferResponse(await service.getCharacteristic(Characteristic.WebRTCSolicitOffer).handleSetRequest(solicit,
-      asker) as string)
+    const solicited = decodeWebRTCSolicitOfferResponse(await service.getCharacteristic(Characteristic.WebRTCSolicitOffer).handleSetRequest(solicit, asker) as string)
     const { sdpOffer, sessionIdentifier } = solicited as Extract<typeof solicited, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>
     const [firstTierSSRC] = ssrcsOf(sdpOffer)
     const far = await farEnd()

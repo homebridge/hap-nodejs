@@ -665,8 +665,7 @@ export class AccessCodeManagement extends EventEmitter {
     const abort = new AbortController()
     // HAP-NodeJS answers the Home app that the write timed out once its handler has run this long, and stops waiting for it. The time is counted from the
     // read, its wait for its turn among it, as the HAP layer counts it.
-    const timer = setTimeout(() => abort.abort(new HapStatusError(HAPStatus.OPERATION_TIMED_OUT)),
-      CHARACTERISTIC_TIMEOUT_WARNING + CHARACTERISTIC_TIMEOUT_AFTER_WARNING)
+    const timer = setTimeout(() => abort.abort(new HapStatusError(HAPStatus.OPERATION_TIMED_OUT)), CHARACTERISTIC_TIMEOUT_WARNING + CHARACTERISTIC_TIMEOUT_AFTER_WARNING)
     timer.unref()
     this.pendingWrites.add(abort)
     if (change) {
@@ -701,8 +700,7 @@ export class AccessCodeManagement extends EventEmitter {
         throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
       }
     } else {
-      await this.boundedCall(() => delegate.prepareRequest?.(operation, signal), signal,
-        late => this.followLate(late, `the prepareRequest of ${WRITE_NAMES[operation]}`))
+      await this.boundedCall(() => delegate.prepareRequest?.(operation, signal), signal, late => this.followLate(late, `the prepareRequest of ${WRITE_NAMES[operation]}`))
     }
 
     const results: AccessCodeResult[] = []
@@ -747,8 +745,7 @@ export class AccessCodeManagement extends EventEmitter {
           return refused ?? { accessCode, status: AccessCodeResponseStatus.INVALID_REQUEST }
         }
 
-        const answer = await this.boundedCall(() => delegate.handleAddRequest(accessCode, signal), signal,
-          late => this.followLate(late, 'an add', answer => this.lateAdd(accessCode, answer)))
+        const answer = await this.boundedCall(() => delegate.handleAddRequest(accessCode, signal), signal, late => this.followLate(late, 'an add', answer => this.lateAdd(accessCode, answer)))
         return this.recordAdd(accessCode, answer)
       }
       case AccessCodeOperation.UPDATE: {
@@ -758,8 +755,7 @@ export class AccessCodeManagement extends EventEmitter {
         }
 
         const change = `an update of the identifier ${identifier}`
-        const status = await this.boundedCall(() => delegate.handleUpdateRequest(identifier, accessCode, signal), signal,
-          late => this.followLate(late, change, status => this.lateUpdate(change, identifier, accessCode, status)))
+        const status = await this.boundedCall(() => delegate.handleUpdateRequest(identifier, accessCode, signal), signal, late => this.followLate(late, change, status => this.lateUpdate(change, identifier, accessCode, status)))
         if (isFailure(status)) {
           return { identifier, status }
         }
@@ -782,8 +778,7 @@ export class AccessCodeManagement extends EventEmitter {
         }
 
         const change = `a remove of the identifier ${identifier}`
-        const status = await this.boundedCall(() => delegate.handleRemoveRequest(identifier, signal), signal,
-          late => this.followLate(late, change, status => this.lateRemove(change, identifier, status)))
+        const status = await this.boundedCall(() => delegate.handleRemoveRequest(identifier, signal), signal, late => this.followLate(late, change, status => this.lateRemove(change, identifier, status)))
         if (isFailure(status)) {
           return { identifier, status }
         }

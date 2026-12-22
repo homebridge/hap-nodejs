@@ -743,57 +743,56 @@ describe('tierPacer', () => {
       ])
     })
 
-    it('answers the buffer where the pictures it holds back begin, its first picture not yet due, and Infinity where it waits on nothing and once halted',
-      async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const { at, stream, tier, view } = rig()
+    it('answers the buffer where the pictures it holds back begin, its first picture not yet due, and Infinity where it waits on nothing and once halted', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { at, stream, tier, view } = rig()
 
-        view()
+      view()
 
-        const pacer = tier.demand!.pacer
-        const answers = [
-          pacer.heldFrom(),
-        ]
+      const pacer = tier.demand!.pacer
+      const answers = [
+        pacer.heldFrom(),
+      ]
 
-        // A fragment of three pictures written at once falls due at its pictures' decode times from its arrival: the picture at 100 ms waits at the write,
-        // the one at 200 ms at 150 ms, and none at 300 ms.
-        stream().write(tierStreamInitialization())
-        stream().write(fragment({
-          keyframe: true,
-          pictures: [100, 100, 100],
-        }))
+      // A fragment of three pictures written at once falls due at its pictures' decode times from its arrival: the picture at 100 ms waits at the write,
+      // the one at 200 ms at 150 ms, and none at 300 ms.
+      stream().write(tierStreamInitialization())
+      stream().write(fragment({
+        keyframe: true,
+        pictures: [100, 100, 100],
+      }))
 
-        const orders = tier.buffer.samples.map(({ order }) => order)
+      const orders = tier.buffer.samples.map(({ order }) => order)
 
-        answers.push(pacer.heldFrom())
-        await at(150)
-        answers.push(pacer.heldFrom())
-        await at(300)
-        answers.push(pacer.heldFrom())
+      answers.push(pacer.heldFrom())
+      await at(150)
+      answers.push(pacer.heldFrom())
+      await at(300)
+      answers.push(pacer.heldFrom())
 
-        // A fragment written at 300 ms falls due from its arrival, its keyframe at once and its picture at 400 ms waiting, and the demand's failure halts the
-        // pacer, which lets go what waits.
-        stream().write(fragment({
-          keyframe: true,
-          pictureAt: 300,
-          pictures: [100, 100],
-        }))
+      // A fragment written at 300 ms falls due from its arrival, its keyframe at once and its picture at 400 ms waiting, and the demand's failure halts the
+      // pacer, which lets go what waits.
+      stream().write(fragment({
+        keyframe: true,
+        pictureAt: 300,
+        pictures: [100, 100],
+      }))
 
-        const later = tier.buffer.samples.map(({ order }) => order)
+      const later = tier.buffer.samples.map(({ order }) => order)
 
-        answers.push(pacer.heldFrom())
-        stream().fail('a synthetic failure')
-        answers.push(pacer.heldFrom())
+      answers.push(pacer.heldFrom())
+      stream().fail('a synthetic failure')
+      answers.push(pacer.heldFrom())
 
-        expect(answers).toEqual([
-          Number.POSITIVE_INFINITY,
-          orders[1],
-          orders[2],
-          Number.POSITIVE_INFINITY,
-          later[1],
-          Number.POSITIVE_INFINITY,
-        ])
-      })
+      expect(answers).toEqual([
+        Number.POSITIVE_INFINITY,
+        orders[1],
+        orders[2],
+        Number.POSITIVE_INFINITY,
+        later[1],
+        Number.POSITIVE_INFINITY,
+      ])
+    })
   })
 
   describe('a restart the plugin marks', () => {
@@ -1685,36 +1684,35 @@ describe('tierPacer', () => {
       }
     })
 
-    it('joins a viewer finding a keyframe whose release has not fallen due to the live releases, and sends it that keyframe at its release',
-      async () => {
-        const { at, stream, view } = rig()
+    it('joins a viewer finding a keyframe whose release has not fallen due to the live releases, and sends it that keyframe at its release', async () => {
+      const { at, stream, view } = rig()
 
-        view()
-        stream().write(tierStreamInitialization())
+      view()
+      stream().write(tierStreamInitialization())
 
-        // A second-long picture on its own time and one 100 ms late raise the target, and a keyframe on its own time is held 98 ms past its arrival.
-        stream().write(fragment({
-          pictures: [1000],
-        }))
-        await at(1100)
-        stream().write(fragment({
-          pictureAt: 1000,
-          pictures: [1000],
-        }))
-        await at(2000)
-        stream().write(fragment({
-          keyframe: true,
-          pictureAt: 2000,
-          pictures: [1000],
-        }))
-        await at(2050)
-        const { releases } = view()
-        await at(2200)
+      // A second-long picture on its own time and one 100 ms late raise the target, and a keyframe on its own time is held 98 ms past its arrival.
+      stream().write(fragment({
+        pictures: [1000],
+      }))
+      await at(1100)
+      stream().write(fragment({
+        pictureAt: 1000,
+        pictures: [1000],
+      }))
+      await at(2000)
+      stream().write(fragment({
+        keyframe: true,
+        pictureAt: 2000,
+        pictures: [1000],
+      }))
+      await at(2050)
+      const { releases } = view()
+      await at(2200)
 
-        expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
-          [2000, 2099],
-        ])
-      })
+      expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
+        [2000, 2099],
+      ])
+    })
 
     it('hands a frame consumer joining a tier whose buffer keeps seconds of pictures since its latest keyframe released those pictures across the live '
       + 'releases that follow, each at the opening\'s timestamp for it and in the turn whose release first reaches that timestamp', async () => {
@@ -1758,49 +1756,48 @@ describe('tierPacer', () => {
       ]).toEqual([3000, 3034])
     })
 
-    it('joins a frame consumer of the sound to the live releases while one of the picture opens behind, and the sound meets the pictures at the live edge',
-      async () => {
-        const { at, stream, table, tier, view } = rig()
+    it('joins a frame consumer of the sound to the live releases while one of the picture opens behind, and the sound meets the pictures at the live edge', async () => {
+      const { at, stream, table, tier, view } = rig()
 
-        table.hold(tier, scriptedHolder(), 'recording')
-        stream().write(tierStreamInitialization())
+      table.hold(tier, scriptedHolder(), 'recording')
+      stream().write(tierStreamInitialization())
 
-        for (let index = 0; index < 10; index++) {
-          await at(index * 100)
-          stream().write(fragment({
-            keyframe: index === 0,
-            pictureAt: index * 100,
-            pictures: [100],
-            soundAt: index * 100,
-            sounds: 5,
-          }))
-        }
-
-        await at(950)
-        const pictures = view()
-        const sounds = view('audio')
-        await at(1000)
+      for (let index = 0; index < 10; index++) {
+        await at(index * 100)
         stream().write(fragment({
-          pictureAt: 1000,
+          keyframe: index === 0,
+          pictureAt: index * 100,
           pictures: [100],
-          soundAt: 1000,
+          soundAt: index * 100,
           sounds: 5,
         }))
-        await at(1100)
+      }
 
-        // The pictures open from the keyframe at the release of the picture written after the join, the stretch with it, and the sound takes only what
-        // falls due from its join on, the sounds from 960 ms.
-        expect(pictures.releases.map(({ at: released, time }) => [time, released])).toEqual(Array.from({ length: 11 }, (_picture, index) => [index * 100, 1000]))
-        expect(sounds.releases.map(({ at: released, time }) => [time, released])).toEqual([
-          [960, 960],
-          [980, 980],
-          [1000, 1000],
-          [1020, 1020],
-          [1040, 1040],
-          [1060, 1060],
-          [1080, 1080],
-        ])
-      })
+      await at(950)
+      const pictures = view()
+      const sounds = view('audio')
+      await at(1000)
+      stream().write(fragment({
+        pictureAt: 1000,
+        pictures: [100],
+        soundAt: 1000,
+        sounds: 5,
+      }))
+      await at(1100)
+
+      // The pictures open from the keyframe at the release of the picture written after the join, the stretch with it, and the sound takes only what
+      // falls due from its join on, the sounds from 960 ms.
+      expect(pictures.releases.map(({ at: released, time }) => [time, released])).toEqual(Array.from({ length: 11 }, (_picture, index) => [index * 100, 1000]))
+      expect(sounds.releases.map(({ at: released, time }) => [time, released])).toEqual([
+        [960, 960],
+        [980, 980],
+        [1000, 1000],
+        [1020, 1020],
+        [1040, 1040],
+        [1060, 1060],
+        [1080, 1080],
+      ])
+    })
 
     it('opens a viewer of a tier with a prebuffer from its latest keyframe released, not from the head the prebuffer holds', async () => {
       const { at, stream, table, tier, view } = rig()
@@ -2072,103 +2069,102 @@ describe('tierPacer', () => {
       expect(turns).toEqual(Array.from({ length: 34 }, (_turn, index) => 67 + index))
     })
 
-    it('sends a session nothing after it leaves between two turns of its opening, nor after a failure, and at a mark until the restart\'s first keyframe opens it',
-      async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    it('sends a session nothing after it leaves between two turns of its opening, nor after a failure, and at a mark until the restart\'s first keyframe opens it', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-        for (const cut of ['a leave', 'a failure', 'a mark'] as const) {
-          const { at, stream, table, tier } = rig()
-          const placed = placements(table, tier)
+      for (const cut of ['a leave', 'a failure', 'a mark'] as const) {
+        const { at, stream, table, tier } = rig()
+        const placed = placements(table, tier)
 
-          stream().write(tierStreamInitialization())
+        stream().write(tierStreamInitialization())
 
-          for (let index = 0; index < 3; index++) {
-            stream().write(fragment({
-              keyframe: index === 0,
-              pictureAt: index * 100 / 3,
-              pictures: [100 / 3],
-            }))
-          }
-
-          await at(90)
-
-          // The session's room takes one picture until the row gives it more, and a picture timed ahead of its arrival moves the live edge at 100 ms.
-          const behind = session(table, tier, 1)
-          const opened = openingStamp(stampOf(placed, 67), 0) % 0x100000000
-
-          await at(95)
+        for (let index = 0; index < 3; index++) {
           stream().write(fragment({
-            pictureAt: 100,
+            keyframe: index === 0,
+            pictureAt: index * 100 / 3,
             pictures: [100 / 3],
           }))
-          await at(101)
-
-          expect(behind.stamps).toEqual([opened])
-
-          if (cut === 'a leave') {
-            behind.hold.release()
-          } else if (cut === 'a failure') {
-            stream().fail('a synthetic failure')
-          } else {
-            stream().discontinuity()
-            stream().write(fragment({
-              pictureAt: 1000,
-              pictures: [100 / 3],
-            }))
-          }
-
-          behind.consumer.free = 10
-          await at(110)
-
-          // What the session was sent while it waits through a restart.
-          let waiting: number[] | undefined
-          let reopened: number[] = []
-
-          if (cut === 'a mark') {
-            // The restart opens with pictures that are no keyframe, through which the session is sent nothing, and its first keyframe opens the session
-            // at its release, its timestamps starting afresh, which the picture written after it moves the live edge to.
-            await at(150)
-            stream().write(fragment({
-              pictureAt: 1000 + 100 / 3,
-              pictures: [100 / 3],
-            }))
-            await at(200)
-            waiting = [...behind.stamps]
-            stream().write(fragment({
-              keyframe: true,
-              pictureAt: 1000 + 200 / 3,
-              pictures: [100 / 3],
-            }))
-            await at(250)
-            stream().write(fragment({
-              pictureAt: 1100,
-              pictures: [100 / 3],
-            }))
-            await at(400)
-            reopened = [0, 100 / 3].map(distance => openingStamp(stampOf(placed, 1067), distance) % 0x100000000)
-          }
-
-          expect({
-            cut,
-            waiting,
-            sent: behind.stamps,
-            failed: behind.holder.tierFailed.mock.calls.length,
-          }).toEqual({
-            cut,
-            waiting: (cut === 'a mark')
-              ? [opened]
-              : undefined,
-            sent: [opened, ...reopened],
-            failed: (cut === 'a failure')
-              ? 1
-              : 0,
-          })
-          // The pacer leaves no timer, and the demand's silence clock stands while it serves the viewer it keeps, a failure stopping it.
-          expect(vi.getTimerCount()).toBe((cut === 'a failure')
-            ? 0
-            : 1)
         }
-      })
+
+        await at(90)
+
+        // The session's room takes one picture until the row gives it more, and a picture timed ahead of its arrival moves the live edge at 100 ms.
+        const behind = session(table, tier, 1)
+        const opened = openingStamp(stampOf(placed, 67), 0) % 0x100000000
+
+        await at(95)
+        stream().write(fragment({
+          pictureAt: 100,
+          pictures: [100 / 3],
+        }))
+        await at(101)
+
+        expect(behind.stamps).toEqual([opened])
+
+        if (cut === 'a leave') {
+          behind.hold.release()
+        } else if (cut === 'a failure') {
+          stream().fail('a synthetic failure')
+        } else {
+          stream().discontinuity()
+          stream().write(fragment({
+            pictureAt: 1000,
+            pictures: [100 / 3],
+          }))
+        }
+
+        behind.consumer.free = 10
+        await at(110)
+
+        // What the session was sent while it waits through a restart.
+        let waiting: number[] | undefined
+        let reopened: number[] = []
+
+        if (cut === 'a mark') {
+          // The restart opens with pictures that are no keyframe, through which the session is sent nothing, and its first keyframe opens the session
+          // at its release, its timestamps starting afresh, which the picture written after it moves the live edge to.
+          await at(150)
+          stream().write(fragment({
+            pictureAt: 1000 + 100 / 3,
+            pictures: [100 / 3],
+          }))
+          await at(200)
+          waiting = [...behind.stamps]
+          stream().write(fragment({
+            keyframe: true,
+            pictureAt: 1000 + 200 / 3,
+            pictures: [100 / 3],
+          }))
+          await at(250)
+          stream().write(fragment({
+            pictureAt: 1100,
+            pictures: [100 / 3],
+          }))
+          await at(400)
+          reopened = [0, 100 / 3].map(distance => openingStamp(stampOf(placed, 1067), distance) % 0x100000000)
+        }
+
+        expect({
+          cut,
+          waiting,
+          sent: behind.stamps,
+          failed: behind.holder.tierFailed.mock.calls.length,
+        }).toEqual({
+          cut,
+          waiting: (cut === 'a mark')
+            ? [opened]
+            : undefined,
+          sent: [opened, ...reopened],
+          failed: (cut === 'a failure')
+            ? 1
+            : 0,
+        })
+        // The pacer leaves no timer, and the demand's silence clock stands while it serves the viewer it keeps, a failure stopping it.
+        expect(vi.getTimerCount()).toBe((cut === 'a failure')
+          ? 0
+          : 1)
+      }
+    })
 
     it('keeps a session of both media handed part of its stretch behind, sending its picture nothing more once a ceiling leaves the buffer no keyframe, '
       + 'however many turns pass, while its sound joins the live releases, and opens its picture from the next keyframe at its release', async () => {
@@ -2912,8 +2908,7 @@ describe('tierPacer', () => {
     })
 
     it('calls no requestKeyframe a delegate still carries at a picture join into a running tier whose buffer keeps no keyframe, at an opening whose '
-      + 'keyframe the buffer lets go with none kept, or at a viewer\'s request with no keyframe released, each picture starting at the stream\'s next keyframe',
-    async () => {
+      + 'keyframe the buffer lets go with none kept, or at a viewer\'s request with no keyframe released, each picture starting at the stream\'s next keyframe', async () => {
       for (const cut of ['a join', 'an opening', 'a request'] as const) {
         // A delegate that still carries a requestKeyframe method, held as a plain object, since the delegate's interface names none.
         const requestKeyframe = vi.fn<(sensorUUID: string, tierId: number) => void>()
@@ -3616,29 +3611,28 @@ describe('tierPacer', () => {
       ]).toEqual([1, 2, 2])
     })
 
-    it('hands each demand\'s stream its tier\'s settled entry, its sensor\'s UUID in lowercase and frozen, the same object for two demands of one tier',
-      async () => {
-        const { stream, tier, view } = rig()
-        const first = view()
+    it('hands each demand\'s stream its tier\'s settled entry, its sensor\'s UUID in lowercase and frozen, the same object for two demands of one tier', async () => {
+      const { stream, tier, view } = rig()
+      const first = view()
 
-        await settle()
+      await settle()
 
-        const entry = stream().tier
+      const entry = stream().tier
 
-        first.hold.release()
-        await settle()
-        view()
-        await settle()
+      first.hold.release()
+      await settle()
+      view()
+      await settle()
 
-        expect(entry).toEqual({
-          ...TIERS.tiers.get(1),
-          sensorUUID: FIRST_VIDEO_SENSOR.uuid.toLowerCase(),
-        })
-        expect(entry.sensorUUID).toBe(FIRST_VIDEO_SENSOR.uuid.toLowerCase())
-        expect(Object.isFrozen(entry)).toBe(true)
-        expect(stream().tier).toBe(entry)
-        expect(entry).toBe(tier.entry)
+      expect(entry).toEqual({
+        ...TIERS.tiers.get(1),
+        sensorUUID: FIRST_VIDEO_SENSOR.uuid.toLowerCase(),
       })
+      expect(entry.sensorUUID).toBe(FIRST_VIDEO_SENSOR.uuid.toLowerCase())
+      expect(Object.isFrozen(entry)).toBe(true)
+      expect(stream().tier).toBe(entry)
+      expect(entry).toBe(tier.entry)
+    })
 
     it('aborts a pending start\'s signal once at a reset, its listener reading the demand ended and still its tier\'s and changing nothing by a write or a '
       + 'fail, and never a resolved or a rejected start\'s', async () => {
@@ -3884,78 +3878,76 @@ describe('tierPacer', () => {
       ])
     })
 
-    it('ends a failed stream\'s sentence at its reason for a demand that holds no hold as it fails, its only hold having left while its start pends',
-      async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const delegate = scriptedTierDelegate()
-        const { problems, reporter } = problemsOf()
-        const table = new TierTable(delegate, TIERS, tier => new TierBuffer(tier), reporter)
+    it('ends a failed stream\'s sentence at its reason for a demand that holds no hold as it fails, its only hold having left while its start pends', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const delegate = scriptedTierDelegate()
+      const { problems, reporter } = problemsOf()
+      const table = new TierTable(delegate, TIERS, tier => new TierBuffer(tier), reporter)
 
-        pendingStart(delegate)
+      pendingStart(delegate)
 
-        const hold = table.hold(table.videoTiers.get(1)!, {
-          tierFailed: () => undefined,
-        }, 'recording')
-        const failed = streamsOf(delegate, 1)[0] as TierDemand
+      const hold = table.hold(table.videoTiers.get(1)!, {
+        tierFailed: () => undefined,
+      }, 'recording')
+      const failed = streamsOf(delegate, 1)[0] as TierDemand
 
-        hold.release()
-        failed.fail('The encoder crashed.')
+      hold.release()
+      failed.fail('The encoder crashed.')
 
-        expect([
-          failed.state,
-          problems.map(({ kind, sentence }) => [kind, sentence]),
-        ]).toEqual([
-          'ending',
-          [
-            ['stream-failed', `The plugin failed the stream of ${failed.tierName} (The encoder crashed.).`],
-          ],
-        ])
-      })
+      expect([
+        failed.state,
+        problems.map(({ kind, sentence }) => [kind, sentence]),
+      ]).toEqual([
+        'ending',
+        [
+          ['stream-failed', `The plugin failed the stream of ${failed.tierName} (The encoder crashed.).`],
+        ],
+      ])
+    })
 
-    it('withdraws at 30 seconds from its call a demand a join at 20 seconds took back from ending at 10 seconds, refusing that join then and not at 50',
-      async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const { at, delegate, stream, view } = rig()
+    it('withdraws at 30 seconds from its call a demand a join at 20 seconds took back from ending at 10 seconds, refusing that join then and not at 50', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { at, delegate, stream, view } = rig()
 
-        fakeTimeoutSignals()
-        pendingStart(delegate)
+      fakeTimeoutSignals()
+      pendingStart(delegate)
 
-        const left = view()
+      const left = view()
 
-        await at(10000)
-        left.hold.release()
-        await at(20000)
+      await at(10000)
+      left.hold.release()
+      await at(20000)
 
-        const joining = view()
-        const answers: StartAnswer[] = []
+      const joining = view()
+      const answers: StartAnswer[] = []
 
-        void joining.hold.answer().then(answer => answers.push(answer))
-        await at(29999)
+      void joining.hold.answer().then(answer => answers.push(answer))
+      await at(29999)
 
-        expect([answers, (stream() as TierDemand).state]).toEqual([[], 'starting'])
+      expect([answers, (stream() as TierDemand).state]).toEqual([[], 'starting'])
 
-        await at(30000)
+      await at(30000)
 
-        expect([
-          answers,
-          warn.mock.calls.map(([line]) => line),
-        ]).toEqual([
-          ['cut'],
-          [BOUND_WARNING],
-        ])
+      expect([
+        answers,
+        warn.mock.calls.map(([line]) => line),
+      ]).toEqual([
+        ['cut'],
+        [BOUND_WARNING],
+      ])
 
-        await at(50000)
+      await at(50000)
 
-        expect([
-          answers,
-          warn.mock.calls.length,
-          delegate.tierDemandStarted.mock.calls.length,
-        ]).toEqual([
-          ['cut'],
-          1,
-          1,
-        ])
-      })
+      expect([
+        answers,
+        warn.mock.calls.length,
+        delegate.tierDemandStarted.mock.calls.length,
+      ]).toEqual([
+        ['cut'],
+        1,
+        1,
+      ])
+    })
 
     it('withdraws a start pending at a reset with one debug event and no warning, and no second time as its bound passes after, with no second abort and '
       + 'no hold read as cut at its bound', async () => {
@@ -4164,66 +4156,65 @@ describe('tierPacer', () => {
       ])
     })
 
-    it('withdraws the pending start of a tier no viewer is offered at a reset and holds its running stream through a stated reconnect, as any tier\'s',
-      async () => {
-        const { problems, reporter } = problemsOf()
-        const tiers = tierSetOf({
-          ...FIRST_VIDEO_SENSOR,
-          tiers: [
-            ...recordingUses([2, 3]),
-            recordedAlone(),
-          ],
-        })
-        const { at, delegate, table } = rig(scriptedTierDelegate(), tiers, reporter)
-        const recorded = table.videoTiers.get(4)!
-        const pending = pendingStart(delegate)
-        const withdrawn = table.hold(recorded, scriptedHolder(), 'recording')
-        const signal = signalOf(delegate, streamsOf(delegate, 4)[0])
-
-        table.withdraw(WITHDRAWAL)
-        pending.resolve()
-        withdrawn.release()
-        await at(0)
-
-        const holder = scriptedHolder()
-
-        table.hold(recorded, holder, 'recording')
-        await at(0)
-
-        const stream = streamsOf(delegate, 4)[1]
-
-        stream.write(tierStreamInitialization())
-        stream.write(fragment({
-          keyframe: true,
-          pictures: [100 / 3],
-        }))
-        await at(5000)
-        table.sourceRecovering()
-        await at(34999)
-
-        const held = holder.tierFailed.mock.calls.length
-
-        await at(35000)
-
-        expect([
-          signal.aborted,
-          table.offeredTiers.has(4),
-          held,
-          told(problems),
-          holder.tierFailed.mock.calls.length,
-        ]).toEqual([
-          true,
-          false,
-          0,
-          [
-            [
-              'stream-failed',
-              silenceOf('no picture within 30 seconds of its source being stated reconnecting', 4),
-            ],
-          ],
-          1,
-        ])
+    it('withdraws the pending start of a tier no viewer is offered at a reset and holds its running stream through a stated reconnect, as any tier\'s', async () => {
+      const { problems, reporter } = problemsOf()
+      const tiers = tierSetOf({
+        ...FIRST_VIDEO_SENSOR,
+        tiers: [
+          ...recordingUses([2, 3]),
+          recordedAlone(),
+        ],
       })
+      const { at, delegate, table } = rig(scriptedTierDelegate(), tiers, reporter)
+      const recorded = table.videoTiers.get(4)!
+      const pending = pendingStart(delegate)
+      const withdrawn = table.hold(recorded, scriptedHolder(), 'recording')
+      const signal = signalOf(delegate, streamsOf(delegate, 4)[0])
+
+      table.withdraw(WITHDRAWAL)
+      pending.resolve()
+      withdrawn.release()
+      await at(0)
+
+      const holder = scriptedHolder()
+
+      table.hold(recorded, holder, 'recording')
+      await at(0)
+
+      const stream = streamsOf(delegate, 4)[1]
+
+      stream.write(tierStreamInitialization())
+      stream.write(fragment({
+        keyframe: true,
+        pictures: [100 / 3],
+      }))
+      await at(5000)
+      table.sourceRecovering()
+      await at(34999)
+
+      const held = holder.tierFailed.mock.calls.length
+
+      await at(35000)
+
+      expect([
+        signal.aborted,
+        table.offeredTiers.has(4),
+        held,
+        told(problems),
+        holder.tierFailed.mock.calls.length,
+      ]).toEqual([
+        true,
+        false,
+        0,
+        [
+          [
+            'stream-failed',
+            silenceOf('no picture within 30 seconds of its source being stated reconnecting', 4),
+          ],
+        ],
+        1,
+      ])
+    })
 
     it('counts the long-gap time again from the first picture after a reconnect\'s statement', async () => {
       const { problems, reporter } = problemsOf()
@@ -4860,28 +4851,27 @@ describe('tierPacer', () => {
       return samples[0]
     }
 
-    it('answers the newest keyframe of the best tier that serves, a lesser tier while the table\'s best tier is not running, and raises nothing for it',
-      async () => {
-        const { at, delegate, table } = rig()
-        const best = table.videoTiers.get(1)!
+    it('answers the newest keyframe of the best tier that serves, a lesser tier while the table\'s best tier is not running, and raises nothing for it', async () => {
+      const { at, delegate, table } = rig()
+      const best = table.videoTiers.get(1)!
 
-        table.hold(table.videoTiers.get(2)!, scriptedHolder(), 'recording')
-        await at(0)
+      table.hold(table.videoTiers.get(2)!, scriptedHolder(), 'recording')
+      await at(0)
 
-        const lesser = startStream(streamsOf(delegate, 2)[0], 120)
+      const lesser = startStream(streamsOf(delegate, 2)[0], 120)
 
-        expect(bestStreamTier(table.streamTiers.videoStreamTiers.tiers)).toBe(best.encoding)
-        expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(lesser)
-        expect(best.demand).toBeUndefined()
-        expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(1)
+      expect(bestStreamTier(table.streamTiers.videoStreamTiers.tiers)).toBe(best.encoding)
+      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(lesser)
+      expect(best.demand).toBeUndefined()
+      expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(1)
 
-        table.hold(best, scriptedHolder(), 'recording')
-        await at(0)
+      table.hold(best, scriptedHolder(), 'recording')
+      await at(0)
 
-        const bestKeyframe = startStream(streamsOf(delegate, 1)[0], 140)
+      const bestKeyframe = startStream(streamsOf(delegate, 1)[0], 140)
 
-        expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(bestKeyframe)
-      })
+      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(bestKeyframe)
+    })
 
     it('answers the newest keyframe of a tier no viewer is offered where it is the best tier that serves', async () => {
       const { at, delegate, table } = rig(scriptedTierDelegate(), tierSetOf({

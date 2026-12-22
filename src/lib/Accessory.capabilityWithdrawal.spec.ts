@@ -705,19 +705,18 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(keptOf(after.accessories[0])).toEqual([false, false])
     })
 
-    it.each(TOPOLOGIES)('raises the configuration number of a camera %s built anew once at the start that gives it the service and once at the removal',
-      async (topology) => {
-        const run = restarts(topology, 1, 'anew')
-        const first = await run(modern())
-        const before = first.host._accessoryInfo!.getConfigVersion()
-        const { host } = await run(legacy())
-        const number = host._accessoryInfo!.getConfigVersion()
+    it.each(TOPOLOGIES)('raises the configuration number of a camera %s built anew once at the start that gives it the service and once at the removal', async (topology) => {
+      const run = restarts(topology, 1, 'anew')
+      const first = await run(modern())
+      const before = first.host._accessoryInfo!.getConfigVersion()
+      const { host } = await run(legacy())
+      const number = host._accessoryInfo!.getConfigVersion()
 
-        await read(host)
-        await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await read(host)
+      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-        expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
-      })
+      expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
+    })
 
     it.each(TOPOLOGIES)('raises the configuration number of a camera %s built anew at the removal alone after a restart before it', async (topology) => {
       const run = restarts(topology, 1, 'anew')
@@ -746,17 +745,16 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(keptOf(accessory)).toEqual([true, true])
     })
 
-    it.each(TOPOLOGIES)('adds nothing at an unpublish and a publish of a camera %s whose service the removal took, its configuration pass run',
-      async (topology) => {
-        const { accessory, host, run } = await builtAnew(topology)
+    it.each(TOPOLOGIES)('adds nothing at an unpublish and a publish of a camera %s whose service the removal took, its configuration pass run', async (topology) => {
+      const { accessory, host, run } = await builtAnew(topology)
 
-        await read(host)
-        await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
-        await host.unpublish()
-        await run.publish(host)
+      await read(host)
+      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await host.unpublish()
+      await run.publish(host)
 
-        expect(keptOf(accessory)).toEqual([false, false])
-      })
+      expect(keptOf(accessory)).toEqual([false, false])
+    })
 
     it.each(TOPOLOGIES)('adds the service again and removes it again at an unpublish and a publish of a camera %s whose service the removal took '
       + 'before its configuration pass ran', async (topology) => {
@@ -897,19 +895,18 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(capabilitiesOf(accessory)).not.toBe(NO_SENSORS)
     })
 
-    it.each(TOPOLOGIES)('gives the service to a camera %s built anew whose last run served a Camera Capabilities service of the plugin\'s own',
-      async (topology) => {
-        const run = restarts(topology, 1, 'anew')
-        const built = await run.build(legacy())
+    it.each(TOPOLOGIES)('gives the service to a camera %s built anew whose last run served a Camera Capabilities service of the plugin\'s own', async (topology) => {
+      const run = restarts(topology, 1, 'anew')
+      const built = await run.build(legacy())
 
-        built.accessories[0].addService(Service.CameraCapabilities, 'Own')
-        await run.publish(built.host)
+      built.accessories[0].addService(Service.CameraCapabilities, 'Own')
+      await run.publish(built.host)
 
-        const { accessories: [accessory] } = await run(legacy())
+      const { accessories: [accessory] } = await run(legacy())
 
-        expect(keptOf(accessory)).toEqual([true, true])
-        expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
-      })
+      expect(keptOf(accessory)).toEqual([true, true])
+      expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
+    })
 
     it.each(TOPOLOGIES)('gives nothing to a camera %s configured after its accessory published', async (topology) => {
       const run = restarts(topology, 1, 'anew')
@@ -940,16 +937,15 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(keptOf(accessory)).toEqual([false, false])
     })
 
-    it.each(TOPOLOGIES)('keeps the service of a camera %s built anew through any wait with no read, a read on a connection that never paired among it',
-      async (topology) => {
-        const { accessory, host } = await builtAnew(topology)
+    it.each(TOPOLOGIES)('keeps the service of a camera %s built anew through any wait with no read, a read on a connection that never paired among it', async (topology) => {
+      const { accessory, host } = await builtAnew(topology)
 
-        await read(host, buildEmitterConnection('IPv6', { paired: false }))
-        await vi.advanceTimersByTimeAsync(HOUR)
+      await read(host, buildEmitterConnection('IPv6', { paired: false }))
+      await vi.advanceTimersByTimeAsync(HOUR)
 
-        expect(waiting(host)).toBe(false)
-        expect(keptOf(accessory)).toEqual([true, true])
-      })
+      expect(waiting(host)).toBe(false)
+      expect(keptOf(accessory)).toEqual([true, true])
+    })
 
     it('gives the service to a quarantined bridged camera built anew, which keeps it through the wait another camera\'s statement starts', async () => {
       const run = restarts('bridged', 2, 'anew')
@@ -1000,23 +996,22 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(keptOf(accessory)).toEqual([false, false])
     })
 
-    it.each(TOPOLOGIES)('lets a camera with the block that replaces a camera %s built anew adopt the service while it stands, listing its video sensors',
-      async (topology) => {
-        const { accessory, camera, host } = await builtAnew(topology)
-        const given = accessory.getService(Service.CameraCapabilities)
+    it.each(TOPOLOGIES)('lets a camera with the block that replaces a camera %s built anew adopt the service while it stands, listing its video sensors', async (topology) => {
+      const { accessory, camera, host } = await builtAnew(topology)
+      const given = accessory.getService(Service.CameraCapabilities)
 
-        accessory.replaceController(camera, modern())
+      accessory.replaceController(camera, modern())
 
-        expect(given).toBeInstanceOf(Service.CameraCapabilities)
-        expect(accessory.getService(Service.CameraCapabilities)).toBe(given)
-        expect(mapOf(accessory)[CAMERA_CAPABILITIES]).toBe(given)
-        expect(capabilitiesOf(accessory)).not.toBe(NO_SENSORS)
+      expect(given).toBeInstanceOf(Service.CameraCapabilities)
+      expect(accessory.getService(Service.CameraCapabilities)).toBe(given)
+      expect(mapOf(accessory)[CAMERA_CAPABILITIES]).toBe(given)
+      expect(capabilitiesOf(accessory)).not.toBe(NO_SENSORS)
 
-        await read(host)
-        await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await read(host)
+      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-        expect(accessory.getService(Service.CameraCapabilities)).toBe(given)
-      })
+      expect(accessory.getService(Service.CameraCapabilities)).toBe(given)
+    })
 
     it.each(TOPOLOGIES)('gives the service to a doorbell %s built anew, and leaves the Doorbell its primary service', async (topology) => {
       const run = restarts(topology, 1, 'anew')

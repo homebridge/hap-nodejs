@@ -386,8 +386,10 @@ function decodeICECandidate(buffer: Buffer): WebRTCICECandidate {
 
 function encodeSFrameKeyData(keyData: SFrameKeyData): Buffer {
   return encode(
-    SFrameKeyDataTypes.KEY, keyData.key,
-    SFrameKeyDataTypes.KID, writeUInt64(keyData.kid),
+    SFrameKeyDataTypes.KEY,
+    keyData.key,
+    SFrameKeyDataTypes.KID,
+    writeUInt64(keyData.kid),
   )
 }
 
@@ -442,10 +444,14 @@ export function encodeWebRTCSolicitOfferResponse(response: WebRTCSolicitOfferRes
 
   return Buffer.concat([
     encode(
-      WebRTCSolicitOfferResponseTypes.SESSION_IDENTIFIER, writeUUID(response.sessionIdentifier, 'Session Identifier'),
-      WebRTCSolicitOfferResponseTypes.SDP_OFFER, writeString(response.sdpOffer),
-      WebRTCSolicitOfferResponseTypes.ADDITIONAL_CANDIDATES, response.additionalCandidates.map(encodeICECandidate),
-      WebRTCSolicitOfferResponseTypes.STATUS, writeUInt8(response.status),
+      WebRTCSolicitOfferResponseTypes.SESSION_IDENTIFIER,
+      writeUUID(response.sessionIdentifier, 'Session Identifier'),
+      WebRTCSolicitOfferResponseTypes.SDP_OFFER,
+      writeString(response.sdpOffer),
+      WebRTCSolicitOfferResponseTypes.ADDITIONAL_CANDIDATES,
+      response.additionalCandidates.map(encodeICECandidate),
+      WebRTCSolicitOfferResponseTypes.STATUS,
+      writeUInt8(response.status),
     ),
     encodeOptional(
       WebRTCSolicitOfferResponseTypes.SFRAME_CONFIGURATION,
@@ -489,9 +495,12 @@ export function decodeWebRTCSolicitOfferResponse(value: string): WebRTCSolicitOf
  */
 export function encodeWebRTCProvideAnswerRequest(request: WebRTCProvideAnswerRequest): string {
   return encode(
-    WebRTCProvideAnswerRequestTypes.SESSION_IDENTIFIER, writeUUID(request.sessionIdentifier, 'Session Identifier'),
-    WebRTCProvideAnswerRequestTypes.SDP_ANSWER, writeString(request.sdpAnswer),
-    WebRTCProvideAnswerRequestTypes.ADDITIONAL_CANDIDATES, request.additionalCandidates.map(encodeICECandidate),
+    WebRTCProvideAnswerRequestTypes.SESSION_IDENTIFIER,
+    writeUUID(request.sessionIdentifier, 'Session Identifier'),
+    WebRTCProvideAnswerRequestTypes.SDP_ANSWER,
+    writeString(request.sdpAnswer),
+    WebRTCProvideAnswerRequestTypes.ADDITIONAL_CANDIDATES,
+    request.additionalCandidates.map(encodeICECandidate),
   ).toString('base64')
 }
 
@@ -517,8 +526,10 @@ export function decodeWebRTCProvideAnswerRequest(value: string): WebRTCProvideAn
  */
 export function encodeWebRTCSessionStatusResponse(response: WebRTCSessionStatusResponse): string {
   return encode(
-    WebRTCSessionStatusResponseTypes.SESSION_IDENTIFIER, writeUUID(response.sessionIdentifier, 'Session Identifier'),
-    WebRTCSessionStatusResponseTypes.STATUS, writeUInt8(response.status),
+    WebRTCSessionStatusResponseTypes.SESSION_IDENTIFIER,
+    writeUUID(response.sessionIdentifier, 'Session Identifier'),
+    WebRTCSessionStatusResponseTypes.STATUS,
+    writeUInt8(response.status),
   ).toString('base64')
 }
 
@@ -543,8 +554,10 @@ export function decodeWebRTCSessionStatusResponse(value: string): WebRTCSessionS
  */
 export function encodeWebRTCStreamingControlRequest(request: WebRTCStreamingControlRequest): string {
   return encode(
-    WebRTCStreamingControlRequestTypes.SESSION_IDENTIFIER, writeUUID(request.sessionIdentifier, 'Session Identifier'),
-    WebRTCStreamingControlRequestTypes.COMMAND, writeUInt8(request.command),
+    WebRTCStreamingControlRequestTypes.SESSION_IDENTIFIER,
+    writeUUID(request.sessionIdentifier, 'Session Identifier'),
+    WebRTCStreamingControlRequestTypes.COMMAND,
+    writeUInt8(request.command),
   ).toString('base64')
 }
 
@@ -569,9 +582,12 @@ export function decodeWebRTCStreamingControlRequest(value: string): WebRTCStream
  */
 export function encodeWebRTCReofferRequest(request: WebRTCReofferRequest): string {
   return encode(
-    WebRTCReofferRequestTypes.SESSION_IDENTIFIER, writeUUID(request.sessionIdentifier, 'Session Identifier'),
-    WebRTCReofferRequestTypes.SDP_OFFER, writeString(request.sdpOffer),
-    WebRTCReofferRequestTypes.OPTIONS, encodeOfferOptions(request.options),
+    WebRTCReofferRequestTypes.SESSION_IDENTIFIER,
+    writeUUID(request.sessionIdentifier, 'Session Identifier'),
+    WebRTCReofferRequestTypes.SDP_OFFER,
+    writeString(request.sdpOffer),
+    WebRTCReofferRequestTypes.OPTIONS,
+    encodeOfferOptions(request.options),
   ).toString('base64')
 }
 
@@ -609,8 +625,10 @@ export function encodeWebRTCReofferResponse(response: WebRTCReofferResponse): st
   return Buffer.concat([
     sessionIdentifier,
     encode(
-      WebRTCReofferResponseTypes.SDP_ANSWER, writeString(response.sdpAnswer),
-      WebRTCReofferResponseTypes.STATUS, writeUInt8(response.status),
+      WebRTCReofferResponseTypes.SDP_ANSWER,
+      writeString(response.sdpAnswer),
+      WebRTCReofferResponseTypes.STATUS,
+      writeUInt8(response.status),
     ),
     encodeOptional(
       WebRTCReofferResponseTypes.SFRAME_CONFIGURATION,
@@ -654,9 +672,12 @@ export function decodeWebRTCReofferResponse(value: string): WebRTCReofferRespons
  */
 export function encodeWebRTCUpdateSessionRequest(request: WebRTCUpdateSessionRequest): string {
   return encode(
-    WebRTCUpdateSessionRequestTypes.SESSION_IDENTIFIER, writeUUID(request.sessionIdentifier, 'Session Identifier'),
-    WebRTCUpdateSessionRequestTypes.RECEIVE_KEYS_TO_ADD, request.receiveKeysToAdd.map(encodeSFrameKeyData),
-    WebRTCUpdateSessionRequestTypes.RECEIVE_KIDS_TO_REMOVE, request.receiveKIDsToRemove.map(encodeSFrameKID),
+    WebRTCUpdateSessionRequestTypes.SESSION_IDENTIFIER,
+    writeUUID(request.sessionIdentifier, 'Session Identifier'),
+    WebRTCUpdateSessionRequestTypes.RECEIVE_KEYS_TO_ADD,
+    request.receiveKeysToAdd.map(encodeSFrameKeyData),
+    WebRTCUpdateSessionRequestTypes.RECEIVE_KIDS_TO_REMOVE,
+    request.receiveKIDsToRemove.map(encodeSFrameKID),
   ).toString('base64')
 }
 

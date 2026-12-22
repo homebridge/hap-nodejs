@@ -514,12 +514,10 @@ class MP4StreamingServer {
 
     this.args.push('-f', 'mp4')
     this.args.push(...videoOutputArgs)
-    this.args.push('-fflags',
-      '+genpts',
-      '-reset_timestamps',
-      '1')
+    this.args.push('-fflags', '+genpts', '-reset_timestamps', '1')
     this.args.push(
-      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-movflags',
+      'frag_keyframe+empty_moov+default_base_moof',
     )
   }
 

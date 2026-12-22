@@ -813,28 +813,27 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it('offers no section for a tier whose use is \'record\', a video section for each offered tier in the advertised order, its rid its place among them',
-      async () => {
-        const tiers = recordedAloneTiers()
-        const { end, engine, request } = signaling({ tiers })
-        const offerRequest = request()
-        const offer = await engine.createOffer(offerRequest)
-        const sections = sectionsOf(offer.sdpOffer)
+    it('offers no section for a tier whose use is \'record\', a video section for each offered tier in the advertised order, its rid its place among them', async () => {
+      const tiers = recordedAloneTiers()
+      const { end, engine, request } = signaling({ tiers })
+      const offerRequest = request()
+      const offer = await engine.createOffer(offerRequest)
+      const sections = sectionsOf(offer.sdpOffer)
 
-        expect(sections.map(section => section[0])).toEqual([
-          'm=video 9 UDP/TLS/RTP/SAVPF 99',
-          'm=video 9 UDP/TLS/RTP/SAVPF 99',
-          'm=video 9 UDP/TLS/RTP/SAVPF 99',
-          'm=audio 9 UDP/TLS/RTP/SAVPF 110',
-        ])
-        expect(sections.slice(0, 3).map(section => section.find(line => line.startsWith('a=rid:')))).toEqual(tiers.videoStreamTiers.tiers.map((
-          { frameRate, height, targetAverageBitrate, width },
-          index,
-        ) => `a=rid:${index + 1} send max-width=${width};max-height=${height};max-fps=${frameRate};max-br=${targetAverageBitrate * 1000}`))
-        expect(tiers.videoStreamTiers.tiers.map(({ identifier }) => identifier)).toEqual([1, 2, 3])
+      expect(sections.map(section => section[0])).toEqual([
+        'm=video 9 UDP/TLS/RTP/SAVPF 99',
+        'm=video 9 UDP/TLS/RTP/SAVPF 99',
+        'm=video 9 UDP/TLS/RTP/SAVPF 99',
+        'm=audio 9 UDP/TLS/RTP/SAVPF 110',
+      ])
+      expect(sections.slice(0, 3).map(section => section.find(line => line.startsWith('a=rid:')))).toEqual(tiers.videoStreamTiers.tiers.map((
+        { frameRate, height, targetAverageBitrate, width },
+        index,
+      ) => `a=rid:${index + 1} send max-width=${width};max-height=${height};max-fps=${frameRate};max-br=${targetAverageBitrate * 1000}`))
+      expect(tiers.videoStreamTiers.tiers.map(({ identifier }) => identifier)).toEqual([1, 2, 3])
 
-        await end(offerRequest)
-      })
+      await end(offerRequest)
+    })
 
     it('builds the transceivers again on a fresh connection while two SSRCs share their low sixteen bits, keying each stream by the final SSRCs', async () => {
       const prototype = await weriftPrototype()
@@ -2084,8 +2083,7 @@ describe('webRTCEngine', () => {
     })
 
     it('opens the picture stream of the one tier whose sender reports a lost picture again from its latest keyframe released, each frame sealed at the '
-      + 'stream\'s next count, while another tier\'s stream takes the live releases alone, and nothing after the session\'s end',
-    async () => {
+      + 'stream\'s next count, while another tier\'s stream takes the live releases alone, and nothing after the session\'s end', async () => {
       const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending()
       const take = vi.spyOn(EngineStream.prototype, 'take')
 
@@ -2139,39 +2137,38 @@ describe('webRTCEngine', () => {
       expect(take.mock.calls.length).toBe(taken)
     })
 
-    it('writes one debug line for each of a picture stream\'s keyframe requests, naming the session, its video tier and what the request came to',
-      async () => {
-        const { delegate, end, offerRequest, peer } = await sending()
+    it('writes one debug line for each of a picture stream\'s keyframe requests, naming the session, its video tier and what the request came to', async () => {
+      const { delegate, end, offerRequest, peer } = await sending()
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
-        })
-        fakeTimeoutSignals()
-        peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
-
-        const lines = captureDebug()
-
-        // Tier 2's sender reports a lost picture before its stream writes a keyframe, and twice once the keyframe is released.
-        peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-        writeTierFrame(streamOf(delegate, 2), 'video', {
-          data: picture(100, 2),
-          keyframe: true,
-          time: 0,
-        })
-        await vi.advanceTimersByTimeAsync(50)
-        peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-        peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-
-        expect(lines.filter(line => line.includes('takes a keyframe request'))).toEqual([
-          'no keyframe kept',
-          'answered',
-          'answered from this keyframe already',
-        ].map(outcome => `WebRTC session ${offerRequest.sessionIdentifier} takes a keyframe request on video tier 2: ${outcome}.`))
-
-        vi.useRealTimers()
-        await end(offerRequest)
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
       })
+      fakeTimeoutSignals()
+      peer.connectionStateChange.execute('connected')
+      await vi.advanceTimersByTimeAsync(0)
+
+      const lines = captureDebug()
+
+      // Tier 2's sender reports a lost picture before its stream writes a keyframe, and twice once the keyframe is released.
+      peer.getSenders()[1].onKeyFrameRequest.execute('pli')
+      writeTierFrame(streamOf(delegate, 2), 'video', {
+        data: picture(100, 2),
+        keyframe: true,
+        time: 0,
+      })
+      await vi.advanceTimersByTimeAsync(50)
+      peer.getSenders()[1].onKeyFrameRequest.execute('pli')
+      peer.getSenders()[1].onKeyFrameRequest.execute('pli')
+
+      expect(lines.filter(line => line.includes('takes a keyframe request'))).toEqual([
+        'no keyframe kept',
+        'answered',
+        'answered from this keyframe already',
+      ].map(outcome => `WebRTC session ${offerRequest.sessionIdentifier} takes a keyframe request on video tier 2: ${outcome}.`))
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
 
     it('answers a picture stream level after its join\'s opening at its first request, passes by a second that finds the keyframe it was answered from, '
       + 'and answers a request after the next keyframe\'s release and one after a restart\'s keyframe from each', async () => {
@@ -2291,76 +2288,75 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it('counts the keyframe an answer\'s opening carries on to as the one its stream was answered from, passing by a request once level that finds it',
-      async () => {
-        const { delegate, end, offerRequest, peer, table } = await sending()
-        const take = vi.spyOn(EngineStream.prototype, 'take')
-        // The timestamp each picture of tier 2 was placed at, by its time in milliseconds, which a frame consumer of the live releases is handed.
-        const placed = new Map<number, number>()
+    it('counts the keyframe an answer\'s opening carries on to as the one its stream was answered from, passing by a request once level that finds it', async () => {
+      const { delegate, end, offerRequest, peer, table } = await sending()
+      const take = vi.spyOn(EngineStream.prototype, 'take')
+      // The timestamp each picture of tier 2 was placed at, by its time in milliseconds, which a frame consumer of the live releases is handed.
+      const placed = new Map<number, number>()
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
-        })
-        fakeTimeoutSignals()
-        peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
-        table.joinFrames(table.videoTiers.get(2)!, 'video', rowHolder(), {
-          take: (frame, timestamp) => placed.set(Math.round(frame.time / 1000), timestamp),
-        })
-
-        const stream = streamOf(delegate, 2)
-        let seed = 0
-        const write = async (time: number, keyframe = false): Promise<void> => {
-          writeTierFrame(stream, 'video', {
-            data: picture(100, ++seed),
-            keyframe,
-            time,
-          })
-          await vi.advanceTimersByTimeAsync(40)
-        }
-        // A viewer's request, and the turn a millisecond after it that takes its opening's start.
-        const request = async (): Promise<void> => {
-          peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-          await vi.advanceTimersByTimeAsync(1)
-        }
-
-        await write(0, true)
-        await write(33333)
-
-        // An answer's opening from the first keyframe, which a keyframe falling due as it arrives lets go of: the opening carries on from it, and a picture
-        // written after it moves the live edge past the keyframe and itself.
-        const answered = handed(take, 2).length
-
-        await request()
-        await write(66667, true)
-        await write(100000)
-
-        const passed = handed(take, 2).length
-
-        await request()
-        await write(133333)
-
-        // The answer's opening hands the keyframe it carried on to and the picture after it on the opening's own timestamps, and the request that finds that
-        // keyframe leaves the stream the live release alone, at its placement.
-        expect([
-          handed(take, 2).slice(answered, passed),
-          handed(take, 2).slice(passed),
-        ]).toEqual([
-          [0, 100 / 3].map(distance => ({
-            time: Math.round(200 / 3 + distance),
-            timestamp: openingStamp(placed.get(67)!, distance),
-          })),
-          [
-            {
-              time: 133,
-              timestamp: placed.get(133),
-            },
-          ],
-        ])
-
-        vi.useRealTimers()
-        await end(offerRequest)
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
       })
+      fakeTimeoutSignals()
+      peer.connectionStateChange.execute('connected')
+      await vi.advanceTimersByTimeAsync(0)
+      table.joinFrames(table.videoTiers.get(2)!, 'video', rowHolder(), {
+        take: (frame, timestamp) => placed.set(Math.round(frame.time / 1000), timestamp),
+      })
+
+      const stream = streamOf(delegate, 2)
+      let seed = 0
+      const write = async (time: number, keyframe = false): Promise<void> => {
+        writeTierFrame(stream, 'video', {
+          data: picture(100, ++seed),
+          keyframe,
+          time,
+        })
+        await vi.advanceTimersByTimeAsync(40)
+      }
+      // A viewer's request, and the turn a millisecond after it that takes its opening's start.
+      const request = async (): Promise<void> => {
+        peer.getSenders()[1].onKeyFrameRequest.execute('pli')
+        await vi.advanceTimersByTimeAsync(1)
+      }
+
+      await write(0, true)
+      await write(33333)
+
+      // An answer's opening from the first keyframe, which a keyframe falling due as it arrives lets go of: the opening carries on from it, and a picture
+      // written after it moves the live edge past the keyframe and itself.
+      const answered = handed(take, 2).length
+
+      await request()
+      await write(66667, true)
+      await write(100000)
+
+      const passed = handed(take, 2).length
+
+      await request()
+      await write(133333)
+
+      // The answer's opening hands the keyframe it carried on to and the picture after it on the opening's own timestamps, and the request that finds that
+      // keyframe leaves the stream the live release alone, at its placement.
+      expect([
+        handed(take, 2).slice(answered, passed),
+        handed(take, 2).slice(passed),
+      ]).toEqual([
+        [0, 100 / 3].map(distance => ({
+          time: Math.round(200 / 3 + distance),
+          timestamp: openingStamp(placed.get(67)!, distance),
+        })),
+        [
+          {
+            time: 133,
+            timestamp: placed.get(133),
+          },
+        ],
+      ])
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
 
     it('counts nothing for a join\'s opening that carries on to a newer keyframe, and a request once level that finds that keyframe is answered', async () => {
       const { delegate, end, offerRequest, peer, table } = await sending()
@@ -2548,65 +2544,64 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it('keeps a view open past the bound of a join\'s pending start under the table\'s one warning, and asks for the tier again a second after the cut',
-      async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const events = captureDebugEvents()
-        const { delegate, end, ends, offerRequest, peer, table } = await sending()
+    it('keeps a view open past the bound of a join\'s pending start under the table\'s one warning, and asks for the tier again a second after the cut', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const events = captureDebugEvents()
+      const { delegate, end, ends, offerRequest, peer, table } = await sending()
 
-        delegate.tierDemandStarted.mockImplementation(async ({ tier }) => tier.id === 3
-          ? new Promise(() => undefined)
-          : undefined)
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
-        })
-        fakeTimeoutSignals()
-        peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
-
-        // Tiers 1 and 2 hand over pictures through the bound, which keeps each within its silence bounds.
-        await keepStreaming([
-          streamOf(delegate, 1),
-          streamOf(delegate, 2),
-        ], DELEGATE_CALL_TIMEOUT, { advance: advanceAsync })
-
-        const atCut = [ends.mock.calls.length, table.videoTiers.get(3)?.demand, streamsOf(delegate, 3).length]
-
-        await vi.advanceTimersByTimeAsync(999)
-
-        const before = streamsOf(delegate, 3).length
-
-        await vi.advanceTimersByTimeAsync(1)
-
-        expect([
-          atCut,
-          before,
-          streamsOf(delegate, 3).length,
-          warn.mock.calls,
-          streamLife(events),
-        ]).toEqual([
-          [0, undefined, 1],
-          1,
-          2,
-          [
-            [
-              'MultiTierStreamingDelegate did not settle tierDemandStarted for the video tier 3 of the video sensor '
-              + `"${SENSOR_UUID}" within 30 seconds: the demand is withdrawn and every join waiting on it is refused.`,
-            ],
-          ],
-          [
-            {
-              kind: 'stream-lost',
-              loss: 'cut',
-              medium: 'video',
-              tierId: 3,
-            },
-          ],
-        ])
-
-        vi.useRealTimers()
-        await end(offerRequest)
+      delegate.tierDemandStarted.mockImplementation(async ({ tier }) => tier.id === 3
+        ? new Promise(() => undefined)
+        : undefined)
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
       })
+      fakeTimeoutSignals()
+      peer.connectionStateChange.execute('connected')
+      await vi.advanceTimersByTimeAsync(0)
+
+      // Tiers 1 and 2 hand over pictures through the bound, which keeps each within its silence bounds.
+      await keepStreaming([
+        streamOf(delegate, 1),
+        streamOf(delegate, 2),
+      ], DELEGATE_CALL_TIMEOUT, { advance: advanceAsync })
+
+      const atCut = [ends.mock.calls.length, table.videoTiers.get(3)?.demand, streamsOf(delegate, 3).length]
+
+      await vi.advanceTimersByTimeAsync(999)
+
+      const before = streamsOf(delegate, 3).length
+
+      await vi.advanceTimersByTimeAsync(1)
+
+      expect([
+        atCut,
+        before,
+        streamsOf(delegate, 3).length,
+        warn.mock.calls,
+        streamLife(events),
+      ]).toEqual([
+        [0, undefined, 1],
+        1,
+        2,
+        [
+          [
+            'MultiTierStreamingDelegate did not settle tierDemandStarted for the video tier 3 of the video sensor '
+            + `"${SENSOR_UUID}" within 30 seconds: the demand is withdrawn and every join waiting on it is refused.`,
+          ],
+        ],
+        [
+          {
+            kind: 'stream-lost',
+            loss: 'cut',
+            medium: 'video',
+            tierId: 3,
+          },
+        ],
+      ])
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
 
     it('keeps a view from away open past the bound of a pending demand its join at 20 seconds took back from a library hold that left it at 10, under the '
       + 'demand\'s one warning and no debug line of the engine\'s own, and asks again a second after the cut', async () => {
@@ -2767,102 +2762,100 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it('loses a sealed view\'s picture and sound of the sound tier together, asks for the tier once a round, at 1, 3 and 7 seconds, and takes both back',
-      async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        vi.spyOn(console, 'error').mockImplementation(() => undefined)
-        const events = captureDebugEvents()
-        const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending()
+    it('loses a sealed view\'s picture and sound of the sound tier together, asks for the tier once a round, at 1, 3 and 7 seconds, and takes both back', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const events = captureDebugEvents()
+      const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending()
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
-        })
-        fakeTimeoutSignals()
-
-        const starts = startsTimed(delegate, (tierId, start) => (tierId === 1) && (start > 0) && (start < 3))
-
-        peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
-        streamOf(delegate, 1).fail('a synthetic failure')
-        await vi.advanceTimersByTimeAsync(7000)
-        writeTierFrame(streamsOf(delegate, 1).at(-1)!, 'audio', {
-          data: Buffer.alloc(60, 5),
-          time: 0,
-        })
-        await vi.advanceTimersByTimeAsync(0)
-
-        expect([
-          starts.get(1),
-          streamLife(events),
-          sent.filter(({ ssrc }) => ssrc === ssrcs[3]).length,
-        ]).toEqual([
-          [0, 1000, 3000, 7000],
-          [
-            ...['failed', 'refused', 'refused'].flatMap(loss => ['video', 'audio'].map(medium => ({
-              kind: 'stream-lost',
-              loss,
-              medium,
-              tierId: 1,
-            }))),
-            ...['video', 'audio'].map(medium => ({ kind: 'stream-returned', medium, tierId: 1 })),
-          ],
-          1,
-        ])
-
-        vi.useRealTimers()
-        await end(offerRequest)
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
       })
+      fakeTimeoutSignals()
 
-    it('takes a stream the plugin fails inside its tier\'s start as a loss, joining the tiers after it and asking for that tier again a second later',
-      async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const events = captureDebugEvents()
-        const { delegate, end, ends, offerRequest, peer, table } = await sending()
-        const run = delegate.tierDemandStarted.getMockImplementation()!
+      const starts = startsTimed(delegate, (tierId, start) => (tierId === 1) && (start > 0) && (start < 3))
 
-        delegate.tierDemandStarted.mockImplementation((stream, signal) => {
-          void run(stream, signal)
-
-          if ((stream.tier.id === 2) && (streamsOf(delegate, 2).length === 1)) {
-            stream.fail('a failure inside the start')
-          }
-        })
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
-        })
-        fakeTimeoutSignals()
-        peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
-
-        const inPass = streamsOf(delegate).map(({ tier }) => tier.id)
-
-        await vi.advanceTimersByTimeAsync(1000)
-
-        expect([
-          ends.mock.calls.length,
-          inPass,
-          streamsOf(delegate).map(({ tier }) => tier.id),
-          table.videoTiers.get(2)?.demand?.statistics().consumers,
-          streamLife(events),
-        ]).toEqual([
-          0,
-          [1, 2, 3],
-          [1, 2, 3, 2],
-          1,
-          [
-            {
-              kind: 'stream-lost',
-              loss: 'failed',
-              medium: 'video',
-              tierId: 2,
-            },
-            { kind: 'stream-returned', medium: 'video', tierId: 2 },
-          ],
-        ])
-
-        vi.useRealTimers()
-        await end(offerRequest)
+      peer.connectionStateChange.execute('connected')
+      await vi.advanceTimersByTimeAsync(0)
+      streamOf(delegate, 1).fail('a synthetic failure')
+      await vi.advanceTimersByTimeAsync(7000)
+      writeTierFrame(streamsOf(delegate, 1).at(-1)!, 'audio', {
+        data: Buffer.alloc(60, 5),
+        time: 0,
       })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect([
+        starts.get(1),
+        streamLife(events),
+        sent.filter(({ ssrc }) => ssrc === ssrcs[3]).length,
+      ]).toEqual([
+        [0, 1000, 3000, 7000],
+        [
+          ...['failed', 'refused', 'refused'].flatMap(loss => ['video', 'audio'].map(medium => ({
+            kind: 'stream-lost',
+            loss,
+            medium,
+            tierId: 1,
+          }))),
+          ...['video', 'audio'].map(medium => ({ kind: 'stream-returned', medium, tierId: 1 })),
+        ],
+        1,
+      ])
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
+
+    it('takes a stream the plugin fails inside its tier\'s start as a loss, joining the tiers after it and asking for that tier again a second later', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const events = captureDebugEvents()
+      const { delegate, end, ends, offerRequest, peer, table } = await sending()
+      const run = delegate.tierDemandStarted.getMockImplementation()!
+
+      delegate.tierDemandStarted.mockImplementation((stream, signal) => {
+        void run(stream, signal)
+
+        if ((stream.tier.id === 2) && (streamsOf(delegate, 2).length === 1)) {
+          stream.fail('a failure inside the start')
+        }
+      })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
+      fakeTimeoutSignals()
+      peer.connectionStateChange.execute('connected')
+      await vi.advanceTimersByTimeAsync(0)
+
+      const inPass = streamsOf(delegate).map(({ tier }) => tier.id)
+
+      await vi.advanceTimersByTimeAsync(1000)
+
+      expect([
+        ends.mock.calls.length,
+        inPass,
+        streamsOf(delegate).map(({ tier }) => tier.id),
+        table.videoTiers.get(2)?.demand?.statistics().consumers,
+        streamLife(events),
+      ]).toEqual([
+        0,
+        [1, 2, 3],
+        [1, 2, 3, 2],
+        1,
+        [
+          {
+            kind: 'stream-lost',
+            loss: 'failed',
+            medium: 'video',
+            tierId: 2,
+          },
+          { kind: 'stream-returned', medium: 'video', tierId: 2 },
+        ],
+      ])
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
 
     it('joins no further tier, subscribes to no further keyframe request and holds no tier once the teardown has run, for a session that plugin code '
       + 'ends inside a tier\'s start', async () => {
@@ -2939,37 +2932,36 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it('asks a plugin that refuses every start for each tier six times in a view\'s first minute, at 0, 1, 3, 7, 15 and 31 seconds, ending nothing',
-      async () => {
-        const { problems, reporter } = heardProblems()
-        const { delegate, end, ends, offerRequest, peer } = await sending({ reporter })
+    it('asks a plugin that refuses every start for each tier six times in a view\'s first minute, at 0, 1, 3, 7, 15 and 31 seconds, ending nothing', async () => {
+      const { problems, reporter } = heardProblems()
+      const { delegate, end, ends, offerRequest, peer } = await sending({ reporter })
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
-        })
-        fakeTimeoutSignals()
-
-        const starts = startsTimed(delegate, () => true)
-
-        peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(60000)
-
-        expect([
-          starts,
-          ends.mock.calls.length,
-          problems.filter(({ kind }) => kind === 'view-failed'),
-        ]).toEqual([
-          new Map([1, 2, 3].map(tierId => [
-            tierId,
-            [0, 1000, 3000, 7000, 15000, 31000],
-          ])),
-          0,
-          [],
-        ])
-
-        vi.useRealTimers()
-        await end(offerRequest)
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
       })
+      fakeTimeoutSignals()
+
+      const starts = startsTimed(delegate, () => true)
+
+      peer.connectionStateChange.execute('connected')
+      await vi.advanceTimersByTimeAsync(60000)
+
+      expect([
+        starts,
+        ends.mock.calls.length,
+        problems.filter(({ kind }) => kind === 'view-failed'),
+      ]).toEqual([
+        new Map([1, 2, 3].map(tierId => [
+          tierId,
+          [0, 1000, 3000, 7000, 15000, 31000],
+        ])),
+        0,
+        [],
+      ])
+
+      vi.useRealTimers()
+      await end(offerRequest)
+    })
 
     it('leaves a tier the library holds for a recording joined first beside a view that loses it, its demand raised again for the recording, the '
       + 'recording told of no gap and the view open', async () => {

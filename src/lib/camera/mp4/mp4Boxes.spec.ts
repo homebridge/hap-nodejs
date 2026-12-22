@@ -950,8 +950,7 @@ describe('mp4Boxes', () => {
       // One sample sized 4 by its tfhd, its duration in neither its trun, its tfhd nor a trex.
       const unstated = box('moof', box('traf', fullBox('tfhd', 0, 0x20010, uint32(1), uint32(4)), fullBox('tfdt', 0, 0, uint32(0)), fullBox('trun', 0, 0, uint32(1))))
       // One sample whose trun states its duration as zero and its size as 4.
-      const zero = box('moof', box('traf', fullBox('tfhd', 0, 0x20000, uint32(1)), fullBox('tfdt', 0, 0, uint32(0)), fullBox('trun', 0, 0x300, uint32(1), uint32(0),
-        uint32(4))))
+      const zero = box('moof', box('traf', fullBox('tfhd', 0, 0x20000, uint32(1)), fullBox('tfdt', 0, 0, uint32(0)), fullBox('trun', 0, 0x300, uint32(1), uint32(0), uint32(4))))
       const [none] = samplesIn(unstated).samples
       const [stated] = samplesIn(zero).samples
 
@@ -1084,8 +1083,7 @@ describe('mp4Boxes', () => {
 
       it('reads runs of the track holding as many samples as the limit and refuses one sample more, in one traf and across two', () => {
         const oneTraf = (first: number, second: number): Buffer => box('moof', box('traf', followingHeader, decodeTime, run(first), run(second)))
-        const twoTrafs = (first: number, second: number): Buffer => box('moof', box('traf', followingHeader, decodeTime, run(first)), box('traf', followingHeader,
-          run(second)))
+        const twoTrafs = (first: number, second: number): Buffer => box('moof', box('traf', followingHeader, decodeTime, run(first)), box('traf', followingHeader, run(second)))
         const times = (packet: Buffer): bigint[] => samplesIn(packet, { limit: 4 }).samples.map(sample => sample.decodeTime)
 
         expect(times(oneTraf(2, 2))).toEqual([0n, 1n, 2n, 3n])

@@ -219,11 +219,11 @@ interface ClipIdentity {
 
 // Whether the held entry lets the camera upload: what a clip takes from it when it opens, or why the camera cannot upload, which is holding no credential
 // or no publishing point, holding no Camera Key, or holding a Camera Key no content key derives from, with the sentence its derivation refused it with.
-type UploadReadiness
-  = | Omit<ClipIdentity, 'userAgent'> & { kind: 'ready' }
-    | { kind: 'unprovisioned' }
-    | { kind: 'keyless' }
-    | { kind: 'unusable', reason: string }
+type UploadReadiness =
+  | Omit<ClipIdentity, 'userAgent'> & { kind: 'ready' }
+  | { kind: 'unprovisioned' }
+  | { kind: 'keyless' }
+  | { kind: 'unusable', reason: string }
 
 // The readiness an entry gives, its content key derived once here rather than at each clip's open.
 function readinessOf({ cameraKey, credential, publishingPoint }: RecordingProvisioningEntry): UploadReadiness {
@@ -303,9 +303,9 @@ interface ReadFragment {
  * at a read, with the index of the run's first fragment the clip has not sent, listed as a gap or passed, and whether the level has ended in the clip,
  * which sends no more of it.
  */
-type TrackSource
-  = | { readonly kind: 'served', readonly medium: SplitTrack['medium'] }
-    | LevelSource
+type TrackSource =
+  | { readonly kind: 'served', readonly medium: SplitTrack['medium'] }
+  | LevelSource
 
 interface LevelSource {
   readonly kind: 'level'
@@ -440,14 +440,14 @@ function secondsOf(fragment: ServedFragment, track: SplitTrack): number {
  * a gap of that segment's seconds, which the track's own lane lists in its closing playlist with nothing sent; and each track's closing media playlist in
  * that order. The walk owes a served track's segment as the fragment and the track alone, with no parts, which the track's lane cuts when it takes it.
  */
-type ClipObject
-  = | { kind: 'multivariant' }
-    | { kind: 'opening', track: ClipTrackState }
-    | { initialization: Buffer, kind: 'initialization', run?: ServedRun, track: ClipTrackState }
-    | { kind: 'served', read: ReadFragment, track: ClipTrackState }
-    | { kind: 'segment', read: ReadFragment, segment: TrackSegment, track: ClipTrackState }
-    | { kind: 'gap', read: ReadFragment, seconds: number, track: ClipTrackState }
-    | { kind: 'closing', track: ClipTrackState }
+type ClipObject =
+  | { kind: 'multivariant' }
+  | { kind: 'opening', track: ClipTrackState }
+  | { initialization: Buffer, kind: 'initialization', run?: ServedRun, track: ClipTrackState }
+  | { kind: 'served', read: ReadFragment, track: ClipTrackState }
+  | { kind: 'segment', read: ReadFragment, segment: TrackSegment, track: ClipTrackState }
+  | { kind: 'gap', read: ReadFragment, seconds: number, track: ClipTrackState }
+  | { kind: 'closing', track: ClipTrackState }
 
 // The objects a lane takes, each object a clip owes with a served segment as its lane cuts it, and the objects it sends, every one it takes but a gap.
 type LaneObject = Exclude<ClipObject, { kind: 'served' }>
@@ -629,10 +629,10 @@ function passSegment({ read, track }: Extract<LaneObject, { kind: 'gap' | 'segme
 
 // How one send of an object went: answered with a 2xx status, its session ended idle with every object it sent answered, or its session failed or could not
 // be opened. An attempt that was not answered names the session it ran on, none where the open failed, which is the one session its lane may discard.
-type Attempt
-  = | { kind: 'answered', status: number }
-    | { kind: 'idle', session: IngestSession }
-    | { error: unknown, kind: 'failed', session?: IngestSession }
+type Attempt =
+  | { kind: 'answered', status: number }
+  | { kind: 'idle', session: IngestSession }
+  | { error: unknown, kind: 'failed', session?: IngestSession }
 
 type ClipState = 'uploading' | 'paused' | 'ended'
 
@@ -1791,9 +1791,9 @@ class ClipChain {
 // Where a clip opens: the place a hub's Start names, found across the recordings the feed keeps of the sensor it names, its time's for a Start under a new
 // Session ID and its chain's for a resume, with the chain it carries on where a resume past a clip's bound opens it; or the fragment a cut names, for the
 // chain it carries on.
-type OpenAt
-  = | { readonly chain?: ClipChain, readonly kind: 'start', readonly sensorUUID: string, readonly start: bigint }
-    | { readonly chain: ClipChain, readonly kind: 'cut', readonly next: NextOpen }
+type OpenAt =
+  | { readonly chain?: ClipChain, readonly kind: 'start', readonly sensorUUID: string, readonly start: bigint }
+  | { readonly chain: ClipChain, readonly kind: 'cut', readonly next: NextOpen }
 
 // Why a clip does not open: the identity it was asked under not served or its chain not live, recording disallowed or the accessory unpublished, the
 // camera holding no upload credential or no publishing point, no Camera Key it can encrypt with, or no recording to draw on.

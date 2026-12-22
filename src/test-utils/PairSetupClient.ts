@@ -79,8 +79,10 @@ export class PairSetupClient {
       'POST',
       '/pair-setup',
       tlv.encode(
-        TLVValues.STATE, PairingStates.M1,
-        TLVValues.METHOD, PairMethods.PAIR_SETUP,
+        TLVValues.STATE,
+        PairingStates.M1,
+        TLVValues.METHOD,
+        PairMethods.PAIR_SETUP,
       ),
       { contentType: HAPMimeTypes.PAIRING_TLV8 },
     )
@@ -112,9 +114,12 @@ export class PairSetupClient {
       'POST',
       '/pair-setup',
       tlv.encode(
-        TLVValues.STATE, PairingStates.M3,
-        TLVValues.PUBLIC_KEY, m3.srpClient.computeA(),
-        TLVValues.PASSWORD_PROOF, m3.srpClient.computeM1(),
+        TLVValues.STATE,
+        PairingStates.M3,
+        TLVValues.PUBLIC_KEY,
+        m3.srpClient.computeA(),
+        TLVValues.PASSWORD_PROOF,
+        m3.srpClient.computeM1(),
       ),
       { contentType: HAPMimeTypes.PAIRING_TLV8 },
     )
@@ -154,9 +159,12 @@ export class PairSetupClient {
     const iOSDeviceSignature = tweetnacl.sign.detached(iOSDeviceInfo, clientInfo.privateKey)
 
     const subTLV_M5 = tlv.encode(
-      TLVValues.IDENTIFIER, clientInfo.username,
-      TLVValues.PUBLIC_KEY, clientInfo.publicKey,
-      TLVValues.SIGNATURE, Buffer.from(iOSDeviceSignature),
+      TLVValues.IDENTIFIER,
+      clientInfo.username,
+      TLVValues.PUBLIC_KEY,
+      clientInfo.publicKey,
+      TLVValues.SIGNATURE,
+      Buffer.from(iOSDeviceSignature),
     )
 
     const sessionKey = hapCrypto.HKDF(
@@ -180,8 +188,10 @@ export class PairSetupClient {
       'POST',
       '/pair-setup',
       tlv.encode(
-        TLVValues.STATE, PairingStates.M5,
-        TLVValues.ENCRYPTED_DATA, Buffer.concat([m5.encryptedData.ciphertext, m5.encryptedData.authTag]),
+        TLVValues.STATE,
+        PairingStates.M5,
+        TLVValues.ENCRYPTED_DATA,
+        Buffer.concat([m5.encryptedData.ciphertext, m5.encryptedData.authTag]),
       ),
       { contentType: HAPMimeTypes.PAIRING_TLV8 },
     )

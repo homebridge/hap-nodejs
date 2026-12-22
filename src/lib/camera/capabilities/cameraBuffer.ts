@@ -342,8 +342,10 @@ function readCMAFSessionID(buffer: Buffer): bigint {
 
 function encodeCameraBufferEvent(event: CameraBufferEvent): Buffer {
   const header = encode(
-    CameraBufferEventTypes.SEQUENCE_NUMBER, writeUInt64(event.sequenceNumber),
-    CameraBufferEventTypes.TYPE, writeUInt8(event.type),
+    CameraBufferEventTypes.SEQUENCE_NUMBER,
+    writeUInt64(event.sequenceNumber),
+    CameraBufferEventTypes.TYPE,
+    writeUInt8(event.type),
   )
 
   switch (event.type) {
@@ -366,8 +368,10 @@ function encodeCameraBufferEvent(event: CameraBufferEvent): Buffer {
       return Buffer.concat([
         header,
         encode(CameraBufferEventTypes.CMAF_ERROR, encode(
-          CMAFErrorTypes.CMAF_SESSION_ID, writeUInt64(event.cmafSessionID),
-          CMAFErrorTypes.CMAF_ERROR, writeUInt8(event.cmafError),
+          CMAFErrorTypes.CMAF_SESSION_ID,
+          writeUInt64(event.cmafSessionID),
+          CMAFErrorTypes.CMAF_ERROR,
+          writeUInt8(event.cmafError),
         )),
       ])
   }
@@ -431,8 +435,10 @@ function decodePublishingPointCertificate(buffer: Buffer): PublishingPointCertif
 export function encodeBufferUploadCommandRequest(request: BufferUploadCommandRequest): string {
   return Buffer.concat([
     encode(
-      BufferUploadCommandRequestTypes.SESSION_ID, writeUInt64(request.sessionID),
-      BufferUploadCommandRequestTypes.COMMAND, writeUInt8(request.command),
+      BufferUploadCommandRequestTypes.SESSION_ID,
+      writeUInt64(request.sessionID),
+      BufferUploadCommandRequestTypes.COMMAND,
+      writeUInt8(request.command),
     ),
     encodeOptional(
       BufferUploadCommandRequestTypes.START,
@@ -508,9 +514,12 @@ export function decodeBufferUploadCommandResponse(value: string): BufferUploadCo
  */
 export function encodeBufferActivityCommandRequest(request: BufferActivityCommandRequest): string {
   return encode(
-    BufferActivityCommandRequestTypes.START, writeUInt64(request.start),
-    BufferActivityCommandRequestTypes.DURATION, writeUInt64(request.duration),
-    BufferActivityCommandRequestTypes.ACTIVITY, writeUInt8(request.activity),
+    BufferActivityCommandRequestTypes.START,
+    writeUInt64(request.start),
+    BufferActivityCommandRequestTypes.DURATION,
+    writeUInt64(request.duration),
+    BufferActivityCommandRequestTypes.ACTIVITY,
+    writeUInt8(request.activity),
   ).toString('base64')
 }
 
@@ -537,8 +546,10 @@ export function decodeBufferActivityCommandRequest(value: string): BufferActivit
 export function encodeBufferEventCommandRequest(request: BufferEventCommandRequest): string {
   return Buffer.concat([
     encode(
-      BufferEventCommandRequestTypes.COMMAND, writeUInt8(request.command),
-      BufferEventCommandRequestTypes.SEQUENCE_NUMBER, writeUInt64(request.sequenceNumber),
+      BufferEventCommandRequestTypes.COMMAND,
+      writeUInt8(request.command),
+      BufferEventCommandRequestTypes.SEQUENCE_NUMBER,
+      writeUInt64(request.sequenceNumber),
     ),
     encodeOptional(
       BufferEventCommandRequestTypes.LIMIT,
@@ -594,8 +605,10 @@ export function decodeBufferEventCommandResponse(value: string): BufferEventComm
  */
 export function encodeCameraRecordingPublishingPoint(payload: CameraRecordingPublishingPointPayload): string {
   return encode(
-    CameraRecordingPublishingPointTypes.URL, writeString(payload.url),
-    CameraRecordingPublishingPointTypes.SERVER_CA_CERTIFICATES, payload.serverCACertificates.map(encodePublishingPointCertificate),
+    CameraRecordingPublishingPointTypes.URL,
+    writeString(payload.url),
+    CameraRecordingPublishingPointTypes.SERVER_CA_CERTIFICATES,
+    payload.serverCACertificates.map(encodePublishingPointCertificate),
   ).toString('base64')
 }
 

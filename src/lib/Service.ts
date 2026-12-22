@@ -722,8 +722,7 @@ export class Service extends EventEmitter {
         // eslint-disable-next-line unicorn/error-message -- only here to capture the stack
         const { stack } = new Error()
 
-        this.emitCharacteristicWarningEvent(instance, CharacteristicWarningType.WARN_MESSAGE,
-          `Characteristic not in required or optional characteristic section for service ${this.constructor.name}. Adding anyway.`, stack, true)
+        this.emitCharacteristicWarningEvent(instance, CharacteristicWarningType.WARN_MESSAGE, `Characteristic not in required or optional characteristic section for service ${this.constructor.name}. Adding anyway.`, stack, true)
       }
 
       return instance
@@ -950,8 +949,7 @@ export class Service extends EventEmitter {
       const missingCharacteristics: Set<Characteristic> = new Set()
       let timeout: NodeJS.Timeout | undefined = setTimeout(() => {
         for (const characteristic of missingCharacteristics) {
-          this.emitCharacteristicWarningEvent(characteristic, CharacteristicWarningType.SLOW_READ,
-            `The read handler for the characteristic '${characteristic.displayName}' was slow to respond!`)
+          this.emitCharacteristicWarningEvent(characteristic, CharacteristicWarningType.SLOW_READ, `The read handler for the characteristic '${characteristic.displayName}' was slow to respond!`)
         }
 
         timeout = setTimeout(() => {
@@ -959,9 +957,8 @@ export class Service extends EventEmitter {
 
           try {
             for (const characteristic of missingCharacteristics) {
-              this.emitCharacteristicWarningEvent(characteristic, CharacteristicWarningType.TIMEOUT_READ,
-                `The read handler for the characteristic '${characteristic?.displayName
-                }' didn't respond at all! Please check that you properly call the callback!`)
+              this.emitCharacteristicWarningEvent(characteristic, CharacteristicWarningType.TIMEOUT_READ, `The read handler for the characteristic '${characteristic?.displayName
+              }' didn't respond at all! Please check that you properly call the callback!`)
               // The representation's value is null, but for a type whose value states a camera's configuration, whose held value stands.
               service.characteristics.push(characteristic.internalHAPRepresentation())
             }
@@ -1070,8 +1067,7 @@ export class Service extends EventEmitter {
    * secret.
    * @private
    */
-  private emitCharacteristicWarningEvent(characteristic: Characteristic, type: CharacteristicWarningType, message: string, stack?: string,
-    declaration?: boolean): void {
+  private emitCharacteristicWarningEvent(characteristic: Characteristic, type: CharacteristicWarningType, message: string, stack?: string, declaration?: boolean): void {
     const heard = this.emit(ServiceEventTypes.CHARACTERISTIC_WARNING, {
       characteristic,
       type,

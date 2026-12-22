@@ -604,15 +604,14 @@ describe('camera controller characterization', () => {
       ])
     })
 
-    it('answers a snapshot whose handler calls back a status with that status, and one whose handler calls back an error with a communication failure',
-      async () => {
-        await expect(answering((_request, callback) => callback(HAPStatus.RESOURCE_BUSY)).handleSnapshotRequest(100, 100, 'test'))
-          .rejects
-          .toBe(HAPStatus.RESOURCE_BUSY)
-        await expect(answering((_request, callback) => callback(new Error('The camera has no picture.'))).handleSnapshotRequest(100, 100, 'test'))
-          .rejects
-          .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      })
+    it('answers a snapshot whose handler calls back a status with that status, and one whose handler calls back an error with a communication failure', async () => {
+      await expect(answering((_request, callback) => callback(HAPStatus.RESOURCE_BUSY)).handleSnapshotRequest(100, 100, 'test'))
+        .rejects
+        .toBe(HAPStatus.RESOURCE_BUSY)
+      await expect(answering((_request, callback) => callback(new Error('The camera has no picture.'))).handleSnapshotRequest(100, 100, 'test'))
+        .rejects
+        .toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    })
 
     it('fails a snapshot at once whose async handler rejects before it answers, with the status its HapStatusError names or a communication failure and '
       + 'the warning of a handler that throws, clearing its bound\'s timers', async () => {

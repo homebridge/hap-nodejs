@@ -661,7 +661,7 @@ export interface KeptStreamOptions {
  * @returns A promise settled after the last step where the advance is asynchronous, and nothing where it is synchronous.
  */
 export function keepStreaming(streams: readonly TierStream[], time: number, options: KeptStreamOptions & { readonly advance: (step: number) => Promise<unknown> }):
-Promise<void>
+  Promise<void>
 export function keepStreaming(streams: readonly TierStream[], time: number, options?: KeptStreamOptions): void
 export function keepStreaming(streams: readonly TierStream[], time: number, options: KeptStreamOptions = {}): Promise<void> | void {
   const { advance = (step: number): unknown => vi.advanceTimersByTime(step), from = 0 } = options

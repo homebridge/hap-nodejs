@@ -260,37 +260,36 @@ describe('sensorRegistry', () => {
       expect(() => new DoorbellController(options)).toThrow(TypeError)
     })
 
-    it('writes no video sensor inventory, and drops the one a stored record holds at the next save, on a camera with the block and on one without it',
-      () => {
-        // A record an earlier run stored, which held the inventory beside the camera's other state.
-        const stored = {
-          streamManagements: [],
-          sensorRegistry: {
-            sensorUUIDs: [
-              SENSOR_A_UUID.toLowerCase(),
-            ],
-            capabilityHash: {
-              algorithm: 'sha256',
-              hash: 'fb9bc463fd4db3cd9c1d5bf303b93633a577f8b4a207f8aaec58d63369aea94f',
-            },
+    it('writes no video sensor inventory, and drops the one a stored record holds at the next save, on a camera with the block and on one without it', () => {
+      // A record an earlier run stored, which held the inventory beside the camera's other state.
+      const stored = {
+        streamManagements: [],
+        sensorRegistry: {
+          sensorUUIDs: [
+            SENSOR_A_UUID.toLowerCase(),
+          ],
+          capabilityHash: {
+            algorithm: 'sha256',
+            hash: 'fb9bc463fd4db3cd9c1d5bf303b93633a577f8b4a207f8aaec58d63369aea94f',
           },
-        } as CameraControllerState
-        const block = new CameraController(capabilitiesCameraOptions({
-          videoSensors: [ENTRY_A],
-          streaming: idleStreaming(),
-        }))
-        const legacy = new CameraController(minimal)
+        },
+      } as CameraControllerState
+      const block = new CameraController(capabilitiesCameraOptions({
+        videoSensors: [ENTRY_A],
+        streaming: idleStreaming(),
+      }))
+      const legacy = new CameraController(minimal)
 
-        expect(block.serialize()).not.toHaveProperty('sensorRegistry')
+      expect(block.serialize()).not.toHaveProperty('sensorRegistry')
 
-        for (const camera of [block, legacy]) {
-          camera.deserialize(stored)
+      for (const camera of [block, legacy]) {
+        camera.deserialize(stored)
 
-          expect(camera.serialize()).not.toHaveProperty('sensorRegistry')
-        }
+        expect(camera.serialize()).not.toHaveProperty('sensorRegistry')
+      }
 
-        expect(Object.keys(JSON.parse(JSON.stringify(legacy.serialize())))).toEqual(['streamManagements'])
-      })
+      expect(Object.keys(JSON.parse(JSON.stringify(legacy.serialize())))).toEqual(['streamManagements'])
+    })
   })
 
   describe('camera capabilities advertisement', () => {

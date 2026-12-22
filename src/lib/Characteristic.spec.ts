@@ -420,7 +420,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'numeric values of format %p should be corrected on setProps call with min/max restrictions', (format) => {
+      'numeric values of format %p should be corrected on setProps call with min/max restrictions',
+      (format) => {
         const characteristic = createCharacteristicWithProps({
           format,
           perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -502,7 +503,8 @@ describe('Characteristic', () => {
         // value should be corrected to the first valid value
         expectChange()
         expect(characteristic.value).toBe(1)
-      })
+      },
+    )
 
     it('string values should be corrected on setProps call with length restrictions', () => {
       const characteristic = createCharacteristicWithProps({
@@ -966,7 +968,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'boolean types sent for %p types should be transformed from false to 0', async (intType) => {
+      'boolean types sent for %p types should be transformed from false to 0',
+      async (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -982,7 +985,8 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
-      })
+      },
+    )
 
     it.each([
       Formats.INT,
@@ -992,7 +996,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'boolean types sent for %p types should be transformed from true to 1', async (intType) => {
+      'boolean types sent for %p types should be transformed from true to 1',
+      async (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1008,7 +1013,8 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
-      })
+      },
+    )
 
     it.each([
       Formats.INT,
@@ -1018,7 +1024,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'rejects string values sent for %p types sent from client', async (intType) => {
+      'rejects string values sent for %p types sent from client',
+      async (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1042,7 +1049,8 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
-      })
+      },
+    )
 
     it.each([
       Formats.INT,
@@ -1052,7 +1060,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'ensure maxValue is not exceeded for %p types sent from client', async (intType) => {
+      'ensure maxValue is not exceeded for %p types sent from client',
+      async (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1089,7 +1098,8 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
-      })
+      },
+    )
 
     it.each([
       Formats.INT,
@@ -1099,7 +1109,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'ensure NaN is rejected for %p types sent from client', async (intType) => {
+      'ensure NaN is rejected for %p types sent from client',
+      async (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1123,7 +1134,8 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
-      })
+      },
+    )
 
     it.each([
       Formats.INT,
@@ -1133,7 +1145,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'ensure non-finite values are rejected for %p types sent from client', async (intType) => {
+      'ensure non-finite values are rejected for %p types sent from client',
+      async (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1154,7 +1167,8 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
-      })
+      },
+    )
 
     it.each([
       Formats.INT,
@@ -1164,7 +1178,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'ensure value is rejected if outside valid values for %p types sent from client', async (intType) => {
+      'ensure value is rejected if outside valid values for %p types sent from client',
+      async (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 10,
@@ -1197,7 +1212,8 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(2)
-      })
+      },
+    )
 
     it.each([
       Formats.INT,
@@ -1207,7 +1223,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'ensure value is rejected if outside valid value ranges for %p types sent from client', async (intType) => {
+      'ensure value is rejected if outside valid value ranges for %p types sent from client',
+      async (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1000,
@@ -1245,10 +1262,12 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
-      })
+      },
+    )
 
     it.each([Formats.STRING, Formats.TLV8, Formats.DATA])(
-      'rejects non-string values for the %p format type from the client', async (stringType) => {
+      'rejects non-string values for the %p format type from the client',
+      async (stringType) => {
         const characteristic = createCharacteristicWithProps({
           format: stringType,
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1282,7 +1301,8 @@ describe('Characteristic', () => {
 
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
-      })
+      },
+    )
 
     it('should accept Formats.FLOAT with precision provided by client', async () => {
       const characteristic = createCharacteristicWithProps({
@@ -1672,7 +1692,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'should validate %p inputs', (intType) => {
+      'should validate %p inputs',
+      (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1748,7 +1769,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'should validate %p inputs when value is undefined', (intType) => {
+      'should validate %p inputs when value is undefined',
+      (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1780,7 +1802,8 @@ describe('Characteristic', () => {
       Formats.UINT32,
       Formats.UINT64,
     ])(
-      'should round when a float is provided for %p inputs', (intType) => {
+      'should round when a float is provided for %p inputs',
+      (intType) => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -2362,8 +2385,7 @@ describe('Characteristic', () => {
       expect(() => answer!(null, undefined)).not.toThrow()
       await expect(result).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining('An illegal value was supplied by the read handler'),
-        CharacteristicWarningType.WARN_MESSAGE, expect.anything())
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining('An illegal value was supplied by the read handler'), CharacteristicWarningType.WARN_MESSAGE, expect.anything())
     })
   })
 
@@ -2509,8 +2531,7 @@ describe('Characteristic', () => {
       expect(() => answer!(null, 'AAAAAAAA')).not.toThrow()
       await expect(result).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining('An illegal write response value was supplied by the write handler'),
-        CharacteristicWarningType.WARN_MESSAGE, expect.anything())
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining('An illegal write response value was supplied by the write handler'), CharacteristicWarningType.WARN_MESSAGE, expect.anything())
     })
   })
 

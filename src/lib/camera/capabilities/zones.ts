@@ -126,8 +126,10 @@ function readVertices(field: TLVField): CameraZoneVertex[] {
 
 function encodePolygon(polygon: CameraZonePolygon): Buffer {
   return encode(
-    PolygonTypes.IDENTIFIER, writeUUID(polygon.identifier, 'Identifier'),
-    PolygonTypes.VERTICES, writeVertices(polygon.vertices),
+    PolygonTypes.IDENTIFIER,
+    writeUUID(polygon.identifier, 'Identifier'),
+    PolygonTypes.VERTICES,
+    writeVertices(polygon.vertices),
   )
 }
 
@@ -142,8 +144,10 @@ function decodePolygon(buffer: Buffer): CameraZonePolygon {
 
 function encodeZoneData(zoneData: CameraZoneData): Buffer {
   return encode(
-    ZoneDataTypes.METHOD, writeUInt8(zoneData.method),
-    ZoneDataTypes.POLYGONS, zoneData.polygons.map(encodePolygon),
+    ZoneDataTypes.METHOD,
+    writeUInt8(zoneData.method),
+    ZoneDataTypes.POLYGONS,
+    zoneData.polygons.map(encodePolygon),
   )
 }
 
@@ -163,8 +167,10 @@ function decodeZoneData(buffer: Buffer): CameraZoneData {
  */
 export function encodeCameraZones(payload: CameraZonesPayload): string {
   return encode(
-    CameraZonesTypes.ZONE_DATA_VERSION, writeUInt8(payload.zoneDataVersion),
-    CameraZonesTypes.ZONE_DATA, payload.zoneData.map(encodeZoneData),
+    CameraZonesTypes.ZONE_DATA_VERSION,
+    writeUInt8(payload.zoneDataVersion),
+    CameraZonesTypes.ZONE_DATA,
+    payload.zoneData.map(encodeZoneData),
   ).toString('base64')
 }
 

@@ -851,8 +851,7 @@ describe('viewerVoice', () => {
 
       // The better stream's only packet arrives the keeping-pace bound behind, and both streams stop before the dependable stream reads it as behind,
       // resuming at 3,000 milliseconds. The better stream marks 3,040 with no stay-down wait.
-      play(reader, merged(every(dependable, 0, 160, true), every(better, 0, 0, true, 120), every(dependable, 3000, 3200, true),
-        every(better, 3000, 3200, true)))
+      play(reader, merged(every(dependable, 0, 160, true), every(better, 0, 0, true, 120), every(dependable, 3000, 3200, true), every(better, 3000, 3200, true)))
 
       expect(names(packets())).toEqual([
         ...namesOf(dependable, 0, 160),
@@ -908,8 +907,7 @@ describe('viewerVoice', () => {
       const dependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
       const better = sender(BETTER_VOICE, BETTER_SSRC)
 
-      play(returning.reader, merged(every(dependable, 0, 400, true), every(better, 0, 360, true), every(dependable, 3000, 3400, true),
-        every(better, 3000, 3360, true)))
+      play(returning.reader, merged(every(dependable, 0, 400, true), every(better, 0, 360, true), every(dependable, 3000, 3400, true), every(better, 3000, 3360, true)))
 
       expect(names(returning.packets())).toEqual([
         ...namesOf(dependable, 0, 20),
@@ -941,8 +939,7 @@ describe('viewerVoice', () => {
         const runDependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
         const runBetter = sender(BETTER_VOICE, BETTER_SSRC)
 
-        return merged(every(runDependable, 0, 580, true), every(runDependable, 600, 700, !quiet), every(runDependable, 720, 2000, true),
-          every(runBetter, 0, 360, true), every(runBetter, 800, 960, true), every(runBetter, 1000, 1200, !quiet), every(runBetter, 1240, 2000, true))
+        return merged(every(runDependable, 0, 580, true), every(runDependable, 600, 700, !quiet), every(runDependable, 720, 2000, true), every(runBetter, 0, 360, true), every(runBetter, 800, 960, true), every(runBetter, 1000, 1200, !quiet), every(runBetter, 1240, 2000, true))
       }
       const header = (packets: readonly NodeBuffer[]): unknown[] => written(packets).map(({ marker, name, sequenceNumber, ssrc, timestamp }) => ({
         marker,
@@ -999,8 +996,7 @@ describe('viewerVoice', () => {
       const cuttingDependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
       const cuttingBetter = sender(BETTER_VOICE, BETTER_SSRC)
 
-      play(cutting.reader, merged(every(cuttingDependable, 0, 3200, true), every(cuttingBetter, 0, 360, true), every(cuttingBetter, 800, 1200, true),
-        every(cuttingBetter, 1600, 2000, true), every(cuttingBetter, 2400, 2800, true)))
+      play(cutting.reader, merged(every(cuttingDependable, 0, 3200, true), every(cuttingBetter, 0, 360, true), every(cuttingBetter, 800, 1200, true), every(cuttingBetter, 1600, 2000, true), every(cuttingBetter, 2400, 2800, true)))
 
       expect(names(cutting.packets())).toEqual([
         ...namesOf(cuttingDependable, 0, 20),
@@ -1036,8 +1032,7 @@ describe('viewerVoice', () => {
       const lossyDependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
       const lossyBetter = sender(BETTER_VOICE, BETTER_SSRC)
 
-      play(lossy.reader, merged(every(lossyDependable, 0, 2600, true), every(lossyBetter, 0, 360, true), every(lossyBetter, 800, 1160, true),
-        every(lossyBetter, 1240, 2600, true)))
+      play(lossy.reader, merged(every(lossyDependable, 0, 2600, true), every(lossyBetter, 0, 360, true), every(lossyBetter, 800, 1160, true), every(lossyBetter, 1240, 2600, true)))
 
       expect(names(lossy.packets())).toEqual([
         ...namesOf(lossyDependable, 0, 20),
@@ -1076,8 +1071,7 @@ describe('viewerVoice', () => {
       const heldBetter = sender(BETTER_VOICE, BETTER_SSRC)
 
       // The better stream is held down from 840 milliseconds when both streams stop at 1,240 and resume at 3,000: it marks 4,000.
-      play(held.reader, merged(every(heldDependable, 0, 1200, true), every(heldBetter, 0, 360, true), every(heldBetter, 800, 1200, true),
-        every(heldDependable, 3000, 4200, true), every(heldBetter, 3000, 4200, true)))
+      play(held.reader, merged(every(heldDependable, 0, 1200, true), every(heldBetter, 0, 360, true), every(heldBetter, 800, 1200, true), every(heldDependable, 3000, 4200, true), every(heldBetter, 3000, 4200, true)))
 
       expect(names(held.packets())).toEqual([
         ...namesOf(heldDependable, 0, 20),
@@ -1092,8 +1086,7 @@ describe('viewerVoice', () => {
       const edgeDependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
       const edgeBetter = sender(BETTER_VOICE, BETTER_SSRC)
 
-      play(edge.reader, merged(every(edgeDependable, 0, 1180, true), every(edgeBetter, 0, 360, true), every(edgeBetter, 800, 1160, true),
-        every(edgeDependable, 1360, 2600, true), every(edgeBetter, 1360, 2600, true)))
+      play(edge.reader, merged(every(edgeDependable, 0, 1180, true), every(edgeBetter, 0, 360, true), every(edgeBetter, 800, 1160, true), every(edgeDependable, 1360, 2600, true), every(edgeBetter, 1360, 2600, true)))
 
       expect(names(edge.packets())).toEqual([
         ...namesOf(edgeDependable, 0, 20),
@@ -1108,8 +1101,7 @@ describe('viewerVoice', () => {
       const shortDependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
       const shortBetter = sender(BETTER_VOICE, BETTER_SSRC)
 
-      play(short.reader, merged(every(shortDependable, 0, 1180, true), every(shortBetter, 0, 360, true), every(shortBetter, 800, 1160, true),
-        every(shortDependable, 1320, 2600, true), every(shortBetter, 1320, 2600, true)))
+      play(short.reader, merged(every(shortDependable, 0, 1180, true), every(shortBetter, 0, 360, true), every(shortBetter, 800, 1160, true), every(shortDependable, 1320, 2600, true), every(shortBetter, 1320, 2600, true)))
 
       expect(names(short.packets())).toEqual([
         ...namesOf(shortDependable, 0, 20),
@@ -1124,8 +1116,7 @@ describe('viewerVoice', () => {
       const keptDependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
       const keptBetter = sender(BETTER_VOICE, BETTER_SSRC)
 
-      play(kept.reader, merged(every(keptDependable, 0, 20, true), every(keptBetter, 0, 0, true), every(keptDependable, 3000, 3200, true),
-        every(keptBetter, 3000, 3200, true)))
+      play(kept.reader, merged(every(keptDependable, 0, 20, true), every(keptBetter, 0, 0, true), every(keptDependable, 3000, 3200, true), every(keptBetter, 3000, 3200, true)))
 
       expect(names(kept.packets())).toEqual([
         ...namesOf(keptDependable, 0, 20),
@@ -1172,8 +1163,7 @@ describe('viewerVoice', () => {
 
       // The better stream is held down from 840 milliseconds when both streams stop at 1,240 and resume at 3,000, the better stream on a new SSRC, whose
       // first packet comes 1,760 after the old stream's end: it marks 4,000.
-      play(returning.reader, merged(every(returningDependable, 0, 1200, true), every(returningBetter, 0, 360, true), every(returningBetter, 800, 1200, true),
-        every(returningDependable, 3000, 4200, true), every(returningReplacing, 3000, 4200, true)))
+      play(returning.reader, merged(every(returningDependable, 0, 1200, true), every(returningBetter, 0, 360, true), every(returningBetter, 800, 1200, true), every(returningDependable, 3000, 4200, true), every(returningReplacing, 3000, 4200, true)))
 
       expect(names(returning.packets())).toEqual([
         ...namesOf(returningDependable, 0, 20),
@@ -1190,8 +1180,7 @@ describe('viewerVoice', () => {
       const seamlessBetter = sender(BETTER_VOICE, BETTER_SSRC)
       const seamlessReplacing = sender(BETTER_VOICE, SECOND_BETTER_SSRC, { sequenceNumber: 9000 })
 
-      play(seamless.reader, merged(every(seamlessDependable, 0, 2600, true), every(seamlessBetter, 0, 360, true), every(seamlessBetter, 800, 1160, true),
-        every(seamlessReplacing, 1200, 2600, true)))
+      play(seamless.reader, merged(every(seamlessDependable, 0, 2600, true), every(seamlessBetter, 0, 360, true), every(seamlessBetter, 800, 1160, true), every(seamlessReplacing, 1200, 2600, true)))
 
       expect(names(seamless.packets())).toEqual([
         ...namesOf(seamlessDependable, 0, 20),
@@ -1443,9 +1432,7 @@ describe('viewerVoice', () => {
 
       // One viewer starts on its dependable stream, moves to its better stream and falls back, and a second starts, has its mark dropped and leaves.
       const scenario = (reader: ViewerVoice): Event[] => {
-        const events = merged(every(sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC), 0, 600, true), every(sender(BETTER_VOICE, BETTER_SSRC), 0, 200, true),
-          every(sender(DEPENDABLE_VOICE, SECOND_DEPENDABLE_SSRC, { keyId: OTHER_KEY_ID, seed: OTHER_KEY_SEED }), 0, 400, true),
-          every(sender(BETTER_VOICE, SECOND_BETTER_SSRC, { keyId: OTHER_KEY_ID, seed: OTHER_KEY_SEED }), 0, 0, true))
+        const events = merged(every(sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC), 0, 600, true), every(sender(BETTER_VOICE, BETTER_SSRC), 0, 200, true), every(sender(DEPENDABLE_VOICE, SECOND_DEPENDABLE_SSRC, { keyId: OTHER_KEY_ID, seed: OTHER_KEY_SEED }), 0, 400, true), every(sender(BETTER_VOICE, SECOND_BETTER_SSRC, { keyId: OTHER_KEY_ID, seed: OTHER_KEY_SEED }), 0, 0, true))
 
         play(reader, events)
 

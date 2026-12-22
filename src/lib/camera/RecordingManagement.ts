@@ -767,8 +767,7 @@ export class RecordingManagement {
         const previous = this.reportedRecordingActive
         this.reportedRecordingActive = active
         try {
-          logDelegateRejection(this.delegate.updateRecordingActive(active), 'CameraRecordingDelegate failed to update state at a write of Active', undefined,
-            this.report)
+          logDelegateRejection(this.delegate.updateRecordingActive(active), 'CameraRecordingDelegate failed to update state at a write of Active', undefined, this.report)
         } catch (error) {
           this.reportedRecordingActive = previous
           throw error
@@ -832,8 +831,7 @@ export class RecordingManagement {
     }
 
     if (target !== 'controller' || type !== 'ipcamera.recording') {
-      debug('[HDS %s] Received data send with unexpected target: %s or type: %d. Rejecting...',
-        connection.remoteAddress, target, type)
+      debug('[HDS %s] Received data send with unexpected target: %s or type: %d. Rejecting...', connection.remoteAddress, target, type)
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
       })
@@ -841,8 +839,7 @@ export class RecordingManagement {
     }
 
     if (!this.operatingMode.recordingAllowed()) {
-      hksvDebug('[HDS %s] rejecting DATA_SEND OPEN: recording is not allowed (recordingActive=%s HomeKitCameraActive=%s)',
-        connection.remoteAddress, this.operatingMode.recordingActive, this.operatingMode.homeKitCameraActive)
+      hksvDebug('[HDS %s] rejecting DATA_SEND OPEN: recording is not allowed (recordingActive=%s HomeKitCameraActive=%s)', connection.remoteAddress, this.operatingMode.recordingActive, this.operatingMode.homeKitCameraActive)
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.NOT_ALLOWED,
       })
@@ -860,8 +857,7 @@ export class RecordingManagement {
 
     if (this.recorders !== undefined) {
       if ((named !== undefined) && !this.recorders.has(named) && this.sensors.includes(named)) {
-        debug('[HDS %s] Rejecting DATA_SEND OPEN of recording stream %d as busy, because the camera does not record the video sensor "%s".',
-          connection.remoteAddress, streamId, named)
+        debug('[HDS %s] Rejecting DATA_SEND OPEN of recording stream %d as busy, because the camera does not record the video sensor "%s".', connection.remoteAddress, streamId, named)
         connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
           status: HDSProtocolSpecificErrorReason.BUSY,
         })
@@ -879,8 +875,7 @@ export class RecordingManagement {
     const running = this.recordingStreams.get(sensorUUID)
 
     if (running) {
-      debug('[HDS %s] Rejecting DATA_SEND OPEN as another stream (%s) is already recording with streamId %d!',
-        connection.remoteAddress, running.connection.remoteAddress, running.streamId)
+      debug('[HDS %s] Rejecting DATA_SEND OPEN as another stream (%s) is already recording with streamId %d!', connection.remoteAddress, running.connection.remoteAddress, running.streamId)
       // there is already a recording stream running.
       connection.sendResponse(Protocols.DATA_SEND, Topics.OPEN, id, HDSStatus.PROTOCOL_SPECIFIC_ERROR, {
         status: HDSProtocolSpecificErrorReason.BUSY,
@@ -1104,10 +1099,7 @@ export class RecordingManagement {
 
     const changed = this.selectedConfiguration?.base64 !== value
 
-    hksvDebug('SelectedRecordingConfiguration write: changed=%s hasStateChangeDelegate=%s base64Len=%d',
-      changed,
-      !!this.stateChangeDelegate,
-      value.length)
+    hksvDebug('SelectedRecordingConfiguration write: changed=%s hasStateChangeDelegate=%s base64Len=%d', changed, !!this.stateChangeDelegate, value.length)
 
     if (changed) {
       // The configuration is recorded before the delegate hears it, which is why a delegate that writes it from inside its call is told once. A synchronous throw
@@ -1120,8 +1112,7 @@ export class RecordingManagement {
         base64: value,
       }
       try {
-        logDelegateRejection(this.delegate.updateRecordingConfiguration(configuration),
-          'CameraRecordingDelegate failed to update state at a write of the selected recording configuration', undefined, this.report)
+        logDelegateRejection(this.delegate.updateRecordingConfiguration(configuration), 'CameraRecordingDelegate failed to update state at a write of the selected recording configuration', undefined, this.report)
       } catch (error) {
         this.selectedConfiguration = previous
         throw error
@@ -1216,17 +1207,23 @@ export class RecordingManagement {
     eventTriggerOptions.writeInt32LE(this.eventTriggerOptions, 0)
 
     return tlv.encode(
-      SupportedCameraRecordingConfigurationTypes.PREBUFFER_LENGTH, prebufferLength,
-      SupportedCameraRecordingConfigurationTypes.EVENT_TRIGGER_OPTIONS, eventTriggerOptions,
-      SupportedCameraRecordingConfigurationTypes.MEDIA_CONTAINER_CONFIGURATIONS, mediaContainers.map((config) => {
+      SupportedCameraRecordingConfigurationTypes.PREBUFFER_LENGTH,
+      prebufferLength,
+      SupportedCameraRecordingConfigurationTypes.EVENT_TRIGGER_OPTIONS,
+      eventTriggerOptions,
+      SupportedCameraRecordingConfigurationTypes.MEDIA_CONTAINER_CONFIGURATIONS,
+      mediaContainers.map((config) => {
         const fragmentLength = Buffer.alloc(4)
 
         fragmentLength.writeInt32LE(config.fragmentLength, 0)
 
         return tlv.encode(
-          MediaContainerConfigurationTypes.MEDIA_CONTAINER_TYPE, config.type,
-          MediaContainerConfigurationTypes.MEDIA_CONTAINER_PARAMETERS, tlv.encode(
-            MediaContainerParameterTypes.FRAGMENT_LENGTH, fragmentLength,
+          MediaContainerConfigurationTypes.MEDIA_CONTAINER_TYPE,
+          config.type,
+          MediaContainerConfigurationTypes.MEDIA_CONTAINER_PARAMETERS,
+          tlv.encode(
+            MediaContainerParameterTypes.FRAGMENT_LENGTH,
+            fragmentLength,
           ),
         )
       }),
@@ -1245,8 +1242,10 @@ export class RecordingManagement {
     }
 
     const codecParameters = tlv.encode(
-      VideoCodecParametersTypes.PROFILE_ID, videoOptions.parameters.profiles,
-      VideoCodecParametersTypes.LEVEL, videoOptions.parameters.levels,
+      VideoCodecParametersTypes.PROFILE_ID,
+      videoOptions.parameters.profiles,
+      VideoCodecParametersTypes.LEVEL,
+      videoOptions.parameters.levels,
     )
 
     const video = encodeVideoCodecConfiguration(videoOptions.type, codecParameters, videoOptions.resolutions)
@@ -1276,19 +1275,25 @@ export class RecordingManagement {
       }
 
       const audioParameters = tlv.encode(
-        AudioCodecParametersTypes.CHANNEL, Math.max(1, codec.audioChannels || 1),
-        AudioCodecParametersTypes.BIT_RATE, codec.bitrateMode || AudioBitrate.VARIABLE,
-        AudioCodecParametersTypes.SAMPLE_RATE, providedSamplerates,
+        AudioCodecParametersTypes.CHANNEL,
+        Math.max(1, codec.audioChannels || 1),
+        AudioCodecParametersTypes.BIT_RATE,
+        codec.bitrateMode || AudioBitrate.VARIABLE,
+        AudioCodecParametersTypes.SAMPLE_RATE,
+        providedSamplerates,
       )
 
       return tlv.encode(
-        AudioCodecConfigurationTypes.CODEC_TYPE, codec.type,
-        AudioCodecConfigurationTypes.CODEC_PARAMETERS, audioParameters,
+        AudioCodecConfigurationTypes.CODEC_TYPE,
+        codec.type,
+        AudioCodecConfigurationTypes.CODEC_PARAMETERS,
+        audioParameters,
       )
     })
 
     return tlv.encode(
-      SupportedAudioRecordingConfigurationTypes.AUDIO_CODEC_CONFIGURATION, codecConfigurations,
+      SupportedAudioRecordingConfigurationTypes.AUDIO_CODEC_CONFIGURATION,
+      codecConfigurations,
     ).toString('base64')
   }
 
@@ -1338,12 +1343,7 @@ export class RecordingManagement {
       // we only restore the `selectedConfiguration` if our supported configuration hasn't changed.
       const currentConfigurationHash = this.computeConfigurationHash(supportedConfiguration, serialized.configurationHash.algorithm)
 
-      hksvDebug('deserialize: hasSavedSelectedConfig=%s savedHash=%s currentHash=%s hashMatch=%s recordingActive=%s',
-        !!serialized.selectedConfiguration,
-        serialized.configurationHash?.hash?.slice(0, 12),
-        currentConfigurationHash.slice(0, 12),
-        currentConfigurationHash === serialized.configurationHash?.hash,
-        state.recordingActive)
+      hksvDebug('deserialize: hasSavedSelectedConfig=%s savedHash=%s currentHash=%s hashMatch=%s recordingActive=%s', !!serialized.selectedConfiguration, serialized.configurationHash?.hash?.slice(0, 12), currentConfigurationHash.slice(0, 12), currentConfigurationHash === serialized.configurationHash?.hash, state.recordingActive)
 
       if (serialized.selectedConfiguration) {
         if (currentConfigurationHash === serialized.configurationHash.hash) {
@@ -1379,8 +1379,7 @@ export class RecordingManagement {
     if (this.selectedConfiguration) {
       hksvDebug('deserialize: replaying updateRecordingConfiguration to delegate')
       const configuration = this.selectedConfiguration.parsed
-      callDelegate(() => this.delegate.updateRecordingConfiguration(configuration), 'Failed to properly initialize CameraRecordingDelegate from persistent storage',
-        this.report)
+      callDelegate(() => this.delegate.updateRecordingConfiguration(configuration), 'Failed to properly initialize CameraRecordingDelegate from persistent storage', this.report)
     } else {
       hksvDebug('deserialize: no selectedConfiguration to restore')
     }
@@ -1814,8 +1813,7 @@ class CameraRecordingStream extends EventEmitter {
               : undefined,
           }
 
-          debug('[HDS %s] Sending DATA_SEND DATA for stream %d with metadata: %o and length %d; EoS: %s',
-            this.connection.remoteAddress, this.streamId, event.packets[0].metadata, data.length, event.endOfStream)
+          debug('[HDS %s] Sending DATA_SEND DATA for stream %d with metadata: %o and length %d; EoS: %s', this.connection.remoteAddress, this.streamId, event.packets[0].metadata, data.length, event.endOfStream)
 
           // A full socket holds the next chunk until it drains, which leaves the backlog of a hub that reads slowly in the recording the loop reads, a
           // delegate's or the recorder's, rather than in the socket's memory. The wait lasts the close wait at most, and any close during it settles it,
@@ -1914,10 +1912,9 @@ class CameraRecordingStream extends EventEmitter {
       : undefined
 
     // The route hands a stream the closes that name it alone, which is why the stream's own ID is the close's.
-    debug('[HDS %s] Received DATA_SEND CLOSE for streamId %d with reason %s',
-      this.connection.remoteAddress, this.streamId, reason !== undefined
-        ? HDSProtocolSpecificErrorReason[reason]
-        : reason)
+    debug('[HDS %s] Received DATA_SEND CLOSE for streamId %d with reason %s', this.connection.remoteAddress, this.streamId, reason !== undefined
+      ? HDSProtocolSpecificErrorReason[reason]
+      : reason)
 
     // On the serve path the hub's own close takes the admission's route, which tells the recording's end the reason the hub named, while the library's own
     // closes and the connection's reach the delegate's closeRecordingStream as on every other path.
@@ -1980,8 +1977,7 @@ class CameraRecordingStream extends EventEmitter {
        * absent, settles this one promise, whose rejection is logged. The close always reaches the delegate's call and frees the camera.
        */
       void new Promise(resolve => resolve(iterator.return?.())).catch((error: Error | undefined) =>
-        debug('[HDS %s] Error while closing the recording of stream %d: %s',
-          this.connection.remoteAddress, this.streamId, error?.stack ?? String(error)))
+        debug('[HDS %s] Error while closing the recording of stream %d: %s', this.connection.remoteAddress, this.streamId, error?.stack ?? String(error)))
 
       // While the iterator is held, the loop has not exited, which is why the watchdog uncovers a recording that awaits forever and never frees its resources.
       this.generatorTimeout = setTimeout(() => {
@@ -2007,8 +2003,7 @@ class CameraRecordingStream extends EventEmitter {
       return
     }
 
-    debug('[HDS %s] Recording stream %d was closed manually with reason %s.',
-      this.connection.remoteAddress, this.streamId, reason ? HDSProtocolSpecificErrorReason[reason] : 'CLOSED')
+    debug('[HDS %s] Recording stream %d was closed manually with reason %s.', this.connection.remoteAddress, this.streamId, reason ? HDSProtocolSpecificErrorReason[reason] : 'CLOSED')
 
     // the `isConsideredClosed` check just ensures that we won't ever throw here and that `handledClosed` is always executed.
     if (!this.connection.isConsideredClosed()) {

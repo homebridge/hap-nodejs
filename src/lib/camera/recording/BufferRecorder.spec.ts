@@ -672,70 +672,67 @@ describe('bufferRecorder', () => {
         ])
       })
 
-      it('names the recorder\'s stop as the cause of its refusal of an open whose call stopped the recorder and answered a signal already aborted',
-        async () => {
-          const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
-          const event = new AbortController()
+      it('names the recorder\'s stop as the cause of its refusal of an open whose call stopped the recorder and answered a signal already aborted', async () => {
+        const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
+        const event = new AbortController()
 
-          event.abort()
+        event.abort()
 
-          const stopping: Rig = asking(() => {
-            stopping.camera.updateSourceState('away')
+        const stopping: Rig = asking(() => {
+          stopping.camera.updateSourceState('away')
 
-            return event.signal
-          })
-
-          expect([
-            stopping.recorder.admit(1),
-            events.filter(({ kind }) => kind === 'recording-refused').map(({ cause }) => cause),
-          ]).toEqual([
-            REFUSED,
-            ['the recorder stopped during the plugin\'s shouldRecord'],
-          ])
+          return event.signal
         })
 
-      it('asks its shouldRecord again at the hub\'s next open once a signal it answered has ended the recording, the same signal declining that open',
-        async () => {
-          const event = new AbortController()
-          const shouldRecord = vi.fn<(start: CameraRecordingStart) => AbortSignal>(() => event.signal)
-          const asked = asking(shouldRecord)
-          const reading = read(asked.recorder.handleRecordingStreamRequest(1))
+        expect([
+          stopping.recorder.admit(1),
+          events.filter(({ kind }) => kind === 'recording-refused').map(({ cause }) => cause),
+        ]).toEqual([
+          REFUSED,
+          ['the recorder stopped during the plugin\'s shouldRecord'],
+        ])
+      })
 
-          await settle()
-          event.abort()
-          await settle()
+      it('asks its shouldRecord again at the hub\'s next open once a signal it answered has ended the recording, the same signal declining that open', async () => {
+        const event = new AbortController()
+        const shouldRecord = vi.fn<(start: CameraRecordingStart) => AbortSignal>(() => event.signal)
+        const asked = asking(shouldRecord)
+        const reading = read(asked.recorder.handleRecordingStreamRequest(1))
 
-          const next = asked.recorder.admit(2)
+        await settle()
+        event.abort()
+        await settle()
 
-          expect([
-            asked.ends.map(({ outcome }) => outcome),
-            reading.done,
-            next,
-            shouldRecord.mock.calls.map(([{ streamId }]) => streamId),
-          ]).toEqual([
-            ['aborted'],
-            true,
-            REFUSED,
-            [1, 2],
-          ])
-        })
+        const next = asked.recorder.admit(2)
 
-      it('takes true, false, a signal and the platform\'s composed signals as its answer at compile time, and refuses an AbortController or a promise',
-        () => {
-          const answers: CameraBufferRecordingOptions['shouldRecord'][] = [
-            () => true,
-            () => false,
-            () => new AbortController().signal,
-            () => AbortSignal.timeout(120000),
-            () => AbortSignal.any([new AbortController().signal]),
-            // @ts-expect-error: an AbortController is not its signal.
-            () => new AbortController(),
-            // @ts-expect-error: a promise is not an answer on the spot.
-            async () => true,
-          ]
+        expect([
+          asked.ends.map(({ outcome }) => outcome),
+          reading.done,
+          next,
+          shouldRecord.mock.calls.map(([{ streamId }]) => streamId),
+        ]).toEqual([
+          ['aborted'],
+          true,
+          REFUSED,
+          [1, 2],
+        ])
+      })
 
-          expect(answers.every(answer => typeof answer === 'function')).toBe(true)
-        })
+      it('takes true, false, a signal and the platform\'s composed signals as its answer at compile time, and refuses an AbortController or a promise', () => {
+        const answers: CameraBufferRecordingOptions['shouldRecord'][] = [
+          () => true,
+          () => false,
+          () => new AbortController().signal,
+          () => AbortSignal.timeout(120000),
+          () => AbortSignal.any([new AbortController().signal]),
+          // @ts-expect-error: an AbortController is not its signal.
+          () => new AbortController(),
+          // @ts-expect-error: a promise is not an answer on the spot.
+          async () => true,
+        ]
+
+        expect(answers.every(answer => typeof answer === 'function')).toBe(true)
+      })
 
       it('records an open whose answer throws, reporting the throw at each open', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -808,21 +805,20 @@ describe('bufferRecorder', () => {
           }),
           leaving: 'unpublishes the camera\'s accessory',
         },
-      ])('refuses as busy an open whose shouldRecord $leaving and answers true, raising no alert, telling of no recording and taking no place on its tier',
-        async ({ leave }) => {
-          const { admission, asked, called, taken } = askedThrough(leave)
+      ])('refuses as busy an open whose shouldRecord $leaving and answers true, raising no alert, telling of no recording and taking no place on its tier', async ({ leave }) => {
+        const { admission, asked, called, taken } = askedThrough(leave)
 
-          await settle()
+        await settle()
 
-          expect(called).toBe(1)
-          expect(taken).toEqual([])
-          expect(admission).toEqual(REFUSED)
-          expect([
-            asked.alerts,
-            asked.starts,
-            asked.ends,
-          ]).toEqual([[], [], []])
-        })
+        expect(called).toBe(1)
+        expect(taken).toEqual([])
+        expect(admission).toEqual(REFUSED)
+        expect([
+          asked.alerts,
+          asked.starts,
+          asked.ends,
+        ]).toEqual([[], [], []])
+      })
 
       it('refuses as busy an open whose shouldRecord states the camera\'s source away and then available and answers true, telling of no recording, taking '
         + 'no place on its tier and raising the recorded tier again', async () => {
@@ -844,16 +840,15 @@ describe('bufferRecorder', () => {
         expect(raisedAgain).toEqual([1])
       })
 
-      it('refuses as busy an open whose shouldRecord turns recording off and answers true, telling of no recording and taking no place on its tier',
-        async () => {
-          const { admission, asked, taken } = askedThrough(turned => turned.allow(false))
+      it('refuses as busy an open whose shouldRecord turns recording off and answers true, telling of no recording and taking no place on its tier', async () => {
+        const { admission, asked, taken } = askedThrough(turned => turned.allow(false))
 
-          await settle()
+        await settle()
 
-          expect(admission).toEqual(REFUSED)
-          expect(taken).toEqual([])
-          expect([asked.starts, asked.ends]).toEqual([[], []])
-        })
+        expect(admission).toEqual(REFUSED)
+        expect(taken).toEqual([])
+        expect([asked.starts, asked.ends]).toEqual([[], []])
+      })
 
       it.each([
         { call: 'handleFactoryReset' as const },
@@ -946,32 +941,31 @@ describe('bufferRecorder', () => {
         ])
       })
 
-      it('is asked nothing for an open of a camera out of service or on a buffer not ready, and once for an open of one in service on a ready buffer',
-        async () => {
-          const shouldRecord = vi.fn(() => true)
-          const away = asking(shouldRecord)
-          const filling = rig({ prebuffer: 2000, shouldRecord })
-          const ready = asking(shouldRecord)
+      it('is asked nothing for an open of a camera out of service or on a buffer not ready, and once for an open of one in service on a ready buffer', async () => {
+        const shouldRecord = vi.fn(() => true)
+        const away = asking(shouldRecord)
+        const filling = rig({ prebuffer: 2000, shouldRecord })
+        const ready = asking(shouldRecord)
 
-          away.camera.updateSourceState('away')
+        away.camera.updateSourceState('away')
 
-          const refusals = [
-            away.recorder.admit(1),
-            filling.recorder.admit(2),
-          ]
+        const refusals = [
+          away.recorder.admit(1),
+          filling.recorder.admit(2),
+        ]
 
-          await settle()
+        await settle()
 
-          expect(refusals).toEqual([REFUSED, REFUSED])
-          expect(shouldRecord).not.toHaveBeenCalled()
-          expect([away.starts, filling.starts]).toEqual([[], []])
+        expect(refusals).toEqual([REFUSED, REFUSED])
+        expect(shouldRecord).not.toHaveBeenCalled()
+        expect([away.starts, filling.starts]).toEqual([[], []])
 
-          ready.recorder.handleRecordingStreamRequest(3)
+        ready.recorder.handleRecordingStreamRequest(3)
 
-          expect(shouldRecord.mock.calls).toEqual([
-            [ready.starts[0]],
-          ])
-        })
+        expect(shouldRecord.mock.calls).toEqual([
+          [ready.starts[0]],
+        ])
+      })
     })
 
     it.each([
@@ -1048,38 +1042,37 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('tells of no recording and takes no place for an open it admits whose answer finds its connection closing, and admits and serves the next open',
-      async () => {
-        const admitted = ready()
-        // @ts-expect-error: private access
-        const places = (): readonly unknown[] => admitted.buffer()!.places
-        const before = places()
-        const { dataStreamManagement } = admitted.camera.recordingManagement!
-        const client = await DataStreamClient.connect(dataStreamManagement)
-        const other = await DataStreamClient.connect(dataStreamManagement)
+    it('tells of no recording and takes no place for an open it admits whose answer finds its connection closing, and admits and serves the next open', async () => {
+      const admitted = ready()
+      // @ts-expect-error: private access
+      const places = (): readonly unknown[] => admitted.buffer()!.places
+      const before = places()
+      const { dataStreamManagement } = admitted.camera.recordingManagement!
+      const client = await DataStreamClient.connect(dataStreamManagement)
+      const other = await DataStreamClient.connect(dataStreamManagement)
 
-        dataStreamManagement.onEventMessage('test', 'shut', connection => connection.close())
-        client.send(client.eventFrame('test', 'shut'), client.requestFrame(Protocols.DATA_SEND, Topics.OPEN, {
-          reason: 'motion',
-          streamId: 1,
-          target: 'controller',
-          type: 'ipcamera.recording',
-        }))
-        await settle()
+      dataStreamManagement.onEventMessage('test', 'shut', connection => connection.close())
+      client.send(client.eventFrame('test', 'shut'), client.requestFrame(Protocols.DATA_SEND, Topics.OPEN, {
+        reason: 'motion',
+        streamId: 1,
+        target: 'controller',
+        type: 'ipcamera.recording',
+      }))
+      await settle()
 
-        expect(admitted.starts).toEqual([])
-        expect(places().filter(place => !before.includes(place))).toEqual([])
+      expect(admitted.starts).toEqual([])
+      expect(places().filter(place => !before.includes(place))).toEqual([])
 
-        const id = openRecording(other, 2)
+      const id = openRecording(other, 2)
 
-        await settle()
+      await settle()
 
-        expect(other.answerTo(id)?.header.status).toBe(HDSStatus.SUCCESS)
-        expect(admitted.starts.map(({ streamId }) => streamId)).toEqual([2])
+      expect(other.answerTo(id)?.header.status).toBe(HDSStatus.SUCCESS)
+      expect(admitted.starts.map(({ streamId }) => streamId)).toEqual([2])
 
-        other.closeSocket()
-        await settle()
-      })
+      other.closeSocket()
+      await settle()
+    })
 
     it('writes the parameter sets of the recording\'s first keyframe into its initialization segment for a stream whose header holds none', async () => {
       const opened = rig()
@@ -1157,57 +1150,56 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('records the sound a stream delivers ahead of a keyframe and times at or after it in the segment that keyframe opens, as the buffer\'s walk reads it',
-      async () => {
-        const opened = rig()
-        const { recorder } = opened
-        const stream = opened.stream()
+    it('records the sound a stream delivers ahead of a keyframe and times at or after it in the segment that keyframe opens, as the buffer\'s walk reads it', async () => {
+      const opened = rig()
+      const { recorder } = opened
+      const stream = opened.stream()
 
-        // Each fragment carries its picture beside the sound timed inside the next picture's span: the sound at a keyframe's own time arrives a fragment
-        // ahead of that keyframe.
-        const leading = (from: number, to: number): void => {
-          for (let index = from; index < to; index++) {
-            const first = Math.ceil((index + 1) * 5 / 3)
-            const last = Math.ceil((index + 2) * 5 / 3)
+      // Each fragment carries its picture beside the sound timed inside the next picture's span: the sound at a keyframe's own time arrives a fragment
+      // ahead of that keyframe.
+      const leading = (from: number, to: number): void => {
+        for (let index = from; index < to; index++) {
+          const first = Math.ceil((index + 1) * 5 / 3)
+          const last = Math.ceil((index + 2) * 5 / 3)
 
-            stream.write(tierStreamFragment({
-              picture: [
-                tierPicture({ keyframe: index % 30 === 0 }),
-              ],
-              pictureTime: BigInt(index * FRAME_TICKS),
-              sound: Array.from({ length: last - first }, () => soundSample(UNREAD_SOUND)),
-              soundTime: BigInt(first * SOUND_TICKS),
-            }))
-          }
+          stream.write(tierStreamFragment({
+            picture: [
+              tierPicture({ keyframe: index % 30 === 0 }),
+            ],
+            pictureTime: BigInt(index * FRAME_TICKS),
+            sound: Array.from({ length: last - first }, () => soundSample(UNREAD_SOUND)),
+            soundTime: BigInt(first * SOUND_TICKS),
+          }))
         }
+      }
 
-        initialize(stream)
-        leading(0, 1)
+      initialize(stream)
+      leading(0, 1)
 
-        const reading = read(recorder.handleRecordingStreamRequest(1))
+      const reading = read(recorder.handleRecordingStreamRequest(1))
 
-        await settle()
-        leading(1, 241)
-        await settle()
+      await settle()
+      leading(1, 241)
+      await settle()
 
-        // The second segment opens on its keyframe's own sound, which arrived in the fragment before that keyframe.
-        expect(segmentsOf(reading).map(({ audio, video }) => ({
-          sounds: audio.length,
-          soundTime: audio[0].decodeTime,
-          videoTime: video[0].decodeTime,
-        }))).toEqual([
-          {
-            sounds: 198,
-            soundTime: 2n * BigInt(SOUND_TICKS),
-            videoTime: 0n,
-          },
-          {
-            sounds: 200,
-            soundTime: 4n * 48000n,
-            videoTime: 120n * BigInt(FRAME_TICKS),
-          },
-        ])
-      })
+      // The second segment opens on its keyframe's own sound, which arrived in the fragment before that keyframe.
+      expect(segmentsOf(reading).map(({ audio, video }) => ({
+        sounds: audio.length,
+        soundTime: audio[0].decodeTime,
+        videoTime: video[0].decodeTime,
+      }))).toEqual([
+        {
+          sounds: 198,
+          soundTime: 2n * BigInt(SOUND_TICKS),
+          videoTime: 0n,
+        },
+        {
+          sounds: 200,
+          soundTime: 4n * 48000n,
+          videoTime: 120n * BigInt(FRAME_TICKS),
+        },
+      ])
+    })
 
     it('closes a segment early at its last keyframe once it would reach the cap, and sends a stretch that alone reaches it as it stands with one alert', async () => {
       const early = rig()
@@ -1339,40 +1331,39 @@ describe('bufferRecorder', () => {
         sounds: [0, 0, 0, 0],
         why: 'turns on',
       },
-    ] as const)('carries no sound in the rest of a recording whose Recording Audio Active $why during it, and records the sound of the next recording',
-      async ({ atOpen, changes, handlers, sounds }) => {
-        const opened = rig({ audio: atOpen, prebuffer: 8000 })
-        const stream = opened.stream()
+    ] as const)('carries no sound in the rest of a recording whose Recording Audio Active $why during it, and records the sound of the next recording', async ({ atOpen, changes, handlers, sounds }) => {
+      const opened = rig({ audio: atOpen, prebuffer: 8000 })
+      const stream = opened.stream()
 
-        initialize(stream)
-        frames(stream, 0, 241)
+      initialize(stream)
+      frames(stream, 0, 241)
 
-        const first = read(opened.recorder.handleRecordingStreamRequest(1))
+      const first = read(opened.recorder.handleRecordingStreamRequest(1))
 
-        await settle()
-        frames(stream, 241, 301)
+      await settle()
+      frames(stream, 241, 301)
 
-        for (const on of changes) {
-          recordingAudioActive(opened).updateValue(on)
-        }
+      for (const on of changes) {
+        recordingAudioActive(opened).updateValue(on)
+      }
 
-        await settle()
-        frames(stream, 301, 481)
-        await settle()
-        opened.recorder.acknowledgeStream(1)
+      await settle()
+      frames(stream, 301, 481)
+      await settle()
+      opened.recorder.acknowledgeStream(1)
 
-        const next = read(opened.recorder.handleRecordingStreamRequest(2))
+      const next = read(opened.recorder.handleRecordingStreamRequest(2))
 
-        await settle()
+      await settle()
 
-        expect(handlersOf(first)).toEqual(handlers)
-        expect(segmentsOf(first).map(({ audio }) => audio.length)).toEqual(sounds)
-        expect(handlersOf(next)).toEqual(['vide', 'soun'])
-        expect(segmentsOf(next).map(({ audio, video }) => [video.length, audio.length])).toEqual([
-          [120, 200],
-          [120, 200],
-        ])
-      })
+      expect(handlersOf(first)).toEqual(handlers)
+      expect(segmentsOf(first).map(({ audio }) => audio.length)).toEqual(sounds)
+      expect(handlersOf(next)).toEqual(['vide', 'soun'])
+      expect(segmentsOf(next).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 200],
+        [120, 200],
+      ])
+    })
 
     it.each([
       {
@@ -1473,44 +1464,43 @@ describe('bufferRecorder', () => {
       ])
     })
 
-    it('ends the sound of a recording on the configuration a removal makes again, whose restore tells Recording Audio Active while no recording is open',
-      async () => {
-        const opened = rig({ prebuffer: 8000 })
-        const { camera } = opened
-        const saved = camera.serialize()!
+    it('ends the sound of a recording on the configuration a removal makes again, whose restore tells Recording Audio Active while no recording is open', async () => {
+      const opened = rig({ prebuffer: 8000 })
+      const { camera } = opened
+      const saved = camera.serialize()!
 
-        // The removal's reset runs before the removal, as an accessory's removal runs it, and the configuration after it restores the saved state.
-        camera.handleFactoryReset()
-        camera.handleControllerRemoved()
-        camera.constructServices()
-        camera.configureServices()
-        camera.deserialize(saved)
-        handPublishedContext(camera, undefined, opened.accessoryUUID)
+      // The removal's reset runs before the removal, as an accessory's removal runs it, and the configuration after it restores the saved state.
+      camera.handleFactoryReset()
+      camera.handleControllerRemoved()
+      camera.constructServices()
+      camera.configureServices()
+      camera.deserialize(saved)
+      handPublishedContext(camera, undefined, opened.accessoryUUID)
 
-        const recorder = camera.recordingManagement!.delegate as BufferRecorder
-        const stream = opened.stream()
+      const recorder = camera.recordingManagement!.delegate as BufferRecorder
+      const stream = opened.stream()
 
-        initialize(stream)
-        frames(stream, 0, 241)
+      initialize(stream)
+      frames(stream, 0, 241)
 
-        const reading = read(recorder.handleRecordingStreamRequest(1))
+      const reading = read(recorder.handleRecordingStreamRequest(1))
 
-        await settle()
-        frames(stream, 241, 301)
-        recordingAudioActive(opened).updateValue(false)
-        await settle()
-        frames(stream, 301, 481)
-        await settle()
+      await settle()
+      frames(stream, 241, 301)
+      recordingAudioActive(opened).updateValue(false)
+      await settle()
+      frames(stream, 301, 481)
+      await settle()
 
-        expect(recorder).not.toBe(opened.recorder)
-        expect(handlersOf(reading)).toEqual(['vide', 'soun'])
-        expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
-          [120, 200],
-          [120, 200],
-          [120, 0],
-          [120, 0],
-        ])
-      })
+      expect(recorder).not.toBe(opened.recorder)
+      expect(handlersOf(reading)).toEqual(['vide', 'soun'])
+      expect(segmentsOf(reading).map(({ audio, video }) => [video.length, audio.length])).toEqual([
+        [120, 200],
+        [120, 200],
+        [120, 0],
+        [120, 0],
+      ])
+    })
 
     it('keeps its sound while Recording Audio Active reads on and the camera\'s Microphone is muted, which holds back the live views\' sound alone', async () => {
       const [unmuted, muted] = [false, true].map((mute) => {
@@ -3364,43 +3354,41 @@ describe('bufferRecorder', () => {
         first: 'each tier table',
         last: [false, false, false, true],
       },
-    ])('ends once as a gap 30 seconds after a reconnect told to $first first, after the segment in progress closed as it stands',
-      async ({ first, last }) => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
-        })
+    ])('ends once as a gap 30 seconds after a reconnect told to $first first, after the segment in progress closed as it stands', async ({ first, last }) => {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      })
 
-        const opened = await recording()
+      const opened = await recording()
 
-        // The camera controller tells each keeper first, and a tier table told first makes the demand's clock the earlier of the two due at 30 seconds.
-        if (first === 'each keeper') {
-          opened.camera.updateSourceState('recovering')
-        } else {
-          // The served tier's keeper, the first of every recorded keeper.
-          // @ts-expect-error: private access
-          const { keepers: { every: [keeper] }, tierTable } = opened.recorder.options
+      // The camera controller tells each keeper first, and a tier table told first makes the demand's clock the earlier of the two due at 30 seconds.
+      if (first === 'each keeper') {
+        opened.camera.updateSourceState('recovering')
+      } else {
+        // The served tier's keeper, the first of every recorded keeper.
+        // @ts-expect-error: private access
+        const { keepers: { every: [keeper] }, tierTable } = opened.recorder.options
 
-          tierTable(SENSOR_UUID)!.sourceRecovering()
-          keeper.sourceRecovering()
-        }
+        tierTable(SENSOR_UUID)!.sourceRecovering()
+        keeper.sourceRecovering()
+      }
 
-        await vi.advanceTimersByTimeAsync(30000)
-        opened.recorder.acknowledgeStream(1)
-        await settle()
+      await vi.advanceTimersByTimeAsync(30000)
+      opened.recorder.acknowledgeStream(1)
+      await settle()
 
-        expect(opened.ends).toEqual([
-          {
-            outcome: 'gap',
-            segments: 2,
-            sensorUUID: SENSOR_UUID,
-            streamId: 1,
-            tierIds: [1],
-          },
-        ])
-        expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual(last)
-        expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
-      },
-    )
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'gap',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierIds: [1],
+        },
+      ])
+      expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual(last)
+      expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
+    })
 
     it('ends once at a new initialization segment whose picture description differs, as failed, its segment in progress closed as it stands as its last '
       + 'fragment, and runs on at one whose descriptions match, closing its segment in progress as it stands', async () => {
@@ -3433,26 +3421,25 @@ describe('bufferRecorder', () => {
       expect(segmentsOf(matching.reading).map(({ video }) => video.length)).toEqual([120, 80])
     })
 
-    it('ends once at a new initialization segment whose picture keeps its hvcC and changes its size, as failed, with its last fragment and no end marker',
-      async () => {
-        const opened = await recording()
+    it('ends once at a new initialization segment whose picture keeps its hvcC and changes its size, as failed, with its last fragment and no end marker', async () => {
+      const opened = await recording()
 
-        opened.stream().write(resized(128, 72))
-        opened.recorder.acknowledgeStream(1)
-        await settle()
+      opened.stream().write(resized(128, 72))
+      opened.recorder.acknowledgeStream(1)
+      await settle()
 
-        expect(opened.ends).toEqual([
-          {
-            outcome: 'failed',
-            segments: 2,
-            sensorUUID: SENSOR_UUID,
-            streamId: 1,
-            tierIds: [1],
-          },
-        ])
-        expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
-        expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
-      })
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'failed',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierIds: [1],
+        },
+      ])
+      expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
+      expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
+    })
 
     it('sends a segment whose closing keyframe arrived before an open only once that keyframe\'s fragment ends, with the sound the fragment carries after '
       + 'its keyframe, holding it at that end for the sound timed at its keyframe, a fragment behind, and sending it at the end of the next', async () => {
@@ -3515,30 +3502,29 @@ describe('bufferRecorder', () => {
         'soun',
         24000,
       ],
-    ] as const)('ends once at a new initialization segment that changes its %s\'s timescale alone, as failed, with its last fragment and no end marker',
-      async (
-        _medium,
-        handler,
-        timescale,
-      ) => {
-        const opened = await recording()
+    ] as const)('ends once at a new initialization segment that changes its %s\'s timescale alone, as failed, with its last fragment and no end marker', async (
+      _medium,
+      handler,
+      timescale,
+    ) => {
+      const opened = await recording()
 
-        opened.stream().write(retimed(handler, timescale))
-        opened.recorder.acknowledgeStream(1)
-        await settle()
+      opened.stream().write(retimed(handler, timescale))
+      opened.recorder.acknowledgeStream(1)
+      await settle()
 
-        expect(opened.ends).toEqual([
-          {
-            outcome: 'failed',
-            segments: 2,
-            sensorUUID: SENSOR_UUID,
-            streamId: 1,
-            tierIds: [1],
-          },
-        ])
-        expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
-        expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
-      })
+      expect(opened.ends).toEqual([
+        {
+          outcome: 'failed',
+          segments: 2,
+          sensorUUID: SENSOR_UUID,
+          streamId: 1,
+          tierIds: [1],
+        },
+      ])
+      expect(opened.reading.packets.map(({ isLast }) => isLast)).toEqual([false, false, true])
+      expect(segmentsOf(opened.reading).map(({ video }) => video.length)).toEqual([120, 80])
+    })
 
     it('ends once at a ceiling\'s trim past its place, as failed, before any media segment, closed with the reason UNEXPECTED_FAILURE and no end '
       + 'marker', async () => {
@@ -4365,32 +4351,31 @@ describe('bufferRecorder', () => {
       }
     }
 
-    it('opens a waiting recording at the first decodable keyframe of the lead-up its stream brings, dated when that keyframe was taken, and ends nothing',
-      async () => {
-        vi.useFakeTimers({
-          now: MOMENT,
-          toFake: [
-            'setTimeout',
-            'clearTimeout',
-            'performance',
-            'Date',
-          ],
-        })
-
-        const opened = rig({ kept: false })
-        const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
-        const reading = read(admission.serve())
-        const stream = opened.stream()
-
-        initialize(stream)
-        frames(stream, 0, 90, { clock: BEHIND, inBand: true })
-        inRealTime(stream, 90, 240)
-        await settle()
-
-        const [, first] = reading.packets as RecorderPacket[]
-
-        expect([first.wallClock, opened.ends]).toEqual([MOMENT - 3000, []])
+    it('opens a waiting recording at the first decodable keyframe of the lead-up its stream brings, dated when that keyframe was taken, and ends nothing', async () => {
+      vi.useFakeTimers({
+        now: MOMENT,
+        toFake: [
+          'setTimeout',
+          'clearTimeout',
+          'performance',
+          'Date',
+        ],
       })
+
+      const opened = rig({ kept: false })
+      const admission = opened.recorder.admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const reading = read(admission.serve())
+      const stream = opened.stream()
+
+      initialize(stream)
+      frames(stream, 0, 90, { clock: BEHIND, inBand: true })
+      inRealTime(stream, 90, 240)
+      await settle()
+
+      const [, first] = reading.packets as RecorderPacket[]
+
+      expect([first.wallClock, opened.ends]).toEqual([MOMENT - 3000, []])
+    })
 
     it('carries an opened recording across its stream\'s failure from the first keyframe the restart brings, its lead-up\'s, repeating the video the '
       + 'restart hands over again and leaving out none', async () => {
@@ -4887,32 +4872,31 @@ describe('bufferRecorder', () => {
         expect(await atFailsafe(opened, open)).toEqual([0, 1])
       })
 
-      it('keeps a waiting recording through a refused first start, the keeper\'s ask after its first wait serving it from the next start\'s stream',
-        async () => {
-          const opened = await demanding()
+      it('keeps a waiting recording through a refused first start, the keeper\'s ask after its first wait serving it from the next start\'s stream', async () => {
+        const opened = await demanding()
 
-          opened.delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
-          openRecording(opened.client, 1)
-          await settle()
+        opened.delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
+        openRecording(opened.client, 1)
+        await settle()
 
-          const refused = [opened.ends.length, streamsOf(opened.delegate).length]
+        const refused = [opened.ends.length, streamsOf(opened.delegate).length]
 
-          await vi.advanceTimersByTimeAsync(1000)
-          picture(opened.stream())
-          await settle()
+        await vi.advanceTimersByTimeAsync(1000)
+        picture(opened.stream())
+        await settle()
 
-          expect([
-            refused,
-            streamsOf(opened.delegate).length,
-            dataOf(opened.client).map(({ packets: [{ metadata }] }) => metadata.dataType),
-            opened.ends,
-          ]).toEqual([
-            [0, 1],
-            2,
-            ['mediaInitialization'],
-            [],
-          ])
-        })
+        expect([
+          refused,
+          streamsOf(opened.delegate).length,
+          dataOf(opened.client).map(({ packets: [{ metadata }] }) => metadata.dataType),
+          opened.ends,
+        ]).toEqual([
+          [0, 1],
+          2,
+          ['mediaInitialization'],
+          [],
+        ])
+      })
 
       it.each([
         {
@@ -4966,29 +4950,28 @@ describe('bufferRecorder', () => {
       })
 
       // The start's cut falls at the failsafe's moment too, and either may run first: the row reads the end and the close alone, which both orders give.
-      it('ends a waiting recording whose start never settles 30 seconds after its open, still waiting at 29.999 seconds, closed with UNEXPECTED_FAILURE',
-        async () => {
-          const opened = await demanding()
+      it('ends a waiting recording whose start never settles 30 seconds after its open, still waiting at 29.999 seconds, closed with UNEXPECTED_FAILURE', async () => {
+        const opened = await demanding()
 
-          pendingStart(opened.delegate)
-          openRecording(opened.client, 1)
-          await settle()
-          await vi.advanceTimersByTimeAsync(29999)
+        pendingStart(opened.delegate)
+        openRecording(opened.client, 1)
+        await settle()
+        await vi.advanceTimersByTimeAsync(29999)
 
-          const waiting = opened.ends.length
+        const waiting = opened.ends.length
 
-          await vi.advanceTimersByTimeAsync(1)
+        await vi.advanceTimersByTimeAsync(1)
 
-          expect([
-            waiting,
-            opened.ends,
-            closesOf(opened.client),
-          ]).toStrictEqual([
-            0,
-            [FAILED],
-            [HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
-          ])
-        })
+        expect([
+          waiting,
+          opened.ends,
+          closesOf(opened.client),
+        ]).toStrictEqual([
+          0,
+          [FAILED],
+          [HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE],
+        ])
+      })
 
       it('ends a waiting recording whose start settled 5 seconds after its open and brought no picture 30 seconds after its open, before that stream\'s '
         + 'first-sample failure, still waiting at 29.999 seconds', async () => {

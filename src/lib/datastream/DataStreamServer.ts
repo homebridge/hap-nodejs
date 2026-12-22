@@ -81,19 +81,23 @@ export type RequestHandler = (id: number, message: HDSMessage) => void
 export type ResponseHandler = (
   error: Error | undefined,
   status: HDSStatus | undefined,
-  message: HDSMessage) => void
+  message: HDSMessage,
+) => void
 /**
  * @group HomeKit Data Streams (HDS)
  */
 export type GlobalEventHandler = (
   connection: DataStreamConnection,
-  message: HDSMessage) => void
+  message: HDSMessage,
+) => void
 /**
  * @group HomeKit Data Streams (HDS)
  */
 export type GlobalRequestHandler = (
-  connection: DataStreamConnection, id: number,
-  message: HDSMessage) => void
+  connection: DataStreamConnection,
+  id: number,
+  message: HDSMessage,
+) => void
 
 /**
  * @group HomeKit Data Streams (HDS)
@@ -1153,8 +1157,7 @@ export class DataStreamConnection extends EventEmitter {
             hapConnection.setMaxListeners(hapConnection.getMaxListeners() - 1)
           })
 
-          debug('[%s] Registering CLOSED handler to HAP connection. Connection currently has %d close handlers!',
-            this.remoteAddress, this.connection.listenerCount(HAPConnectionEvent.CLOSED))
+          debug('[%s] Registering CLOSED handler to HAP connection. Connection currently has %d close handlers!', this.remoteAddress, this.connection.listenerCount(HAPConnectionEvent.CLOSED))
         }
       })
 
@@ -1221,8 +1224,7 @@ export class DataStreamConnection extends EventEmitter {
         const handler = this.protocolHandlers.get(message.protocol)
         if (handler === undefined) {
           // send message to the server to check if there are some global handlers for it
-          this.dispatchMessage(message, report => callListeners(this, DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY, [message],
-            connectionListenerFailure(DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY), report))
+          this.dispatchMessage(message, report => callListeners(this, DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY, [message], connectionListenerFailure(DataStreamConnectionEvent.HANDLE_MESSAGE_GLOBALLY), report))
           continue
         }
 
@@ -1413,8 +1415,7 @@ export class DataStreamConnection extends EventEmitter {
 
     const key = keyOverwrite || this.controllerToAccessoryEncryptionKey!
     try {
-      frame.plaintextPayload = hapCrypto.chacha20_poly1305_decryptAndVerify(key, this.controllerToAccessoryNonceBuffer,
-        frame.header, frame.cipheredPayload, frame.authTag)
+      frame.plaintextPayload = hapCrypto.chacha20_poly1305_decryptAndVerify(key, this.controllerToAccessoryNonceBuffer, frame.header, frame.cipheredPayload, frame.authTag)
       this.controllerToAccessoryNonce++ // we had a successful decryption, increment the nonce
       return true
     } catch (error) {
@@ -1622,8 +1623,7 @@ export class DataStreamConnection extends EventEmitter {
     this.responseHandlers = {}
     this.responseTimers = {}
     for (const handler of pendingHandlers) {
-      callDelegate(() => handler(new HDSConnectionError('The connection was closed', HDSConnectionErrorType.CLOSED_SOCKET), undefined, {}),
-        RESPONSE_HANDLER_FAILURE)
+      callDelegate(() => handler(new HDSConnectionError('The connection was closed', HDSConnectionErrorType.CLOSED_SOCKET), undefined, {}), RESPONSE_HANDLER_FAILURE)
     }
 
     // Every listener hears the close whatever an earlier one does, and the connection's releases run whatever the guard itself meets.
