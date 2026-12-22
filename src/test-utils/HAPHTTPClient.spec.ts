@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { HAPHTTPClient } from './HAPHTTPClient.js'
 
@@ -90,5 +90,101 @@ describe('HAPHTTPClient', () => {
     expect(response.statusCode).toBe(200)
     expect(response.body.toString()).toBe(BODY)
     expect(client.receiveBufferCount).toBe(0)
+  })
+
+  // The close itself ends the first read. The second begins once the close has been emitted, after which nothing on the connection could end it, and the
+  // client refuses it at once.
+  it('fails a read given no time once its connection closes, and refuses a read begun after the close', async () => {
+    const waiting = client.readHTTPResponse()
+
+    peer.destroy()
+
+    await expect(waiting).rejects.toThrow('Connection closed while awaiting incoming data.')
+    await expect(client.readHTTPResponse()).rejects.toThrow('Connection closed while awaiting incoming data.')
+  })
+
+  describe('a wait and its time', () => {
+    // Each wait the client offers: its call over the time a row gives it, what the server does to settle it, what it then answers, and the sentence it
+    // fails with at its time.
+    const waits = [
+      {
+        name: 'waitForClose',
+        wait: async (timeoutMs?: number): Promise<unknown> => await client.waitForClose(timeoutMs),
+        settle: () => peer.destroy(),
+        answer: undefined,
+        sentence: 'Timed out awaiting the connection to close.',
+      },
+      {
+        name: 'waitForData',
+        wait: async (timeoutMs?: number): Promise<unknown> => await client.waitForData(1, timeoutMs),
+        settle: () => peer.write(EVENT),
+        answer: undefined,
+        sentence: 'Timed out awaiting incoming data on the connection.',
+      },
+      {
+        name: 'readUntil',
+        wait: async (timeoutMs?: number): Promise<unknown> => await client.readUntil('EVENT/1.0', timeoutMs),
+        settle: () => peer.write(EVENT),
+        answer: EVENT.toString(),
+        sentence: 'Timed out awaiting incoming data on the connection.',
+      },
+      {
+        name: 'readHTTPResponse',
+        wait: async (timeoutMs?: number): Promise<unknown> => (await client.readHTTPResponse(timeoutMs)).body.toString(),
+        settle: () => peer.write(RESPONSE),
+        answer: BODY,
+        sentence: 'Timed out awaiting incoming data on the connection.',
+      },
+    ]
+
+    // The wait's outcome so far, 'waiting' until it settles, and its answer or its failure's sentence after.
+    function outcomeOf(waiting: Promise<unknown>): { settled: Promise<void>, read: () => unknown } {
+      let outcome: unknown = 'waiting'
+
+      return {
+        read: () => outcome,
+        settled: waiting.then((answer) => {
+          outcome = { answer }
+        }, (error: Error) => {
+          outcome = { failure: error.message }
+        }),
+      }
+    }
+
+    // The clock a wait's time runs on is faked and nothing else is, which leaves the connection its own real reads and writes.
+    beforeEach(() => {
+      vi.useFakeTimers({
+        toFake: ['clearTimeout', 'Date', 'setTimeout'],
+      })
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it.each(waits)('$name given no time still waits after a minute and settles once the server acts', async ({ wait, settle, answer }) => {
+      const outcome = outcomeOf(wait())
+
+      await vi.advanceTimersByTimeAsync(60000)
+
+      expect(outcome.read()).toBe('waiting')
+
+      settle()
+      await outcome.settled
+
+      expect(outcome.read()).toEqual({ answer })
+    })
+
+    it.each(waits)('$name given a time waits until that time and fails at it', async ({ wait, sentence }) => {
+      const outcome = outcomeOf(wait(5000))
+
+      await vi.advanceTimersByTimeAsync(4999)
+
+      expect(outcome.read()).toBe('waiting')
+
+      await vi.advanceTimersByTimeAsync(1)
+
+      expect(outcome.read()).toEqual({ failure: sentence })
+    })
   })
 })
