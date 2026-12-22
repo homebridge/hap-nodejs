@@ -62,6 +62,7 @@ import {
   Characteristic,
   describePerms,
   Formats,
+  isConfigurationValueType,
   isValidPerms,
   Perms,
 } from './Characteristic.js'
@@ -2767,6 +2768,16 @@ export class Accessory extends EventEmitter {
   }
 
   private handleCharacteristicChangeEvent(accessory: Accessory, service: Service, change: ServiceCharacteristicChange): void {
+    /* A changed value that states a camera's configuration is hashed into the configuration number, which is why it asks for a pass as a change to a
+     * service does. The ask stands above the bridged branch and every early return, because the number follows a change no controller is told of as well:
+     * one made with omitEventUpdate, or while a publish waits for its server. A bridged accessory asks for its own characteristics and its bridge hears
+     * that ask, which is why a change a bridged accessory forwards asks for nothing here. The values are compared first, because every value change of
+     * every accessory comes through this handler.
+     */
+    if (change.oldValue !== change.newValue && accessory === this && isConfigurationValueType(change.characteristic.UUID)) {
+      this.requestConfigurationPass(service)
+    }
+
     if (this.bridged) { // forward this to our main accessory
       this.emit(AccessoryEventTypes.SERVICE_CHARACTERISTIC_CHANGE, { ...change, service })
     } else {

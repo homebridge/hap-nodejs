@@ -527,6 +527,91 @@ describe('Accessory', () => {
         vi.useRealTimers()
       }
     })
+
+    it.each([
+      ['alone', false],
+      ['bridged', true],
+    ])('a changed value that states a camera\'s configuration increments the configuration number once, one made before the server runs and one made with '
+      + 'omitEventUpdate included, and an unchanged value and another type\'s changed value ask for no pass, the accessory %s', (_, bridged) => {
+      vi.useFakeTimers()
+
+      try {
+        const camera = new Accessory('Camera', uuid.generate('configuration value'))
+        const host = bridged
+          ? new Bridge('TestBridge', uuid.generate('bridge of a configuration value'))
+          : camera
+        const passes = vi.spyOn(host, 'enqueueConfigurationUpdate')
+        const data = camera.addService(Service.CameraCapabilities, 'Capabilities').getCharacteristic(Characteristic.CameraCapabilitiesData)
+        const brightness = camera.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.Brightness)
+        // What a change asks for and what it leads to: the passes it asks for, and by how much the pass raises the number.
+        const outcomeOf = (change: () => void) => {
+          const configVersion = host._accessoryInfo!.getConfigVersion()
+          passes.mockClear()
+          change()
+          const asked = passes.mock.calls.length
+          vi.advanceTimersByTime(1000)
+
+          return { asked, raised: host._accessoryInfo!.getConfigVersion() - configVersion }
+        }
+
+        data.updateValue('AQEB')
+
+        if (bridged) {
+          host.addBridgedAccessory(camera)
+        }
+
+        setUp(host)
+        vi.advanceTimersByTime(1000) // the update queued by adding the services changes nothing
+
+        // As while a publish waits for its server.
+        expect(outcomeOf(() => data.updateValue('AQEC'))).toEqual({ asked: 1, raised: 1 })
+
+        host._server = new HAPServer(host._accessoryInfo!)
+
+        expect(outcomeOf(() => data.updateValue('AQED'))).toEqual({ asked: 1, raised: 1 })
+        expect(outcomeOf(() => data.updateValue('AQEE', { omitEventUpdate: true }))).toEqual({ asked: 1, raised: 1 })
+        expect(outcomeOf(() => data.updateValue('AQEE'))).toEqual({ asked: 0, raised: 0 })
+        expect(outcomeOf(() => brightness.updateValue(40))).toEqual({ asked: 0, raised: 0 })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('a changed value throws nothing where its characteristic comes from another copy of HAP-NodeJS, which has that copy\'s members alone', () => {
+      const camera = new Accessory('Camera', uuid.generate('configuration value of another copy'))
+      const data = camera.addService(Service.CameraCapabilities, 'Capabilities').getCharacteristic(Characteristic.CameraCapabilitiesData)
+
+      // The stand-in for such a characteristic: whether its type states a camera's configuration is a question it has no member to answer.
+      Object.defineProperty(data, 'statesConfiguration', { value: undefined })
+
+      expect(() => data.updateValue('AQEB')).not.toThrow()
+      expect(data.value).toBe('AQEB')
+    })
+
+    it('a changed value increments the configuration number once where its characteristic is of the base class and its UUID alone names a type that '
+      + 'states a camera\'s configuration', () => {
+      vi.useFakeTimers()
+
+      try {
+        const camera = new Accessory('Camera', uuid.generate('configuration value of the base class'))
+        const data = camera.addService(new Service('Capabilities', uuid.generate('service of the base class')))
+          .addCharacteristic(new Characteristic('Capabilities Data', Characteristic.CameraCapabilitiesData.UUID, {
+            format: Formats.TLV8,
+            perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+          }))
+        const updateAdvertisement = setUp(camera)
+        const configVersion = camera._accessoryInfo!.getConfigVersion()
+        vi.advanceTimersByTime(1000) // the update queued by adding the service changes nothing
+        expect(camera._accessoryInfo!.getConfigVersion()).toBe(configVersion)
+
+        data.updateValue('AQEB')
+        vi.advanceTimersByTime(1000)
+        expect(camera._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
+        expect(updateAdvertisement).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
   })
 
   describe('accessory controllers', () => {
