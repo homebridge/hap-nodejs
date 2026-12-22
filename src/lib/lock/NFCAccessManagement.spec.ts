@@ -19,7 +19,7 @@ const ISSUER_KEY_REQUEST = 2
 const DEVICE_CREDENTIAL_KEY_REQUEST = 4
 const READER_KEY_REQUEST = 6
 
-function request(operation: number, type: number, ...fields: [number, Buffer | number][]): string {
+function request(operation: Buffer | number, type: number, ...fields: [number, Buffer | number][]): string {
   return Buffer.concat([
     tlv.encode(0x01, operation),
     tlv.encode(type, fields.length > 0
@@ -273,6 +273,36 @@ describe('NFCAccessManagement', () => {
         2,
         randomBytes(32),
       ]))).toBe('0303020104')
+    })
+  })
+
+  it('should store a reader key, a device credential key and an issuer key whose integers are each written in three bytes', async () => {
+    const management = new NFCAccessManagement()
+    const issuerKey = randomBytes(32)
+    const add = Buffer.from([ADD, 0, 0])
+    const nist256 = Buffer.from([2, 0, 0])
+    const ed25519 = Buffer.from([1, 0, 0])
+    const active = Buffer.from([1, 0, 0])
+
+    await write(management, request(add, READER_KEY_REQUEST, [1, nist256], [2, privateKey], [3, readerIdentifier]))
+    await write(management, request(add, DEVICE_CREDENTIAL_KEY_REQUEST, [1, nist256], [2, publicKey], [3, issuer], [4, active]))
+    await write(management, request(add, ISSUER_KEY_REQUEST, [1, ed25519], [2, issuerKey]))
+
+    expect(management.getState()).toMatchObject({
+      readerKey: {
+        privateKey: privateKey.toString('hex'),
+      },
+      deviceCredentialKeys: [
+        {
+          publicKey: publicKey.toString('hex'),
+          active: true,
+        },
+      ],
+      issuerKeys: [
+        {
+          publicKey: issuerKey.toString('hex'),
+        },
+      ],
     })
   })
 

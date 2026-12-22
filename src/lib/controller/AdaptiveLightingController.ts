@@ -409,7 +409,7 @@ function parseTransitionUpdate(buffer: Buffer): TransitionUpdate {
   const startTime = parametersTLV[ValueTransitionParametersTypes.START_TIME]
   const id3 = parametersTLV[ValueTransitionParametersTypes.UNKNOWN_3] // this may be undefined
 
-  const startTimeMillis = epochMillisFromMillisSince2001_01_01Buffer(startTime)
+  const startTimeMillis = epochMillisFromMillisSince2001_01_01Buffer(tlv.padUIntLE(startTime, 8))
   const timeMillisOffset = Date.now() - startTimeMillis
 
   const transitionCurve: AdaptiveLightingTransitionCurveEntry[] = []
@@ -443,8 +443,9 @@ function parseTransitionUpdate(buffer: Buffer): TransitionUpdate {
 
   const adjustmentIID = tlv.readVariableUIntLE((curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID] as Buffer))
   const adjustmentMultiplierRange = tlv.decode(curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_MULTIPLIER_RANGE] as Buffer)
-  const minAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
-  const maxAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
+  // Each multiplier is read at four bytes, the width a read of the transition is answered with, which a value read at any greater width might not fit.
+  const minAdjustmentMultiplier = tlv.padUIntLE(adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER], 4).readUInt32LE(0)
+  const maxAdjustmentMultiplier = tlv.padUIntLE(adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER], 4).readUInt32LE(0)
 
   return {
     iid,

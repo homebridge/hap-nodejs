@@ -11,10 +11,8 @@ import {
   padUIntLE,
   readBigUInt64LE,
   readUInt64LE,
-  readVariableBigUIntLE,
   readVariableUIntLE,
   writeBigUInt64LE,
-  writeVariableBigUIntLE,
   writeVariableUIntLE,
 } from './tlv.js'
 
@@ -380,6 +378,27 @@ describe('tlv', () => {
       expect(buffer64.toString('hex')).toBe('feffffff01000000')
       expect(readVariableUIntLE(buffer64)).toBe(input64)
     })
+
+    it.each([
+      { width: 3, value: '010203', expected: 0x030201 },
+      { width: 5, value: '0102030405', expected: 0x0504030201 },
+      { width: 6, value: '010203040506', expected: 0x060504030201 },
+      { width: 7, value: '01020304050607', expected: 0x07060504030201 },
+    ])('readVariableUIntLE reads an integer of $width bytes, a width writeVariableUIntLE never writes', ({ value, expected }) => {
+      expect(readVariableUIntLE(Buffer.from(value, 'hex'))).toBe(expected)
+    })
+
+    it.each([0, 9])('readVariableUIntLE refuses a value of %d bytes', (length) => {
+      expect(() => readVariableUIntLE(Buffer.alloc(length))).toThrow(`Can't read uint LE with length ${length}`)
+    })
+
+    // A list's length is its number of entries, which reads as a width unless the entries themselves are refused.
+    it.each([2, 3, 8, 9])('readVariableUIntLE refuses an entry repeated %d times, which decodes as a list of values', (length) => {
+      const entries = decodeWithLists(encode(1, Array.from<number>({ length }).fill(1)))[1]
+
+      expect(entries).toHaveLength(length)
+      expect(() => readVariableUIntLE(entries as Buffer)).toThrow()
+    })
   })
 
   describe('bigint', () => {
@@ -398,20 +417,6 @@ describe('tlv', () => {
       expect(readBigUInt64LE(Buffer.from(hex, 'hex'))).toBe(value)
     })
 
-    it.each([
-      ['255', 255n, 'ff'],
-      ['256', 256n, '0001'],
-      ['65535', 65535n, 'ffff'],
-      ['65536', 65536n, '00000100'],
-      ['2^32 - 1', 2n ** 32n - 1n, 'ffffffff'],
-      ['2^32', 2n ** 32n, '0000000001000000'],
-      ['2^53 + 1', 2n ** 53n + 1n, '0100000000002000'],
-      ['2^64 - 1', 2n ** 64n - 1n, 'ffffffffffffffff'],
-    ])('writeVariableBigUIntLE and readVariableBigUIntLE round-trip %s in the fewest bytes', (_, value, hex) => {
-      expect(writeVariableBigUIntLE(value).toString('hex')).toBe(hex)
-      expect(readVariableBigUIntLE(Buffer.from(hex, 'hex'))).toBe(value)
-    })
-
     it('readBigUInt64LE reads 2^53 + 1 exactly, where readUInt64LE rounds it to 2^53', () => {
       const buffer = Buffer.from('0100000000002000', 'hex')
       expect(readBigUInt64LE(buffer)).toBe(9007199254740993n)
@@ -422,18 +427,9 @@ describe('tlv', () => {
       expect(readBigUInt64LE(Buffer.from('aa0100000000002000', 'hex'), 1)).toBe(9007199254740993n)
     })
 
-    it('the 64-bit writers throw a RangeError outside the uint64 range', () => {
+    it('writeBigUInt64LE throws a RangeError outside the uint64 range', () => {
       expect(() => writeBigUInt64LE(2n ** 64n)).toThrow(RangeError)
-      expect(() => writeVariableBigUIntLE(2n ** 64n)).toThrow(RangeError)
       expect(() => writeBigUInt64LE(-1n)).toThrow(RangeError)
-    })
-
-    it('writeVariableBigUIntLE rejects a negative integer', () => {
-      expect(() => writeVariableBigUIntLE(-1n)).toThrow('Can\'t encode a negative integer as unsigned integer')
-    })
-
-    it('readVariableBigUIntLE rejects a width it never writes', () => {
-      expect(() => readVariableBigUIntLE(Buffer.alloc(3))).toThrow('Can\'t read uint LE with length 3')
     })
   })
 })

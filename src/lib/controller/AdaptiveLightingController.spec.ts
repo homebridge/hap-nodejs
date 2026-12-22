@@ -1,3 +1,5 @@
+import type { BrightnessAdjustmentMultiplierRange } from './AdaptiveLightingController.js'
+
 import { Buffer } from 'node:buffer'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -56,35 +58,49 @@ function uintLE(value: number, width: number): Buffer {
   return buffer
 }
 
+// What a row writes in place of the bytes an update carries otherwise: each integer of variable width beside the intervals, and the bytes of the
+// minimum and the maximum multiplier and of the start time, which takes the place of the start handed over.
+interface UpdateTransitionWriters {
+  variableUIntLE?: (value: number) => Buffer
+  multiplierRange?: [Buffer, Buffer]
+  startTime?: Buffer
+}
+
 function buildUpdateTransition(
   lightbulb: Service,
   startMillis: number,
   entries: CurveEntry[],
   updateInterval: number | Buffer = 60000,
   notifyIntervalThreshold: Buffer = uintLE(600000, 4),
+  {
+    variableUIntLE = tlv.writeVariableUIntLE,
+    multiplierRange: [minimumMultiplier, maximumMultiplier] = [
+      tlv.writeUInt32(10),
+      tlv.writeUInt32(100),
+    ],
+    startTime = tlv.writeBigUInt64LE(BigInt(startMillis - EPOCH_MILLIS_2001_01_01)),
+  }: UpdateTransitionWriters = {},
 ): string {
-  const startTime = Buffer.alloc(8)
-  startTime.writeBigUInt64LE(BigInt(startMillis - EPOCH_MILLIS_2001_01_01))
   const parameters = tlv.encode(0x01, Buffer.alloc(16, 0xAB), 0x02, startTime)
 
   const transitionEntries = entries.map((entry) => {
     let buffer = tlv.encode(
       0x01, tlv.writeFloat32LE(entry.adjustmentFactor),
       0x02, tlv.writeFloat32LE(entry.temperature),
-      0x03, tlv.writeVariableUIntLE(entry.transitionOffset),
+      0x03, variableUIntLE(entry.transitionOffset),
     )
     if (entry.duration !== undefined) {
       buffer = Buffer.concat([
         buffer,
-        tlv.encode(0x04, tlv.writeVariableUIntLE(entry.duration)),
+        tlv.encode(0x04, variableUIntLE(entry.duration)),
       ])
     }
     return buffer
   })
   const transitionCurve = tlv.encode(
     0x01, transitionEntries,
-    0x02, tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.Brightness).iid!),
-    0x03, tlv.encode(0x01, tlv.writeUInt32(10), 0x02, tlv.writeUInt32(100)),
+    0x02, variableUIntLE(lightbulb.getCharacteristic(Characteristic.Brightness).iid!),
+    0x03, tlv.encode(0x01, minimumMultiplier, 0x02, maximumMultiplier),
   )
 
   const updateIntervalBuffer = typeof updateInterval === 'number'
@@ -92,7 +108,7 @@ function buildUpdateTransition(
     : updateInterval
 
   const configuration = tlv.encode(
-    0x01, tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!),
+    0x01, variableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!),
     0x02, parameters,
     0x03, 1,
     0x05, transitionCurve,
@@ -468,6 +484,93 @@ describe('AdaptiveLightingController', () => {
         warn.mockRestore()
         controller.disableAdaptiveLighting()
       }
+    })
+
+    it('should read a schedule, and a read of it, whose integers of variable width are each written in three bytes', async () => {
+      const { lightbulb, controller } = createController(AdaptiveLightingControllerMode.MANUAL)
+      const variableUIntLE = (value: number): Buffer => uintLE(value, 3)
+      const entries = curve(2)
+
+      entries[1].duration = 1800000
+
+      await writeTransitionControl(lightbulb,
+        buildUpdateTransition(lightbulb, Date.now(), entries, variableUIntLE(120000), variableUIntLE(600000), { variableUIntLE }))
+
+      // A curve holds each point's duration on the point before it.
+      expect(controller.getAdaptiveLightingTransitionCurve()).toMatchObject([
+        { transitionTime: 0, duration: 1800000 },
+        { transitionTime: HOUR },
+      ])
+      expect([
+        controller.getAdaptiveLightingUpdateInterval(),
+        controller.getAdaptiveLightingNotifyIntervalThreshold(),
+        controller.serialize()?.activeTransition.iid,
+        controller.serialize()?.activeTransition.brightnessCharacteristicIID,
+      ]).toEqual([
+        120000,
+        600000,
+        lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid,
+        lightbulb.getCharacteristic(Characteristic.Brightness).iid,
+      ])
+
+      const read = tlv.encode(0x01, tlv.encode(0x01, variableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!)))
+
+      await expect(writeTransitionControl(lightbulb, read.toString('base64'))).resolves.toEqual(expect.stringMatching(/./))
+      controller.disableAdaptiveLighting()
+    })
+  })
+
+  // A start time of four bytes holds the first weeks of 2001, which the clock is set to before each write. A multiplier that takes the bytes its reader
+  // takes has each of them set, and one that takes more has a byte past them set.
+  describe('the width of the multiplier range and the start time', () => {
+    it.each<[string, UpdateTransitionWriters, BrightnessAdjustmentMultiplierRange]>([
+      [
+        'in fewer bytes than their readers take',
+        {
+          multiplierRange: [
+            Buffer.from('0102', 'hex'),
+            Buffer.from('0103', 'hex'),
+          ],
+          startTime: Buffer.from('01020304', 'hex'),
+        },
+        { minBrightnessValue: 0x0201, maxBrightnessValue: 0x0301 },
+      ],
+      [
+        'in the bytes their readers take',
+        {
+          multiplierRange: [
+            Buffer.from('01020304', 'hex'),
+            Buffer.from('01030405', 'hex'),
+          ],
+          startTime: Buffer.from('0102030400000000', 'hex'),
+        },
+        { minBrightnessValue: 0x04030201, maxBrightnessValue: 0x05040301 },
+      ],
+      [
+        'in more bytes than the multipliers\' reader takes',
+        {
+          multiplierRange: [
+            Buffer.from('0102000000000001', 'hex'),
+            Buffer.from('0103000000000001', 'hex'),
+          ],
+          startTime: Buffer.from('0102030400000000', 'hex'),
+        },
+        { minBrightnessValue: 0x0201, maxBrightnessValue: 0x0301 },
+      ],
+    ])('should read a multiplier range and a start time written %s, and answer a read of the schedule', async (_, writers, multiplierRange) => {
+      const { lightbulb, controller } = createController(AdaptiveLightingControllerMode.MANUAL)
+      const start = EPOCH_MILLIS_2001_01_01 + 0x04030201
+
+      vi.setSystemTime(start)
+      await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(5), undefined, undefined, writers))
+
+      expect(controller.getAdaptiveLightingBrightnessMultiplierRange()).toEqual(multiplierRange)
+      expect(controller.getAdaptiveLightingStartTimeOfTransition()).toBe(start)
+
+      const read = tlv.encode(0x01, tlv.encode(0x01, tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!)))
+
+      await expect(writeTransitionControl(lightbulb, read.toString('base64'))).resolves.toEqual(expect.stringMatching(/./))
+      controller.disableAdaptiveLighting()
     })
   })
 

@@ -325,6 +325,10 @@ describe('AccessCodeManagement', () => {
         030f 010102 020432343638 030100 040100`))
     })
 
+    it('should read an operation and an identifier each written in three bytes', async () => {
+      expect(await write(seeded(), '0103020000 0205 0103010000')).toBe(hex('010102 0310 010101 02053536373839 030100 040100'))
+    })
+
     it('should answer "does not exist" for an unknown identifier', async () => {
       expect(await write(seeded(), '010102 0203 010107')).toBe(hex('010102 0309 010107 030100 040109'))
     })

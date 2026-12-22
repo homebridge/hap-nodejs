@@ -90,6 +90,58 @@ describe('RemoteController', () => {
       expect(decodeTargetIdentifiers(await writeTargetControl(controller, Operation.LIST))).toEqual([1, 2])
     })
 
+    // Each integer that takes more bytes than the list writes it in has a byte past them set.
+    it.each([
+      {
+        name: 'in fewer bytes than the list takes',
+        identifier: '010203',
+        category: '18',
+        buttonType: '01',
+        expected: { targetIdentifier: 0x030201, targetCategory: 0x18, buttonType: 0x01 },
+      },
+      {
+        name: 'in the bytes the list takes',
+        identifier: '01020304',
+        category: '1801',
+        buttonType: '0101',
+        expected: { targetIdentifier: 0x04030201, targetCategory: 0x0118, buttonType: 0x0101 },
+      },
+      {
+        name: 'in more bytes than the list takes',
+        identifier: '0102030400000001',
+        category: '18000100',
+        buttonType: '01000100',
+        expected: { targetIdentifier: 0x04030201, targetCategory: 0x18, buttonType: 0x01 },
+      },
+    ])('should keep a target whose integers are written $name, answer a later add and restore it', async ({ identifier, category, buttonType, expected }) => {
+      const controller = createController()
+      const restored = createController()
+      const later = 0x7F000000
+
+      await writeTargetControl(controller, Operation.ADD, tlv.encode(
+        0x01, Buffer.from(identifier, 'hex'),
+        0x02, 'Living Room',
+        0x03, Buffer.from(category, 'hex'),
+        0x04, tlv.encode(0x01, 101, 0x02, Buffer.from(buttonType, 'hex')),
+      ))
+
+      const response = await writeTargetControl(controller, Operation.ADD, targetTLV(later, 'Bedroom', [
+        buttonTLV(101, 1),
+      ]))
+
+      restored.deserialize(JSON.parse(JSON.stringify(controller.serialize())))
+
+      expect(decodeTargetIdentifiers(response)).toEqual([expected.targetIdentifier, later])
+      expect(await writeTargetControl(restored, Operation.LIST)).toBe(response)
+      expect(restored.serialize()?.targetConfigurations[expected.targetIdentifier]).toMatchObject({
+        targetIdentifier: expected.targetIdentifier,
+        targetCategory: expected.targetCategory,
+        buttonConfiguration: {
+          101: { buttonType: expected.buttonType },
+        },
+      })
+    })
+
     it('should refuse a new target without a name and keep working afterwards', async () => {
       const controller = createController()
       const stateChange = vi.fn()

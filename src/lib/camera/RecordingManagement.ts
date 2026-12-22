@@ -1133,6 +1133,12 @@ export class RecordingManagement {
     }
   }
 
+  /* Reads a selected configuration, a controller's write and a stored one alike. Each integer wider than one byte is padded to the width it is read at,
+   * because a controller may write it in fewer bytes than its table gives, and one sent in more bytes reads as its low bytes. No integer is held to its
+   * table's width as a maximum: R15 gives the video's Bit Rate and I-Frame Interval one byte each, which a rate in kbps and an interval in milliseconds do
+   * not fit, and a stored configuration refused here fails the camera's whole restore. The Event Trigger Type's table gives it eight bytes, and the four read
+   * here hold every trigger the specification names.
+   */
   private parseSelectedConfiguration(bytes: Buffer): CameraRecordingConfiguration {
     const decoded = tlv.decode(bytes)
 
@@ -1140,12 +1146,12 @@ export class RecordingManagement {
     const video = tlv.decode(decoded[SelectedCameraRecordingConfigurationTypes.SELECTED_VIDEO_CONFIGURATION])
     const audio = tlv.decode(decoded[SelectedCameraRecordingConfigurationTypes.SELECTED_AUDIO_CONFIGURATION])
 
-    const prebufferLength = recording[SupportedCameraRecordingConfigurationTypes.PREBUFFER_LENGTH].readInt32LE(0)
-    let eventTriggerOptions = recording[SupportedCameraRecordingConfigurationTypes.EVENT_TRIGGER_OPTIONS].readInt32LE(0)
+    const prebufferLength = tlv.padUIntLE(recording[SupportedCameraRecordingConfigurationTypes.PREBUFFER_LENGTH], 4).readInt32LE(0)
+    let eventTriggerOptions = tlv.padUIntLE(recording[SupportedCameraRecordingConfigurationTypes.EVENT_TRIGGER_OPTIONS], 4).readInt32LE(0)
     const mediaContainerConfiguration = tlv.decode(recording[SupportedCameraRecordingConfigurationTypes.MEDIA_CONTAINER_CONFIGURATIONS])
     const containerType = mediaContainerConfiguration[MediaContainerConfigurationTypes.MEDIA_CONTAINER_TYPE].readUInt8(0)
     const mediaContainerParameters = tlv.decode(mediaContainerConfiguration[MediaContainerConfigurationTypes.MEDIA_CONTAINER_PARAMETERS])
-    const fragmentLength = mediaContainerParameters[MediaContainerParameterTypes.FRAGMENT_LENGTH].readInt32LE(0)
+    const fragmentLength = tlv.padUIntLE(mediaContainerParameters[MediaContainerParameterTypes.FRAGMENT_LENGTH], 4).readInt32LE(0)
 
     const videoCodec = video[VideoCodecConfigurationTypes.CODEC_TYPE].readUInt8(0)
     const videoParameters = tlv.decode(video[VideoCodecConfigurationTypes.CODEC_PARAMETERS])
@@ -1153,11 +1159,11 @@ export class RecordingManagement {
 
     const profile = videoParameters[VideoCodecParametersTypes.PROFILE_ID].readUInt8(0)
     const level = videoParameters[VideoCodecParametersTypes.LEVEL].readUInt8(0)
-    const videoBitrate = videoParameters[VideoCodecParametersTypes.BITRATE].readInt32LE(0)
-    const iFrameInterval = videoParameters[VideoCodecParametersTypes.IFRAME_INTERVAL].readInt32LE(0)
+    const videoBitrate = tlv.padUIntLE(videoParameters[VideoCodecParametersTypes.BITRATE], 4).readInt32LE(0)
+    const iFrameInterval = tlv.padUIntLE(videoParameters[VideoCodecParametersTypes.IFRAME_INTERVAL], 4).readInt32LE(0)
 
-    const width = videoAttributes[VideoAttributesTypes.IMAGE_WIDTH].readInt16LE(0)
-    const height = videoAttributes[VideoAttributesTypes.IMAGE_HEIGHT].readInt16LE(0)
+    const width = tlv.padUIntLE(videoAttributes[VideoAttributesTypes.IMAGE_WIDTH], 2).readInt16LE(0)
+    const height = tlv.padUIntLE(videoAttributes[VideoAttributesTypes.IMAGE_HEIGHT], 2).readInt16LE(0)
     const framerate = videoAttributes[VideoAttributesTypes.FRAME_RATE].readUInt8(0)
 
     const audioCodec = audio[AudioCodecConfigurationTypes.CODEC_TYPE].readUInt8(0)
@@ -1166,7 +1172,7 @@ export class RecordingManagement {
     const audioChannels = audioParameters[AudioCodecParametersTypes.CHANNEL].readUInt8(0)
     const samplerate = audioParameters[AudioCodecParametersTypes.SAMPLE_RATE].readUInt8(0)
     const audioBitrateMode = audioParameters[AudioCodecParametersTypes.BIT_RATE].readUInt8(0)
-    const audioBitrate = audioParameters[AudioCodecParametersTypes.MAX_AUDIO_BITRATE].readUInt32LE(0)
+    const audioBitrate = tlv.padUIntLE(audioParameters[AudioCodecParametersTypes.MAX_AUDIO_BITRATE], 4).readUInt32LE(0)
 
     const typedEventTriggers: EventTriggerOption[] = []
     let bit_index = 0

@@ -2598,8 +2598,6 @@ describe('webRTCStreamManagement', () => {
         'padUIntLE',
         'readBigUInt64LE',
         'writeBigUInt64LE',
-        'readVariableBigUIntLE',
-        'writeVariableBigUIntLE',
       ]) {
         expect(name in hap).toBe(false)
       }
@@ -2638,10 +2636,6 @@ describe('webRTCStreamManagement', () => {
         typeof hap.readBigUInt64LE,
         // @ts-expect-error: not exported from the package root.
         typeof hap.writeBigUInt64LE,
-        // @ts-expect-error: not exported from the package root.
-        typeof hap.readVariableBigUIntLE,
-        // @ts-expect-error: not exported from the package root.
-        typeof hap.writeVariableBigUIntLE,
       ]
       // Homebridge hands plugins the whole module and names the enums read below as values, with their values, and the controllers, their options, the
       // delegates and the recording's stored state as types. The named forms of the options, the persisted state types the documented members name, the

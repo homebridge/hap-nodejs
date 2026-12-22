@@ -44,6 +44,19 @@ describe('error-status', () => {
     expect(ErrorStatusCode[12]).toBe('FREEZE_RISK')
   })
 
+  it('should read an error code written in three bytes', () => {
+    expect(decodeErrorStatus(Buffer.from('01050103080000', 'hex').toString('base64'))).toEqual([
+      { code: ErrorStatusCode.JAMMED },
+    ])
+  })
+
+  // No controller writes this characteristic, and a plugin may hand over a value it kept in a form of its own.
+  it.each(['AQMBAQg', 'AQMBAQg=\n', ' AQMBAQg='])('should read %j, a value that is not canonical base64', (value) => {
+    expect(decodeErrorStatus(value)).toEqual([
+      { code: ErrorStatusCode.JAMMED },
+    ])
+  })
+
   it('should refuse an entry without an error code', () => {
     expect(() => decodeErrorStatus(Buffer.from('010302014f', 'hex').toString('base64'))).toThrow('without an error code')
   })

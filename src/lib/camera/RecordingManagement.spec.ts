@@ -50,8 +50,10 @@ import {
   Topics,
 } from '../datastream/index.js'
 import { HAPStatus } from '../HAPServer.js'
+import { ControllerStorage } from '../model/ControllerStorage.js'
 import { Service, ServiceEventTypes } from '../Service.js'
 import { HapStatusError } from '../util/hapStatusError.js'
+import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
 import { onCameraProblem } from './diagnostics/problems.js'
 import { OperatingModePolicy } from './OperatingModePolicy.js'
@@ -364,6 +366,175 @@ describe('RecordingManagement', () => {
     } finally {
       warn.mockRestore()
     }
+  })
+
+  // Each integer wider than one byte is written as its row's hex, and every other entry as SELECTED_CONFIGURATION writes it. An integer that takes more
+  // bytes than its reader has a byte past them set. A row expects one event trigger for each bit its reader finds set.
+  describe.each([
+    {
+      form: 'in fewer bytes than its table gives',
+      integers: {
+        prebuffer: 'a00f',
+        trigger: '01',
+        fragment: 'a10f',
+        bitRate: 'd007',
+        iFrameInterval: 'a20f',
+        width: 'f0',
+        height: '87',
+        audioBitRate: '40',
+      },
+      expected: {
+        prebuffer: 4000,
+        triggers: [EventTriggerOption.MOTION],
+        fragment: 4001,
+        bitRate: 2000,
+        iFrameInterval: 4002,
+        width: 240,
+        height: 135,
+        audioBitRate: 64,
+      },
+    },
+    {
+      form: 'in the bytes its reader takes',
+      integers: {
+        prebuffer: '01020304',
+        trigger: '01000001',
+        fragment: '02020304',
+        bitRate: '03020304',
+        iFrameInterval: '04020304',
+        width: 'b004',
+        height: '4006',
+        audioBitRate: '05020304',
+      },
+      expected: {
+        prebuffer: 0x04030201,
+        triggers: [EventTriggerOption.MOTION, 1 << 24],
+        fragment: 0x04030202,
+        bitRate: 0x04030203,
+        iFrameInterval: 0x04030204,
+        width: 1200,
+        height: 1600,
+        audioBitRate: 0x04030205,
+      },
+    },
+    {
+      form: 'in more bytes than its reader takes',
+      integers: {
+        prebuffer: 'a00f000000000001',
+        trigger: '0100000000000001',
+        fragment: 'a10f000000000001',
+        bitRate: 'd007000000000001',
+        iFrameInterval: 'a20f000000000001',
+        width: 'b0040001',
+        height: '40060001',
+        audioBitRate: '4000000000000001',
+      },
+      expected: {
+        prebuffer: 4000,
+        triggers: [EventTriggerOption.MOTION],
+        fragment: 4001,
+        bitRate: 2000,
+        iFrameInterval: 4002,
+        width: 1200,
+        height: 1600,
+        audioBitRate: 64,
+      },
+    },
+  ])('a selected recording configuration with each integer written $form', ({ integers, expected }) => {
+    const bytes = (integer: keyof typeof integers): Buffer => Buffer.from(integers[integer], 'hex')
+    const value = tlv.encode(
+      0x01, tlv.encode(
+        0x01, bytes('prebuffer'),
+        0x02, bytes('trigger'),
+        0x03, tlv.encode(0x01, 0x00, 0x02, tlv.encode(0x01, bytes('fragment'))),
+      ),
+      0x02, tlv.encode(
+        0x01, 0x00,
+        0x02, tlv.encode(0x01, 0x01, 0x02, 0x02, 0x03, bytes('bitRate'), 0x04, bytes('iFrameInterval')),
+        0x03, tlv.encode(0x01, bytes('width'), 0x02, bytes('height'), 0x03, 24),
+      ),
+      0x03, tlv.encode(0x01, 0x00, 0x02, tlv.encode(0x01, 1, 0x02, 0x00, 0x03, 0x03, 0x04, bytes('audioBitRate'))),
+    ).toString('base64')
+    const configuration: CameraRecordingConfiguration = {
+      prebufferLength: expected.prebuffer,
+      eventTriggerTypes: expected.triggers,
+      mediaContainerConfiguration: { type: MediaContainerType.FRAGMENTED_MP4, fragmentLength: expected.fragment },
+      videoCodec: {
+        type: VideoCodecType.H264,
+        parameters: {
+          profile: H264Profile.MAIN,
+          level: H264Level.LEVEL4_0,
+          bitRate: expected.bitRate,
+          iFrameInterval: expected.iFrameInterval,
+        },
+        resolution: [expected.width, expected.height, 24],
+      },
+      audioCodec: {
+        type: AudioRecordingCodecType.AAC_LC,
+        audioChannels: 1,
+        samplerate: AudioRecordingSamplerate.KHZ_32,
+        bitrateMode: AudioBitrate.VARIABLE,
+        bitrate: expected.audioBitRate,
+      },
+    }
+
+    it('is taken at a hub\'s write, the delegate told the value of each and a read answering the write', async () => {
+      const delegate = new MockDelegate()
+      const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+      const management = recordingCamera(delegate)
+      const accessory = new Accessory('Camera', uuid.generate('recording management widths written'))
+      const characteristic = management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
+
+      accessory.addService(management.recordingManagementService)
+      updateRecordingConfiguration.mockClear()
+
+      expect(await hubWrite(accessory, characteristic, value)).toBe(HAPStatus.SUCCESS)
+      expect(updateRecordingConfiguration.mock.calls).toEqual([
+        [configuration],
+      ])
+      expect(await characteristic.handleGetRequest()).toBe(value)
+    })
+
+    it('is restored from the accessory\'s storage, the delegate told the value of each and recording left on', () => {
+      const delegate = new MockDelegate()
+      const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+      const storage = new ControllerStorage(new Accessory('Camera', uuid.generate('recording management widths restored')))
+      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      camera.constructServices()
+      camera.configureServices()
+      storage.trackController(camera)
+
+      const state = camera.serialize()!
+
+      try {
+        // @ts-expect-error: private access
+        storage.init([
+          {
+            type: 'camera',
+            controllerData: {
+              data: JSON.parse(JSON.stringify({
+                ...state,
+                operatingMode: { ...state.operatingMode!, recordingActive: true },
+                recordingManagement: { ...state.recordingManagement!, selectedConfiguration: value },
+              })),
+            },
+          },
+        ])
+
+        expect(updateRecordingConfiguration.mock.calls).toEqual([
+          [configuration],
+        ])
+        expect([
+          camera.serialize()!.recordingManagement!.selectedConfiguration,
+          camera.serialize()!.operatingMode!.recordingActive,
+          warn.mock.calls,
+        ]).toEqual([value, true, []])
+      } finally {
+        warn.mockRestore()
+      }
+    })
   })
 
   it('throws at the restore of a stored selection whose Profile ID entry is empty, as at one whose entry is missing, and holds no selection after '

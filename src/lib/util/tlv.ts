@@ -395,23 +395,18 @@ export function padUIntLE(buffer: Buffer, width: number): Buffer {
 }
 
 /**
- * Reads variable size unsigned integer {@link writeVariableUIntLE}.
- * @param buffer - The buffer to read from. It must have exactly the size of the given integer.
+ * Reads an unsigned integer written in any width from one byte to eight, the widths {@link writeVariableUIntLE} writes among them. An empty value and one
+ * of more than eight bytes each throw. The result is a number, which holds every integer up to 2^53 exactly and may round a larger one.
+ * @param buffer - The buffer to read from. Its length is the integer's width.
+ * @returns The integer.
  * @group TLV8
  */
 export function readVariableUIntLE(buffer: Buffer): number {
-  switch (buffer.length) {
-    case 1:
-      return buffer.readUInt8(0)
-    case 2:
-      return buffer.readUInt16LE(0)
-    case 4:
-      return buffer.readUInt32LE(0)
-    case 8:
-      return readUInt64LE(buffer, 0)
-    default:
-      throw new Error(`Can't read uint LE with length ${buffer.length}`)
+  if (buffer.length === 0 || buffer.length > 8) {
+    throw new Error(`Can't read uint LE with length ${buffer.length}`)
   }
+
+  return readUInt64LE(padUIntLE(buffer, 8))
 }
 
 /**
@@ -439,48 +434,5 @@ export function writeVariableUIntLE(number: number): Buffer {
     const buffer = Buffer.alloc(8)
     hapCrypto.writeUInt64LE(number, buffer, 0)
     return buffer
-  }
-}
-
-/**
- * Reads a variable size unsigned integer as a bigint, the counterpart of {@link writeVariableBigUIntLE}.
- * @param buffer - The buffer to read from. Its length is the integer's width, one of those {@link writeVariableBigUIntLE} writes.
- * @returns The integer.
- * @group TLV8
- */
-export function readVariableBigUIntLE(buffer: Buffer): bigint {
-  switch (buffer.length) {
-    case 1:
-      return BigInt(buffer.readUInt8(0))
-    case 2:
-      return BigInt(buffer.readUInt16LE(0))
-    case 4:
-      return BigInt(buffer.readUInt32LE(0))
-    case 8:
-      return buffer.readBigUInt64LE(0)
-    default:
-      throw new Error(`Can't read uint LE with length ${buffer.length}`)
-  }
-}
-
-/**
- * Writes a bigint as a variable size unsigned integer in the fewest bytes that hold it: 1, 2, 4 or 8.
- * @param value - The integer to write. A negative value fails an assertion, and a value past the uint64 range throws a RangeError.
- * @returns A new buffer of the chosen size.
- * @group TLV8
- */
-export function writeVariableBigUIntLE(value: bigint): Buffer {
-  assert(value >= 0n, 'Can\'t encode a negative integer as unsigned integer')
-
-  if (value <= 0xFFn) {
-    const buffer = Buffer.alloc(1)
-    buffer.writeUInt8(Number(value), 0)
-    return buffer
-  } else if (value <= 0xFFFFn) {
-    return writeUInt16(Number(value))
-  } else if (value <= 0xFFFFFFFFn) {
-    return writeUInt32(Number(value))
-  } else {
-    return writeBigUInt64LE(value)
   }
 }
