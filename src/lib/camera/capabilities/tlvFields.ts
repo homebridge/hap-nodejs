@@ -1,15 +1,15 @@
 import { Buffer } from 'node:buffer'
 
 import { counted } from '../../util/counted.js'
-import { decodeWithLists, encode, readBigUInt64LE, writeBigUInt64LE } from '../../util/tlv.js'
+import { decodeCanonicalBase64, decodeWithLists, encode, padUIntLE, readBigUInt64LE, writeBigUInt64LE } from '../../util/tlv.js'
 import * as uuid from '../../util/uuid.js'
 
-/* The field layer every codec of the camera stack reads and writes through. The width checks, the list rule and the error sentences are written once
- * rather than in each codec. An integer is read at any width from one byte up to its spec-table width, the missing high bytes zero, because a TLV8
+/* The field layer the camera's codecs read and write through. The width checks, the list rule and the error sentences are written once rather than in each
+ * codec. The padding of a short integer and the canonical base64 rule belong to TLV8 rather than to the camera, and they live in util/tlv.ts beside the
+ * codec, where a reader outside this layer takes them as well. An integer is read at any width from one byte up to its spec-table width, because a TLV8
  * integer takes the minimum number of bytes that holds it and the hubs write the camera tables that way, while the encoders write the table width, which
- * every controller reads. A base64 value is read only in its canonical form, the one that encodes back to itself, because Node's decoder skips what it
- * cannot read and stops at padding: a value no controller writes would decode as whatever its readable part holds. Each error names the field by its
- * spec name, and a refusal reads against the table it came from. The module is internal to the codecs: nothing here reaches the public API.
+ * every controller reads. The refusal of a wider one is this layer's own. Each error names the field by its spec name, and a refusal reads against the
+ * table it came from. The module is internal to the camera stack: nothing here reaches the public API.
  */
 
 export { writeUInt16, writeUInt32 } from '../../util/tlv.js'
@@ -50,14 +50,7 @@ function checkIntegerWidth(field: TLVField, width: number): Buffer {
     throw new RangeError(`The ${field.name} field is ${counted(field.value.length, 'byte')} long, but its format takes at most ${counted(width, 'byte')}.`)
   }
 
-  if (field.value.length === width) {
-    return field.value
-  }
-
-  // A narrower integer is copied into a zeroed buffer of the format's width. Each reader keeps its one full-width read and only a narrow field allocates.
-  const padded = Buffer.alloc(width)
-  field.value.copy(padded)
-  return padded
+  return padUIntLE(field.value, width)
 }
 
 /**
@@ -70,19 +63,12 @@ export function decodeFields(buffer: Buffer): TLVFields {
 }
 
 /**
- * Decodes a base64 characteristic value into its TLV8 fields. A value that is not canonical base64, one that does not encode back to itself, is refused
- * with a `TypeError` whose message quotes none of the value, because a control point's value can carry a key and a refusal's message reaches a debug line.
+ * Decodes a base64 characteristic value into its TLV8 fields, a value that is not canonical base64 refused as {@link decodeCanonicalBase64} refuses it.
  * @param value - The characteristic value.
  * @returns The fields by tag.
  */
 export function decodeBase64Fields(value: string): TLVFields {
-  const buffer = Buffer.from(value, 'base64')
-
-  if (buffer.toString('base64') !== value) {
-    throw new TypeError('The value is not canonical base64, which means its TLV8 fields cannot be read.')
-  }
-
-  return decodeFields(buffer)
+  return decodeFields(decodeCanonicalBase64(value))
 }
 
 /**

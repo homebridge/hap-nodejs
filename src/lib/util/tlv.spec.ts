@@ -4,9 +4,11 @@ import { describe, expect, it } from 'vitest'
 
 import {
   decode,
+  decodeCanonicalBase64,
   decodeList,
   decodeWithLists,
   encode,
+  padUIntLE,
   readBigUInt64LE,
   readUInt64LE,
   readVariableBigUIntLE,
@@ -17,6 +19,19 @@ import {
 } from './tlv.js'
 
 const HELLO_WORLD_BUFFER = Buffer.from('Hello World!')
+
+// Node's decoder reads each value below as whole TLV items or none. Only the canonical check refuses it, and each refusal's message is matched whole
+// against one fixed sentence, which means it quotes none of the value.
+const NOT_CANONICAL = [
+  { name: 'characters outside the alphabet', value: '!!!!' },
+  { name: 'a value behind a space', value: ' AQEA' },
+  { name: 'a value without its padding', value: 'AQA' },
+  { name: 'a last character with spare bits set', value: 'AQB=' },
+  { name: 'a value followed by a line feed', value: 'AQA=\n' },
+  { name: 'the URL-safe alphabet', value: 'AQH_' },
+  { name: 'two values joined', value: 'AQA=AQA=' },
+]
+const NOT_CANONICAL_SENTENCE = /^The value is not canonical base64, which means its TLV8 fields cannot be read\.$/
 
 describe('tlv', () => {
   describe('encode', () => {
@@ -288,6 +303,49 @@ describe('tlv', () => {
     it('reject ill-formatted tlv list', () => {
       expect(() => decodeList(Buffer.from('020101', 'hex'), 0x01))
         .toThrow()
+    })
+  })
+
+  describe('decodeCanonicalBase64', () => {
+    it.each([
+      { name: 'the empty value', value: '', hex: '' },
+      { name: 'a value that ends on a whole group', value: 'AQEA', hex: '010100' },
+      { name: 'a value that ends on padding and holds no whole TLV8 item', value: '/w==', hex: 'ff' },
+    ])('the base64 decoder answers the bytes of $name', ({ value, hex }) => {
+      expect(decodeCanonicalBase64(value).toString('hex')).toBe(hex)
+    })
+
+    it.each(NOT_CANONICAL)('the base64 decoder refuses $name with a type error that quotes none of the value', ({ value }) => {
+      expect(() => decodeCanonicalBase64(value)).toThrow(TypeError)
+      expect(() => decodeCanonicalBase64(value)).toThrow(NOT_CANONICAL_SENTENCE)
+    })
+  })
+
+  describe('padUIntLE', () => {
+    it('refuses an empty value with a range error', () => {
+      expect(() => padUIntLE(Buffer.alloc(0), 4)).toThrow(RangeError)
+      expect(() => padUIntLE(Buffer.alloc(0), 4)).toThrow('An integer takes at least 1 byte, but its value is empty.')
+    })
+
+    it.each([
+      { length: 1, value: '7f', padded: '7f000000' },
+      { length: 2, value: '017f', padded: '017f0000' },
+      { length: 3, value: '01027f', padded: '01027f00' },
+    ])('answers a value of $length of its 4 bytes with the missing high bytes zero, the value as it was', ({ value, padded }) => {
+      const buffer = Buffer.from(value, 'hex')
+
+      expect(padUIntLE(buffer, 4).toString('hex')).toBe(padded)
+      expect(buffer.toString('hex')).toBe(value)
+    })
+
+    it.each([
+      { name: 'the width', value: '0102037f' },
+      { name: 'more than the width', value: '01020304057f' },
+    ])('answers a value of $name as the same buffer', ({ value }) => {
+      const buffer = Buffer.from(value, 'hex')
+
+      expect(padUIntLE(buffer, 4)).toBe(buffer)
+      expect(buffer.toString('hex')).toBe(value)
     })
   })
 

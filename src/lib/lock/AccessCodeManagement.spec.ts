@@ -22,9 +22,13 @@ function hex(text: string): string {
   return text.replace(/\s+/g, '')
 }
 
-async function write(management: AccessCodeManagement, request: string): Promise<string> {
-  const response = await management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint).handleSetRequest(Buffer.from(hex(request), 'hex').toString('base64'))
+async function writeText(management: AccessCodeManagement, value: string): Promise<string> {
+  const response = await management.getService().getCharacteristic(Characteristic.AccessCodeControlPoint).handleSetRequest(value)
   return Buffer.from(response as string, 'base64').toString('hex')
+}
+
+async function write(management: AccessCodeManagement, request: string): Promise<string> {
+  return await writeText(management, Buffer.from(hex(request), 'hex').toString('base64'))
 }
 
 function seeded(): AccessCodeManagement {
@@ -375,6 +379,40 @@ describe('AccessCodeManagement', () => {
       expect(await write(management, '010109')).toBe(hex('010109 0306 030100 040108'))
       expect(status(await write(management, '0105ff'))).toBe(AccessCodeResponseStatus.INVALID_REQUEST)
       expect(management.getAccessCodes()).toHaveLength(3)
+    })
+
+    // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
+    it.each<[string, (value: string) => string]>([
+      [
+        'without its padding',
+        value => value.replace(/=+$/, ''),
+      ],
+      [
+        'followed by a line feed',
+        value => `${value}\n`,
+      ],
+      [
+        'behind a space',
+        value => ` ${value}`,
+      ],
+    ])('should answer "invalid request" for an add in base64 %s, storing nothing, asking a delegate nothing and logging nothing', async (_, rewritten) => {
+      const management = seeded()
+      const cloud = cloudLock()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const value = rewritten(Buffer.from(hex(ADD_5678), 'hex').toString('base64'))
+
+      try {
+        expect(await writeText(management, value)).toBe(hex('010100 0306 030100 040108'))
+        expect(await writeText(cloud.management, value)).toBe(hex('010100 0306 030100 040108'))
+        expect([
+          management.hasAccessCode('5678'),
+          cloud.management.hasAccessCode('5678'),
+          cloud.calls,
+          warn.mock.calls,
+        ]).toEqual([false, false, [], []])
+      } finally {
+        warn.mockRestore()
+      }
     })
 
     it('should hand an answer to the controller which wrote, and keep it from other controllers and the cache', async () => {

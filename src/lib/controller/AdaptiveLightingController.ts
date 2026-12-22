@@ -1251,9 +1251,10 @@ export class AdaptiveLightingController
     )
   }
 
-  /* The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could not
-   * read, answered as an invalid value with adaptive lighting left as it stands. What the value states is then applied, and a request the library read
-   * and refuses for what it says, or a throw of the library's own in that apply step, is answered as it always is.
+  /* The value is read whole before anything acts on it: one that is not canonical base64, one whose TLV does not decode and one with an entry missing,
+   * empty or too short for its reader are each a write HAP-NodeJS could not read, answered as an invalid value with adaptive lighting left as it stands.
+   * What the value states is then applied, and a request HAP-NodeJS read and refuses for what it says, or a throw of its own in that apply step, is answered
+   * as it always is.
    */
   private handleTransitionControlWrite(value: CharacteristicValue): string {
     if (typeof value !== 'string') {
@@ -1263,7 +1264,7 @@ export class AdaptiveLightingController
     let readIID: number | undefined
     let update: TransitionUpdate | undefined
     try {
-      const tlvData = tlv.decode(Buffer.from(value, 'base64'))
+      const tlvData = tlv.decode(tlv.decodeCanonicalBase64(value))
       const readTransition = tlvData[TransitionControlTypes.READ_CURRENT_VALUE_TRANSITION_CONFIGURATION]
       const updateTransition = tlvData[TransitionControlTypes.UPDATE_VALUE_TRANSITION_CONFIGURATION]
 

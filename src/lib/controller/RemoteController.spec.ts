@@ -243,6 +243,77 @@ describe('RemoteController', () => {
       ])
     })
 
+    // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
+    describe.each<[string, (value: string) => string]>([
+      [
+        'without its padding',
+        value => value.replace(/=+$/, ''),
+      ],
+      [
+        'followed by a line feed',
+        value => `${value}\n`,
+      ],
+      [
+        'behind a space',
+        value => ` ${value}`,
+      ],
+    ])('in base64 %s', (_, rewritten) => {
+      it('answers a target control add as an invalid value, with no target kept and one warning', async () => {
+        const { accessory, controller } = servedRemote()
+        // @ts-expect-error: private access
+        const characteristic = controller.targetControlManagementService!.getCharacteristic(Characteristic.TargetControlList)
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const value = tlv.encode(0x01, Operation.ADD, 0x02, targetTLV(1, 'Living Room', [
+          buttonTLV(101, 1),
+        ])).toString('base64')
+
+        expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect([
+          controller.isConfigured(1),
+          controller.serialize(),
+          warn.mock.calls,
+        ]).toEqual([
+          false,
+          undefined,
+          [
+            [
+              unreadableWriteSentence('Remote', characteristic.displayName),
+            ],
+          ],
+        ])
+      })
+
+      it('answers a selected audio configuration write as an invalid value, with the selection as it stood and one warning', async () => {
+        const { accessory, controller } = servedRemote()
+        // @ts-expect-error: private access
+        const characteristic = controller.audioStreamManagementService!.getCharacteristic(Characteristic.SelectedAudioStreamConfiguration)
+        // @ts-expect-error: private access
+        const before: string = controller.selectedAudioConfigurationString
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        // A selection of two channels, where the remote holds one of one channel.
+        const value = tlv.encode(0x01, tlv.encode(0x01, 0x03, 0x02, tlv.encode(0x01, 2, 0x02, 0x00, 0x03, 0x01, 0x04, 20))).toString('base64')
+
+        expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect([
+          // @ts-expect-error: private access
+          controller.selectedAudioConfigurationString,
+          // @ts-expect-error: private access
+          controller.selectedAudioConfiguration.parameters.channels,
+          characteristic.value,
+          warn.mock.calls,
+        ]).toEqual([
+          before,
+          1,
+          before,
+          [
+            [
+              unreadableWriteSentence('Remote', characteristic.displayName),
+            ],
+          ],
+        ])
+      })
+    })
+
     it('answers a target control add whose button carries an empty Button ID as an invalid value, with the new target not configured, the first kept, a '
       + 'later list answered, no characteristic warning and one warning', async () => {
       const { accessory, controller } = servedRemote()

@@ -1092,11 +1092,12 @@ export class RecordingManagement {
       throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
 
-    // The value is read whole before anything acts on it: one the parse cannot read is a write the library could not read, answered as an invalid value
-    // with the selected configuration left as it stands and the delegate told nothing. The restore reads a stored value through the same parse unguarded.
+    // The value is read whole before anything acts on it: one that is not canonical base64, or that the parse cannot read, is a write HAP-NodeJS could not
+    // read, answered as an invalid value with the selected configuration left as it stands and the delegate told nothing. The restore reads a stored value
+    // through the same parse unguarded.
     let configuration: CameraRecordingConfiguration
     try {
-      configuration = this.parseSelectedConfiguration(value)
+      configuration = this.parseSelectedConfiguration(tlv.decodeCanonicalBase64(value))
     } catch (error) {
       debug('Received a SelectedCameraRecordingConfiguration write that cannot be read: %s', errorMessage(error))
       throw new UnreadableWriteError()
@@ -1132,8 +1133,8 @@ export class RecordingManagement {
     }
   }
 
-  private parseSelectedConfiguration(value: string): CameraRecordingConfiguration {
-    const decoded = tlv.decode(Buffer.from(value, 'base64'))
+  private parseSelectedConfiguration(bytes: Buffer): CameraRecordingConfiguration {
+    const decoded = tlv.decode(bytes)
 
     const recording = tlv.decode(decoded[SelectedCameraRecordingConfigurationTypes.SELECTED_RECORDING_CONFIGURATION])
     const video = tlv.decode(decoded[SelectedCameraRecordingConfigurationTypes.SELECTED_VIDEO_CONFIGURATION])
@@ -1352,9 +1353,12 @@ export class RecordingManagement {
 
       if (serialized.selectedConfiguration) {
         if (hashMatch) {
+          // The stored selection is the text of a write HAP-NodeJS accepted, which Node's decoder reads whether or not it is canonical base64. The canonical
+          // rule applies to a new write alone, because a refusal here would fail the camera's whole restore, and a failed restore resets the camera and
+          // switches its recording off.
           this.selectedConfiguration = {
             base64: serialized.selectedConfiguration,
-            parsed: this.parseSelectedConfiguration(serialized.selectedConfiguration),
+            parsed: this.parseSelectedConfiguration(Buffer.from(serialized.selectedConfiguration, 'base64')),
           }
         } else {
           hksvDebug('deserialize: discarding saved selectedConfiguration — supportedConfiguration hash changed since last run')

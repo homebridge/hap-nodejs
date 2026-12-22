@@ -315,5 +315,38 @@ describe('NFCAccessManagement', () => {
       expect(await write(management, Buffer.from('010101', 'hex').toString('base64'))).toBe('')
       expect(await write(management, request(9, READER_KEY_REQUEST))).toBe('')
     })
+
+    // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
+    it.each<[string, (value: string) => string]>([
+      [
+        'without its padding',
+        value => value.replace(/=+$/, ''),
+      ],
+      [
+        'followed by a line feed',
+        value => `${value}\n`,
+      ],
+      [
+        'behind a space',
+        value => ` ${value}`,
+      ],
+    ])('should answer a reader key add in base64 %s with nothing, storing nothing, telling nothing and logging nothing', async (_, rewritten) => {
+      const management = new NFCAccessManagement()
+      const listener = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      management.on(NFCAccessManagementEvent.STATE_UPDATED, listener)
+
+      try {
+        expect(await write(management, rewritten(addReaderKey()))).toBe('')
+        vi.runAllTimers()
+        expect([
+          management.getState().readerKey,
+          listener.mock.calls,
+          warn.mock.calls,
+        ]).toEqual([undefined, [], []])
+      } finally {
+        warn.mockRestore()
+      }
+    })
   })
 })

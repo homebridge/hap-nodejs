@@ -828,7 +828,7 @@ export class RTPStreamManagement {
     let sessionIdentifier: StreamSessionIdentifier
     let requestType: SessionControlCommand
     try {
-      objects = tlv.decode(Buffer.from(value as string, 'base64'))
+      objects = tlv.decode(tlv.decodeCanonicalBase64(value as string))
 
       const sessionControl = tlv.decode(objects[SelectedRTPStreamConfigurationTypes.SESSION_CONTROL])
       sessionIdentifier = uuid.unparse(sessionControl[SessionControlTypes.SESSION_IDENTIFIER])

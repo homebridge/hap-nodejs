@@ -386,6 +386,57 @@ describe('RTPStreamManagement', () => {
         accessory.removeController(camera)
       }
     })
+
+    // Node's decoder reads each value below as the start it was made from, which leaves the canonical check alone to refuse it. That start, written as it
+    // was made once the refusal is answered, reaches the delegate, which tells that the refusal left the session standing.
+    it.each<[string, (start: string) => string]>([
+      [
+        'without its padding',
+        start => start.replace(/=+$/, ''),
+      ],
+      [
+        'with a line break in it',
+        start => `${start.slice(0, 76)}\n${start.slice(76)}`,
+      ],
+    ])('should refuse a start in base64 %s, written as a hub does on a session whose endpoints are set up, as an invalid value with one warning of '
+      + 'HAP-NodeJS\'s, nothing reaching the delegate and the session taking the start in canonical base64 after it', async (_, rewritten) => {
+      const accessory = new Accessory('Camera', uuid.generate('rtp stream management canonical'))
+      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const start = selectedConfiguration(SESSION, START_SESSION, {
+        0x02: START_VIDEO_PARAMETERS,
+        0x03: START_AUDIO_PARAMETERS,
+      })
+
+      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      accessory.configureController(camera)
+
+      const service = camera.streamManagements[0].getService()
+      const characteristic = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
+
+      try {
+        expect(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv())).toBe(HAPStatus.SUCCESS)
+
+        const requests = recordStreamRequests()
+        const before = await characteristic.handleGetRequest()
+
+        expect(await hubWrite(accessory, characteristic, rewritten(start))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect(requests).toEqual([])
+        expect(await characteristic.handleGetRequest()).toBe(before)
+
+        expect(await hubWrite(accessory, characteristic, start)).toBe(HAPStatus.SUCCESS)
+        expect(requests).toEqual([`start:${SESSION}`])
+        expect(warn.mock.calls).toEqual([
+          [
+            unreadableWriteSentence('Camera', characteristic.displayName),
+          ],
+        ])
+      } finally {
+        warn.mockRestore()
+        vi.restoreAllMocks()
+        accessory.removeController(camera)
+      }
+    })
   })
 
   describe('debug output', () => {

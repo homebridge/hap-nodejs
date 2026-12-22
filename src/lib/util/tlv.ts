@@ -86,6 +86,25 @@ export function encode(type: number, data: TLVEncodable | TLVEncodable[], ...arg
 }
 
 /**
+ * Decodes a base64 characteristic value into the TLV8 bytes it holds. A value that is not canonical base64, one that does not encode back to itself, is
+ * refused, because Node's decoder skips what it cannot read and stops at padding: a value no controller writes would decode as whatever its readable part
+ * holds. The refusal is a `TypeError` whose message quotes none of the value, because a control point's value can carry a key and a refusal's message
+ * reaches a debug line.
+ * @param value - The characteristic value.
+ * @returns The value's bytes.
+ * @group TLV8
+ */
+export function decodeCanonicalBase64(value: string): Buffer {
+  const buffer = Buffer.from(value, 'base64')
+
+  if (buffer.toString('base64') !== value) {
+    throw new TypeError('The value is not canonical base64, which means its TLV8 fields cannot be read.')
+  }
+
+  return buffer
+}
+
+/**
  * This method is the legacy way of decoding tlv data.
  * It will not properly decode multiple lists of the same id.
  * Should the decoder encounter multiple instances of the same id, it will just concatenate the buffer data.
@@ -347,6 +366,32 @@ export function writeUInt16(value: number): Buffer {
  */
 export function readUInt16(buffer: Buffer): number {
   return buffer.readUInt16LE(0)
+}
+
+/**
+ * Widens a little-endian unsigned integer to the width its reader takes. A TLV8 integer is written in the minimum number of bytes that hold it, and
+ * the bytes a short one lacks are its high ones, each zero. The entry's length is the one statement of that width, which means an integer cut short on
+ * its way reads as the number its remaining bytes hold.
+ *
+ * The width is no maximum. A longer value is answered as it was given, whose low bytes a read at the width takes, and a reader that takes no such value
+ * refuses it before it pads.
+ * @param buffer - The integer's bytes. An empty value is refused with a `RangeError`.
+ * @param width - The number of bytes the integer is read at.
+ * @returns A new buffer of the width for a shorter value, and the buffer it was given for any other.
+ * @group TLV8
+ */
+export function padUIntLE(buffer: Buffer, width: number): Buffer {
+  if (buffer.length === 0) {
+    throw new RangeError('An integer takes at least 1 byte, but its value is empty.')
+  }
+
+  if (buffer.length >= width) {
+    return buffer
+  }
+
+  const padded = Buffer.alloc(width)
+  buffer.copy(padded)
+  return padded
 }
 
 /**

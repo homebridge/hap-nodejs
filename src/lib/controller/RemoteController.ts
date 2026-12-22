@@ -675,12 +675,12 @@ export class RemoteController<O = unknown> extends EventEmitter
       return
     }
 
-    // The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could
-    // not read, answered as an invalid value with nothing changed.
+    // The value is read whole before anything acts on it: one that is not canonical base64, one whose TLV does not decode and one with an entry missing,
+    // empty or too short for its reader are each a write HAP-NodeJS could not read, answered as an invalid value with nothing changed.
     let operation: Operation
     let targetConfiguration: TargetConfiguration | undefined
     try {
-      const objects = tlv.decode(Buffer.from(value, 'base64'))
+      const objects = tlv.decode(tlv.decodeCanonicalBase64(value))
       const configuration = objects[TargetControlList.TARGET_CONFIGURATION]
 
       operation = objects[TargetControlList.OPERATION].readUInt8(0)
@@ -1270,14 +1270,14 @@ export class RemoteController<O = unknown> extends EventEmitter
       return
     }
 
-    // The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could
-    // not read, answered as an invalid value with the selected configuration left as it stands.
+    // The value is read whole before anything acts on it: one that is not canonical base64, one whose TLV does not decode and one with an entry missing or
+    // empty are each a write HAP-NodeJS could not read, answered as an invalid value with the selected configuration left as it stands.
     let codec: number
     let channels: number
     let bitrate: number
     let samplerate: number
     try {
-      const objects = tlv.decode(Buffer.from(value, 'base64'))
+      const objects = tlv.decode(tlv.decodeCanonicalBase64(value))
       const selectedAudioStreamConfiguration = tlv.decode(
         objects[SelectedAudioInputStreamConfigurationTypes.SELECTED_AUDIO_INPUT_STREAM_CONFIGURATION],
       )

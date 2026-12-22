@@ -103,6 +103,28 @@ function buildUpdateTransition(
   return tlv.encode(0x02, tlv.encode(0x01, configuration)).toString('base64')
 }
 
+// A controller in manual mode on a lightbulb of an accessory of its own, numbered, which a row writes through as a hub does.
+function servedController() {
+  const accessory = new Accessory('Light', uuid.generate('adaptive lighting served'))
+  const lightbulb = accessory.addService(Service.Lightbulb, 'Light')
+
+  lightbulb.addCharacteristic(Characteristic.ColorTemperature)
+  lightbulb.getCharacteristic(Characteristic.Brightness).value = 50
+
+  const controller = new AdaptiveLightingController(lightbulb, { controllerMode: AdaptiveLightingControllerMode.MANUAL })
+
+  accessory.configureController(controller)
+  accessory._identifierCache = new IdentifierCache('AA:BB:CC:DD:EE:F0')
+  accessory._assignIDs(accessory._identifierCache)
+
+  return {
+    accessory,
+    lightbulb,
+    controller,
+    transitionControl: lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl),
+  }
+}
+
 async function writeTransitionControl(lightbulb: Service, value: string): Promise<unknown> {
   return lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl).handleSetRequest(value)
 }
@@ -179,25 +201,15 @@ describe('AdaptiveLightingController', () => {
 
   it('should keep adaptive lighting on in manual mode and tell no disable at a transition write cut short, answering it as an invalid value with no '
     + 'characteristic warning and one warning of the library\'s', async () => {
-    const accessory = new Accessory('Light', uuid.generate('adaptive lighting unreadable write'))
-    const lightbulb = accessory.addService(Service.Lightbulb, 'Light')
-
-    lightbulb.addCharacteristic(Characteristic.ColorTemperature)
-    lightbulb.getCharacteristic(Characteristic.Brightness).value = 50
-
-    const controller = new AdaptiveLightingController(lightbulb, { controllerMode: AdaptiveLightingControllerMode.MANUAL })
+    const { accessory, lightbulb, controller, transitionControl } = servedController()
     const update = vi.fn()
     const disable = vi.fn()
     const warning = vi.fn()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
-    accessory.configureController(controller)
-    accessory._identifierCache = new IdentifierCache('AA:BB:CC:DD:EE:F0')
-    accessory._assignIDs(accessory._identifierCache)
     controller.on(AdaptiveLightingControllerEvents.UPDATE, update)
     controller.on(AdaptiveLightingControllerEvents.DISABLED, disable)
 
-    const transitionControl = lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl)
     const value = buildUpdateTransition(lightbulb, Date.now(), curve(5))
 
     transitionControl.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
@@ -230,23 +242,13 @@ describe('AdaptiveLightingController', () => {
 
   it('should keep adaptive lighting on in manual mode and tell no disable at a transition write whose Characteristic IID entry is empty, answering it as '
     + 'an invalid value with no characteristic warning and one warning of the library\'s', async () => {
-    const accessory = new Accessory('Light', uuid.generate('adaptive lighting empty entry'))
-    const lightbulb = accessory.addService(Service.Lightbulb, 'Light')
-
-    lightbulb.addCharacteristic(Characteristic.ColorTemperature)
-    lightbulb.getCharacteristic(Characteristic.Brightness).value = 50
-
-    const controller = new AdaptiveLightingController(lightbulb, { controllerMode: AdaptiveLightingControllerMode.MANUAL })
+    const { accessory, lightbulb, controller, transitionControl } = servedController()
     const disable = vi.fn()
     const warning = vi.fn()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
-    accessory.configureController(controller)
-    accessory._identifierCache = new IdentifierCache('AA:BB:CC:DD:EE:F0')
-    accessory._assignIDs(accessory._identifierCache)
     controller.on(AdaptiveLightingControllerEvents.DISABLED, disable)
 
-    const transitionControl = lightbulb.getCharacteristic(Characteristic.CharacteristicValueTransitionControl)
     const value = buildUpdateTransition(lightbulb, Date.now(), curve(5))
 
     transitionControl.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
@@ -263,6 +265,52 @@ describe('AdaptiveLightingController', () => {
       ]).toEqual([
         true,
         [],
+        [],
+        [
+          [
+            unreadableWriteSentence('Light', transitionControl.displayName),
+          ],
+        ],
+      ])
+    } finally {
+      warn.mockRestore()
+      controller.disableAdaptiveLighting()
+    }
+  })
+
+  // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
+  // The refused schedule starts an hour after the one that runs, and its update interval takes four bytes, which leaves its base64 padded.
+  it.each<[string, (value: string) => string]>([
+    [
+      'without its padding',
+      value => value.replace(/=+$/, ''),
+    ],
+    [
+      'followed by a line feed',
+      value => `${value}\n`,
+    ],
+    [
+      'behind a space',
+      value => ` ${value}`,
+    ],
+  ])('should answer a transition write in base64 %s as an invalid value, with the running schedule as it stood, no update told and '
+    + 'one warning', async (_, rewritten) => {
+    const { accessory, lightbulb, controller, transitionControl } = servedController()
+    const update = vi.fn()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const start = Date.now()
+
+    try {
+      expect(await hubWrite(accessory, transitionControl, buildUpdateTransition(lightbulb, start, curve(5)))).toBe(HAPStatus.SUCCESS)
+      controller.on(AdaptiveLightingControllerEvents.UPDATE, update)
+      expect(await hubWrite(accessory, transitionControl, rewritten(buildUpdateTransition(lightbulb, start + HOUR, curve(5), uintLE(60000, 4)))))
+        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect([
+        controller.getAdaptiveLightingStartTimeOfTransition(),
+        update.mock.calls,
+        warn.mock.calls,
+      ]).toEqual([
+        start,
         [],
         [
           [

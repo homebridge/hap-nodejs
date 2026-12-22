@@ -312,19 +312,30 @@ describe('RecordingManagement', () => {
     }
   })
 
-  // Each one-octet entry the selection's parse reads is named here with the types that lead to it in the value.
-  it.each(Object.entries({
-    'Media Container Type': [0x01, 0x03, 0x01],
-    'Video Codec Type': [0x02, 0x01],
-    'Profile ID': [0x02, 0x02, 0x01],
-    'Level': [0x02, 0x02, 0x02],
-    'Frame Rate': [0x02, 0x03, 0x03],
-    'Audio Codec Type': [0x03, 0x01],
-    'Channel': [0x03, 0x02, 0x01],
-    'Bit Rate': [0x03, 0x02, 0x02],
-    'Sample Rate': [0x03, 0x02, 0x03],
-  }))('answers a selected recording configuration write whose %s entry is empty as an invalid value, with no delegate call, a read answering the '
-    + 'configuration as it stood and one warning', async (_entry, path) => {
+  // Each one-octet entry the selection's parse reads is named here with the types that lead to it in the value. Node's decoder reads each value that is not
+  // canonical base64 as the selection it was made from, which leaves the canonical check alone to refuse it.
+  it.each([
+    ...Object.entries({
+      'Media Container Type': [0x01, 0x03, 0x01],
+      'Video Codec Type': [0x02, 0x01],
+      'Profile ID': [0x02, 0x02, 0x01],
+      'Level': [0x02, 0x02, 0x02],
+      'Frame Rate': [0x02, 0x03, 0x03],
+      'Audio Codec Type': [0x03, 0x01],
+      'Channel': [0x03, 0x02, 0x01],
+      'Bit Rate': [0x03, 0x02, 0x02],
+      'Sample Rate': [0x03, 0x02, 0x03],
+    }).map(([entry, path]) => [
+      `whose ${entry} entry is empty`,
+      withEmptyEntry(Buffer.from(SELECTED_CONFIGURATION, 'base64'), path).toString('base64'),
+    ]),
+    [
+      'in base64 without its padding',
+      SELECTED_CONFIGURATION.replace(/=+$/, ''),
+    ],
+    ['in base64 with a line break in it', `${SELECTED_CONFIGURATION.slice(0, 76)}\n${SELECTED_CONFIGURATION.slice(76)}`],
+  ])('answers a selected recording configuration write %s as an invalid value, with no delegate call, a read answering the '
+    + 'configuration as it stood and one warning', async (_, value) => {
     const delegate = new MockDelegate()
     const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
     const management = recordingCamera(delegate)
@@ -336,8 +347,7 @@ describe('RecordingManagement', () => {
     updateRecordingConfiguration.mockClear()
 
     try {
-      expect(await hubWrite(accessory, characteristic, withEmptyEntry(Buffer.from(SELECTED_CONFIGURATION, 'base64'), path).toString('base64')))
-        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(await hubWrite(accessory, characteristic, value)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
       expect([
         await characteristic.handleGetRequest(),
         updateRecordingConfiguration.mock.calls,

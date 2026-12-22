@@ -104,6 +104,40 @@ describe('DataStreamManagement', () => {
     expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
   })
 
+  // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
+  it.each<[string, (value: string) => string]>([
+    [
+      'without its padding',
+      value => value.replace(/=+$/, ''),
+    ],
+    [
+      'followed by a line feed',
+      value => `${value}\n`,
+    ],
+    [
+      'behind a space',
+      value => ` ${value}`,
+    ],
+  ])('refuses a write in base64 %s as an invalid value, with one warning and no session prepared', async (_, rewritten) => {
+    const { accessory, management } = servedManagement()
+    const characteristic = setupCharacteristic(management)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const value = setupWrite({
+      salt: crypto.randomBytes(32),
+    })
+
+    expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    expect(warn.mock.calls).toEqual([
+      [
+        unreadableWriteSentence(accessory.displayName, characteristic.displayName),
+      ],
+    ])
+    // @ts-expect-error: private access
+    expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
+
+    management.destroy()
+  })
+
   it('refuses a write that comes from no HAP connection as an invalid value', async () => {
     const management = new DataStreamManagement()
 

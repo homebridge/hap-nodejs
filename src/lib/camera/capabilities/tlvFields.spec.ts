@@ -26,6 +26,19 @@ function field(name: string, hex: string): TLVField {
   }
 }
 
+// Node's decoder reads each value below as whole TLV items or none. Only the canonical check refuses it, and each refusal's message is matched whole
+// against one fixed sentence, which means it quotes none of the value.
+const NOT_CANONICAL = [
+  { name: 'characters outside the alphabet', value: '!!!!' },
+  { name: 'a value behind a space', value: ' AQEA' },
+  { name: 'a value without its padding', value: 'AQA' },
+  { name: 'a last character with spare bits set', value: 'AQB=' },
+  { name: 'a value followed by a line feed', value: 'AQA=\n' },
+  { name: 'the URL-safe alphabet', value: 'AQH_' },
+  { name: 'two values joined', value: 'AQA=AQA=' },
+]
+const NOT_CANONICAL_SENTENCE = /^The value is not canonical base64, which means its TLV8 fields cannot be read\.$/
+
 describe('tlvFields', () => {
   it.each([
     ['no field', '', []],
@@ -153,18 +166,8 @@ describe('tlvFields', () => {
     expect(decodeBase64Fields(value)).toEqual(decodeFields(Buffer.from(hex, 'hex')))
   })
 
-  // Node's decoder reads each value below as whole TLV items or none. Only the canonical check refuses it, and each refusal's message is matched whole
-  // against one fixed sentence, which means it quotes none of the value.
-  it.each([
-    { name: 'characters outside the alphabet', value: '!!!!' },
-    { name: 'a value behind a space', value: ' AQEA' },
-    { name: 'a value without its padding', value: 'AQA' },
-    { name: 'a last character with spare bits set', value: 'AQB=' },
-    { name: 'a value followed by a line feed', value: 'AQA=\n' },
-    { name: 'the URL-safe alphabet', value: 'AQH_' },
-    { name: 'two values joined', value: 'AQA=AQA=' },
-  ])('the base64 reader refuses $name with a type error that quotes none of the value', ({ value }) => {
+  it.each(NOT_CANONICAL)('the base64 reader refuses $name with a type error that quotes none of the value', ({ value }) => {
     expect(() => decodeBase64Fields(value)).toThrow(TypeError)
-    expect(() => decodeBase64Fields(value)).toThrow(/^The value is not canonical base64, which means its TLV8 fields cannot be read\.$/)
+    expect(() => decodeBase64Fields(value)).toThrow(NOT_CANONICAL_SENTENCE)
   })
 })

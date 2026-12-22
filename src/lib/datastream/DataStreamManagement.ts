@@ -172,15 +172,16 @@ export class DataStreamManagement {
       return
     }
 
-    /* A value the library cannot read is answered as an invalid value with the library's own kind, which the accessory warns of: one whose TLV does not
-     * decode, one missing its Session Command Type, and a Start Session missing its Transport Type or its Controller Key Salt or carrying a salt of
-     * another length than the 32 bytes the specification fixes, a missing entry and an empty one alike. A value the library reads and refuses for what it
-     * states, a command other than Start Session or a transport other than the data stream, is answered as an invalid value with no warning. The
-     * transport and the salt are read for a Start Session alone, so a command the library does not take is answered alike whatever else it carries.
+    /* A value HAP-NodeJS cannot read is answered as an invalid value with HAP-NodeJS's own kind of error, which the accessory warns of: one that is not
+     * canonical base64, one whose TLV does not decode, one missing its Session Command Type, and a Start Session missing its Transport Type or its Controller
+     * Key Salt or carrying a salt of another length than the 32 bytes the specification fixes, a missing entry and an empty one alike. A value HAP-NodeJS
+     * reads and refuses for what it states, a command other than Start Session or a transport other than the data stream, is answered as an invalid value
+     * with no warning. The transport and the salt are read for a Start Session alone, so a command HAP-NodeJS does not take is answered alike whatever else
+     * it carries.
      */
     let objects: Record<number, Buffer>
     try {
-      objects = tlv.decode(Buffer.from(value, 'base64'))
+      objects = tlv.decode(tlv.decodeCanonicalBase64(value))
     } catch (error) {
       debug('Received a setup write whose TLV does not decode: %s', errorMessage(error))
       callback(new UnreadableWriteError())

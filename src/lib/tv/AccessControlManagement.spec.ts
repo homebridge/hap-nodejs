@@ -193,6 +193,57 @@ describe('AccessControlManagement', () => {
       }
     })
 
+    // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
+    it.each<[string, (value: string) => string]>([
+      [
+        'without its padding',
+        value => value.replace(/=+$/, ''),
+      ],
+      [
+        'followed by a line feed',
+        value => `${value}\n`,
+      ],
+      [
+        'behind a space',
+        value => ` ${value}`,
+      ],
+    ])('should answer a password setting write in base64 %s as an invalid value, with the setting as it stood, nothing told and one '
+      + 'warning', async (_, rewritten) => {
+      const management = new AccessControlManagement(true)
+      const accessory = new Accessory('Television', uuid.generate('access control spec canonical base64'))
+      const characteristic = management.getService().getCharacteristic(Characteristic.PasswordSetting)
+      const listener = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      accessory.addService(management.getService())
+
+      try {
+        await writePasswordSetting(management, 'secret', true)
+        vi.runAllTimers()
+        management.on(AccessControlEvent.PASSWORD_SETTING_UPDATED, listener)
+
+        expect(await hubWrite(accessory, characteristic, rewritten(passwordSetting('change', true)))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        vi.runAllTimers()
+        expect([
+          management.getPassword(),
+          characteristic.value,
+          listener.mock.calls,
+          warn.mock.calls,
+        ]).toEqual([
+          'secret',
+          passwordSetting('secret', true),
+          [],
+          [
+            [
+              unreadableWriteSentence('Television', characteristic.displayName),
+            ],
+          ],
+        ])
+      } finally {
+        warn.mockRestore()
+      }
+    })
+
     it('should store a required password and report it after the write was answered', async () => {
       const management = new AccessControlManagement(true)
       const listener = vi.fn()
