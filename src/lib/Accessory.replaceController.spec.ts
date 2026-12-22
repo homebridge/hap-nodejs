@@ -1018,8 +1018,9 @@ describe('Accessory.replaceController', () => {
     accessory.on(AccessoryEventTypes.UNPAIRED, () => accessory.replaceController(first, replacement))
     // @ts-expect-error: private access
     accessory.handleRemovePairing(Object.assign(buildEmitterConnection(), { username: 'Hub' }), 'Hub', callback)
+    // The hub is answered once the pairing record is on disk, and its save shares the write that the publish asked for.
+    await HAPStorage.storage().idle()
     await settle()
-    await new Promise(resolve => setImmediate(resolve))
 
     expect(callback).toHaveBeenCalledWith(0)
     expect(standingOf(accessory)).toBe(replacement)

@@ -1732,15 +1732,6 @@ export class Accessory extends EventEmitter {
     // assign aid/iid
     this._assignIDs(this._identifierCache)
 
-    // get our accessory information in HAP format and determine if our configuration (that is, our
-    // Accessories/Services/Characteristics) has changed since the last time we were published. make
-    // sure to omit actual values since these are not part of the "configuration", but for the types
-    // whose value states a camera's configuration, which a characteristic's representation keeps.
-    const config = this.internalHAPRepresentation(false)
-    // TODO queue this check until about 5 seconds after startup, allowing some last changes after the publish call
-    //   without constantly incrementing the current config number
-    this._accessoryInfo.checkForCurrentConfigurationNumberIncrement(config, true)
-
     this.validateAccessory(true)
 
     // create our Advertiser which broadcasts our presence over mdns
@@ -1770,6 +1761,17 @@ export class Accessory extends EventEmitter {
       advertiser = MDNSAdvertiser.CIAO
     }
 
+    // get our accessory information in HAP format and determine if our configuration (that is, our
+    // Accessories/Services/Characteristics) has changed since the last time we were published. make
+    // sure to omit actual values since these are not part of the "configuration", but for the types
+    // whose value states a camera's configuration, which a characteristic's representation keeps.
+    // The configuration is read once the last wait is over and just before the advertiser is made, because the advertisement carries the number, and a
+    // change made during the wait is part of what is advertised. The read assigns the IDs of what such a change added.
+    const config = this.internalHAPRepresentation()
+    // TODO queue this check until about 5 seconds after startup, allowing some last changes after the publish call
+    //   without constantly incrementing the current config number
+    this._accessoryInfo.checkForCurrentConfigurationNumberIncrement(config, true)
+
     switch (advertiser) {
       case MDNSAdvertiser.CIAO:
         this._advertiser = new CiaoAdvertiser(this._accessoryInfo, {
@@ -1794,6 +1796,7 @@ export class Accessory extends EventEmitter {
       default:
         throw new Error(`Unsupported advertiser setting: '${advertiser}'`)
     }
+
     this._advertiser.on(AdvertiserEvent.UPDATED_NAME, (name) => {
       this.displayName = name
       if (this._accessoryInfo) {
@@ -1841,7 +1844,8 @@ export class Accessory extends EventEmitter {
    * it, hear that it is not published, and a camera ends its own streams within the call.
    *
    * The promise settles once the unpublish has and each removal or clear the destroy made has reached the place the library keeps its records, or has
-   * failed, which the store warns of, and rejects with the unpublish's failure only then.
+   * failed, which the store warns of, and rejects with the unpublish's failure only then. An advertisement that an earlier {@link unpublish} is ending is
+   * that call's alone to wait for: a destroy made meanwhile settles without its end.
    */
   public destroy(): Promise<void> {
     // a bridge that published holds a username, under which the removal below clears this accessory's recording provisioning entry
@@ -1894,6 +1898,9 @@ export class Accessory extends EventEmitter {
    * record is saved again at its next save, and the library's files also write it at the process's exit. An application that gave the library a store of
    * its own through {@link HAPStorage.setStore} awaits it before the process exits, as nothing reaches that store at the exit. An advertisement that fails
    * to end rejects it once the records have settled.
+   *
+   * The call ends the advertisement the accessory has as it is made, and that one alone: a {@link publish} begun while it ends keeps its own, and a second
+   * unpublish made while it ends finds none, and settles once the records have, without that end.
    */
   public async unpublish(): Promise<void> {
     this.unpublishCount++ // cancels a publish() which is still checking its advertiser
@@ -1910,6 +1917,10 @@ export class Accessory extends EventEmitter {
       this.capabilityWithdrawalTimeout = undefined
     }
     this.statedCameras.clear()
+    // The advertiser leaves the accessory before the first wait, as the server does, and this call alone ends it. The field then names the advertiser the
+    // accessory is published with and nothing else, and a publish begun while the advertisement ends sets it to an advertiser of its own.
+    const advertiser = this._advertiser
+    this._advertiser = undefined
     if (this._server) {
       this._server.destroy()
       this._server = undefined
@@ -1922,10 +1933,7 @@ export class Accessory extends EventEmitter {
       }
     }
     try {
-      if (this._advertiser) {
-        await this._advertiser.destroy()
-        this._advertiser = undefined
-      }
+      await advertiser?.destroy()
     } finally {
       if (username !== undefined) {
         await Accessory.recordsSettled(username)
@@ -1968,8 +1976,9 @@ export class Accessory extends EventEmitter {
     this.configurationChangeDebounceTimeout = setTimeout(() => {
       this.configurationChangeDebounceTimeout = undefined
 
-      // the advertiser is still set while unpublish() waits for its goodbye, but destroy() has taken the rest away
-      if (this._advertiser && this._identifierCache) {
+      // An accessory with no advertiser is not published and has nothing to announce: its next publish reads the configuration itself. One with an advertiser
+      // holds its pairing record and its identifier cache as well, which a destroy takes away only once its unpublish has taken the advertiser.
+      if (this._advertiser) {
         // get our accessory information in HAP format and determine if our configuration (that is, our
         // Accessories/Services/Characteristics) has changed since the last time we were published. make
         // sure to omit actual values since these are not part of the "configuration", but for the types
@@ -1977,7 +1986,9 @@ export class Accessory extends EventEmitter {
         try {
           const config = this.internalHAPRepresentation()
           this.dropStaleEventRegistrations()
-          if (this._accessoryInfo?.checkForCurrentConfigurationNumberIncrement(config)) {
+          // The read warns the listeners of a bridged accessory whose permissions are malformed, and one that unpublishes or destroys this accessory there
+          // leaves nothing to announce.
+          if (this._advertiser && this._accessoryInfo!.checkForCurrentConfigurationNumberIncrement(config)) {
             this._advertiser.updateAdvertisement()
           }
         } catch (error) {
@@ -2276,14 +2287,10 @@ export class Accessory extends EventEmitter {
     })
   }
 
-  // Updates the advertisement for a pairing answer, which then reads the pairing record's paired status. A throw from the advertiser, which ciao raises once
-  // an unpublish has begun its destroy, is logged at debug and stops nothing of the answer.
+  // Updates the advertisement for a pairing answer, which then reads the pairing record's paired status. An accessory an unpublish took off the network while
+  // the record was saved has no advertiser, and nothing to update.
   private advertisePairingChange(): void {
-    try {
-      this._advertiser?.updateAdvertisement()
-    } catch (error) {
-      debug('[%s] The advertisement could not be updated for a pairing change: %s', this.displayName, errorMessage(error))
-    }
+    this._advertiser?.updateAdvertisement()
   }
 
   private handleListPairings(connection: HAPConnection, callback: ListPairingsCallback): void {
