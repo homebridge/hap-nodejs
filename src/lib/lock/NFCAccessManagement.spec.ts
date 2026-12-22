@@ -19,7 +19,7 @@ const ISSUER_KEY_REQUEST = 2
 const DEVICE_CREDENTIAL_KEY_REQUEST = 4
 const READER_KEY_REQUEST = 6
 
-function request(operation: number, type: number, ...fields: [number, Buffer | number][]): string {
+function request(operation: Buffer | number, type: number, ...fields: [number, Buffer | number][]): string {
   return Buffer.concat([
     tlv.encode(0x01, operation),
     tlv.encode(type, fields.length > 0
@@ -276,6 +276,36 @@ describe('NFCAccessManagement', () => {
     })
   })
 
+  it('should store a reader key, a device credential key and an issuer key whose integers are each written in three bytes', async () => {
+    const management = new NFCAccessManagement()
+    const issuerKey = randomBytes(32)
+    const add = Buffer.from([ADD, 0, 0])
+    const nist256 = Buffer.from([2, 0, 0])
+    const ed25519 = Buffer.from([1, 0, 0])
+    const active = Buffer.from([1, 0, 0])
+
+    await write(management, request(add, READER_KEY_REQUEST, [1, nist256], [2, privateKey], [3, readerIdentifier]))
+    await write(management, request(add, DEVICE_CREDENTIAL_KEY_REQUEST, [1, nist256], [2, publicKey], [3, issuer], [4, active]))
+    await write(management, request(add, ISSUER_KEY_REQUEST, [1, ed25519], [2, issuerKey]))
+
+    expect(management.getState()).toMatchObject({
+      readerKey: {
+        privateKey: privateKey.toString('hex'),
+      },
+      deviceCredentialKeys: [
+        {
+          publicKey: publicKey.toString('hex'),
+          active: true,
+        },
+      ],
+      issuerKeys: [
+        {
+          publicKey: issuerKey.toString('hex'),
+        },
+      ],
+    })
+  })
+
   describe('state', () => {
     it('should emit the new state after a change, and not for a list or a refused write', async () => {
       const management = new NFCAccessManagement()
@@ -314,6 +344,39 @@ describe('NFCAccessManagement', () => {
       expect(await write(management, Buffer.from('0105ff', 'hex').toString('base64'))).toBe('')
       expect(await write(management, Buffer.from('010101', 'hex').toString('base64'))).toBe('')
       expect(await write(management, request(9, READER_KEY_REQUEST))).toBe('')
+    })
+
+    // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
+    it.each<[string, (value: string) => string]>([
+      [
+        'without its padding',
+        value => value.replace(/=+$/, ''),
+      ],
+      [
+        'followed by a line feed',
+        value => `${value}\n`,
+      ],
+      [
+        'behind a space',
+        value => ` ${value}`,
+      ],
+    ])('should answer a reader key add in base64 %s with nothing, storing nothing, telling nothing and logging nothing', async (_, rewritten) => {
+      const management = new NFCAccessManagement()
+      const listener = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      management.on(NFCAccessManagementEvent.STATE_UPDATED, listener)
+
+      try {
+        expect(await write(management, rewritten(addReaderKey()))).toBe('')
+        vi.runAllTimers()
+        expect([
+          management.getState().readerKey,
+          listener.mock.calls,
+          warn.mock.calls,
+        ]).toEqual([undefined, [], []])
+      } finally {
+        warn.mockRestore()
+      }
     })
   })
 })

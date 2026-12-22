@@ -409,7 +409,7 @@ function parseTransitionUpdate(buffer: Buffer): TransitionUpdate {
   const startTime = parametersTLV[ValueTransitionParametersTypes.START_TIME]
   const id3 = parametersTLV[ValueTransitionParametersTypes.UNKNOWN_3] // this may be undefined
 
-  const startTimeMillis = epochMillisFromMillisSince2001_01_01Buffer(startTime)
+  const startTimeMillis = epochMillisFromMillisSince2001_01_01Buffer(tlv.padUIntLE(startTime, 8))
   const timeMillisOffset = Date.now() - startTimeMillis
 
   const transitionCurve: AdaptiveLightingTransitionCurveEntry[] = []
@@ -443,8 +443,9 @@ function parseTransitionUpdate(buffer: Buffer): TransitionUpdate {
 
   const adjustmentIID = tlv.readVariableUIntLE((curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID] as Buffer))
   const adjustmentMultiplierRange = tlv.decode(curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_MULTIPLIER_RANGE] as Buffer)
-  const minAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
-  const maxAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
+  // Each multiplier is read at four bytes, the width a read of the transition is answered with, which a value read at any greater width might not fit.
+  const minAdjustmentMultiplier = tlv.padUIntLE(adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER], 4).readUInt32LE(0)
+  const maxAdjustmentMultiplier = tlv.padUIntLE(adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER], 4).readUInt32LE(0)
 
   return {
     iid,
@@ -1251,9 +1252,10 @@ export class AdaptiveLightingController
     )
   }
 
-  /* The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could not
-   * read, answered as an invalid value with adaptive lighting left as it stands. What the value states is then applied, and a request the library read
-   * and refuses for what it says, or a throw of the library's own in that apply step, is answered as it always is.
+  /* The value is read whole before anything acts on it: one that is not canonical base64, one whose TLV does not decode and one with an entry missing,
+   * empty or too short for its reader are each a write HAP-NodeJS could not read, answered as an invalid value with adaptive lighting left as it stands.
+   * What the value states is then applied, and a request HAP-NodeJS read and refuses for what it says, or a throw of its own in that apply step, is answered
+   * as it always is.
    */
   private handleTransitionControlWrite(value: CharacteristicValue): string {
     if (typeof value !== 'string') {
@@ -1263,7 +1265,7 @@ export class AdaptiveLightingController
     let readIID: number | undefined
     let update: TransitionUpdate | undefined
     try {
-      const tlvData = tlv.decode(Buffer.from(value, 'base64'))
+      const tlvData = tlv.decode(tlv.decodeCanonicalBase64(value))
       const readTransition = tlvData[TransitionControlTypes.READ_CURRENT_VALUE_TRANSITION_CONFIGURATION]
       const updateTransition = tlvData[TransitionControlTypes.UPDATE_VALUE_TRANSITION_CONFIGURATION]
 

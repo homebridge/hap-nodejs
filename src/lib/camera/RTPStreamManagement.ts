@@ -828,7 +828,7 @@ export class RTPStreamManagement {
     let sessionIdentifier: StreamSessionIdentifier
     let requestType: SessionControlCommand
     try {
-      objects = tlv.decode(Buffer.from(value as string, 'base64'))
+      objects = tlv.decode(tlv.decodeCanonicalBase64(value as string))
 
       const sessionControl = tlv.decode(objects[SelectedRTPStreamConfigurationTypes.SESSION_CONTROL])
       sessionIdentifier = uuid.unparse(sessionControl[SessionControlTypes.SESSION_IDENTIFIER])
@@ -899,6 +899,10 @@ export class RTPStreamManagement {
     this.forwardStreamRequest(request, callback)
   }
 
+  /* Reads a start's parameters. Each integer wider than one byte is padded to the width it is read at, because a controller may write it in fewer bytes than
+   * its table gives, and one sent in more bytes reads as its low bytes. A TLV8 float always takes four bytes, which is why each Min RTCP Interval is read as
+   * it stands.
+   */
   private _handleStartStreamInner(videoConfiguration: Record<number, Buffer>, audioConfiguration: Record<number, Buffer>): StartStreamRequest {
     // selected video configuration
     // noinspection JSUnusedLocalSymbols
@@ -920,21 +924,21 @@ export class RTPStreamManagement {
 
     // video attributes
     const videoAttributes = tlv.decode(videoAttributesTLV)
-    const width = videoAttributes[VideoAttributesTypes.IMAGE_WIDTH].readUInt16LE(0)
-    const height = videoAttributes[VideoAttributesTypes.IMAGE_HEIGHT].readUInt16LE(0)
+    const width = tlv.padUIntLE(videoAttributes[VideoAttributesTypes.IMAGE_WIDTH], 2).readUInt16LE(0)
+    const height = tlv.padUIntLE(videoAttributes[VideoAttributesTypes.IMAGE_HEIGHT], 2).readUInt16LE(0)
     const frameRate = videoAttributes[VideoAttributesTypes.FRAME_RATE].readUInt8(0)
 
     // video rtp parameters
     const videoRTPParameters = tlv.decode(videoRTPParametersTLV)
     const videoPayloadType = videoRTPParameters[VideoRTPParametersTypes.PAYLOAD_TYPE].readUInt8(0) // 99
-    const videoSSRC = videoRTPParameters[VideoRTPParametersTypes.SYNCHRONIZATION_SOURCE].readUInt32LE(0)
-    const videoMaximumBitrate = videoRTPParameters[VideoRTPParametersTypes.MAX_BIT_RATE].readUInt16LE(0)
+    const videoSSRC = tlv.padUIntLE(videoRTPParameters[VideoRTPParametersTypes.SYNCHRONIZATION_SOURCE], 4).readUInt32LE(0)
+    const videoMaximumBitrate = tlv.padUIntLE(videoRTPParameters[VideoRTPParametersTypes.MAX_BIT_RATE], 2).readUInt16LE(0)
     const videoRTCPInterval = videoRTPParameters[VideoRTPParametersTypes.MIN_RTCP_INTERVAL].readFloatLE(0)
     let maxMTU = this.ipVersion === 'ipv6'
       ? 1228
       : 1378 // default values ipv4: 1378 bytes; ipv6: 1228 bytes
     if (videoRTPParameters[VideoRTPParametersTypes.MAX_MTU]) {
-      maxMTU = videoRTPParameters[VideoRTPParametersTypes.MAX_MTU].readUInt16LE(0)
+      maxMTU = tlv.padUIntLE(videoRTPParameters[VideoRTPParametersTypes.MAX_MTU], 2).readUInt16LE(0)
     }
 
     // selected audio configuration
@@ -953,8 +957,8 @@ export class RTPStreamManagement {
     // audio rtp parameters
     const audioRTPParameters = tlv.decode(audioRTPParametersTLV)
     const audioPayloadType = audioRTPParameters[AudioRTPParametersTypes.PAYLOAD_TYPE].readUInt8(0) // 110
-    const audioSSRC = audioRTPParameters[AudioRTPParametersTypes.SYNCHRONIZATION_SOURCE].readUInt32LE(0)
-    const audioMaximumBitrate = audioRTPParameters[AudioRTPParametersTypes.MAX_BIT_RATE].readUInt16LE(0)
+    const audioSSRC = tlv.padUIntLE(audioRTPParameters[AudioRTPParametersTypes.SYNCHRONIZATION_SOURCE], 4).readUInt32LE(0)
+    const audioMaximumBitrate = tlv.padUIntLE(audioRTPParameters[AudioRTPParametersTypes.MAX_BIT_RATE], 2).readUInt16LE(0)
     const audioRTCPInterval = audioRTPParameters[AudioRTPParametersTypes.MIN_RTCP_INTERVAL].readFloatLE(0)
     const comfortNoisePayloadType = audioRTPParameters[AudioRTPParametersTypes.COMFORT_NOISE_PAYLOAD_TYPE].readUInt8(0) // 13
 
@@ -1065,6 +1069,7 @@ export class RTPStreamManagement {
     this.forwardStreamRequest(request, callback)
   }
 
+  // Reads a reconfigure's parameters, each integer and the float as a start's.
   private parseReconfigureStream(videoConfiguration: Record<number, Buffer>): ReconfigureStreamRequest {
     // selected video configuration
     const videoAttributesTLV = videoConfiguration[SelectedVideoParametersTypes.ATTRIBUTES]
@@ -1072,13 +1077,13 @@ export class RTPStreamManagement {
 
     // video attributes
     const videoAttributes = tlv.decode(videoAttributesTLV)
-    const width = videoAttributes[VideoAttributesTypes.IMAGE_WIDTH].readUInt16LE(0)
-    const height = videoAttributes[VideoAttributesTypes.IMAGE_HEIGHT].readUInt16LE(0)
+    const width = tlv.padUIntLE(videoAttributes[VideoAttributesTypes.IMAGE_WIDTH], 2).readUInt16LE(0)
+    const height = tlv.padUIntLE(videoAttributes[VideoAttributesTypes.IMAGE_HEIGHT], 2).readUInt16LE(0)
     const frameRate = videoAttributes[VideoAttributesTypes.FRAME_RATE].readUInt8(0)
 
     // video rtp parameters
     const videoRTPParameters = tlv.decode(videoRTPParametersTLV)
-    const videoMaximumBitrate = videoRTPParameters[VideoRTPParametersTypes.MAX_BIT_RATE].readUInt16LE(0)
+    const videoMaximumBitrate = tlv.padUIntLE(videoRTPParameters[VideoRTPParametersTypes.MAX_BIT_RATE], 2).readUInt16LE(0)
     // seems to be always zero, use default of 0.5
     const videoRTCPInterval = videoRTPParameters[VideoRTPParametersTypes.MIN_RTCP_INTERVAL].readFloatLE(0) || 0.5
 

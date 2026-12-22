@@ -675,12 +675,12 @@ export class RemoteController<O = unknown> extends EventEmitter
       return
     }
 
-    // The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could
-    // not read, answered as an invalid value with nothing changed.
+    // The value is read whole before anything acts on it: one that is not canonical base64, one whose TLV does not decode and one with an entry missing
+    // or empty are each a write HAP-NodeJS could not read, answered as an invalid value with nothing changed.
     let operation: Operation
     let targetConfiguration: TargetConfiguration | undefined
     try {
-      const objects = tlv.decode(Buffer.from(value, 'base64'))
+      const objects = tlv.decode(tlv.decodeCanonicalBase64(value))
       const configuration = objects[TargetControlList.TARGET_CONFIGURATION]
 
       operation = objects[TargetControlList.OPERATION].readUInt8(0)
@@ -971,10 +971,14 @@ export class RemoteController<O = unknown> extends EventEmitter
     guardedEventNotification(this.targetControlService!.getCharacteristic(Characteristic.ButtonEvent), this.lastButtonEvent)
   }
 
+  /* Reads one target of a target control write. The list HAP-NodeJS answers with writes each integer of a target at a fixed width, and each is read at that
+   * width here: a short one is padded to it, and one sent in more bytes is read as its low bytes, because the list's writers throw for a value past their
+   * width.
+   */
   private parseTargetConfigurationTLV(data: Buffer): TargetConfiguration {
     const configTLV = tlv.decode(data)
 
-    const identifier = tlv.readUInt32(configTLV[TargetConfigurationTypes.TARGET_IDENTIFIER])
+    const identifier = tlv.readUInt32(tlv.padUIntLE(configTLV[TargetConfigurationTypes.TARGET_IDENTIFIER], 4))
 
     let name
     if (configTLV[TargetConfigurationTypes.TARGET_NAME]) {
@@ -983,7 +987,7 @@ export class RemoteController<O = unknown> extends EventEmitter
 
     let category
     if (configTLV[TargetConfigurationTypes.TARGET_CATEGORY]) {
-      category = tlv.readUInt16(configTLV[TargetConfigurationTypes.TARGET_CATEGORY])
+      category = tlv.readUInt16(tlv.padUIntLE(configTLV[TargetConfigurationTypes.TARGET_CATEGORY], 2))
     }
 
     const buttonConfiguration: Record<number, ButtonConfiguration> = {}
@@ -992,7 +996,7 @@ export class RemoteController<O = unknown> extends EventEmitter
       const buttonConfigurationTLV = tlv.decodeList(configTLV[TargetConfigurationTypes.BUTTON_CONFIGURATION], ButtonConfigurationTypes.BUTTON_ID)
       for (const entry of buttonConfigurationTLV) {
         const buttonId = entry[ButtonConfigurationTypes.BUTTON_ID].readUInt8(0)
-        const buttonType = tlv.readUInt16(entry[ButtonConfigurationTypes.BUTTON_TYPE])
+        const buttonType = tlv.readUInt16(tlv.padUIntLE(entry[ButtonConfigurationTypes.BUTTON_TYPE], 2))
         let buttonName
         if (entry[ButtonConfigurationTypes.BUTTON_NAME]) {
           buttonName = entry[ButtonConfigurationTypes.BUTTON_NAME].toString()
@@ -1270,14 +1274,14 @@ export class RemoteController<O = unknown> extends EventEmitter
       return
     }
 
-    // The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could
-    // not read, answered as an invalid value with the selected configuration left as it stands.
+    // The value is read whole before anything acts on it: one that is not canonical base64, one whose TLV does not decode and one with an entry missing or
+    // empty are each a write HAP-NodeJS could not read, answered as an invalid value with the selected configuration left as it stands.
     let codec: number
     let channels: number
     let bitrate: number
     let samplerate: number
     try {
-      const objects = tlv.decode(Buffer.from(value, 'base64'))
+      const objects = tlv.decode(tlv.decodeCanonicalBase64(value))
       const selectedAudioStreamConfiguration = tlv.decode(
         objects[SelectedAudioInputStreamConfigurationTypes.SELECTED_AUDIO_INPUT_STREAM_CONFIGURATION],
       )

@@ -2589,15 +2589,15 @@ describe('webRTCStreamManagement', () => {
       expect(['ResourceScope' in hap, 'Talker' in hap]).toEqual([false, false])
     })
 
-    it('exports neither the sensor registry\'s persisted state, the recording management\'s capabilities, the change reason\'s enum nor the 64-bit TLV helpers '
-      + 'from the package root, and keeps the persisted state types the documentation names, the change reason\'s union, the released TLV helpers and every '
-      + 'name Homebridge reads', () => {
+    it('exports neither the sensor registry\'s persisted state, the recording management\'s capabilities, the change reason\'s enum nor the TLV helpers '
+      + 'HAP-NodeJS keeps to itself from the package root, and keeps the persisted state types the documentation names, the change reason\'s union, the '
+      + 'released TLV helpers and every name Homebridge reads', () => {
       for (const name of [
         'OperatingModeChangeReason',
+        'decodeCanonicalBase64',
+        'padUIntLE',
         'readBigUInt64LE',
         'writeBigUInt64LE',
-        'readVariableBigUIntLE',
-        'writeVariableBigUIntLE',
       ]) {
         expect(name in hap).toBe(false)
       }
@@ -2619,7 +2619,7 @@ describe('webRTCStreamManagement', () => {
         expect(name in hap).toBe(true)
       }
 
-      // Each name below left the package's surface: naming it from the root is a type error, which the typecheck reads. A helper is named through its
+      // No name below is on the package's surface: naming one from the root is a type error, which the typecheck reads. A helper is named through its
       // typeof, since a function's name is no type and would be refused whether or not the root offered it.
       type Removed = [
         // @ts-expect-error: not exported from the package root.
@@ -2629,13 +2629,13 @@ describe('webRTCStreamManagement', () => {
         // @ts-expect-error: not exported from the package root.
         hap.OperatingModeChangeReason,
         // @ts-expect-error: not exported from the package root.
+        typeof hap.decodeCanonicalBase64,
+        // @ts-expect-error: not exported from the package root.
+        typeof hap.padUIntLE,
+        // @ts-expect-error: not exported from the package root.
         typeof hap.readBigUInt64LE,
         // @ts-expect-error: not exported from the package root.
         typeof hap.writeBigUInt64LE,
-        // @ts-expect-error: not exported from the package root.
-        typeof hap.readVariableBigUIntLE,
-        // @ts-expect-error: not exported from the package root.
-        typeof hap.writeVariableBigUIntLE,
       ]
       // Homebridge hands plugins the whole module and names the enums read below as values, with their values, and the controllers, their options, the
       // delegates and the recording's stored state as types. The named forms of the options, the persisted state types the documented members name, the

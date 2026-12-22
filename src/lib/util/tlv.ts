@@ -86,6 +86,25 @@ export function encode(type: number, data: TLVEncodable | TLVEncodable[], ...arg
 }
 
 /**
+ * Decodes a base64 characteristic value into the TLV8 bytes it holds. A value that is not canonical base64, one that does not encode back to itself, is
+ * refused, because Node's decoder skips what it cannot read and stops at padding: a value no controller writes would decode as whatever its readable part
+ * holds. The refusal is a `TypeError` whose message quotes none of the value, because a control point's value can carry a key and a refusal's message
+ * reaches a debug line.
+ * @param value - The characteristic value.
+ * @returns The value's bytes.
+ * @group TLV8
+ */
+export function decodeCanonicalBase64(value: string): Buffer {
+  const buffer = Buffer.from(value, 'base64')
+
+  if (buffer.toString('base64') !== value) {
+    throw new TypeError('The value is not canonical base64, which means its TLV8 fields cannot be read.')
+  }
+
+  return buffer
+}
+
+/**
  * This method is the legacy way of decoding tlv data.
  * It will not properly decode multiple lists of the same id.
  * Should the decoder encounter multiple instances of the same id, it will just concatenate the buffer data.
@@ -350,23 +369,44 @@ export function readUInt16(buffer: Buffer): number {
 }
 
 /**
- * Reads variable size unsigned integer {@link writeVariableUIntLE}.
- * @param buffer - The buffer to read from. It must have exactly the size of the given integer.
+ * Widens a little-endian unsigned integer to the width its reader takes. A TLV8 integer is written in the minimum number of bytes that hold it, and
+ * the bytes a short one lacks are its high ones, each zero. The entry's length is the one statement of that width, which means an integer cut short on
+ * its way reads as the number its remaining bytes hold.
+ *
+ * The width is no maximum. A longer value is answered as it was given, whose low bytes a read at the width takes, and a reader that takes no such value
+ * refuses it before it pads.
+ * @param buffer - The integer's bytes. An empty value is refused with a `RangeError`.
+ * @param width - The number of bytes the integer is read at.
+ * @returns A new buffer of the width for a shorter value, and the buffer it was given for any other.
+ * @group TLV8
+ */
+export function padUIntLE(buffer: Buffer, width: number): Buffer {
+  if (buffer.length === 0) {
+    throw new RangeError('An integer takes at least 1 byte, but its value is empty.')
+  }
+
+  if (buffer.length >= width) {
+    return buffer
+  }
+
+  const padded = Buffer.alloc(width)
+  buffer.copy(padded)
+  return padded
+}
+
+/**
+ * Reads an unsigned integer written in any width from one byte to eight, the widths {@link writeVariableUIntLE} writes among them. An empty value and one
+ * of more than eight bytes each throw. The result is a number, which holds every integer up to 2^53 exactly and may round a larger one.
+ * @param buffer - The buffer to read from. Its length is the integer's width.
+ * @returns The integer.
  * @group TLV8
  */
 export function readVariableUIntLE(buffer: Buffer): number {
-  switch (buffer.length) {
-    case 1:
-      return buffer.readUInt8(0)
-    case 2:
-      return buffer.readUInt16LE(0)
-    case 4:
-      return buffer.readUInt32LE(0)
-    case 8:
-      return readUInt64LE(buffer, 0)
-    default:
-      throw new Error(`Can't read uint LE with length ${buffer.length}`)
+  if (buffer.length === 0 || buffer.length > 8) {
+    throw new Error(`Can't read uint LE with length ${buffer.length}`)
   }
+
+  return readUInt64LE(padUIntLE(buffer, 8))
 }
 
 /**
@@ -394,48 +434,5 @@ export function writeVariableUIntLE(number: number): Buffer {
     const buffer = Buffer.alloc(8)
     hapCrypto.writeUInt64LE(number, buffer, 0)
     return buffer
-  }
-}
-
-/**
- * Reads a variable size unsigned integer as a bigint, the counterpart of {@link writeVariableBigUIntLE}.
- * @param buffer - The buffer to read from. Its length is the integer's width, one of those {@link writeVariableBigUIntLE} writes.
- * @returns The integer.
- * @group TLV8
- */
-export function readVariableBigUIntLE(buffer: Buffer): bigint {
-  switch (buffer.length) {
-    case 1:
-      return BigInt(buffer.readUInt8(0))
-    case 2:
-      return BigInt(buffer.readUInt16LE(0))
-    case 4:
-      return BigInt(buffer.readUInt32LE(0))
-    case 8:
-      return buffer.readBigUInt64LE(0)
-    default:
-      throw new Error(`Can't read uint LE with length ${buffer.length}`)
-  }
-}
-
-/**
- * Writes a bigint as a variable size unsigned integer in the fewest bytes that hold it: 1, 2, 4 or 8.
- * @param value - The integer to write. A negative value fails an assertion, and a value past the uint64 range throws a RangeError.
- * @returns A new buffer of the chosen size.
- * @group TLV8
- */
-export function writeVariableBigUIntLE(value: bigint): Buffer {
-  assert(value >= 0n, 'Can\'t encode a negative integer as unsigned integer')
-
-  if (value <= 0xFFn) {
-    const buffer = Buffer.alloc(1)
-    buffer.writeUInt8(Number(value), 0)
-    return buffer
-  } else if (value <= 0xFFFFn) {
-    return writeUInt16(Number(value))
-  } else if (value <= 0xFFFFFFFFn) {
-    return writeUInt32(Number(value))
-  } else {
-    return writeBigUInt64LE(value)
   }
 }

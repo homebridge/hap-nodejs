@@ -1,6 +1,5 @@
 import type { AccessControl } from '../definitions/index.js'
 
-import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 
 import createDebug from 'debug'
@@ -138,13 +137,13 @@ export class AccessControlManagement extends EventEmitter {
     }, 0).unref()
   }
 
-  // The value is read whole before anything acts on it: a missing entry, an empty one and one too short for its reader are a write the library could
-  // not read, answered as an invalid value with the setting left as it stands and nothing told.
+  // The value is read whole before anything acts on it: one that is not canonical base64, one whose TLV does not decode and one whose Password Required
+  // entry is missing or empty are each a write HAP-NodeJS could not read, answered as an invalid value with the setting left as it stands and nothing told.
   private handlePasswordChange(value: string) {
     let password: string | undefined
     let passwordRequired: boolean
     try {
-      const objects = tlv.decode(Buffer.from(value, 'base64'))
+      const objects = tlv.decode(tlv.decodeCanonicalBase64(value))
 
       password = objects[AccessControlTypes.PASSWORD]?.toString('utf8')
       passwordRequired = !!objects[AccessControlTypes.PASSWORD_REQUIRED].readUInt8(0)

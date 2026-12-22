@@ -90,6 +90,58 @@ describe('RemoteController', () => {
       expect(decodeTargetIdentifiers(await writeTargetControl(controller, Operation.LIST))).toEqual([1, 2])
     })
 
+    // Each integer that takes more bytes than the list writes it in has a byte past them set.
+    it.each([
+      {
+        name: 'in fewer bytes than the list takes',
+        identifier: '010203',
+        category: '18',
+        buttonType: '01',
+        expected: { targetIdentifier: 0x030201, targetCategory: 0x18, buttonType: 0x01 },
+      },
+      {
+        name: 'in the bytes the list takes',
+        identifier: '01020304',
+        category: '1801',
+        buttonType: '0101',
+        expected: { targetIdentifier: 0x04030201, targetCategory: 0x0118, buttonType: 0x0101 },
+      },
+      {
+        name: 'in more bytes than the list takes',
+        identifier: '0102030400000001',
+        category: '18000100',
+        buttonType: '01000100',
+        expected: { targetIdentifier: 0x04030201, targetCategory: 0x18, buttonType: 0x01 },
+      },
+    ])('should keep a target whose integers are written $name, answer a later add and restore it', async ({ identifier, category, buttonType, expected }) => {
+      const controller = createController()
+      const restored = createController()
+      const later = 0x7F000000
+
+      await writeTargetControl(controller, Operation.ADD, tlv.encode(
+        0x01, Buffer.from(identifier, 'hex'),
+        0x02, 'Living Room',
+        0x03, Buffer.from(category, 'hex'),
+        0x04, tlv.encode(0x01, 101, 0x02, Buffer.from(buttonType, 'hex')),
+      ))
+
+      const response = await writeTargetControl(controller, Operation.ADD, targetTLV(later, 'Bedroom', [
+        buttonTLV(101, 1),
+      ]))
+
+      restored.deserialize(JSON.parse(JSON.stringify(controller.serialize())))
+
+      expect(decodeTargetIdentifiers(response)).toEqual([expected.targetIdentifier, later])
+      expect(await writeTargetControl(restored, Operation.LIST)).toBe(response)
+      expect(restored.serialize()?.targetConfigurations[expected.targetIdentifier]).toMatchObject({
+        targetIdentifier: expected.targetIdentifier,
+        targetCategory: expected.targetCategory,
+        buttonConfiguration: {
+          101: { buttonType: expected.buttonType },
+        },
+      })
+    })
+
     it('should refuse a new target without a name and keep working afterwards', async () => {
       const controller = createController()
       const stateChange = vi.fn()
@@ -241,6 +293,77 @@ describe('RemoteController', () => {
           ],
         ],
       ])
+    })
+
+    // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
+    describe.each<[string, (value: string) => string]>([
+      [
+        'without its padding',
+        value => value.replace(/=+$/, ''),
+      ],
+      [
+        'followed by a line feed',
+        value => `${value}\n`,
+      ],
+      [
+        'behind a space',
+        value => ` ${value}`,
+      ],
+    ])('in base64 %s', (_, rewritten) => {
+      it('answers a target control add as an invalid value, with no target kept and one warning', async () => {
+        const { accessory, controller } = servedRemote()
+        // @ts-expect-error: private access
+        const characteristic = controller.targetControlManagementService!.getCharacteristic(Characteristic.TargetControlList)
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const value = tlv.encode(0x01, Operation.ADD, 0x02, targetTLV(1, 'Living Room', [
+          buttonTLV(101, 1),
+        ])).toString('base64')
+
+        expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect([
+          controller.isConfigured(1),
+          controller.serialize(),
+          warn.mock.calls,
+        ]).toEqual([
+          false,
+          undefined,
+          [
+            [
+              unreadableWriteSentence('Remote', characteristic.displayName),
+            ],
+          ],
+        ])
+      })
+
+      it('answers a selected audio configuration write as an invalid value, with the selection as it stood and one warning', async () => {
+        const { accessory, controller } = servedRemote()
+        // @ts-expect-error: private access
+        const characteristic = controller.audioStreamManagementService!.getCharacteristic(Characteristic.SelectedAudioStreamConfiguration)
+        // @ts-expect-error: private access
+        const before: string = controller.selectedAudioConfigurationString
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        // A selection of two channels, where the remote holds one of one channel.
+        const value = tlv.encode(0x01, tlv.encode(0x01, 0x03, 0x02, tlv.encode(0x01, 2, 0x02, 0x00, 0x03, 0x01, 0x04, 20))).toString('base64')
+
+        expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect([
+          // @ts-expect-error: private access
+          controller.selectedAudioConfigurationString,
+          // @ts-expect-error: private access
+          controller.selectedAudioConfiguration.parameters.channels,
+          characteristic.value,
+          warn.mock.calls,
+        ]).toEqual([
+          before,
+          1,
+          before,
+          [
+            [
+              unreadableWriteSentence('Remote', characteristic.displayName),
+            ],
+          ],
+        ])
+      })
     })
 
     it('answers a target control add whose button carries an empty Button ID as an invalid value, with the new target not configured, the first kept, a '

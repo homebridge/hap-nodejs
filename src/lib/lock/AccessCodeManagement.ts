@@ -563,12 +563,13 @@ export class AccessCodeManagement extends EventEmitter {
   }
 
   /**
-   * Reads a write: the operation as far as it can be read, and its requests, or none where the write cannot be read.
+   * Reads a write: the operation as far as it can be read, and its requests, or none where the write cannot be read. A value that is not canonical
+   * base64 yields no operation and no requests.
    */
   private decodeWrite(value: string): { operation?: number, requests?: AccessCodeRequest[] } {
     let operation: number | undefined
     try {
-      const objects = tlv.decodeWithLists(Buffer.from(value, 'base64'))
+      const objects = tlv.decodeWithLists(tlv.decodeCanonicalBase64(value))
       const operationData = objects[AccessCodeControlTypes.OPERATION_TYPE] as Buffer | undefined
       operation = operationData
         ? tlv.readVariableUIntLE(operationData)

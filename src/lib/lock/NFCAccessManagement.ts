@@ -322,7 +322,7 @@ export class NFCAccessManagement extends EventEmitter {
     const before = JSON.stringify(this.state)
 
     try {
-      const objects = tlv.decodeWithLists(Buffer.from(value, 'base64'))
+      const objects = tlv.decodeWithLists(tlv.decodeCanonicalBase64(value))
       const operationData = objects[NFCAccessControlTypes.OPERATION_TYPE] as Buffer | undefined
       const operation = operationData
         ? tlv.readVariableUIntLE(operationData)
@@ -352,7 +352,7 @@ export class NFCAccessManagement extends EventEmitter {
         ?? answer(NFCAccessControlTypes.ISSUER_KEY_REQUEST, NFCAccessControlTypes.ISSUER_KEY_RESPONSE, fields => this.handleIssuerKey(operation, fields))
         ?? Buffer.alloc(0)
     } catch {
-      // a value which cannot be read is answered with nothing, as an unknown request is
+      // a value which cannot be read, one that is not canonical base64 among them, is answered with nothing, as an unknown request is
     }
 
     if (JSON.stringify(this.state) !== before) {

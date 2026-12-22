@@ -1304,6 +1304,27 @@ describe('camera controller characterization', () => {
       expect(state.operatingMode!.homeKitCameraActive).toBe(false)
       expect(state.recordingManagement!.selectedConfiguration).toBeUndefined()
     })
+
+    // A write of this text is refused as one that is not canonical base64, and a restore reads it as it was stored.
+    it('restores a stored selected configuration in base64 without its padding, its recording left on', () => {
+      const configuration = vi.spyOn(MockDelegate.prototype, 'updateRecordingConfiguration')
+      const selectedConfiguration = SELECTED_CONFIGURATION.replace(/=+$/, '')
+      const stored = storedState()
+      const { state, warnings } = restoredOver({
+        ...stored,
+        operatingMode: { ...stored.operatingMode!, recordingActive: true },
+        recordingManagement: { ...stored.recordingManagement!, selectedConfiguration },
+      })
+
+      expect(warnings).toEqual([])
+      expect(state.operatingMode!.recordingActive).toBe(true)
+      expect(state.recordingManagement!.selectedConfiguration).toBe(selectedConfiguration)
+      expect(configuration.mock.calls).toEqual([
+        [
+          expect.objectContaining({ prebufferLength: 4000 }),
+        ],
+      ])
+    })
   })
 
   describe('reset and unpair', () => {

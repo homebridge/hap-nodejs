@@ -386,6 +386,265 @@ describe('RTPStreamManagement', () => {
         accessory.removeController(camera)
       }
     })
+
+    // Node's decoder reads each value below as the start it was made from, which leaves the canonical check alone to refuse it. That start, written as it
+    // was made once the refusal is answered, reaches the delegate, which tells that the refusal left the session standing.
+    it.each<[string, (start: string) => string]>([
+      [
+        'without its padding',
+        start => start.replace(/=+$/, ''),
+      ],
+      [
+        'with a line break in it',
+        start => `${start.slice(0, 76)}\n${start.slice(76)}`,
+      ],
+    ])('should refuse a start in base64 %s, written as a hub does on a session whose endpoints are set up, as an invalid value with one warning of '
+      + 'HAP-NodeJS\'s, nothing reaching the delegate and the session taking the start in canonical base64 after it', async (_, rewritten) => {
+      const accessory = new Accessory('Camera', uuid.generate('rtp stream management canonical'))
+      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const start = selectedConfiguration(SESSION, START_SESSION, {
+        0x02: START_VIDEO_PARAMETERS,
+        0x03: START_AUDIO_PARAMETERS,
+      })
+
+      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      accessory.configureController(camera)
+
+      const service = camera.streamManagements[0].getService()
+      const characteristic = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration)
+
+      try {
+        expect(await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv())).toBe(HAPStatus.SUCCESS)
+
+        const requests = recordStreamRequests()
+        const before = await characteristic.handleGetRequest()
+
+        expect(await hubWrite(accessory, characteristic, rewritten(start))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect(requests).toEqual([])
+        expect(await characteristic.handleGetRequest()).toBe(before)
+
+        expect(await hubWrite(accessory, characteristic, start)).toBe(HAPStatus.SUCCESS)
+        expect(requests).toEqual([`start:${SESSION}`])
+        expect(warn.mock.calls).toEqual([
+          [
+            unreadableWriteSentence('Camera', characteristic.displayName),
+          ],
+        ])
+      } finally {
+        warn.mockRestore()
+        vi.restoreAllMocks()
+        accessory.removeController(camera)
+      }
+    })
+  })
+
+  // Each integer of a start and of a reconfigure is written as its row's hex, and every other entry in one form. An integer that takes more bytes than its
+  // table gives has a byte past them set. Each SSRC of the full width has its highest bit set, which a signed read answers as a negative number.
+  describe('the widths of a selected stream configuration\'s integers', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    const FEWER_BYTES = {
+      width: 'f0',
+      height: '87',
+      videoSSRC: '010203',
+      videoBitrate: '84',
+      mtu: 'fa',
+      audioSSRC: '0506',
+      audioBitrate: '18',
+    }
+    const TABLE_BYTES = {
+      width: '0005',
+      height: 'd002',
+      videoSSRC: '010203f4',
+      videoBitrate: '2c01',
+      mtu: '6205',
+      audioSSRC: '050607f8',
+      audioBitrate: '9001',
+    }
+    const MORE_BYTES = {
+      width: '00050001',
+      height: 'd0020001',
+      videoSSRC: '010203f400000001',
+      videoBitrate: '2c010001',
+      mtu: '62050001',
+      audioSSRC: '050607f800000001',
+      audioBitrate: '90010001',
+    }
+    const TABLE_VALUES = {
+      width: 1280,
+      height: 720,
+      videoSSRC: 0xF4030201,
+      videoBitrate: 300,
+      mtu: 1378,
+      audioSSRC: 0xF8070605,
+      audioBitrate: 400,
+    }
+    const FORMS = [
+      {
+        form: 'in fewer bytes than their tables give',
+        integers: FEWER_BYTES,
+        expected: {
+          width: 240,
+          height: 135,
+          videoSSRC: 0x030201,
+          videoBitrate: 132,
+          mtu: 250,
+          audioSSRC: 0x0605,
+          audioBitrate: 24,
+        },
+      },
+      { form: 'in the bytes their tables give', integers: TABLE_BYTES, expected: TABLE_VALUES },
+      { form: 'in more bytes than their tables give', integers: MORE_BYTES, expected: TABLE_VALUES },
+    ]
+    type Integers = typeof TABLE_BYTES
+
+    const INTERVAL = tlv.writeFloat32LE(0.5)
+    const SHORT_INTERVAL = INTERVAL.subarray(2)
+
+    function attributes({ width, height }: Integers): Buffer {
+      return tlv.encode(0x01, Buffer.from(width, 'hex'), 0x02, Buffer.from(height, 'hex'), 0x03, 30)
+    }
+
+    function start(integers: Integers, videoInterval = INTERVAL, audioInterval = INTERVAL): string {
+      return selectedConfiguration(SESSION, START_SESSION, {
+        0x02: tlv.encode(
+          0x01, 0x00,
+          0x02, tlv.encode(0x01, 0x00, 0x02, 0x00, 0x03, 0x00),
+          0x03, attributes(integers),
+          0x04, tlv.encode(
+            0x01, 99,
+            0x02, Buffer.from(integers.videoSSRC, 'hex'),
+            0x03, Buffer.from(integers.videoBitrate, 'hex'),
+            0x04, videoInterval,
+            0x05, Buffer.from(integers.mtu, 'hex'),
+          ),
+        ),
+        0x03: tlv.encode(
+          0x01, 0x03,
+          0x02, tlv.encode(0x01, 1, 0x02, 0x00, 0x03, 0x01, 0x04, 20),
+          0x03, tlv.encode(
+            0x01, 110,
+            0x02, Buffer.from(integers.audioSSRC, 'hex'),
+            0x03, Buffer.from(integers.audioBitrate, 'hex'),
+            0x04, audioInterval,
+            0x06, 13,
+          ),
+          0x04, 0x00,
+        ),
+      })
+    }
+
+    function reconfigure(integers: Integers, interval = INTERVAL): string {
+      return selectedConfiguration(SESSION, RECONFIGURE_SESSION, {
+        0x02: tlv.encode(0x03, attributes(integers), 0x04, tlv.encode(0x03, Buffer.from(integers.videoBitrate, 'hex'), 0x04, interval)),
+      })
+    }
+
+    // Writes each value as a hub does, in turn, on a session whose endpoints are set up: the status of each write, and the requests the delegate heard.
+    async function written(...values: string[]): Promise<{ statuses: HAPStatus[], requests: StreamingRequest[] }> {
+      const accessory = new Accessory('Camera', uuid.generate('rtp stream management widths'))
+      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions))
+      const requests: StreamingRequest[] = []
+      const statuses: HAPStatus[] = []
+
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(prepareOk as () => void)
+      vi.spyOn(MockDelegate.prototype, 'handleStreamRequest').mockImplementation(((request: StreamingRequest, callback: StreamRequestCallback) => {
+        requests.push(request)
+        callback()
+      }) as () => void)
+      accessory.configureController(camera)
+
+      const service = camera.streamManagements[0].getService()
+
+      await hubWrite(accessory, service.getCharacteristic(Characteristic.SetupEndpoints), buildSetupEndpointsTlv())
+      for (const value of values) {
+        statuses.push(await hubWrite(accessory, service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration), value))
+      }
+
+      // The camera's removal stops a session that still stands, and that stop answers no write.
+      const heard = [...requests]
+
+      accessory.removeController(camera)
+
+      return { statuses, requests: heard }
+    }
+
+    it.each(FORMS)('should start a stream whose integers are written $form, handing the delegate the value of each', async ({ integers, expected }) => {
+      const { statuses, requests } = await written(start(integers))
+
+      expect(statuses).toEqual([HAPStatus.SUCCESS])
+      expect(requests).toMatchObject([
+        {
+          type: StreamRequestTypes.START,
+          video: {
+            width: expected.width,
+            height: expected.height,
+            ssrc: expected.videoSSRC,
+            max_bit_rate: expected.videoBitrate,
+            rtcp_interval: 0.5,
+            mtu: expected.mtu,
+          },
+          audio: {
+            ssrc: expected.audioSSRC,
+            max_bit_rate: expected.audioBitrate,
+            rtcp_interval: 0.5,
+          },
+        },
+      ])
+    })
+
+    it.each(FORMS)('should reconfigure a stream whose integers are written $form, handing the delegate the value of each', async ({ integers, expected }) => {
+      const { statuses, requests } = await written(start(TABLE_BYTES), reconfigure(integers))
+
+      expect(statuses).toEqual([HAPStatus.SUCCESS, HAPStatus.SUCCESS])
+      expect(requests).toMatchObject([
+        { type: StreamRequestTypes.START },
+        {
+          type: StreamRequestTypes.RECONFIGURE,
+          video: {
+            width: expected.width,
+            height: expected.height,
+            max_bit_rate: expected.videoBitrate,
+            rtcp_interval: 0.5,
+          },
+        },
+      ])
+    })
+
+    // A float always takes four bytes, which leaves a shorter one unreadable where a short integer is read.
+    it.each([
+      {
+        interval: 'the video of a start',
+        values: [
+          start(TABLE_BYTES, SHORT_INTERVAL),
+        ],
+        heard: [StreamRequestTypes.STOP],
+      },
+      {
+        interval: 'the audio of a start',
+        values: [
+          start(TABLE_BYTES, INTERVAL, SHORT_INTERVAL),
+        ],
+        heard: [StreamRequestTypes.STOP],
+      },
+      {
+        interval: 'the video of a reconfigure',
+        values: [
+          start(TABLE_BYTES),
+          reconfigure(TABLE_BYTES, SHORT_INTERVAL),
+        ],
+        heard: [StreamRequestTypes.START, StreamRequestTypes.STOP],
+      },
+    ])('should refuse a Min RTCP Interval of two bytes for $interval as an invalid value', async ({ values, heard }) => {
+      const { statuses, requests } = await written(...values)
+
+      expect(statuses.at(-1)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(requests.map(request => request.type)).toEqual(heard)
+    })
   })
 
   describe('debug output', () => {
