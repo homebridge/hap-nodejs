@@ -2,8 +2,7 @@ import type * as werift from 'werift'
 
 import type * as loader from './werift.js'
 
-import createDebug from 'debug'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { settle } from '../../../test-utils/settle.js'
 
@@ -12,23 +11,24 @@ const WERIFT_DEBUG_NAME = 'HAP-NodeJS:Camera:WebRTC:werift'
 // A werift namespace of each form werift names its loggers in.
 const WERIFT_NAMESPACES = ['werift:packages/webrtc/src/peerConnection.ts', 'werift-ice : packages/ice/src/ice.ts : log']
 
-// The loader of a fresh module graph, which means a row's first load is the first the loader has made.
-async function freshLoader(): Promise<typeof loader> {
+// The loader of a fresh module graph, which means a row's first load is the first the loader has made. The graph reads the debug setting the row gives as it
+// loads, and none where the row gives none, whatever the shell that runs the suite holds.
+async function freshLoader(setting?: string): Promise<typeof loader> {
   vi.resetModules()
+  vi.stubEnv('DEBUG', setting)
 
   return await import('./werift.js')
 }
 
-// The debug package's namespaces as the row found them, restored after it, since a row turns the library's werift debug name on.
-let debugNamespaces: string
+// Whether the graph loaded last reads the library's werift debug name as on.
+async function nameEnabled(): Promise<boolean> {
+  const { debugNameEnabled } = await import('../../util/debug.js')
 
-beforeEach(() => {
-  debugNamespaces = createDebug.disable()
-  createDebug.enable(debugNamespaces)
-})
+  return debugNameEnabled(WERIFT_DEBUG_NAME)
+}
 
 afterEach(async () => {
-  createDebug.enable(debugNamespaces)
+  vi.unstubAllEnvs()
   vi.doUnmock('werift')
   vi.restoreAllMocks()
 
@@ -64,17 +64,16 @@ describe('loadWerift', () => {
     const { loadWerift } = await freshLoader()
     await loadWerift()
 
-    expect(createDebug.enabled(WERIFT_DEBUG_NAME)).toBe(false)
+    expect(await nameEnabled()).toBe(false)
     expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([false, false])
   })
 
   it('turns every werift namespace on as it loads while the library\'s werift debug name is on', async () => {
     const { debug } = await vi.importActual<typeof werift>('werift')
-    createDebug.enable(WERIFT_DEBUG_NAME)
 
     expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([false, false])
 
-    const { loadWerift } = await freshLoader()
+    const { loadWerift } = await freshLoader(WERIFT_DEBUG_NAME)
     await loadWerift()
 
     expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([true, true])
@@ -82,13 +81,14 @@ describe('loadWerift', () => {
 
   it('leaves werift\'s own output off as it loads while the debug setting is *, which covers the library\'s werift debug name', async () => {
     const { debug } = await vi.importActual<typeof werift>('werift')
-    createDebug.enable('*')
 
-    expect(createDebug.enabled(WERIFT_DEBUG_NAME)).toBe(true)
+    // werift reads the same setting as it evaluates, which turns its output on under a *.
+    debug.enable('*')
 
-    const { loadWerift } = await freshLoader()
+    const { loadWerift } = await freshLoader('*')
     await loadWerift()
 
+    expect(await nameEnabled()).toBe(true)
     expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([false, false])
   })
 
@@ -97,13 +97,10 @@ describe('loadWerift', () => {
     const { debug } = await vi.importActual<typeof werift>('werift')
 
     for (const pattern of ['HAP-NodeJS:*', 'HAP-NodeJS:Camera:WebRTC*']) {
-      createDebug.enable(pattern)
-
-      expect(createDebug.enabled(WERIFT_DEBUG_NAME)).toBe(true)
-
-      const { loadWerift } = await freshLoader()
+      const { loadWerift } = await freshLoader(pattern)
       await loadWerift()
 
+      expect(await nameEnabled()).toBe(true)
       expect({
         enabled: WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace)),
         pattern,
@@ -116,9 +113,7 @@ describe('loadWerift', () => {
 
   it('turns every werift namespace on as it loads while the library\'s werift debug name is listed beside another entry', async () => {
     const { debug } = await vi.importActual<typeof werift>('werift')
-    createDebug.enable(`HAP-NodeJS:Camera:MultiTier,${WERIFT_DEBUG_NAME}`)
-
-    const { loadWerift } = await freshLoader()
+    const { loadWerift } = await freshLoader(`HAP-NodeJS:Camera:MultiTier,${WERIFT_DEBUG_NAME}`)
     await loadWerift()
 
     expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([true, true])
@@ -127,18 +122,11 @@ describe('loadWerift', () => {
   it('leaves werift\'s own output off as it loads while the library\'s werift debug name is listed and skipped', async () => {
     const { debug } = await vi.importActual<typeof werift>('werift')
     debug.enable('werift*')
-    createDebug.enable(`${WERIFT_DEBUG_NAME},-${WERIFT_DEBUG_NAME}`)
 
-    const { loadWerift } = await freshLoader()
+    const { loadWerift } = await freshLoader(`${WERIFT_DEBUG_NAME},-${WERIFT_DEBUG_NAME}`)
     await loadWerift()
 
     expect(WERIFT_NAMESPACES.map(namespace => debug.enabled(namespace))).toEqual([false, false])
-  })
-
-  it('finds each entry of a debug setting as written in the debug package\'s names, which the loader reads its werift debug name from', () => {
-    createDebug.enable(`HAP-NodeJS:*, ${WERIFT_DEBUG_NAME},-HAP-NodeJS:Camera:MultiTier`)
-
-    expect(createDebug.names).toEqual(['HAP-NodeJS:*', WERIFT_DEBUG_NAME])
   })
 
   it('reads werift\'s named exports alone, never a default export', async () => {

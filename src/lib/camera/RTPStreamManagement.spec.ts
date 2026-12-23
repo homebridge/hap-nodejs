@@ -5,9 +5,7 @@ import type { HAPConnection } from '../util/eventedhttp.js'
 import type { CameraStreamingOptions, PrepareStreamRequest, PrepareStreamResponse, StreamingRequest } from './RTPStreamManagement.js'
 
 import { Buffer } from 'node:buffer'
-import { format } from 'node:util'
 
-import createDebug from 'debug'
 import tweetnacl from 'tweetnacl'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -24,6 +22,7 @@ import {
   SETUP_ENDPOINTS_HUB_REQUEST,
   SETUP_ENDPOINTS_NARROW_PORTS,
 } from '../../test-utils/cameraFixtures.js'
+import { captureDebug } from '../../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { PairVerifyClient } from '../../test-utils/PairVerifyClient.js'
@@ -675,12 +674,8 @@ describe('RTPStreamManagement', () => {
         },
       })
 
-      const namespaces = createDebug.disable()
-      createDebug.enable('HAP-NodeJS:Camera:RTPStreamManagement')
-      const lines: string[] = []
-      const log = vi.spyOn(createDebug, 'log').mockImplementation((...args: unknown[]) => {
-        lines.push(format(...args))
-      })
+      const lines = captureDebug('HAP-NodeJS:Camera:RTPStreamManagement')
+
       try {
         // @ts-expect-error: private method access
         rtp.handleSetupEndpoints(request, vi.fn(), buildMockConnection())
@@ -701,8 +696,6 @@ describe('RTPStreamManagement', () => {
         }
         expect(output).not.toContain('<Buffer')
       } finally {
-        log.mockRestore()
-        createDebug.enable(namespaces)
         vi.restoreAllMocks()
         controller.handleFactoryReset()
       }
@@ -720,12 +713,8 @@ describe('RTPStreamManagement', () => {
       vi.spyOn(MockDelegate.prototype, 'prepareStream').mockImplementation(() => undefined)
 
       const value = buildSetupEndpointsTlv()
-      const namespaces = createDebug.disable()
-      createDebug.enable('HAP-NodeJS:*')
-      const lines: string[] = []
-      const log = vi.spyOn(createDebug, 'log').mockImplementation((...args: unknown[]) => {
-        lines.push(format(...args))
-      })
+      const lines = captureDebug('HAP-NodeJS:*')
+
       try {
         // @ts-expect-error: private method access
         accessory.handleSetCharacteristics(buildMockConnection(), {
@@ -739,8 +728,6 @@ describe('RTPStreamManagement', () => {
         expect(output).toContain('Processing characteristic set') // the lines were written
         expect(output).not.toContain(value)
       } finally {
-        log.mockRestore()
-        createDebug.enable(namespaces)
         vi.restoreAllMocks()
         controller.handleFactoryReset()
       }
@@ -1353,21 +1340,9 @@ describe('RTPStreamManagement', () => {
     })
 
     it('logs the length of each key and salt and never their bytes', async () => {
-      const previousNamespaces = createDebug.disable()
-      const originalLog = createDebug.log
-      const messages: string[] = []
+      const messages = captureDebug('HAP-NodeJS:Camera:RTPStreamManagement')
 
-      createDebug.enable('HAP-NodeJS:Camera:RTPStreamManagement')
-      createDebug.log = (...args: unknown[]) => {
-        messages.push(format(...args))
-      }
-
-      try {
-        await writeSetupEndpoints(SETUP_ENDPOINTS_HUB_REQUEST)
-      } finally {
-        createDebug.log = originalLog
-        createDebug.enable(previousNamespaces)
-      }
+      await writeSetupEndpoints(SETUP_ENDPOINTS_HUB_REQUEST)
 
       const output = messages.join('\n')
       expect(output).not.toContain('<Buffer')
@@ -1949,7 +1924,6 @@ describe('RTPStreamManagement', () => {
     let requests: string[]
     let error: MockInstance
     let lines: string[]
-    let namespaces: string
 
     beforeEach(() => {
       vi.useFakeTimers()
@@ -1959,17 +1933,11 @@ describe('RTPStreamManagement', () => {
       rtp = controller.streamManagements[0]
       requests = recordStreamRequests()
       error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      namespaces = createDebug.disable()
-      createDebug.enable('HAP-NodeJS:Camera:RTPStreamManagement')
-      lines = []
-      vi.spyOn(createDebug, 'log').mockImplementation((...args: unknown[]) => {
-        lines.push(format(...args))
-      })
+      lines = captureDebug('HAP-NodeJS:Camera:RTPStreamManagement')
     })
 
     afterEach(() => {
       vi.restoreAllMocks()
-      createDebug.enable(namespaces)
       controller.handleFactoryReset()
       vi.useRealTimers()
     })
@@ -2001,6 +1969,7 @@ describe('RTPStreamManagement', () => {
           expect.stringContaining('CameraStreamingDelegate failed to prepare a stream: Error: The camera is offline.'),
         ],
       ])
+      expect(lines).toContainEqual(expect.stringContaining('ControllerAddress:'))
       expect(lines.filter(line => line.includes('RTP proxy setup failed'))).toEqual([])
       expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
       expect(rtp.sessionIdentifier).toBeUndefined()

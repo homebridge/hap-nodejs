@@ -12,12 +12,11 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import net from 'node:net'
 
-import createDebug from 'debug'
-
 import { Access, Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { CameraController } from '../controller/CameraController.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { debugLines } from '../util/debug.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
@@ -46,7 +45,7 @@ import {
   VideoAttributesTypes,
 } from './videoCodecConfiguration.js'
 
-const debug = createDebug('HAP-NodeJS:Camera:RTPStreamManagement')
+const debug = debugLines('HAP-NodeJS:Camera:RTPStreamManagement')
 
 // The start of every stream's key in the camera's service map, which the stream's index ends.
 const SERVICE_KEY_PREFIX = 'streamManagement'

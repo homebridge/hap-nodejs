@@ -25,8 +25,6 @@ import assert from 'node:assert'
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 
-import createDebug from 'debug'
-
 import {
   ChangeReason,
   Characteristic,
@@ -34,6 +32,7 @@ import {
 } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { ColorUtils } from '../util/color-utils.js'
+import { debugLines } from '../util/debug.js'
 import { errorMessage, errorStack } from '../util/errors.js'
 import { guardedEventNotification, guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
@@ -45,7 +44,7 @@ import {
   DefaultControllerType,
 } from './Controller.js'
 
-const debug = createDebug('HAP-NodeJS:Controller:TransitionControl')
+const debug = debugLines('HAP-NodeJS:Controller:TransitionControl')
 
 // lower bound for the update timer, an update interval of zero sent by the controller would otherwise result in a busy loop
 const MINIMUM_UPDATE_INTERVAL = 1000

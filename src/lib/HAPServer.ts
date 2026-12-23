@@ -21,9 +21,8 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { URL } from 'node:url'
 
-import createDebug from 'debug'
-
 import { consideredTrue, HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
+import { debugLines } from './util/debug.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { EventedHTTPServer, EventedHTTPServerEvent, HAPEncryption } from './util/eventedhttp.js'
 import * as hapCrypto from './util/hapCrypto.js'
@@ -31,7 +30,7 @@ import { once } from './util/once.js'
 import { SRPServer } from './util/srp.js'
 import * as tlv from './util/tlv.js'
 
-const debug = createDebug('HAP-NodeJS:HAPServer')
+const debug = debugLines('HAP-NodeJS:HAPServer')
 
 /**
  * TLV error codes for the `TLVValues.ERROR_CODE` field.

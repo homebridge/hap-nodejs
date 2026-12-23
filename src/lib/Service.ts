@@ -97,15 +97,14 @@ import type { HapStatusError } from './util/hapStatusError.js'
 import assert from 'node:assert'
 import { EventEmitter } from 'node:events'
 
-import createDebug from 'debug'
-
 import { CharacteristicWarningType } from './Accessory.js'
 import { Characteristic, CharacteristicEventTypes } from './Characteristic.js'
 import { checkName } from './util/checkName.js'
+import { debugLines } from './util/debug.js'
 import { printDeclarationWarning } from './util/declarationWarning.js'
 import { toShortForm } from './util/uuid.js'
 
-const debug = createDebug('HAP-NodeJS:Service')
+const debug = debugLines('HAP-NodeJS:Service')
 
 /**
  * HAP spec allows a maximum of 100 characteristics per service!

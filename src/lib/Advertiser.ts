@@ -13,13 +13,13 @@ import { EventEmitter } from 'node:events'
 import bonjour from '@homebridge/bonjour'
 import ciao, { ServiceEvent, ServiceType } from '@homebridge/ciao'
 import dbus, { variantValue } from 'dbus-native'
-import createDebug from 'debug'
 
 import { CommandQueue } from './util/commandQueue.js'
+import { debugLines } from './util/debug.js'
 import { errorStack } from './util/errors.js'
 import { PromiseTimeout } from './util/promise-utils.js'
 
-const debug = createDebug('HAP-NodeJS:Advertiser')
+const debug = debugLines('HAP-NodeJS:Advertiser')
 
 /**
  * This enum lists all bitmasks for all known status flags.

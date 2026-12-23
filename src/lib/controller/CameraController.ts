@@ -54,13 +54,10 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 
-import createDebug from 'debug'
-
 import { longestReach, TierBuffer } from '../camera/buffer/CameraBuffer.js'
 import { TierKeeper } from '../camera/buffer/TierKeeper.js'
 import { CAPABILITY_KEY_PREFIX } from '../camera/capabilityKeys.js'
 import { CameraReporter } from '../camera/diagnostics/CameraReporter.js'
-import { debugChannel } from '../camera/diagnostics/debugChannels.js'
 import { GlobalOperatingMode } from '../camera/GlobalOperatingMode.js'
 import {
   EventTriggerOption,
@@ -85,6 +82,7 @@ import { HAPStatus } from '../HAPServer.js'
 import { RecordingProvisioning } from '../model/RecordingProvisioning.js'
 import { Service } from '../Service.js'
 import { counted } from '../util/counted.js'
+import { debugChannel, debugLines } from '../util/debug.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
@@ -95,10 +93,10 @@ import { guardValues } from '../util/valueGuard.js'
 import { DefaultControllerType } from './Controller.js'
 import { dispatchEvent } from './eventDispatch.js'
 
-const debug = createDebug('HAP-NodeJS:Camera:Controller')
+const debug = debugLines('HAP-NodeJS:Camera:Controller')
 
-// The channel of a camera's debug events under the controller's debug name, which a camera with the capabilities block publishes on and a legacy camera,
-// whose lines the debug package writes under the same name, never does.
+// The channel of a camera's debug events under the controller's debug name, which a camera with the capabilities block publishes on. A legacy camera
+// publishes plain lines alone there.
 const CONTROLLER_DEBUG = debugChannel('HAP-NodeJS:Camera:Controller')
 
 // What the debug event of a start withdrawn as the camera goes out of service says became of it.
@@ -499,18 +497,23 @@ export interface CameraControllerLegacyOptions {
  * {@link cameraProblemsChannel} names, each by the UUID of the camera's accessory. Where that channel has no subscriber, the library prints the problem's
  * sentence at its level, opened by the camera's name in brackets, or bare while the camera holds no accessory yet. A problem raised while the camera
  * restores its saved state before its accessory hands it a context is held and reported once that context arrives, or bare at the end of that step where
- * none arrives. Every other line of its own is a debug event on the channel named exactly as its debug name, `HAP-NodeJS:Camera:Tier` among them, which
- * every camera shares: each event carries `accessoryUUID`, absent while the camera holds no accessory, `kind` and `sentence` by promise, and every field of
+ * none arrives.
+ *
+ * Every other line of its own is a debug event on the channel named exactly as its debug name, `HAP-NodeJS:Camera:Tier` among them, which every camera
+ * shares. An event's kind states what it carries, never the channel it arrives on, and every event carries `kind` and `sentence` by promise. The kind
+ * `line` is a plain line: its sentence is all it carries, and it never carries an `accessoryUUID`, whatever camera's work wrote it. Every other kind is a
+ * structured event with fields of its own. A camera's carries `accessoryUUID`, absent while the camera holds no accessory, and every field of
  * these events is promised too: `recording-ended` on `HAP-NodeJS:Camera:BufferRecorder` carries `dropped`, `outcome`, `seconds`, `segments`, `sensorUUID`,
  * `streamId` and `tierIds`, its `seconds` the length of the video in the segments it counts, the prebuffer among them where the camera keeps one, and
  * `reason`, the reason a hub named as it closed the recording, present only where a hub's close ended it, and `clip-finalized` on
  * `HAP-NodeJS:Camera:CMAFRecording` carries `clipID`, `seconds` and `segments`, its `seconds` the durations its media playlist states for the segments it
- * uploaded, summed. A sentence's wording is never a promise, and every other event's kind and details are free to change in any release. The library
- * prints each event's sentence under the debug name it is published on, where the DEBUG setting named that name as the library loaded. A subscriber on
- * such a channel is called inside the library's own work as each event is published, as {@link cameraProblemsChannel} states of a camera's problems
- * channel: it must not call back into the camera, and a throw from it is an uncaught exception, which ends a Homebridge bridge. The recording
- * management's lines that every camera writes, a recording stream's and those under `HAP-NodeJS:HKSV` among them, reach the console and the debug
- * package as a camera without the block writes them.
+ * uploaded, summed. A sentence's wording is never a promise, and every other event's kind and details are free to change in any release.
+ *
+ * The library prints each event's sentence under the debug name it is published on, where the DEBUG setting named that name as the library loaded. A
+ * subscriber on such a channel is called inside the library's own work as each event is published, as {@link cameraProblemsChannel} states of a camera's
+ * problems channel: it must not call back into the camera, and a throw from it is an uncaught exception, which ends a Homebridge bridge. The recording
+ * management's debug lines that every camera writes, a recording stream's and those under `HAP-NodeJS:HKSV` among them, are events of the kind `line` on
+ * the channel of their own debug name, and the warnings and errors it writes for every camera alike go to the console.
  *
  * @group Camera
  */

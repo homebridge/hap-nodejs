@@ -6,7 +6,7 @@ import type { KeepingSink } from '../../../test-utils/talkbackSink.js'
 import type { LoopbackConnections } from '../../../test-utils/webRTCEngineFixtures.js'
 import type { ControllerAccessoryContext } from '../../controller/Controller.js'
 import type { AsyncDisposableStack } from '../../util/asyncDisposableStack.js'
-import type { CameraDebugEvent } from '../diagnostics/debugChannels.js'
+import type { DebugEvent } from '../../util/debug.js'
 import type { CameraProblem } from '../diagnostics/problems.js'
 import type * as packetRules from '../rtp/packetRules.js'
 import type { CameraTierUse, CameraVideoSensor, CameraVideoTier, MultiTierStreamingDelegate, SensorStreamTiers, Talker, TierStream } from '../StreamingOptions.js'
@@ -579,7 +579,7 @@ function startsTimed(delegate: ScriptedDelegate, refuses: (tierId: number, start
 
 // What the debug events captured tell of each stream's losses and returns, in the order told: each event's kind, its stream's medium and tier, and a
 // loss's kind.
-function streamLife(events: readonly CameraDebugEvent[]): Partial<Record<string, unknown>>[] {
+function streamLife(events: readonly DebugEvent[]): Partial<Record<string, unknown>>[] {
   return events.filter(({ kind }) => ['stream-lost', 'stream-returned'].includes(kind)).map(({ kind, loss, medium, tierId }) => ({
     kind,
     loss,

@@ -3,9 +3,9 @@ import type { Socket, SocketType } from 'node:dgram'
 import { Buffer } from 'node:buffer'
 import dgram from 'node:dgram'
 
-import createDebug from 'debug'
+import { debugLines } from '../util/debug.js'
 
-const debug = createDebug('HAP-NodeJS:Camera:RTPProxy')
+const debug = debugLines('HAP-NodeJS:Camera:RTPProxy')
 
 // once a socket is bound, errors (e.g. a send to an unreachable controller) are only logged.
 // a dgram socket without any error listener would crash the process.

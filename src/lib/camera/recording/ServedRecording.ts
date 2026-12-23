@@ -5,9 +5,9 @@ import type { Mp4SampleEntry, Mp4Track, Mp4TrackFragment } from '../mp4/mp4Boxes
 import type { RecorderLevel } from './BufferRecorder.js'
 import type { WrittenPacket } from './ProducerReferenceTimeWriter.js'
 
+import { debugChannel } from '../../util/debug.js'
 import { distance, ntpSpan } from '../../util/ntp.js'
 import { onAbort } from '../../util/onAbort.js'
-import { debugChannel } from '../diagnostics/debugChannels.js'
 
 const SERVED_RECORDING_DEBUG = debugChannel('HAP-NodeJS:Camera:ServedRecording')
 

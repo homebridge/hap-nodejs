@@ -1,8 +1,8 @@
 import type { CameraBufferEvent } from '../capabilities/cameraBuffer.js'
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
 
+import { debugChannel } from '../../util/debug.js'
 import { CameraBufferEventType, CMAFError } from '../capabilities/cameraBuffer.js'
-import { debugChannel } from '../diagnostics/debugChannels.js'
 
 const RECORDING_DEBUG = debugChannel('HAP-NodeJS:Camera:Recording')
 

@@ -11,9 +11,7 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import process from 'node:process'
 import { ReadableStream } from 'node:stream/web'
-import { format } from 'node:util'
 
-import createDebug from 'debug'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
@@ -30,7 +28,7 @@ import {
   SECOND_VIDEO_SENSOR,
 } from '../../test-utils/cameraFixtures.js'
 import { DataStreamClient } from '../../test-utils/dataStreamClient.js'
-import { captureDebug } from '../../test-utils/engineDebug.js'
+import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { initializationSegment, mediaFragment, skeletonPackets, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
 import { problemsOf, REPORTER_ACCESSORY_UUID } from '../../test-utils/reporterFixtures.js'
@@ -52,6 +50,7 @@ import {
 import { HAPStatus } from '../HAPServer.js'
 import { ControllerStorage } from '../model/ControllerStorage.js'
 import { Service, ServiceEventTypes } from '../Service.js'
+import { inspectInline } from '../util/debug.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import * as tlv from '../util/tlv.js'
 import * as uuid from '../util/uuid.js'
@@ -2472,33 +2471,18 @@ describe('RecordingManagement', () => {
 
     // The debug lines of the data stream server, whose dispatch reports a handler that throws, and of the recording management, which reports a failed
     // return of a closed recording.
-    const logged: string[] = []
-    let enabled: string
-    let log: (...args: unknown[]) => void
+    let logged: string[]
 
     beforeEach(() => {
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout'],
       })
       unhandled.length = 0
-      logged.length = 0
       process.on('unhandledRejection', collect)
-      enabled = createDebug.disable()
-      log = (createDebug as unknown as { log: typeof log }).log;
-      (createDebug as unknown as { log: typeof log }).log = (...args: unknown[]) => {
-        logged.push(format(...args))
-      }
-      createDebug.enable('HAP-NodeJS:DataStream:Server,HAP-NodeJS:Camera:RecordingManagement')
+      logged = captureDebug('HAP-NodeJS:DataStream:Server', 'HAP-NodeJS:Camera:RecordingManagement')
     })
 
     afterEach(() => {
-      (createDebug as unknown as { log: typeof log }).log = log
-      createDebug.disable()
-
-      if (enabled) {
-        createDebug.enable(enabled)
-      }
-
       process.off('unhandledRejection', collect)
       vi.useRealTimers()
       vi.restoreAllMocks()
@@ -2622,6 +2606,8 @@ describe('RecordingManagement', () => {
           [1, HDSProtocolSpecificErrorReason.NOT_ALLOWED],
           [1, undefined],
         ])
+        expect(logged).toContainEqual('[192.0.2.1] DataStream connection closed')
+        expect(logged).toContainEqual('[HDS 192.0.2.1] Received DATA_SEND CLOSE for streamId 1 with reason NORMAL')
         expect(logged.join('\n')).not.toContain('TypeError')
         expect(unhandled).toEqual([])
       })
@@ -2959,22 +2945,7 @@ describe('RecordingManagement', () => {
 
     it('refuses a recording open and a snapshot open as unexpected failures on a connection whose dataSend another handler holds, asking the recorder '
       + 'nothing and making no snapshot stream, with one debug line each', async () => {
-      const logged: string[] = []
-      const enabled = createDebug.disable()
-      const log = (createDebug as unknown as { log: (...args: unknown[]) => void }).log
-
-      ;(createDebug as unknown as { log: (...args: unknown[]) => void }).log = (...args: unknown[]) => {
-        logged.push(format(...args))
-      }
-      createDebug.enable('HAP-NodeJS:Camera:RecordingManagement')
-      onTestFinished(() => {
-        (createDebug as unknown as { log: (...args: unknown[]) => void }).log = log
-        createDebug.disable()
-
-        if (enabled) {
-          createDebug.enable(enabled)
-        }
-      })
+      const logged = captureDebug('HAP-NodeJS:Camera:RecordingManagement')
 
       const { management, snapshot } = snapshotCamera()
       const admit = vi.spyOn(management.delegate as BufferRecorder, 'admit')
@@ -3002,6 +2973,37 @@ describe('RecordingManagement', () => {
       expect(logged.filter(line => line.includes('as another handler holds'))).toEqual([
         expect.stringContaining('[HDS 192.0.2.1] Rejecting DATA_SEND OPEN of stream 1 as another handler holds the connection\'s dataSend.'),
         expect.stringContaining('[HDS 192.0.2.1] Rejecting DATA_SEND OPEN of stream 2 as another handler holds the connection\'s dataSend.'),
+      ])
+    })
+
+    it('publishes a recording\'s plain lines, each a kind and a sentence alone, and a snapshot\'s own event, naming its camera, side by side on the debug name '
+      + 'they share', async () => {
+      const { management } = snapshotCamera()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
+      const events = captureDebugEvents('HAP-NodeJS:Camera:RecordingManagement')
+
+      open(client)
+      await settle()
+      openSnapshot(client, 1)
+      await settle()
+
+      const sent = streamEvents(client, Topics.DATA, 1).map(({ endOfStream, packets: [{ data, metadata }] }) =>
+        `Sending DATA_SEND DATA for stream 1 with metadata: ${inspectInline(metadata)} and length ${data.length}; EoS: ${endOfStream}`)
+
+      expect(sent.length).toBeGreaterThan(0)
+      expect(events).toStrictEqual([
+        ...[
+          'HDS DATA_SEND Open with reason \'motion\'.',
+          'Sending DATA_SEND OPEN response for streamId 1',
+          ...sent,
+        ].map(text => ({ kind: 'line', sentence: `[HDS 192.0.2.1] ${text}` })),
+        {
+          accessoryUUID: NUMBERED_ACCESSORY_UUID,
+          kind: 'snapshot-open-busy',
+          remoteAddress: '192.0.2.1',
+          sentence: '[HDS 192.0.2.1] Rejecting DATA_SEND OPEN of snapshot stream 1 as the connection already runs a stream with that ID.',
+          streamId: 1,
+        },
       ])
     })
 
@@ -3604,23 +3606,7 @@ describe('RecordingManagement', () => {
     // A camera with the block that lists three sensors and records the first two, each through a recorder of its own whose recording runs until its
     // stream closes, with recording allowed unless the row says otherwise, and the lines its management's debug name prints.
     function twoRecorded(allowed = true): { logged: string[], management: RecordingManagement, recorders: RecordingDelegate[] } {
-      const logged: string[] = []
-      const enabled = createDebug.disable()
-      const log = (createDebug as unknown as { log: (...args: unknown[]) => void }).log
-
-      ;(createDebug as unknown as { log: (...args: unknown[]) => void }).log = (...args: unknown[]) => {
-        logged.push(format(...args))
-      }
-      createDebug.enable('HAP-NodeJS:Camera:RecordingManagement')
-      onTestFinished(() => {
-        (createDebug as unknown as { log: (...args: unknown[]) => void }).log = log
-        createDebug.disable()
-
-        if (enabled) {
-          createDebug.enable(enabled)
-        }
-      })
-
+      const logged = captureDebug('HAP-NodeJS:Camera:RecordingManagement')
       const { reporter } = problemsOf()
       const recorders = [FIRST, SECOND].map(() => recordingDelegate(async function* (_streamId, signal) {
         await aborted(signal!)

@@ -298,11 +298,10 @@ import assert from 'node:assert'
 import { EventEmitter } from 'node:events'
 import { inspect } from 'node:util'
 
-import createDebug from 'debug'
-
 import { CharacteristicWarningType } from './Accessory.js'
 import { HAPStatus } from './HAPServer.js'
 import { clone } from './util/clone.js'
+import { debugLines } from './util/debug.js'
 import { printDeclarationWarning } from './util/declarationWarning.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { HAPConnectionEvent } from './util/eventedhttp.js'
@@ -322,7 +321,7 @@ import { UnreadableWriteError } from './util/unreadableWriteError.js'
 import { BASE_UUID, toShortForm } from './util/uuid.js'
 import { lendGuardInstall } from './util/valueGuard.js'
 
-const debug = createDebug('HAP-NodeJS:Characteristic')
+const debug = debugLines('HAP-NodeJS:Characteristic')
 
 // The sentence a change listener's throw under a guarded update is reported under, in the words the read and write handlers' failures use.
 const CHANGE_LISTENER_FAILURE = 'Unhandled error thrown inside change listener for characteristic'

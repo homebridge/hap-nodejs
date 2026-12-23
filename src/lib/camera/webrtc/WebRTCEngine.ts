@@ -23,7 +23,7 @@ import { Buffer } from 'node:buffer'
 import { randomBytes } from 'node:crypto'
 
 import { counted } from '../../util/counted.js'
-import { inspectInline } from '../diagnostics/debugChannels.js'
+import { inspectInline } from '../../util/debug.js'
 import { FrameCutter } from '../rtp/FrameCutter.js'
 import { SessionTalkback } from '../session/SessionTalkback.js'
 import { TierStandingJoin, viewStreamEvents } from '../TierStandingJoin.js'

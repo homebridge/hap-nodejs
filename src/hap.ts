@@ -1,8 +1,7 @@
-import createDebug from 'debug'
-
 // only used as types, for the documentation namespace at the end of this file. The definitions themselves are loaded by the import of definitions/index.js below
 import * as Characteristics from './lib/definitions/CharacteristicDefinitions.js'
 import * as Services from './lib/definitions/ServiceDefinitions.js'
+import { debugLines } from './lib/util/debug.js'
 import { libraryVersion } from './lib/util/libraryVersion.js'
 
 import './lib/definitions/index.js'
@@ -58,7 +57,7 @@ export {
 export * as uuid from './lib/util/uuid.js'
 export * from './types.js'
 
-const debug = createDebug('HAP-NodeJS:Init')
+const debug = debugLines('HAP-NodeJS:Init')
 
 /**
  * This method can be used to retrieve the current running library version of the HAP-NodeJS framework.
