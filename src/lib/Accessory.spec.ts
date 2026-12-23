@@ -31,7 +31,6 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-import tweetnacl from 'tweetnacl'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
@@ -76,6 +75,7 @@ import { RecordingProvisioning } from './model/RecordingProvisioning.js'
 import { Service, ServiceEventTypes } from './Service.js'
 import { AccessControlManagement } from './tv/AccessControlManagement.js'
 import { EventedHTTPServer, HAPConnection, HAPConnectionEvent } from './util/eventedhttp.js'
+import { generateEd25519KeyPair } from './util/hapCrypto.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import { awaitEventOnce, PromiseTimeout } from './util/promise-utils.js'
 import * as uuid from './util/uuid.js'
@@ -5547,7 +5547,7 @@ describe('Accessory', () => {
     bridge?: Bridge,
   ): Promise<HAPHTTPClient[]> {
     const clients = pairings.map(({ permission, username }) => {
-      const keyPair = tweetnacl.sign.keyPair()
+      const keyPair = generateEd25519KeyPair()
 
       return {
         info: {

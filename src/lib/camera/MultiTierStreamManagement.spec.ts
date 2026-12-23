@@ -33,7 +33,6 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import dgram from 'node:dgram'
 
-import tweetnacl from 'tweetnacl'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
@@ -91,6 +90,7 @@ import { HDSProtocolError, HDSProtocolSpecificErrorReason } from '../datastream/
 import { HAPHTTPCode, HAPStatus } from '../HAPServer.js'
 import { AccessoryInfo, PermissionTypes } from '../model/AccessoryInfo.js'
 import { Service, ServiceEventTypes } from '../Service.js'
+import { generateEd25519KeyPair } from '../util/hapCrypto.js'
 import { awaitEventOnce } from '../util/promise-utils.js'
 import * as uuid from '../util/uuid.js'
 import { TierBuffer } from './buffer/CameraBuffer.js'
@@ -6323,7 +6323,7 @@ describe('multiTierStreamManagement', () => {
       accessoryInfo.pincode = '031-45-154'
       accessoryInfo.save = vi.fn()
 
-      const clientKeyPair = tweetnacl.sign.keyPair()
+      const clientKeyPair = generateEd25519KeyPair()
       clientInfo = {
         username: clientUsername,
         privateKey: Buffer.from(clientKeyPair.secretKey),

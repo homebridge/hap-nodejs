@@ -4,7 +4,6 @@ import type { HAPHTTPClient, HTTPResponse } from './HAPHTTPClient.js'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 
-import tweetnacl from 'tweetnacl'
 import { expect } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
@@ -151,12 +150,12 @@ export class PairSetupClient {
       clientInfo.publicKey,
     ])
 
-    const iOSDeviceSignature = tweetnacl.sign.detached(iOSDeviceInfo, clientInfo.privateKey)
+    const iOSDeviceSignature = hapCrypto.ed25519Sign(iOSDeviceInfo, clientInfo.privateKey)
 
     const subTLV_M5 = tlv.encode(
       TLVValues.IDENTIFIER, clientInfo.username,
       TLVValues.PUBLIC_KEY, clientInfo.publicKey,
-      TLVValues.SIGNATURE, Buffer.from(iOSDeviceSignature),
+      TLVValues.SIGNATURE, iOSDeviceSignature,
     )
 
     const sessionKey = hapCrypto.HKDF(
@@ -230,7 +229,7 @@ export class PairSetupClient {
     ])
 
     expect(
-      tweetnacl.sign.detached.verify(accessoryInfo, accessorySignature, accessoryLTPK),
+      hapCrypto.ed25519Verify(accessoryInfo, accessorySignature, accessoryLTPK),
     ).toEqual(true)
 
     return {

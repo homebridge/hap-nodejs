@@ -16,7 +16,6 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import net from 'node:net'
 
-import tweetnacl from 'tweetnacl'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
@@ -103,7 +102,7 @@ describe('HAPServer', () => {
     accessoryInfoPaired.pincode = ' 031-45-154'
     serverInfoPaired.publicKey = Buffer.from(accessoryInfoPaired.signPk)
 
-    const clientKeyPair = tweetnacl.sign.keyPair()
+    const clientKeyPair = hapCrypto.generateEd25519KeyPair()
     clientInfo.privateKey = Buffer.from(clientKeyPair.secretKey)
     clientInfo.publicKey = Buffer.from(clientKeyPair.publicKey)
     accessoryInfoPaired.addPairedClient(clientUsername, clientInfo.publicKey, PermissionTypes.ADMIN)

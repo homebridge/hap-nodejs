@@ -1,11 +1,8 @@
-import type { BoxKeyPair } from 'tweetnacl'
-
-import type { EncryptedData } from '../lib/util/hapCrypto.js'
+import type { Curve25519KeyPair, EncryptedData } from '../lib/util/hapCrypto.js'
 import type { HAPHTTPClient, HTTPResponse } from './HAPHTTPClient.js'
 
 import { Buffer } from 'node:buffer'
 
-import tweetnacl from 'tweetnacl'
 import { expect } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, TLVValues } from '../internal-types.js'
@@ -47,9 +44,9 @@ export interface PairVerifyClientInfo {
 export class PairVerifyClient {
   private readonly client: HAPHTTPClient
 
-  readonly ephemeralKeyPair: BoxKeyPair
+  readonly ephemeralKeyPair: Curve25519KeyPair
 
-  constructor(client: HAPHTTPClient, ephemeralKeyPair?: BoxKeyPair) {
+  constructor(client: HAPHTTPClient, ephemeralKeyPair?: Curve25519KeyPair) {
     this.client = client
 
     this.ephemeralKeyPair = ephemeralKeyPair ?? hapCrypto.generateCurve25519KeyPair()
@@ -156,7 +153,7 @@ export class PairVerifyClient {
     ])
 
     expect(
-      tweetnacl.sign.detached.verify(accessoryInfo, accessorySignature, serverInfo.publicKey),
+      hapCrypto.ed25519Verify(accessoryInfo, accessorySignature, serverInfo.publicKey),
     ).toBeTruthy()
 
     return {
@@ -175,9 +172,7 @@ export class PairVerifyClient {
     ])
 
     // step 8
-    const iOSDeviceSignature = Buffer.from(
-      tweetnacl.sign.detached(iOSDeviceInfo, clientInfo.privateKey),
-    )
+    const iOSDeviceSignature = hapCrypto.ed25519Sign(iOSDeviceInfo, clientInfo.privateKey)
 
     // step 9
     const plainTextTLV_M3 = tlv.encode(
