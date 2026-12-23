@@ -8,9 +8,9 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { detachedReporter, namedReporter, problemsOf, reporterContext } from '../../../test-utils/reporterFixtures.js'
 import { settle } from '../../../test-utils/settle.js'
+import { DEBUG_NAMES, LINE_KIND } from '../../util/debug.js'
 import * as uuid from '../../util/uuid.js'
 import { CameraReporter } from './CameraReporter.js'
-import { DEBUG_NAMES } from './debugChannels.js'
 import { cameraProblemsChannel } from './problems.js'
 
 // The synthetic cameras the rows report for, and the video sensor their problems name.
@@ -198,6 +198,19 @@ describe('cameraReporter', () => {
     expect(heard.map(published => Object.isFrozen(published))).toEqual([true, true, true])
     expect('accessoryUUID' in heard[2]).toBe(false)
     expect(build).toHaveBeenCalledTimes(3)
+  })
+
+  it('takes no event of the kind reserved for a plain line, which the types refuse of the reporter and of its writer', () => {
+    const debugChannel = channel(SPEC_CHANNEL)
+    const build = vi.fn<() => DebugBody>(() => ({ sentence: 'The synthetic tier ran past its peak.' }))
+    const reporter = namedReporter('Camera', CAMERA)
+
+    // @ts-expect-error: the kind is reserved for a plain line
+    reporter.debug(debugChannel, LINE_KIND, build)
+    // @ts-expect-error: the kind is reserved for a plain line
+    reporter.writer(debugChannel)(LINE_KIND, build)
+
+    expect(LINE_KIND).toBe('line')
   })
 
   it('keeps the context its reader answered at its retirement for every later report and its Name, whatever the reader answers after', () => {

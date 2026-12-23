@@ -8,9 +8,9 @@ import { X509Certificate } from 'node:crypto'
 import http2 from 'node:http2'
 
 import { AsyncDisposableStack } from '../../util/asyncDisposableStack.js'
+import { debugChannel } from '../../util/debug.js'
 import { onAbort } from '../../util/onAbort.js'
 import { CMAFError } from '../capabilities/cameraBuffer.js'
-import { debugChannel } from '../diagnostics/debugChannels.js'
 import { settleWithin } from '../session/settleWithin.js'
 
 const INGEST_DEBUG = debugChannel('HAP-NodeJS:Camera:Ingest')

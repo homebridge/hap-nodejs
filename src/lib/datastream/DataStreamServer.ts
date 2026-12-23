@@ -10,8 +10,7 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
 
-import createDebug from 'debug'
-
+import { debugLines } from '../util/debug.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
@@ -20,7 +19,7 @@ import { onAbort } from '../util/onAbort.js'
 import { callDelegate, callListeners, logDelegateFailure } from '../util/promise-utils.js'
 import { DataStreamParser, DataStreamReader, DataStreamWriter, Int64 } from './DataStreamParser.js'
 
-const debug = createDebug('HAP-NodeJS:DataStream:Server')
+const debug = debugLines('HAP-NodeJS:DataStream:Server')
 
 // A destroyed server answers every prepare it still holds, and every later one, with this message.
 const SERVER_DESTROYED_MESSAGE = 'The data stream server was destroyed.'

@@ -4,14 +4,13 @@ import type { ControllerIdentifier, SerializableController } from '../controller
 
 import util from 'node:util'
 
-import createDebug from 'debug'
-
+import { debugLines } from '../util/debug.js'
 import { errorMessage, errorStack } from '../util/errors.js'
 import { callFactoryReset } from '../util/promise-utils.js'
 import { HAPStorage } from './HAPStorage.js'
 
-const debug = createDebug('HAP-NodeJS:ControllerStorage')
-const hksvDebug = createDebug('HAP-NodeJS:HKSV')
+const debug = debugLines('HAP-NodeJS:ControllerStorage')
+const hksvDebug = debugLines('HAP-NodeJS:HKSV')
 
 interface StorageLayout {
   accessories: Record<string, StoredControllerData[]> // indexed by accessory UUID

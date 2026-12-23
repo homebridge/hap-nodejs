@@ -16,11 +16,11 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import net from 'node:net'
 
-import createDebug from 'debug'
 import tweetnacl from 'tweetnacl'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
+import { captureDebug } from '../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { PairSetupClient } from '../test-utils/PairSetupClient.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
@@ -691,30 +691,19 @@ describe('HAPServer', () => {
   })
 
   describe('error argument in pairing debug logs', () => {
-    let originalEnable: string
-    let originalLog: (...args: unknown[]) => void
-    let captured: unknown[][]
+    // Each debug line the server writes during a row.
+    let captured: string[]
+
+    // The message of the error a payload of zeros raises where its tag is checked. Node words it, which is why a row reads it from the check itself.
+    let refusal: string
 
     beforeEach(() => {
-      captured = []
-      // createDebug.disable() returns the namespaces it just disabled, so we
-      // can faithfully restore them via createDebug.enable() in afterEach.
-      originalEnable = createDebug.disable()
-      // route all enabled debug output through our capture function
+      captured = captureDebug('HAP-NodeJS:HAPServer')
 
-      originalLog = (createDebug as any).log;
-
-      (createDebug as any).log = function (this: { namespace: string }, ...args: unknown[]) {
-        captured.push([this.namespace, ...args])
-      }
-      createDebug.enable('HAP-NodeJS:HAPServer')
-    })
-
-    afterEach(() => {
-      (createDebug as any).log = originalLog
-      createDebug.disable()
-      if (originalEnable) {
-        createDebug.enable(originalEnable)
+      try {
+        hapCrypto.chacha20_poly1305_decryptAndVerify(Buffer.alloc(32), Buffer.from('PS-Msg05'), null, Buffer.alloc(32), Buffer.alloc(16))
+      } catch (error) {
+        refusal = (error as Error).message
       }
     })
 
@@ -744,20 +733,13 @@ describe('HAPServer', () => {
       )
       expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
 
-      // captured rows: [namespace, formatString, ...formatArgs]
-      const m5Lines = captured.filter(line => typeof line[1] === 'string'
-        && (line[1] as string).includes('Error while decrypting and verifying M5 subTlv'))
-      expect(m5Lines.length).toBeGreaterThan(0)
+      // One sentence holds the username, the line's text and the message of the error the check raised.
+      const lines = captured.filter(line => line.includes(`[${accessoryInfoUnpaired.username}] Error while decrypting and verifying M5 subTlv: `))
 
-      // the format string contains two %s — the first is the username, the
-      // second is the error. Without the fix only the username was passed.
-      const line = m5Lines[0]
-      expect(line[2]).toBe(accessoryInfoUnpaired.username)
-      // line[3] should be the error caught from decipher.final() — the
-      // exact constructor varies by Node version / openssl binding, so
-      // just assert it's a thrown error-like object with a message.
-      expect(line[3]).toBeDefined()
-      expect((line[3] as Error).message).toEqual(expect.any(String))
+      expect(refusal).not.toBe('')
+      expect(lines).toEqual([
+        expect.stringContaining(refusal),
+      ])
     })
 
     it('pair-verify M3 decrypt failure should pass the error to the debug logger', async () => {
@@ -782,16 +764,12 @@ describe('HAPServer', () => {
       )
       expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
 
-      const m3Lines = captured.filter(line => typeof line[1] === 'string'
-        && (line[1] as string).includes('M3: Failed to decrypt and/or verify'))
-      expect(m3Lines.length).toBeGreaterThan(0)
-      const line = m3Lines[0]
-      expect(line[2]).toBe(accessoryInfoPaired.username)
-      // line[3] should be the error caught from decipher.final() — the
-      // exact constructor varies by Node version / openssl binding, so
-      // just assert it's a thrown error-like object with a message.
-      expect(line[3]).toBeDefined()
-      expect((line[3] as Error).message).toEqual(expect.any(String))
+      const lines = captured.filter(line => line.includes(`[${accessoryInfoPaired.username}] M3: Failed to decrypt and/or verify: `))
+
+      expect(refusal).not.toBe('')
+      expect(lines).toEqual([
+        expect.stringContaining(refusal),
+      ])
     })
   })
 

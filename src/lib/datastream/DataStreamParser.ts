@@ -3,15 +3,14 @@ import type { HDSMessage } from './DataStreamServer.js'
 import assert from 'node:assert'
 import { Buffer } from 'node:buffer'
 
-import createDebug from 'debug'
-
+import { debugLines } from '../util/debug.js'
 import * as hapCrypto from '../util/hapCrypto.js'
 import * as uuid from '../util/uuid.js'
 
 // welcome to hell :)
 // in this file lies madness and frustration. and it's not only about HDS. Also, JavaScript is hell
 
-const debug = createDebug('HAP-NodeJS:DataStream:Parser')
+const debug = debugLines('HAP-NodeJS:DataStream:Parser')
 
 class Magics {
   static readonly TERMINATOR = { type: 'terminator' }

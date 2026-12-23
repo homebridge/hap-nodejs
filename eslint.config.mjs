@@ -1,5 +1,10 @@
 import antfu from '@antfu/eslint-config'
 
+// Every debug line goes through the writer of the library's own module. The package named `debug` stays installed with its types through other packages,
+// and an import of it would resolve, typecheck and print past every debug channel. Every entry below that restricts imports carries this path, because a
+// later entry's options replace those of an earlier one that matches the same file.
+const DEBUG_IMPORT = { message: 'Write a debug line through debugLines of src/lib/util/debug.ts.', name: 'debug' }
+
 export default antfu(
   {
     ignores: ['dist', 'docs'],
@@ -161,6 +166,17 @@ export default antfu(
     },
   })
   .append({
+    files: ['src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [DEBUG_IMPORT],
+        },
+      ],
+    },
+  })
+  .append({
     // The number-based 64-bit helpers lose precision above 2^53, which is why none of these modules reaches them: the Camera Capabilities codecs carry every uint64 wire
     // value as a bigint, the MP4 box readers carry decode times as bigints, the recording modules carry sequence numbers, key numbers and session identifiers
     // as bigints, the camera session helpers hold the sessions that carry those values, the SRTP context keeps its packet index exact as Numbers and reaches
@@ -184,6 +200,7 @@ export default antfu(
       'no-restricted-imports': [
         'error',
         {
+          paths: [DEBUG_IMPORT],
           patterns: [
             {
               regex: '(?:^|/)util/tlv\\.js$',

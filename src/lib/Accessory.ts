@@ -50,8 +50,6 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
 
-import createDebug from 'debug'
-
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -86,6 +84,7 @@ import { Service, ServiceEventTypes } from './Service.js'
 import { checkName } from './util/checkName.js'
 import { clone } from './util/clone.js'
 import { counted } from './util/counted.js'
+import { debugLines } from './util/debug.js'
 import { errorMessage, errorStack } from './util/errors.js'
 import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { guardedUpdate } from './util/guardedUpdate.js'
@@ -102,13 +101,13 @@ import {
 import * as uuid from './util/uuid.js'
 import { toShortForm } from './util/uuid.js'
 
-const debug = createDebug('HAP-NodeJS:Accessory')
+const debug = debugLines('HAP-NodeJS:Accessory')
 
 /** A plugin may pass anything as the context of a characteristic change, so its shape is checked before it is read. */
 function isCharacteristicOperationContext(context: unknown): context is CharacteristicOperationContext {
   return typeof context === 'object' && context !== null
 }
-const hksvDebug = createDebug('HAP-NodeJS:HKSV')
+const hksvDebug = debugLines('HAP-NodeJS:HKSV')
 const MAX_ACCESSORIES = 149 // Maximum number of bridged accessories per bridge.
 const MAX_SERVICES = 100
 // The wait, in milliseconds, from the last answer that stated a camera's kept Camera Capabilities service to a paired controller to that service's removal:

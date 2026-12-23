@@ -13,11 +13,10 @@ import type {
 
 import { Buffer } from 'node:buffer'
 
-import createDebug from 'debug'
-
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { debugLines } from '../util/debug.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage } from '../util/errors.js'
 import { onCharacteristic } from '../util/onCharacteristic.js'
@@ -25,7 +24,7 @@ import * as tlv from '../util/tlv.js'
 import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import { DataStreamServer } from './DataStreamServer.js'
 
-const debug = createDebug('HAP-NodeJS:DataStream:Management')
+const debug = debugLines('HAP-NodeJS:DataStream:Management')
 
 enum TransferTransportConfigurationTypes {
   TRANSFER_TRANSPORT_CONFIGURATION = 1,

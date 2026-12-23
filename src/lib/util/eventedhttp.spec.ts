@@ -8,6 +8,7 @@ import os from 'node:os'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { captureDebug } from '../../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
 import { HAPHTTPCode } from '../HAPServer.js'
 import { EventedHTTPServer, EventedHTTPServerEvent, HAPConnection, HAPConnectionEvent, HAPConnectionState } from './eventedhttp.js'
@@ -287,6 +288,25 @@ describe('eventedhttp', () => {
           + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"}]}')
       },
     )
+  })
+
+  it('should show the characteristics of a notification in the order given in its debug line, though the notification sends them in reverse', async () => {
+    server.once(EventedHTTPServerEvent.REQUEST, defaultRequestHandler)
+    const connectionOpened: Promise<HAPConnection> = awaitEventOnce(server, EventedHTTPServerEvent.CONNECTION_OPENED)
+    const client = await connectClient()
+    const connection = await connectionOpened
+    expect((await client.writeHTTPRequest('GET', '/')).statusCode).toBe(HAPHTTPCode.OK)
+
+    const lines = captureDebug('HAP-NodeJS:EventedHTTPServer:Connection')
+
+    connection.enableEventNotifications(1, 1)
+    connection.sendEvent(1, 1, 'Hello World!')
+    connection.sendEvent(1, 1, 'Hello Mars!', true)
+
+    expect(await client.readUntil(']}')).toContain('{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"},{"aid":1,"iid":1,"value":"Hello World!"}]}')
+    expect(lines).toEqual([
+      `[${connection.remoteAddress}] Sending HAP event notifications [ { aid: 1, iid: 1, value: 'Hello World!' }, { aid: 1, iid: 1, value: 'Hello Mars!' } ]`,
+    ])
   })
 
   // TODO test events not delivered while in a request!

@@ -23,8 +23,6 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 
-import createDebug from 'debug'
-
 import { Access, Characteristic } from '../Characteristic.js'
 import { DataStreamManagement } from '../datastream/DataStreamManagement.js'
 import {
@@ -39,6 +37,7 @@ import {
 } from '../datastream/DataStreamServer.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { debugChannel, debugLines } from '../util/debug.js'
 import { DisposableStack } from '../util/disposableStack.js'
 import { errorMessage, errorStack } from '../util/errors.js'
 import { HapStatusError } from '../util/hapStatusError.js'
@@ -46,15 +45,14 @@ import { callDelegate, logDelegateFailure, logDelegateRejection } from '../util/
 import * as tlv from '../util/tlv.js'
 import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 import * as uuid from '../util/uuid.js'
-import { debugChannel } from './diagnostics/debugChannels.js'
 import { AudioBitrate } from './index.js'
 import { OperatingModePolicy, writeSensorStatusActive } from './OperatingModePolicy.js'
 import { ProducerReferenceTimeWriter } from './recording/ProducerReferenceTimeWriter.js'
 import { isPictureSize, ResourceRequestReason } from './StreamingOptions.js'
 import { encodeVideoCodecConfiguration, VideoAttributesTypes, VideoCodecConfigurationTypes } from './videoCodecConfiguration.js'
 
-const debug = createDebug('HAP-NodeJS:Camera:RecordingManagement')
-const hksvDebug = createDebug('HAP-NodeJS:HKSV')
+const debug = debugLines('HAP-NodeJS:Camera:RecordingManagement')
+const hksvDebug = debugLines('HAP-NodeJS:HKSV')
 
 // The channel of a camera's debug events under the management's debug name, which a camera with the capabilities block publishes its snapshots' events on.
 const RECORDING_MANAGEMENT_DEBUG = debugChannel('HAP-NodeJS:Camera:RecordingManagement')

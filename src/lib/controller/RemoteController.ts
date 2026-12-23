@@ -29,8 +29,6 @@ import assert from 'node:assert'
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 
-import createDebug from 'debug'
-
 import { AudioBitrate, AudioSamplerate } from '../camera/index.js'
 import {
   Characteristic,
@@ -49,6 +47,7 @@ import {
 } from '../datastream/index.js'
 import { HAPStatus } from '../HAPServer.js'
 import { Service } from '../Service.js'
+import { debugLines } from '../util/debug.js'
 import { errorMessage } from '../util/errors.js'
 import { HAPConnectionEvent } from '../util/eventedhttp.js'
 import { guardedEventNotification, guardedUpdate } from '../util/guardedUpdate.js'
@@ -58,7 +57,7 @@ import {
   DefaultControllerType,
 } from './Controller.js'
 
-const debug = createDebug('HAP-NodeJS:Remote:Controller')
+const debug = debugLines('HAP-NodeJS:Remote:Controller')
 
 enum TargetControlCommands {
   MAXIMUM_TARGETS = 0x01,

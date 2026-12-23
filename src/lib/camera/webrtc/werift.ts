@@ -1,6 +1,6 @@
 import type * as werift from 'werift'
 
-import createDebug from 'debug'
+import { debugNameEnabled, debugNameListed } from '../../util/debug.js'
 
 /* The one place the library loads werift, the WebRTC stack its engine is built on. The load is lazy, since only a camera that serves WebRTC needs it, and
  * made once for the process: every caller shares one promise of the module's named exports, and every other module takes werift's types by type alone.
@@ -23,13 +23,13 @@ let loading: Promise<Werift> | undefined
 /* Imports werift and sets its own output as it resolves. werift keeps its log state in one global: the switch is process-wide and reaches any werift
  * copy in the process, another plugin's among them. Its output carries network addresses, the ICE passwords of both ends and the DTLS record layer's write
  * keys and nonces, which is why only the library's werift debug name listed by itself turns every werift namespace on: the name must be an entry of the debug
- * setting as written, which the debug package keeps in its names, and must read enabled. A skip of it still turns the output off. A wider pattern
- * that covers the name leaves every werift namespace off, as a setting without the name does.
+ * setting as written, and must read enabled. A skip of it still turns the output off. A wider pattern that covers the name leaves every werift namespace
+ * off, as a setting without the name does. werift reads the setting too and turns its own output on for `*`, which is why every other setting turns it off.
  */
 async function importWerift(): Promise<Werift> {
   const { debug, RTCPeerConnection, RTCRtpCodecParameters, RtpHeader, RtpPacket, useSdesMid, useSdesRTPStreamId } = await import('werift')
 
-  if (createDebug.names.includes(WERIFT_DEBUG_NAME) && createDebug.enabled(WERIFT_DEBUG_NAME)) {
+  if (debugNameListed(WERIFT_DEBUG_NAME) && debugNameEnabled(WERIFT_DEBUG_NAME)) {
     debug.enable('werift*')
   } else {
     debug.disable()

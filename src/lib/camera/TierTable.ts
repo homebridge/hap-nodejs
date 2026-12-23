@@ -18,7 +18,7 @@ import type {
 
 import { Buffer } from 'node:buffer'
 
-import { debugChannel } from './diagnostics/debugChannels.js'
+import { debugChannel } from '../util/debug.js'
 import { frameOf, Mp4StreamReader } from './mp4/Mp4StreamReader.js'
 import { writeKeyframeMovie } from './mp4/mp4Writer.js'
 import { decodable, FrameCutter, wellFormedFrame } from './rtp/FrameCutter.js'

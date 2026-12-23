@@ -14,16 +14,16 @@ import net from 'node:net'
 import os from 'node:os'
 
 import { getNetAddress } from '@homebridge/ciao/lib/util/domain-formatter.js'
-import createDebug from 'debug'
 
+import { debugLines } from './debug.js'
 import { errorMessage } from './errors.js'
 import * as hapCrypto from './hapCrypto.js'
 import { getOSLoopbackAddressIfAvailable } from './net-utils.js'
 import * as uuid from './uuid.js'
 
-const debug = createDebug('HAP-NodeJS:EventedHTTPServer')
-const debugCon = createDebug('HAP-NodeJS:EventedHTTPServer:Connection')
-const debugEvents = createDebug('HAP-NodeJS:EventEmitter')
+const debug = debugLines('HAP-NodeJS:EventedHTTPServer')
+const debugCon = debugLines('HAP-NodeJS:EventedHTTPServer:Connection')
+const debugEvents = debugLines('HAP-NodeJS:EventEmitter')
 
 /**
  * @group HAP Accessory Server

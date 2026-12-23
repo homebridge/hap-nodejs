@@ -2,16 +2,15 @@ import type { AccessControl } from '../definitions/index.js'
 
 import { EventEmitter } from 'node:events'
 
-import createDebug from 'debug'
-
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
+import { debugLines } from '../util/debug.js'
 import { errorMessage } from '../util/errors.js'
 import { guardedUpdate } from '../util/guardedUpdate.js'
 import * as tlv from '../util/tlv.js'
 import { UnreadableWriteError } from '../util/unreadableWriteError.js'
 
-const debug = createDebug('HAP-NodeJS:Television:AccessControl')
+const debug = debugLines('HAP-NodeJS:Television:AccessControl')
 
 enum AccessControlTypes {
   PASSWORD = 0x01,

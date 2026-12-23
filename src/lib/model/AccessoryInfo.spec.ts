@@ -7,11 +7,10 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
-import { format } from 'node:util'
 
-import createDebug from 'debug'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { captureDebug } from '../../test-utils/engineDebug.js'
 import { storeDirectory, storedText } from '../../test-utils/storeFixtures.js'
 import { Categories } from '../Accessory.js'
 import { Formats, Perms } from '../Characteristic.js'
@@ -364,25 +363,13 @@ describe('AccessoryInfo', () => {
     })
 
     it('should emit a debug line when the configuration number increments', () => {
-      const previousNamespaces = createDebug.disable()
-      const originalLog = createDebug.log
-      const messages: string[] = []
+      const messages = captureDebug('HAP-NodeJS:AccessoryInfo')
 
-      createDebug.enable('HAP-NodeJS:AccessoryInfo')
-      createDebug.log = (...args: unknown[]) => {
-        messages.push(format(...args))
-      }
-
-      try {
-        info.checkForCurrentConfigurationNumberIncrement([
-          accessory(1, [
-            characteristic(2, [Perms.PAIRED_READ]),
-          ]),
-        ])
-      } finally {
-        createDebug.log = originalLog
-        createDebug.enable(previousNamespaces)
-      }
+      info.checkForCurrentConfigurationNumberIncrement([
+        accessory(1, [
+          characteristic(2, [Perms.PAIRED_READ]),
+        ]),
+      ])
 
       const version = info.getConfigVersion()
       expect(messages.some(message => message.includes(`Configuration number incremented to ${version}`))).toBe(true)

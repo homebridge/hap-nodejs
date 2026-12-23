@@ -1,6 +1,6 @@
+import type { DebugEvent } from '../../util/debug.js'
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { DebugWriter } from '../diagnostics/CameraReporter.js'
-import type { CameraDebugEvent } from '../diagnostics/debugChannels.js'
 import type { SessionBinding, TableSession } from './ConnectionSessions.js'
 
 import { describe, expect, it, vi } from 'vitest'
@@ -21,14 +21,14 @@ const OTHER_ANSWER = 'AgA='
 
 // A table over a service with one transient control point, whose handler answers each write with the value written, which means a connection that writes holds that
 // answer, and over a debug writer that records each event the exit writes.
-function table(): { controlPoint: Characteristic, exits: CameraDebugEvent[], sessions: ConnectionSessions<TableSession> } {
+function table(): { controlPoint: Characteristic, exits: DebugEvent[], sessions: ConnectionSessions<TableSession> } {
   const service = new Service('Session Table', uuid.generate('ConnectionSessions'))
   const controlPoint = service.addCharacteristic(new Characteristic('Control Point', uuid.generate('ConnectionSessions control point'), {
     format: Formats.TLV8,
     perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
     transient: true,
   }))
-  const exits: CameraDebugEvent[] = []
+  const exits: DebugEvent[] = []
   const debug: DebugWriter = (kind, build) => {
     exits.push({
       ...build(),
@@ -46,7 +46,7 @@ function table(): { controlPoint: Characteristic, exits: CameraDebugEvent[], ses
 }
 
 // The debug event the exit writes for a session, its sentence naming the session by the table's word.
-function exitEvent(sessionIdentifier: string, remoteAddress: string, reason: string): CameraDebugEvent {
+function exitEvent(sessionIdentifier: string, remoteAddress: string, reason: string): DebugEvent {
   return {
     kind: 'session-ending',
     reason,

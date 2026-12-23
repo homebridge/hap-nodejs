@@ -9,10 +9,10 @@ import type { KeepingSink } from '../../test-utils/talkbackSink.js'
 import type { CameraControllerServiceMap, CameraLiveView, CameraRecordingEnd } from '../controller/index.js'
 import type { AccessoryInformation, CameraGlobalOperatingMode, CameraMultiTierRTPStreamManagement } from '../definitions/index.js'
 import type { AsyncDisposableStack } from '../util/asyncDisposableStack.js'
+import type { DebugEvent } from '../util/debug.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { RTPStreamingControlRequest, RTPStreamingControlResponse } from './capabilities/rtpStreaming.js'
 import type { SetupEndpointsResponse, SRTPParameters } from './capabilities/setupEndpoints.js'
-import type { CameraDebugEvent } from './diagnostics/debugChannels.js'
 import type { CameraProblem } from './diagnostics/problems.js'
 import type { MultiTierStreamManagementOptions, MultiTierStreamManagementState } from './MultiTierStreamManagement.js'
 import type { StreamingEnabledChange } from './OperatingModePolicy.js'
@@ -1341,7 +1341,7 @@ describe('multiTierStreamManagement', () => {
         }
 
         // The library withdraws the start for its own reasons, the plugin having done nothing wrong, which is why it writes a debug event and raises no problem.
-        const withdrawn = (): CameraDebugEvent[] => events.filter(({ kind }) => kind === 'start-withdrawn')
+        const withdrawn = (): DebugEvent[] => events.filter(({ kind }) => kind === 'start-withdrawn')
 
         expect({
           ending,

@@ -1,12 +1,12 @@
 // The capture a spec takes of the debug events of one debug name or several while a row runs, the WebRTC engine's where the row names none, in a module of
 // its own. No spec imports another.
-import type { CameraDebugEvent } from '../lib/camera/diagnostics/debugChannels.js'
+import type { DebugEvent } from '../lib/util/debug.js'
 
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 
 import { onTestFinished } from 'vitest'
 
-import { DEBUG_NAMES } from '../lib/camera/diagnostics/debugChannels.js'
+import { DEBUG_NAMES } from '../lib/util/debug.js'
 
 // The one debug name every module of the engine writes under.
 const ENGINE_DEBUG_NAME = 'HAP-NodeJS:Camera:WebRTC:engine'
@@ -32,11 +32,11 @@ function channelsOf(names: readonly string[]): string[] {
 /* Subscribes one listener to the channels the names given open until the row finishes or the capture is ended, and answers the list the listener fills,
  * kept as the capture's key.
  */
-function capture<Entry>(names: readonly string[], entry: (event: CameraDebugEvent) => Entry): Entry[] {
+function capture<Entry>(names: readonly string[], entry: (event: DebugEvent) => Entry): Entry[] {
   const entries: Entry[] = []
   const channels = channelsOf(names)
   const listener = (message: unknown): void => {
-    entries.push(entry(message as CameraDebugEvent))
+    entries.push(entry(message as DebugEvent))
   }
   const end = (): void => {
     if (captures.delete(entries)) {
@@ -64,7 +64,7 @@ export function captureDebug(...names: string[]): string[] {
 }
 
 // Every debug event the debug names given publish while a row runs, as `captureDebug` reads them, each whole.
-export function captureDebugEvents(...names: string[]): CameraDebugEvent[] {
+export function captureDebugEvents(...names: string[]): DebugEvent[] {
   return capture(names, event => event)
 }
 

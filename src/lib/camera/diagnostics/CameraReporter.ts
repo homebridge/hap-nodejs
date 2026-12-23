@@ -2,6 +2,7 @@ import type { Channel } from 'node:diagnostics_channel'
 
 import type { CameraRecordingTierIds } from '../../controller/CameraController.js'
 import type { ControllerAccessoryContext } from '../../controller/Controller.js'
+import type { StructuredKind } from '../../util/debug.js'
 import type { DelegateFailureReport } from '../../util/promise-utils.js'
 import type { CameraProblem } from './problems.js'
 
@@ -37,9 +38,10 @@ export type DebugBody = Readonly<Record<string, unknown>> & {
 }
 
 /**
- * A reporter's debug events bound to one channel, for a shared helper that writes under its owner's debug name.
+ * A reporter's debug events bound to one channel, for a shared helper that writes under its owner's debug name. Its kind is one of a structured event's,
+ * as {@link CameraReporter.debug} takes it.
  */
-export type DebugWriter = (kind: string, build: () => DebugBody) => void
+export type DebugWriter = <Kind extends string>(kind: StructuredKind<Kind>, build: () => DebugBody) => void
 
 // The Name of an accessory's Accessory Information service, as a camera's lines open with it, and empty where the service holds none.
 function accessoryNameOf(context: ControllerAccessoryContext): string {
@@ -164,10 +166,10 @@ export class CameraReporter {
   /**
    * Publishes a debug event on the channel given, built only where that channel has a subscriber: a quiet camera makes no event and no value for one.
    * @param channel - The channel of the event's debug name.
-   * @param kind - The event's kind.
+   * @param kind - The event's kind, which the types refuse where it is the kind reserved for a plain line.
    * @param build - Builds the event's sentence and the values it names.
    */
-  debug(channel: Channel, kind: string, build: () => DebugBody): void {
+  debug<Kind extends string>(channel: Channel, kind: StructuredKind<Kind>, build: () => DebugBody): void {
     if (!channel.hasSubscribers) {
       return
     }

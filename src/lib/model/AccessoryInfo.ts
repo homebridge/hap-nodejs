@@ -6,16 +6,15 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import util from 'node:util'
 
-import createDebug from 'debug'
-
 import { Categories } from '../Accessory.js'
+import { debugLines } from '../util/debug.js'
 import { EventedHTTPServer } from '../util/eventedhttp.js'
 import { generateEd25519KeyPair } from '../util/hapCrypto.js'
 import { libraryVersion } from '../util/libraryVersion.js'
 import { HAPStorage } from './HAPStorage.js'
 import { isPlainObject } from './plainObject.js'
 
-const debug = createDebug('HAP-NodeJS:AccessoryInfo')
+const debug = debugLines('HAP-NodeJS:AccessoryInfo')
 
 // The sizes signing requires of the accessory's Ed25519 keys: the secret key in tweetnacl's layout, its seed followed by its public key, and the
 // public key alone.

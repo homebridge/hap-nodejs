@@ -30,9 +30,7 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { format } from 'node:util'
 
-import createDebug from 'debug'
 import tweetnacl from 'tweetnacl'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
@@ -48,6 +46,7 @@ import {
 import { CertificateAuthority } from '../test-utils/certificateAuthority.js'
 import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
 import { setupWrite } from '../test-utils/dataStreamClient.js'
+import { captureDebug } from '../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { hubWrite, unreadableWriteSentence } from '../test-utils/hubWrite.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
@@ -4546,30 +4545,13 @@ describe('Accessory', () => {
         expect(callback).toHaveBeenCalledWith(undefined, otherResponse)
       })
 
-      /* Captures each debug line the accessory prints during a row of the describe that calls it, rendered as it would reach the log, which lets a row read the
-       * value each line carries. The hooks it registers put the debug module back after each row.
-       */
+      // Captures each debug line the accessory prints during a row of the describe that calls it, as it reaches the log, which lets a row read the value each
+      // line carries.
       function captureAccessoryDebugLines(): (needle: string) => string[] {
-        let originalEnable: string
-        let originalLog: (...args: unknown[]) => unknown
         let captured: string[]
 
         beforeEach(() => {
-          captured = []
-          originalEnable = createDebug.disable()
-          originalLog = createDebug.log
-          createDebug.log = (...args: unknown[]) => {
-            captured.push(format(...args))
-          }
-          createDebug.enable('HAP-NodeJS:Accessory')
-        })
-
-        afterEach(() => {
-          createDebug.log = originalLog
-          createDebug.disable()
-          if (originalEnable) {
-            createDebug.enable(originalEnable)
-          }
+          captured = captureDebug('HAP-NodeJS:Accessory')
         })
 
         return needle => captured.filter(line => line.includes(needle))
