@@ -2,8 +2,8 @@ import type { EncryptedData } from '../lib/util/hapCrypto.js'
 import type { HAPHTTPClient, HTTPResponse } from './HAPHTTPClient.js'
 
 import { Buffer } from 'node:buffer'
+import crypto from 'node:crypto'
 
-import { SRP, SrpClient } from 'fast-srp-hap'
 import tweetnacl from 'tweetnacl'
 import { expect } from 'vitest'
 
@@ -11,6 +11,7 @@ import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal
 import { HAPPairingHTTPCode } from '../lib/HAPServer.js'
 import * as hapCrypto from '../lib/util/hapCrypto.js'
 import * as tlv from '../lib/util/tlv.js'
+import { SRPClient } from './SRPClient.js'
 
 export interface PairSetupM2 {
   serverPublicKey: Buffer
@@ -18,7 +19,7 @@ export interface PairSetupM2 {
 }
 
 export interface PairSetupM3 {
-  srpClient: SrpClient
+  srpClient: SRPClient
 }
 
 export interface PairSetupM4 {
@@ -98,8 +99,7 @@ export class PairSetupClient {
   }
 
   async prepareM3(m2: PairSetupM2, pincode: string): Promise<PairSetupM3> {
-    const srpKey = await SRP.genKey(32)
-    const srpClient = new SrpClient(SRP.params.hap, m2.salt, Buffer.from('Pair-Setup'), Buffer.from(pincode), srpKey)
+    const srpClient = new SRPClient(m2.salt, Buffer.from('Pair-Setup'), Buffer.from(pincode), crypto.randomBytes(32))
     srpClient.setB(m2.serverPublicKey)
 
     return {
