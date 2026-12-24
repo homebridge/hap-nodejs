@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 import { inspect } from 'node:util'
 
+import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../../internal-types.js'
 import { settleWithin } from '../camera/session/settleWithin.js'
 import { Characteristic } from '../Characteristic.js'
 import { HAPStatus } from '../HAPServer.js'
@@ -14,7 +15,6 @@ import { guardedUpdate } from '../util/guardedUpdate.js'
 import { HapStatusError } from '../util/hapStatusError.js'
 import { logDelegateFailure } from '../util/promise-utils.js'
 import { RepeatedWarning } from '../util/repeatedWarning.js'
-import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../util/request-util.js'
 import * as tlv from '../util/tlv.js'
 
 enum AccessCodeSupportedConfigurationTypes {
