@@ -28,6 +28,7 @@ import {
   streamsOf,
   tierSetOf,
 } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import {
@@ -118,8 +119,8 @@ function scriptedHolder(): TierHolder & { tierFailed: Mock<() => void> } {
 // delegate unless a row hands one of its own, made from the fixture's tier set unless a row hands one of its own, and reporting its problems through a
 // reporter of no camera unless a row hands one of its own.
 function rig(delegate: ScriptedTierDelegate = scriptedTierDelegate(), tiers: SensorStreamTiers = TIERS, reporter: CameraReporter = detachedReporter()): Rig {
-  vi.useFakeTimers({
-    toFake: ['setTimeout', 'clearTimeout', 'performance'],
+  fakeTime.install({
+    fake: ['setTimeout', 'performance'],
   })
 
   const table = new TierTable(delegate, tiers, options => new TierBuffer(options), reporter)
@@ -128,7 +129,7 @@ function rig(delegate: ScriptedTierDelegate = scriptedTierDelegate(), tiers: Sen
 
   return {
     at: async (moment) => {
-      await vi.advanceTimersByTimeAsync(zero + moment - performance.now())
+      await fakeTime.advanceAsync(zero + moment - performance.now())
     },
     delegate,
     stream: () => delegate.tierDemandStarted.mock.calls.at(-1)![0],
@@ -326,7 +327,7 @@ function stretch(live: readonly Release[], highest: number, from: number, to: nu
 
 afterEach(() => {
   vi.restoreAllMocks()
-  vi.useRealTimers()
+  fakeTime.uninstall()
 })
 
 describe('tierPacer', () => {
@@ -891,19 +892,19 @@ describe('tierPacer', () => {
         pictures: [100 / 3],
       }))
 
-      expect(vi.getTimerCount()).toBe(silence)
+      expect(fakeTime.pending).toBe(silence)
 
       await at(10)
       const { releases } = view()
 
-      expect(vi.getTimerCount()).toBe(silence + 1)
+      expect(fakeTime.pending).toBe(silence + 1)
 
       await at(100)
 
       expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
         [33, 34],
       ])
-      expect(vi.getTimerCount()).toBe(silence)
+      expect(fakeTime.pending).toBe(silence)
     })
 
     it('lets each sample of a tier only the library holds go at a fragment\'s end as it falls due: a viewer that joins later is handed the next picture '
@@ -1103,7 +1104,7 @@ describe('tierPacer', () => {
       hold.release()
 
       // The pacer arms nothing for the library's hold, and the one timer left is the demand's silence clock, which the demand's end stops.
-      expect(vi.getTimerCount()).toBe(1)
+      expect(fakeTime.pending).toBe(1)
 
       await at(100)
       library.release()
@@ -1111,7 +1112,7 @@ describe('tierPacer', () => {
 
       expect(releases.map(({ time }) => time)).toEqual([0])
       expect(endsOf(delegate)).toBe(1)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it.each([
@@ -1151,7 +1152,7 @@ describe('tierPacer', () => {
       await settle()
 
       expect(tier.demand).toBeUndefined()
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
       await at(100)
       hold.release()
@@ -1192,7 +1193,7 @@ describe('tierPacer', () => {
         pictures: [100 / 3],
       }))
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
       await at(200)
 
@@ -2065,7 +2066,7 @@ describe('tierPacer', () => {
       const turns: number[] = []
 
       while (performance.now() - zero < 100) {
-        await vi.advanceTimersToNextTimerAsync()
+        await fakeTime.advanceToNextAsync()
         turns.push(Math.round(performance.now() - zero))
       }
 
@@ -2164,7 +2165,7 @@ describe('tierPacer', () => {
               : 0,
           })
           // The pacer leaves no timer, and the demand's silence clock stands while it serves the viewer it keeps, a failure stopping it.
-          expect(vi.getTimerCount()).toBe((cut === 'a failure')
+          expect(fakeTime.pending).toBe((cut === 'a failure')
             ? 0
             : 1)
         }
@@ -4290,11 +4291,11 @@ describe('tierPacer', () => {
       await settle()
       stream().fail('a synthetic failure')
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
       table.sourceRecovering()
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
       await at(70000)
 
@@ -4361,7 +4362,7 @@ describe('tierPacer', () => {
       const ended = [problems.length, holder.tierFailed.mock.calls.length]
 
       // Every timeout signal is real here, which is why each timer counted is a fake one the demand or its pacer armed.
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
       await at(70000)
 
@@ -5217,11 +5218,10 @@ describe('tierPacer', () => {
      * reason given before anything is written: by a hold that states it for recording and keepRunning, and by the row's first view for view.
      */
     function leadUpRig(raised: TierDemandReason = 'recording'): LeadUpRig {
-      vi.useFakeTimers({
+      fakeTime.install({
         now: START,
-        toFake: [
+        fake: [
           'setTimeout',
-          'clearTimeout',
           'performance',
           'Date',
         ],
@@ -5238,7 +5238,7 @@ describe('tierPacer', () => {
 
       return {
         at: async (moment) => {
-          await vi.advanceTimersByTimeAsync(zero + moment - performance.now())
+          await fakeTime.advanceAsync(zero + moment - performance.now())
         },
         stream: () => delegate.tierDemandStarted.mock.calls.at(-1)![0],
         table,

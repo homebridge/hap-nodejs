@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
@@ -50,11 +51,11 @@ function addDeviceCredentialKey(key = publicKey, state = 1) {
 
 describe('NFCAccessManagement', () => {
   beforeEach(() => {
-    vi.useFakeTimers()
+    fakeTime.install()
   })
 
   afterEach(() => {
-    vi.useRealTimers()
+    fakeTime.uninstall()
   })
 
   describe('the service', () => {
@@ -314,12 +315,12 @@ describe('NFCAccessManagement', () => {
 
       await write(management, request(LIST, READER_KEY_REQUEST))
       await write(management, request(ADD, READER_KEY_REQUEST, [1, 1], [2, privateKey])) // refused
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).not.toHaveBeenCalled()
 
       await write(management, addReaderKey())
       expect(listener).not.toHaveBeenCalled() // not in sync with the HAP request
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledExactlyOnceWith(management.getState())
     })
 
@@ -368,7 +369,7 @@ describe('NFCAccessManagement', () => {
 
       try {
         expect(await write(management, rewritten(addReaderKey()))).toBe('')
-        vi.runAllTimers()
+        fakeTime.runAll()
         expect([
           management.getState().readerKey,
           listener.mock.calls,

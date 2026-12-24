@@ -2,7 +2,9 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "types": ["node"],
-    "noEmit": true
+    // The compile that checks the suite also writes what Node's test runner runs, in a folder of its own that no package holds.
+    "declaration": false,
+    "outDir": "./dist-spec"
   },
   "include": [
     "src/"

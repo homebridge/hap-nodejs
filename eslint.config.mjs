@@ -7,7 +7,7 @@ const DEBUG_IMPORT = { message: 'Write a debug line through debugLines of src/li
 
 export default antfu(
   {
-    ignores: ['dist', 'docs'],
+    ignores: ['dist', 'dist-spec', 'docs'],
     rules: {
       'antfu/consistent-list-newline': 'off',
       'curly': ['error'],
@@ -279,5 +279,13 @@ export default antfu(
           pathPattern: '^files$',
         },
       ],
+    },
+  })
+  .append({
+    // The rows of the suite's clock run on Node's own test runner, because the clock depends on no runner and its rows are what shows it. The rule stays on for
+    // every other spec, which Vitest runs, where an import of Node's would register rows no run counts.
+    files: ['src/test-utils/clock/**/*.spec.ts'],
+    rules: {
+      'test/no-import-node-test': 'off',
     },
   })

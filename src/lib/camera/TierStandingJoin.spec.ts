@@ -11,6 +11,7 @@ import { Buffer } from 'node:buffer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { disposableFor, disposedOf, FIRST_VIDEO_SENSOR, pendingStart, scriptedTierDelegate, streamsOf, tierSetOf } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { pictureSample, TIER_STREAM_PARAMETER_SETS, tierPicture, tierStreamFragment, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
 import { detachedReporter } from '../../test-utils/reporterFixtures.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
@@ -128,8 +129,8 @@ function feed(stream: TierStream, picture: SampleFixture): void {
 }
 
 beforeEach(() => {
-  vi.useFakeTimers({
-    toFake: ['setTimeout', 'clearTimeout', 'performance'],
+  fakeTime.install({
+    fake: ['setTimeout', 'performance'],
   })
   fakeTimeoutSignals()
   vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -142,7 +143,7 @@ afterEach(() => {
   }
 
   vi.restoreAllMocks()
-  vi.useRealTimers()
+  fakeTime.uninstall()
 })
 
 describe('tierStandingJoin', () => {
@@ -152,7 +153,7 @@ describe('tierStandingJoin', () => {
       const starts = startsScripted(rig.delegate, 'refuse')
 
       member(rig, 'view').standing.start()
-      await vi.advanceTimersByTimeAsync(91000)
+      await fakeTime.advanceAsync(91000)
 
       expect(starts).toEqual([
         0,
@@ -174,7 +175,7 @@ describe('tierStandingJoin', () => {
 
       first.standing.start()
       second.standing.start()
-      await vi.advanceTimersByTimeAsync(8000)
+      await fakeTime.advanceAsync(8000)
 
       expect([starts, first.join.mock.calls.length, second.join.mock.calls.length]).toEqual([
         [0, 1000, 3000, 7000],
@@ -199,13 +200,13 @@ describe('tierStandingJoin', () => {
       const starts = startsScripted(rig.delegate, 'refuse', 'refuse', 'refuse', 'run', 'pend')
 
       member(rig, 'view').standing.start()
-      await vi.advanceTimersByTimeAsync(7000)
+      await fakeTime.advanceAsync(7000)
 
       const stream = streamsOf(rig.delegate).at(-1)!
 
       feed(stream, picture)
       stream.fail('The encoder stopped.')
-      await vi.advanceTimersByTimeAsync(9000)
+      await fakeTime.advanceAsync(9000)
 
       expect(starts).toEqual([0, 1000, 3000, 7000, next])
     })
@@ -215,7 +216,7 @@ describe('tierStandingJoin', () => {
       const starts = startsScripted(rig.delegate, 'refuse', 'refuse', 'refuse', 'keyframe and fail', 'pend')
 
       member(rig, 'view').standing.start()
-      await vi.advanceTimersByTimeAsync(16000)
+      await fakeTime.advanceAsync(16000)
 
       expect(starts).toEqual([0, 1000, 3000, 7000, 8000])
     })
@@ -228,7 +229,7 @@ describe('tierStandingJoin', () => {
       const fresh = member(rig, 'view')
 
       waiting.standing.start()
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       fresh.standing.start()
 
       const inTurn = [
@@ -239,7 +240,7 @@ describe('tierStandingJoin', () => {
         rig.tier.asks.armed,
       ]
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([inTurn, starts]).toEqual([
         [
@@ -260,7 +261,7 @@ describe('tierStandingJoin', () => {
       const fresh = member(rig, 'view')
 
       waiting.standing.start()
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       fresh.standing.start()
 
       const inTurn = [
@@ -271,7 +272,7 @@ describe('tierStandingJoin', () => {
         fresh.standing.asking,
       ]
 
-      await vi.advanceTimersByTimeAsync(2000)
+      await fakeTime.advanceAsync(2000)
 
       expect([
         inTurn,
@@ -305,13 +306,13 @@ describe('tierStandingJoin', () => {
       const waiting = member(rig, 'view')
 
       waiting.standing.start()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const other = rig.table.hold(rig.tier, {
         tierFailed: vi.fn<() => void>(),
       }, 'keepRunning')
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       streamsOf(rig.delegate)[1].fail('The encoder stopped.')
 
       const joining = member(rig, 'view')
@@ -353,9 +354,9 @@ describe('tierStandingJoin', () => {
       const starts = startsScripted(rig.delegate, 'refuse')
 
       member(rig, 'view').standing.start()
-      await vi.advanceTimersByTimeAsync(1500)
+      await fakeTime.advanceAsync(1500)
       rig.tier.asks.askNow()
-      await vi.advanceTimersByTimeAsync(1500)
+      await fakeTime.advanceAsync(1500)
 
       expect(starts).toEqual([0, 1000, 1500, 2500])
     })
@@ -366,13 +367,13 @@ describe('tierStandingJoin', () => {
       const view = member(rig, 'view')
 
       view.standing.start()
-      await vi.advanceTimersByTimeAsync(3000)
+      await fakeTime.advanceAsync(3000)
       rig.tier.asks.askNow()
 
       const joins = view.join.mock.calls.length
 
       streamsOf(rig.delegate).at(-1)!.fail('The encoder stopped.')
-      await vi.advanceTimersByTimeAsync(4000)
+      await fakeTime.advanceAsync(4000)
 
       expect([joins, starts]).toEqual([
         3,
@@ -387,11 +388,11 @@ describe('tierStandingJoin', () => {
       const first = member(rig, 'view')
 
       first.standing.start()
-      await vi.advanceTimersByTimeAsync(36000)
+      await fakeTime.advanceAsync(36000)
       first.standing[Symbol.dispose]()
-      await vi.advanceTimersByTimeAsync(400)
+      await fakeTime.advanceAsync(400)
       member(rig, 'view').standing.start()
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect(starts).toEqual([
         0,
@@ -423,11 +424,11 @@ describe('tierStandingJoin', () => {
       const first = member(rig, 'view')
 
       first.standing.start()
-      await vi.advanceTimersByTimeAsync(31000)
+      await fakeTime.advanceAsync(31000)
       first.standing[Symbol.dispose]()
-      await vi.advanceTimersByTimeAsync(free)
+      await fakeTime.advanceAsync(free)
       member(rig, 'view').standing.start()
-      await vi.advanceTimersByTimeAsync(next)
+      await fakeTime.advanceAsync(next)
 
       expect(starts.slice(6)).toEqual([31000 + free, 31000 + free + next])
     })
@@ -442,12 +443,12 @@ describe('tierStandingJoin', () => {
       first.standing.start()
       first.standing[Symbol.dispose]()
       member(rig, 'view').standing.start()
-      await vi.advanceTimersByTimeAsync(45000)
+      await fakeTime.advanceAsync(45000)
 
       // A third member enters beside the second 45 seconds on: its join runs the armed round at once, and the next ask waits the 30 seconds the doubling
       // stands at.
       member(rig, 'view').standing.start()
-      await vi.advanceTimersByTimeAsync(30000)
+      await fakeTime.advanceAsync(30000)
 
       expect(starts).toEqual([
         0,
@@ -482,7 +483,7 @@ describe('tierStandingJoin', () => {
 
       const othersAsk = rig.tier.asks.armed
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       const joined = [first.join.mock.calls.length, second.join.mock.calls.length]
 
@@ -496,11 +497,11 @@ describe('tierStandingJoin', () => {
       const cleared = rig.tier.asks.armed
 
       holding.standing.lose()
-      await vi.advanceTimersByTimeAsync(3999)
+      await fakeTime.advanceAsync(3999)
 
       const beforeDoubled = holding.join.mock.calls.length
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       const atDoubled = holding.join.mock.calls.length
 
@@ -511,11 +512,11 @@ describe('tierStandingJoin', () => {
 
       next.standing.start()
       next.standing.lose()
-      await vi.advanceTimersByTimeAsync(7999)
+      await fakeTime.advanceAsync(7999)
 
       const beforeKept = next.join.mock.calls.length
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect([
         othersAsk,
@@ -555,7 +556,7 @@ describe('tierStandingJoin', () => {
       })
       first.standing.start()
       later.standing.start()
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         first.join.mock.calls.length,
@@ -567,7 +568,7 @@ describe('tierStandingJoin', () => {
     })
 
     it('arms an ask whose timer keeps no process alive', async () => {
-      vi.useRealTimers()
+      fakeTime.uninstall()
       vi.mocked(AbortSignal.timeout).mockRestore()
 
       const timeouts = vi.spyOn(globalThis, 'setTimeout')
@@ -597,7 +598,7 @@ describe('tierStandingJoin', () => {
 
       view.standing.start()
       leading.standing.start()
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       const [first, second] = streamsOf(rig.delegate)
 
@@ -615,7 +616,7 @@ describe('tierStandingJoin', () => {
 
       view.standing.start()
       leading.standing.start()
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       rig.tier.asks.askNow()
 
       const [first, second] = streamsOf(rig.delegate)
@@ -636,9 +637,9 @@ describe('tierStandingJoin', () => {
       first.standing.start()
       second.standing.start()
       leading.standing.start()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       leading.standing[Symbol.dispose]()
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([streamsOf(rig.delegate)[1].reason, first.join.mock.invocationCallOrder[1] < second.join.mock.invocationCallOrder[1], leading.join.mock.calls.length])
         .toEqual(['view', true, 1])
@@ -654,7 +655,7 @@ describe('tierStandingJoin', () => {
       const view = member(rig, 'view')
 
       view.standing.start()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const [stream] = streamsOf(rig.delegate)
 
@@ -666,14 +667,14 @@ describe('tierStandingJoin', () => {
         view.standing.hold,
       ]
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const later = [
         disposedOf(rig.delegate, stream),
         stream.statistics().consumers,
       ]
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       const end = rig.delegate.disposals.get(stream)!.mock.invocationCallOrder[0]
 
@@ -702,7 +703,7 @@ describe('tierStandingJoin', () => {
         tierFailed: vi.fn<() => void>(),
       }, 'keepRunning')
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const [failed] = streamsOf(rig.delegate)
 
@@ -723,14 +724,14 @@ describe('tierStandingJoin', () => {
       const starts = startsScripted(rig.delegate, 'refuse', 'pend')
 
       other.release()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const joined = [
         view.join.mock.calls.length,
         [...starts],
       ]
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         waiting,
@@ -765,7 +766,7 @@ describe('tierStandingJoin', () => {
         tierFailed: vi.fn<() => void>(),
       }, 'keepRunning')
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       streamsOf(rig.delegate)[0].fail('The encoder stopped.')
 
       const controller = new AbortController()
@@ -774,7 +775,7 @@ describe('tierStandingJoin', () => {
       view.standing.start()
       ends(controller, view.standing)
       other.release()
-      await vi.advanceTimersByTimeAsync(5000)
+      await fakeTime.advanceAsync(5000)
 
       expect([view.join.mock.calls.length, streamsOf(rig.delegate).length, view.leave.mock.calls.length]).toEqual([1, 1, 1])
     })
@@ -851,21 +852,21 @@ describe('tierStandingJoin', () => {
 
       // Refused at once, and then cut at the start's bound of 30 seconds from 1 second.
       view.standing.start()
-      await vi.advanceTimersByTimeAsync(31000)
+      await fakeTime.advanceAsync(31000)
 
       // Started at 33 seconds, a return, and then lost by its owner's own reading.
-      await vi.advanceTimersByTimeAsync(2000)
+      await fakeTime.advanceAsync(2000)
 
       const afterCut = view.returned.mock.calls.length
 
       view.standing.lose()
 
       // Started at 37 seconds, a return, and then its stream failed.
-      await vi.advanceTimersByTimeAsync(4000)
+      await fakeTime.advanceAsync(4000)
       streamsOf(rig.delegate).at(-1)!.fail('The encoder stopped.')
 
       // A failed demand no other holder keeps, its start pending, which the round at 45 seconds joins.
-      await vi.advanceTimersByTimeAsync(7000)
+      await fakeTime.advanceAsync(7000)
 
       const other = rig.table.hold(rig.tier, {
         tierFailed: vi.fn<() => void>(),
@@ -873,7 +874,7 @@ describe('tierStandingJoin', () => {
 
       streamsOf(rig.delegate).at(-1)!.fail('The encoder stopped.')
       other.release()
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([afterCut, view.returned.mock.calls.length, view.lost.mock.calls]).toEqual([
         1,
@@ -893,7 +894,7 @@ describe('tierStandingJoin', () => {
       const view = member(rig, 'view')
 
       view.standing.start()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect([view.standing.hold !== undefined, view.returned.mock.calls.length]).toEqual([true, 0])
     })
@@ -911,16 +912,16 @@ describe('tierStandingJoin', () => {
       const starting = member(rig, 'view')
 
       starting.standing.start()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       starting.standing[Symbol.dispose]()
       pending.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const other = rig.table.hold(rig.tier, {
         tierFailed: vi.fn<() => void>(),
       }, 'keepRunning')
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       streamsOf(rig.delegate).at(-1)!.fail('The encoder stopped.')
       vi.spyOn(TierHold.prototype, 'ended').mockImplementationOnce(() => {
         throw onEnd
@@ -929,7 +930,7 @@ describe('tierStandingJoin', () => {
       const ending = member(rig, 'view')
 
       ending.standing.start()
-      await vi.advanceTimersByTimeAsync(5000)
+      await fakeTime.advanceAsync(5000)
       other.release()
 
       expect([
@@ -960,12 +961,12 @@ describe('tierStandingJoin', () => {
       const view = member(rig, 'view', controller.signal)
 
       view.standing.start()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const armed = rig.tier.asks.armed
 
       controller.abort()
-      await vi.advanceTimersByTimeAsync(5000)
+      await fakeTime.advanceAsync(5000)
 
       expect([
         armed,
@@ -990,7 +991,7 @@ describe('tierStandingJoin', () => {
       view.standing.start()
       controller.abort()
       pending.reject(new Error('The camera is busy.'))
-      await vi.advanceTimersByTimeAsync(5000)
+      await fakeTime.advanceAsync(5000)
 
       const [stream] = streamsOf(rig.delegate)
       const standing = [
@@ -1025,7 +1026,7 @@ describe('tierStandingJoin', () => {
       const view = member(rig, 'view')
 
       view.standing.start()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const [stream] = streamsOf(rig.delegate)
 
@@ -1070,12 +1071,12 @@ describe('tierStandingJoin', () => {
 
       view.lost.mockImplementation(() => view.standing[Symbol.dispose]())
       view.standing.start()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       streamsOf(rig.delegate)[0].fail('The encoder stopped.')
 
       const armed = rig.tier.asks.armed
 
-      await vi.advanceTimersByTimeAsync(5000)
+      await fakeTime.advanceAsync(5000)
 
       expect([
         armed,

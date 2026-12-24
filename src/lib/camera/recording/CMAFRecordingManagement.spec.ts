@@ -48,6 +48,7 @@ import {
   twoSensorCameraOptions,
 } from '../../../test-utils/cameraFixtures.js'
 import { CertificateAuthority, signingRequestKey } from '../../../test-utils/certificateAuthority.js'
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { DataStreamClient } from '../../../test-utils/dataStreamClient.js'
 import { captureDebug, captureDebugEvents } from '../../../test-utils/engineDebug.js'
@@ -652,9 +653,31 @@ async function stopAt(
   })
 }
 
-// Waits for a condition the upload reaches on its own, checking often and for longer than any repeat's wait.
+// Waits for a condition the upload reaches on its own, checking often and for longer than any repeat's wait. The wait is on real time, and each check moves a
+// clock the row installed by the same interval, which lets the timers the condition waits on run. The first error a timer throws there is kept and thrown once
+// the wait has settled, passed or timed out, because the wait itself takes any error thrown inside it for a check that has yet to pass.
 async function eventually<T>(check: () => T | Promise<T>): Promise<T> {
-  return await vi.waitFor(check, { interval: 10, timeout: 8000 })
+  const interval = 10
+  const thrown: unknown[] = []
+  const waited = vi.waitFor(() => {
+    if (fakeTime.installed) {
+      try {
+        fakeTime.advance(interval)
+      } catch (error) {
+        thrown.push(error)
+      }
+    }
+
+    return check()
+  }, { interval, timeout: 8000 })
+
+  await Promise.allSettled([waited])
+
+  if (thrown.length > 0) {
+    throw thrown[0]
+  }
+
+  return await waited
 }
 
 // The events a clip queued, in order.
@@ -794,7 +817,7 @@ describe('cMAFRecordingManagement', () => {
   // Each row's records are removed on disk before the next row begins, which leaves no write of one row to meet another row's stand-ins.
   afterEach(async () => {
     vi.restoreAllMocks()
-    vi.useRealTimers()
+    fakeTime.uninstall()
     await Promise.all([
       RecordingProvisioning.remove(USERNAME),
       RecordingProvisioning.remove(OTHER_USERNAME),
@@ -1350,7 +1373,7 @@ describe('cMAFRecordingManagement', () => {
       expect(process.getActiveResourcesInfo().filter(resource => resource === 'Timeout').length).toBe(timers)
       await management.destroy()
 
-      vi.useFakeTimers()
+      fakeTime.install()
 
       const renewing = published()
 
@@ -1363,11 +1386,11 @@ describe('cMAFRecordingManagement', () => {
 
       expect(await needsUpdate(renewing, connection)).toBe(false)
 
-      vi.advanceTimersByTime(DAY - 1)
+      fakeTime.advance(DAY - 1)
 
       expect(changes).toEqual([])
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
 
       expect(changes.map(({ characteristic, newValue }) => [characteristic.UUID, newValue])).toEqual([
         [
@@ -1377,19 +1400,19 @@ describe('cMAFRecordingManagement', () => {
       ])
       expect(await needsUpdate(renewing, connection)).toBe(true)
 
-      vi.advanceTimersByTime(3 * DAY)
+      fakeTime.advance(3 * DAY)
 
       expect(changes).toHaveLength(1)
 
       await renewing.destroy()
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('reports a Client Certificate Status listener\'s throw at the daily check as its warning, the status reading Needs Update', async () => {
       const connection = buildEmitterConnection()
 
-      vi.useFakeTimers()
+      fakeTime.install()
 
       const renewing = published()
       const warnings: string[] = []
@@ -1403,7 +1426,7 @@ describe('cMAFRecordingManagement', () => {
       })
       status.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
 
-      expect(() => vi.advanceTimersByTime(DAY)).not.toThrow()
+      expect(() => fakeTime.advance(DAY)).not.toThrow()
       expect(warnings).toEqual([LISTENER_FAILURE])
       expect(await needsUpdate(renewing, connection)).toBe(true)
       await renewing.destroy()
@@ -2461,8 +2484,8 @@ describe('cMAFRecordingManagement', () => {
       status,
       reason,
     ) => {
-      vi.useFakeTimers({
-        toFake: ['Date'],
+      fakeTime.install({
+        fake: ['Date'],
       })
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2485,7 +2508,7 @@ describe('cMAFRecordingManagement', () => {
       const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording', 'HAP-NodeJS:Camera:Ingest', 'HAP-NodeJS:Camera:ServedRecording')
 
       for (const wait of [0, HOUR - 1, 1, HOUR]) {
-        vi.advanceTimersByTime(wait)
+        fakeTime.advance(wait)
 
         if (wait === HOUR - 1 && cameraKey !== undefined) {
           await writeKey(camera.management, cameraKey, camera.connection)
@@ -2494,7 +2517,7 @@ describe('cMAFRecordingManagement', () => {
         await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       }
 
-      vi.setSystemTime(Date.now() - 2 * HOUR)
+      fakeTime.setWall(Date.now() - 2 * HOUR)
       await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       expect(warn.mock.calls).toEqual([
@@ -2568,8 +2591,8 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('refuses a Start, uploading nothing, while the camera holds no publishing point, warning why at the first refusal and an hour on with the count', async () => {
-      vi.useFakeTimers({
-        toFake: ['Date'],
+      fakeTime.install({
+        fake: ['Date'],
       })
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2589,11 +2612,11 @@ describe('cMAFRecordingManagement', () => {
       const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
 
       for (const wait of [0, HOUR - 1, 1, HOUR]) {
-        vi.advanceTimersByTime(wait)
+        fakeTime.advance(wait)
         await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       }
 
-      vi.setSystemTime(Date.now() - 2 * HOUR)
+      fakeTime.setWall(Date.now() - 2 * HOUR)
       await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       expect(warn.mock.calls).toEqual([
@@ -2646,8 +2669,8 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('clears its refusal warning when the reason it cannot upload turns from no publishing point to no Camera Key, warning of the new reason at once', async () => {
-      vi.useFakeTimers({
-        toFake: ['Date'],
+      fakeTime.install({
+        fake: ['Date'],
       })
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2660,7 +2683,7 @@ describe('cMAFRecordingManagement', () => {
       await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       // The point is written again a minute on, well inside the hour, which leaves the camera refusing for want of a Camera Key alone.
-      vi.advanceTimersByTime(60 * 1000)
+      fakeTime.advance(60 * 1000)
       await writePoint(camera.management, {
         serverCACertificates: [
           {
@@ -2793,13 +2816,11 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('leaves no ingest session, timer or reader after a destroy mid-clip', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: [
+      fakeTime.install({
+        paced: true,
+        fake: [
           'setTimeout',
-          'clearTimeout',
           'setInterval',
-          'clearInterval',
         ],
       })
 
@@ -2826,7 +2847,7 @@ describe('cMAFRecordingManagement', () => {
       expect(sessions[0].session.destroyed).toBe(true)
       // @ts-expect-error: private access
       expect(camera.recording.readers.size).toBe(0)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('logs and warns of an upload failure by its message and status alone, no line carrying the point\'s URL or the answer\'s body', async () => {
@@ -2972,9 +2993,9 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('finalizes by the grace a clip whose recording ended with no Stop', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -2987,20 +3008,20 @@ describe('cMAFRecordingManagement', () => {
 
       await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE - 1000)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE - 1000)
 
       expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
       expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
     })
 
     it('finalizes no clip a second before the grace has run from the end of a recording that ends well after its last fragment, and finalizes it then', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout', 'Date'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout', 'Date'],
       })
 
       await using camera = await clipCamera()
@@ -3012,16 +3033,16 @@ describe('cMAFRecordingManagement', () => {
       const clipID = await startAt(camera, placeOf(camera, 0))
 
       await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
-      await vi.advanceTimersByTimeAsync(10 * 1000)
+      await fakeTime.advanceAsync(10 * 1000)
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE - 1000)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE - 1000)
 
       // A grace timed from the last fragment's arrival would already have finalized the clip, and its closing playlist's answer queued Session Stop.
       await sleep(300)
 
       expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
       expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
@@ -3052,9 +3073,9 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('widens the window of a clip whose recording ended with no Stop at a verdict a second before the grace has run from the end', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -3068,9 +3089,9 @@ describe('cMAFRecordingManagement', () => {
       serve(camera)
       await sleep(20)
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE - 1000)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE - 1000)
       await judge(camera, 1)
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
       expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
@@ -3622,9 +3643,9 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('ends a clip CANCELED and never by the grace when HomeKit Camera Active turns off in the turn its recording ends', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -3637,7 +3658,7 @@ describe('cMAFRecordingManagement', () => {
       await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
       camera.recording.end()
       camera.operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE)
 
       expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START, CameraBufferEventType.CMAF_ERROR])
       expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED })
@@ -3655,9 +3676,9 @@ describe('cMAFRecordingManagement', () => {
         2,
       ],
     ])('finalizes a clip by the grace when its data stream connection closes mid-clip, with %s', async (_name, served, sent) => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -3675,7 +3696,7 @@ describe('cMAFRecordingManagement', () => {
 
       await eventually(() => expect(paths(camera)).toContain(segmentsOf(1n, sent).at(-1)))
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE)
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
       expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
@@ -3683,9 +3704,9 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('finalizes a clip at the hub\'s Stop when it comes before the grace of a closed connection', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -4084,9 +4105,9 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('finalizes a held clip whose recording ended with no Stop by the grace, sending nothing past its hold', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -4102,7 +4123,7 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 3)
       await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE)
 
       expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
       expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, 2))
@@ -4211,9 +4232,9 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('opens a StartAndStop with both bounds set, and answers an ended clip\'s Session ID with its Clip ID for sixty seconds', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -4235,7 +4256,7 @@ describe('cMAFRecordingManagement', () => {
       expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
       expect(await stopAt(camera, endOf(camera, 1))).toBe(clipID)
 
-      await vi.advanceTimersByTimeAsync(60 * 1000)
+      await fakeTime.advanceAsync(60 * 1000)
 
       await expect(stopAt(camera, endOf(camera, 1))).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
       expect(paths(camera).filter(path => path === 'session_1/index.m3u8')).toHaveLength(1)
@@ -7593,9 +7614,9 @@ describe('cMAFRecordingManagement', () => {
 
       it('leaves the first clip cut and the next unopened when the next clip\'s number cannot be saved, raising the storage problem, the hub\'s Start '
         + 'opening a clip of its own and the chain answering for its tail', async () => {
-        vi.useFakeTimers({
-          shouldAdvanceTime: true,
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          paced: true,
+          fake: ['setTimeout'],
         })
         vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
@@ -7632,7 +7653,7 @@ describe('cMAFRecordingManagement', () => {
         // The hub's Start opens a clip of its own, the number the failed save spent passed over.
         expect(await startAt(failed, after(failed, 300), SESSION + 1n)).toBe(3n)
         await eventually(() => expect(paths(failed)).toContain('session_3/high/segment_1001.m4s'))
-        await vi.advanceTimersByTimeAsync(60 * 1000)
+        await fakeTime.advanceAsync(60 * 1000)
 
         await expect(stopAt(failed, after(failed, 300))).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
       })
@@ -7865,9 +7886,9 @@ describe('cMAFRecordingManagement', () => {
       })
 
       it('refuses a Stop under any of a chain\'s Session IDs sixty seconds after its last clip ended, its clips gone from the ones the management holds', async () => {
-        vi.useFakeTimers({
-          shouldAdvanceTime: true,
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          paced: true,
+          fake: ['setTimeout'],
         })
 
         await using camera = await clipCamera()
@@ -7883,7 +7904,7 @@ describe('cMAFRecordingManagement', () => {
         expect(camera.management.clips.size).toBe(2)
         expect(await stopAt(camera, endOf(camera, 75))).toBe(1n)
 
-        await vi.advanceTimersByTimeAsync(60 * 1000)
+        await fakeTime.advanceAsync(60 * 1000)
 
         for (const sessionID of [SESSION, SESSION + 1n]) {
           await expect(stopAt(camera, endOf(camera, 75), BufferUploadStopAction.FINALIZE, sessionID)).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
@@ -8173,9 +8194,9 @@ describe('cMAFRecordingManagement', () => {
 
       it('answers a Stop under the cut clip\'s Session ID sixty seconds after the next clip failed while the cut clip still sends, and cancels the cut '
         + 'clip at a destroy', async () => {
-        vi.useFakeTimers({
-          shouldAdvanceTime: true,
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          paced: true,
+          fake: ['setTimeout'],
         })
 
         await using camera = await clipCamera({
@@ -8194,7 +8215,7 @@ describe('cMAFRecordingManagement', () => {
         expect(await ended(camera, 2n)).toMatchObject({ cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
         await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1075.m4s'))
         // The chain's tail is sixty seconds, and a chain whose cut clip still sends has not begun it.
-        await vi.advanceTimersByTimeAsync(60 * 1000)
+        await fakeTime.advanceAsync(60 * 1000)
 
         expect(await stopAt(camera, endOf(camera, 74))).toBe(1n)
 

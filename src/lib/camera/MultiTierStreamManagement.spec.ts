@@ -61,6 +61,7 @@ import {
   videoSensor,
   webRTCStreamingOptions,
 } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
 import {
@@ -568,7 +569,7 @@ function accessorySockets(createSocket: { mock: { results: { value: unknown }[] 
 // The mocks are restored before the real timers return, which is why a row that spies on a mock timer leaves the real one in place for the rows after it.
 afterEach(async () => {
   vi.restoreAllMocks()
-  vi.useRealTimers()
+  fakeTime.uninstall()
 
   await Promise.all(managements.splice(0).map(async management => management.destroy()))
   await Promise.all(sockets.splice(0).map(async socket => new Promise<void>(resolve => socket.close(() => resolve()))))
@@ -791,8 +792,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('ends a prepared session at the prepare timeout and releases its answer, and never a started one', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -820,7 +821,7 @@ describe('multiTierStreamManagement', () => {
 
       expect(decodeSetupEndpointsResponse(await readSetupEndpoints(service, idle) as string)).toMatchObject({ status: SetupEndpointsStatus.SUCCESS })
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await until(() => udpSockets() === base + 2)
 
       await expect(readSetupEndpoints(service, idle)).resolves.toBe('AgEC')
@@ -881,8 +882,8 @@ describe('multiTierStreamManagement', () => {
   describe('start and the tier demands', () => {
     it('starts one demand for the video tier a Start joins, its picture and its sound alike, calling the delegate with the sensor, the tier and the '
       + 'stream', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -903,7 +904,7 @@ describe('multiTierStreamManagement', () => {
 
       // The plugin writes a keyframe, which the first session is sent, before a second session's Start joins the same demand.
       writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 1)
       await streaming(service, buildEmitterConnection(), from)
 
@@ -950,8 +951,8 @@ describe('multiTierStreamManagement', () => {
           [49, 49],
         ],
       ] as const) {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         const { delegate, service } = harness()
@@ -966,7 +967,7 @@ describe('multiTierStreamManagement', () => {
           data: tierFrameData([unit]),
           time: 33333,
         })
-        await vi.advanceTimersByTimeAsync(34)
+        await fakeTime.advanceAsync(34)
         await until(() => from.received.video.length === 1 + types.length)
         await settle()
 
@@ -990,8 +991,8 @@ describe('multiTierStreamManagement', () => {
         // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone. The clock's origin is held at a whole
         // millisecond as the table is made, and each moment the row compares stands whole milliseconds after it, which puts no timestamp on a half tick,
         // where the timestamps the row compares could round apart and miss their distance by one.
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
         const origin = Math.ceil(performance.now())
@@ -1028,7 +1029,7 @@ describe('multiTierStreamManagement', () => {
         const stream = streamOf(delegate)
         const opening = vi.spyOn(performance, 'now').mockReturnValue(moment)
 
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         opening.mockRestore()
 
         // A sample one interval after the first, five seconds later, is placed by its time's distance from the first, and the sample after a discontinuity at
@@ -1037,7 +1038,7 @@ describe('multiTierStreamManagement', () => {
         stream.write(picture(3000n))
         stream.discontinuity()
         stream.write(picture(0n, true))
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         later.mockRestore()
         await until(() => from.received.video.length === 3)
 
@@ -1055,8 +1056,8 @@ describe('multiTierStreamManagement', () => {
 
     it('sends the session whose Start raises a demand the picture and the sound its plugin writes inside tierDemandStarted, in a turn after the Start\'s '
       + 'joins', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -1079,7 +1080,7 @@ describe('multiTierStreamManagement', () => {
       // Nothing is sent inside the plugin's call: the pacer sends the picture and the sound in its own turn.
       expect(streamOf(delegate).statistics().packets).toBe(0)
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => (from.received.video.length === 1) && (from.received.audio.length === 1))
 
       expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).length)).toEqual([
@@ -1092,8 +1093,8 @@ describe('multiTierStreamManagement', () => {
 
     it('answers Success at once for a demand whose start rejects or never settles, the refused stream ignoring every write with no end sent, and one cut '
       + 'at its bound withdrawn and ended once', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1141,13 +1142,13 @@ describe('multiTierStreamManagement', () => {
 
       // The session's controller reports inside its liveness window, as a controller does throughout a view.
       const cutStream = streamOf(delegate)
-      await vi.advanceTimersByTimeAsync(20000)
+      await fakeTime.advanceAsync(20000)
       await reports(from, waitingAnswer)()
-      await vi.advanceTimersByTimeAsync(9999)
+      await fakeTime.advanceAsync(9999)
 
       expect(warn).not.toHaveBeenCalled()
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await settle()
       expect(warn).toHaveBeenCalledTimes(1)
       expect(warn.mock.calls[0][0]).toContain('did not settle tierDemandStarted for the video tier 1')
@@ -1164,8 +1165,8 @@ describe('multiTierStreamManagement', () => {
 
     it('answers a Start at once whose tier\'s start never settles, the start\'s bound withdrawing it with one warning at 30 seconds and none before',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1180,13 +1181,13 @@ describe('multiTierStreamManagement', () => {
         expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
 
         // The session's controller reports inside its liveness window, as a controller does throughout a view.
-        await vi.advanceTimersByTimeAsync(20000)
+        await fakeTime.advanceAsync(20000)
         await reports(from, answer)()
-        await vi.advanceTimersByTimeAsync(9999)
+        await fakeTime.advanceAsync(9999)
 
         expect(warn).not.toHaveBeenCalled()
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
         await settle()
         expect(warn).toHaveBeenCalledTimes(1)
         expect(warn.mock.calls[0][0]).toContain('did not settle tierDemandStarted for the video tier 1')
@@ -1195,8 +1196,8 @@ describe('multiTierStreamManagement', () => {
 
     it('answers a Start at once whose tier\'s start never settles, the bound withdrawing the one demand it holds for both media with one warning and ending '
       + 'it once', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1210,9 +1211,9 @@ describe('multiTierStreamManagement', () => {
       expect(await start(service, connection, identifier)).toBe(RTPStreamingStatus.SUCCESS)
 
       // The session's controller reports inside its liveness window, as a controller does throughout a view.
-      await vi.advanceTimersByTimeAsync(20000)
+      await fakeTime.advanceAsync(20000)
       await reports(from, answer)()
-      await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - 20000)
+      await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 20000)
       await settle()
       expect(warn).toHaveBeenCalledTimes(1)
       expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
@@ -1229,8 +1230,8 @@ describe('multiTierStreamManagement', () => {
 
     it('answers at once a Start that joins at 20 seconds a pending demand whose earlier Start\'s session closed at 10 seconds, the demand\'s bound '
       + 'withdrawing it at 30 seconds with its one warning and no other line, and the session asking for the tier again a second later', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1249,18 +1250,18 @@ describe('multiTierStreamManagement', () => {
       // The earlier Start raises the demand and is answered at once, and its connection closes at 10 seconds, which leaves the demand ending.
       expect(await start(service, earlier, earlierIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
 
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
       earlier.emit('closed')
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
 
       expect(await start(service, later, laterIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
 
-      await vi.advanceTimersByTimeAsync(9999)
+      await fakeTime.advanceAsync(9999)
       await settle()
 
       expect([warn.mock.calls.length, delegate.tierDemandStarted.mock.calls.length]).toEqual([0, 1])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await settle()
 
       expect(warn.mock.calls).toEqual([
@@ -1271,7 +1272,7 @@ describe('multiTierStreamManagement', () => {
       ])
 
       // The session streams on, and its standing join raises a new demand a second after the cut, which starts.
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       await settle()
 
       expect([delegate.tierDemandStarted.mock.calls.length, error.mock.calls.length]).toEqual([2, 0])
@@ -1464,8 +1465,8 @@ describe('multiTierStreamManagement', () => {
     it('moves a Start\'s standing join onto its session at Success when its tier\'s start rejects, the session joining the tier again a second later and '
       + 'answering a second Start error, and ends the demand it holds once at its End', async () => {
       // The steady clock is faked beside the timers, which keeps the pacer on the clock the tier's stream keeps step with.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1485,12 +1486,12 @@ describe('multiTierStreamManagement', () => {
       const { state } = management.sessions.get(refusedIdentifier) as { state: string }
       const before = [state, streamsOf(delegate, 1).length]
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       await settle()
 
       // The tier's next stream hands over a keyframe, which the session is sent.
       writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 1)
 
       expect([
@@ -1514,8 +1515,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('keeps a demand whose only session left while its start was pending for a session that joins it, which it starts and serves with no end sent', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -1543,7 +1544,7 @@ describe('multiTierStreamManagement', () => {
 
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => joiningEndpoint.received.video.length === 1)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledOnce()
@@ -1554,8 +1555,8 @@ describe('multiTierStreamManagement', () => {
 
     it('keeps a session answered at once whose demand\'s stream fails after its start returned a pending promise, and ends the demand once its start '
       + 'settles', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1582,8 +1583,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('logs a rejected tierDemandStarted once under its sentence, before its tier is asked for again', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1606,8 +1607,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('refuses a demand whose tierDemandStarted throws in the calling turn as a rejection refuses it, answering Success and logging the throw once', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1625,7 +1626,7 @@ describe('multiTierStreamManagement', () => {
 
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', sliceFrame(300))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(error).toHaveBeenCalledOnce()
       expect(String(error.mock.calls[0][0])).toMatch(/^MultiTierStreamingDelegate failed to start a tier demand: /)
@@ -1641,8 +1642,8 @@ describe('multiTierStreamManagement', () => {
 
     it('keeps the senders of a session whose tier\'s start is refused, the same senders carrying on at the tier\'s return, and the tier another session '
       + 'streams as it was', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1667,7 +1668,7 @@ describe('multiTierStreamManagement', () => {
       const senders = [media.video.sender, media.audio.sender]
       const refusedStream = streamOf(delegate, 2)
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       await settle()
 
       expect([
@@ -1689,8 +1690,8 @@ describe('multiTierStreamManagement', () => {
 
     it('sends a session answered at once each frame the plugin writes while its video demand\'s start pends, and streams it on once the demand starts',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         const { delegate, service } = harness()
@@ -1708,14 +1709,14 @@ describe('multiTierStreamManagement', () => {
         expect(stream.statistics().consumers).toBe(2)
 
         writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         await until(() => from.received.video.length === 1)
         pending.resolve()
         await settle()
 
         // Written at the first frame's moment, the frame a frame's length later is due that length after it.
         writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-        await vi.advanceTimersByTimeAsync(34)
+        await fakeTime.advanceAsync(34)
         await until(() => from.received.video.length === 2)
 
         expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).length)).toEqual([
@@ -1727,8 +1728,8 @@ describe('multiTierStreamManagement', () => {
 
     it('keeps the session whose Start raised a demand its plugin fails inside tierDemandStarted, answering the Start Success and asking for the tier again '
       + 'a second later', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1751,12 +1752,12 @@ describe('multiTierStreamManagement', () => {
         endedCalls(delegate),
       ]
 
-      await vi.advanceTimersByTimeAsync(999)
+      await fakeTime.advanceAsync(999)
       await settle()
 
       const before = delegate.tierDemandStarted.mock.calls.length
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await settle()
 
       expect([
@@ -1775,8 +1776,8 @@ describe('multiTierStreamManagement', () => {
 
     it('tells of a view at once for a Start whose tier\'s start rejects and one whose plugin fails its stream inside the start, and of none for a Start '
       + 'answered error, each view ending once with its session', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1861,8 +1862,8 @@ describe('multiTierStreamManagement', () => {
   describe('the tier stream', () => {
     it('sends each of two sessions at home on two tiers the sound of its own tier\'s stream under the audio tier\'s payload type, and none of the other\'s',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         const { delegate, service } = harness()
@@ -1879,7 +1880,7 @@ describe('multiTierStreamManagement', () => {
           data: Buffer.alloc(60, 2),
           time: 0,
         })
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         await until(() => firstEndpoint.received.audio.length === 1 && secondEndpoint.received.audio.length === 1)
         await settle()
 
@@ -1957,8 +1958,8 @@ describe('multiTierStreamManagement', () => {
 
     it('fails the tier with one warning, each session on it staying open and asking for the tier again, for a stream the library refuses: one with no '
       + 'video track, one whose video track has a timescale of 0, and one holding a malformed box', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2015,7 +2016,7 @@ describe('multiTierStreamManagement', () => {
         ])
         expect(endedCalls(delegate)).toBe(1)
 
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         expect(streamsOf(delegate, 1)).toHaveLength(2)
         expect(await end(service, connection, answer.sessionIdentifier)).toBe(RTPStreamingStatus.SUCCESS)
@@ -2024,8 +2025,8 @@ describe('multiTierStreamManagement', () => {
 
     it('fails the tier with one warning carrying the reader\'s sentence, each session on it staying open, for a stream whose sound repeats a decode time',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2064,8 +2065,8 @@ describe('multiTierStreamManagement', () => {
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. The
       // clock's origin is held at a whole millisecond as the table is made, and each moment the row compares stands whole milliseconds after it, which
       // puts no timestamp of the picture or the sound on a half tick, where the timestamps the row compares could round apart and miss their distance by one.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
@@ -2101,12 +2102,12 @@ describe('multiTierStreamManagement', () => {
       const now = vi.spyOn(performance, 'now').mockReturnValue(moment)
       stream.write(tierStreamInitialization())
       stream.write(fragment(0n, 0n, true))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockReturnValue(moment + 5000)
       stream.write(fragment(3000n, 960n))
       stream.discontinuity()
       stream.write(fragment(0n, 0n, true))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockRestore()
       await until(() => from.received.video.length === 3 && from.received.audio.length === 3)
 
@@ -2117,8 +2118,8 @@ describe('multiTierStreamManagement', () => {
     it('places a picture and a sound written a fragment after it on one run, each at its presentation time\'s distance from the run\'s origin at its own '
       + 'rate, whatever its arrival', async () => {
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const origin = performance.now()
@@ -2139,7 +2140,7 @@ describe('multiTierStreamManagement', () => {
         ],
         pictureTime: 90000n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockReturnValue(origin + 1500)
       stream.write(tierStreamFragment({
         picture: [
@@ -2151,7 +2152,7 @@ describe('multiTierStreamManagement', () => {
         ],
         soundTime: 48960n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockRestore()
       await until(() => from.received.video.length === 2 && from.received.audio.length === 1)
 
@@ -2167,8 +2168,8 @@ describe('multiTierStreamManagement', () => {
     it('sends a view at home no sound while the camera\'s Microphone is muted and its picture all the while, and unmuted the next sound at the timestamp the '
       + 'clock gives it, unmarked, as if none were withheld', async () => {
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const origin = performance.now()
@@ -2196,9 +2197,9 @@ describe('multiTierStreamManagement', () => {
         ],
         soundTime: 48000n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockReturnValue(origin + 1500)
-      await vi.advanceTimersByTimeAsync(20)
+      await fakeTime.advanceAsync(20)
       await until(() => from.received.video.length === 1)
       table.muteMicrophone(false)
       stream.write(tierStreamFragment({
@@ -2213,7 +2214,7 @@ describe('multiTierStreamManagement', () => {
       }))
       // The sound falls due by its own decode time, 7 ms after the fragment's picture.
       now.mockReturnValue(origin + 1510)
-      await vi.advanceTimersByTimeAsync(10)
+      await fakeTime.advanceAsync(10)
       now.mockRestore()
       await until(() => from.received.video.length === 2 && from.received.audio.length === 1)
       await settle()
@@ -2235,8 +2236,8 @@ describe('multiTierStreamManagement', () => {
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. Its
       // origin is a whole millisecond, which is why the last run's latest samples fall due exactly 60 ms after its first picture: on a fractional origin that sum can
       // round up, which arms the pacer's timer a millisecond past the row's 60 ms step and leaves them unsent.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
@@ -2270,11 +2271,11 @@ describe('multiTierStreamManagement', () => {
       stream.write(tierStreamInitialization())
       stream.write(run(0n))
       stream.write(run(900000n))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       // The ended runs leave at once, and the last run's later samples at their decode times' distance from its first picture, the latest 60 ms on.
       now.mockReturnValue(origin + 1060)
-      await vi.advanceTimersByTimeAsync(60)
+      await fakeTime.advanceAsync(60)
       now.mockRestore()
       await until(() => from.received.video.length === 8 && from.received.audio.length === 16)
 
@@ -2298,8 +2299,8 @@ describe('multiTierStreamManagement', () => {
     it('lets a sound timed before its run\'s origin go and counts it, places a picture timed before the origin of a run a sound opened at that run\'s '
       + 'opening, and sends that run\'s sound with no picture written', async () => {
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const origin = performance.now()
@@ -2325,7 +2326,7 @@ describe('multiTierStreamManagement', () => {
         ],
         soundTime: 47040n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       // A second later, after a mark, sounds timed from 5 s open a run, and a keyframe decoded at 4.9 s follows them.
       now.mockReturnValue(origin + 2000)
@@ -2337,7 +2338,7 @@ describe('multiTierStreamManagement', () => {
         ],
         soundTime: 240000n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.audio.length === 3)
 
       const sentAlone = from.received.video.length
@@ -2348,7 +2349,7 @@ describe('multiTierStreamManagement', () => {
         ],
         pictureTime: 441000n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockRestore()
       await until(() => from.received.video.length === 2)
 
@@ -2367,8 +2368,8 @@ describe('multiTierStreamManagement', () => {
 
     it('sends a picture sample with a composition offset, written through the TierStream, at its decode time plus that offset, read from its packets\' RTP '
       + 'timestamp beside samples with none', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -2389,7 +2390,7 @@ describe('multiTierStreamManagement', () => {
         ],
       }))
       // The fragment's later pictures leave at their decode times' distance from its first, the last two frames on.
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
       await until(() => from.received.video.length === 3)
 
       const timestamps = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
@@ -2398,8 +2399,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('makes no frame form for a half no consumer is joined to, a keyframe copied for none, and places its run all the same', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, table } = harness()
@@ -2427,7 +2428,7 @@ describe('multiTierStreamManagement', () => {
       })
       const concat = vi.spyOn(Buffer, 'concat')
       stream.write(fragment)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(concat).not.toHaveBeenCalled()
       expect(sound.taken).toHaveLength(1)
@@ -2440,7 +2441,7 @@ describe('multiTierStreamManagement', () => {
         ],
         pictureTime: 3000n,
       }))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       // The picture's consumer joins behind the keyframe the pacer released to no one: its opening hands it that keyframe first, at the next picture's
       // release, with the run-opening flag unset, which a live release alone carries.
@@ -2478,8 +2479,8 @@ describe('multiTierStreamManagement', () => {
   describe('a view at home that loses its tier', () => {
     it('resumes a stream failed mid-view a second later in the same session, on its SSRC with its sequence numbers unbroken, unprotected in one pass',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2489,12 +2490,12 @@ describe('multiTierStreamManagement', () => {
         const answer = await streaming(service, connection, from)
 
         writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         await until(() => from.received.video.length === 1)
         streamOf(delegate).fail('The encoder crashed.')
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
         writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         await until(() => from.received.video.length === 2)
 
         const packets = unprotected(answer, from, 'video')
@@ -2548,8 +2549,8 @@ describe('multiTierStreamManagement', () => {
       },
     ])('answers a Start Success at once for $cause, telling of the view in the turn of its answer, and keeps the view through the start\'s bound',
       async ({ script }) => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
         vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2581,9 +2582,9 @@ describe('multiTierStreamManagement', () => {
         })
 
         // The view stands through the start's bound, its controller reporting inside its liveness window.
-        await vi.advanceTimersByTimeAsync(20000)
+        await fakeTime.advanceAsync(20000)
         await reports(from, answer)()
-        await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - 20000)
+        await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 20000)
 
         expect([status, told, views]).toEqual([
           RTPStreamingStatus.SUCCESS,
@@ -2595,8 +2596,8 @@ describe('multiTierStreamManagement', () => {
       })
 
     it('registers nothing more on its session\'s stack across a hundred losses and returns of its tier after the Start', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2620,7 +2621,7 @@ describe('multiTierStreamManagement', () => {
 
         writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
         stream.fail('The encoder crashed.')
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         if (loss % 20 === 0) {
           await report()
@@ -2676,8 +2677,8 @@ describe('multiTierStreamManagement', () => {
 
     it('writes the debug events of a loss and a return of its picture and its sound on the view at home\'s debug name, each naming the session, its tier, '
       + 'its medium and the loss', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2688,7 +2689,7 @@ describe('multiTierStreamManagement', () => {
       const { sessionIdentifier } = await streaming(service, connection, from)
 
       streamOf(delegate).fail('The encoder crashed.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(events.filter(({ kind }) => ['stream-lost', 'stream-returned'].includes(kind)).map(event => ({
         kind: event.kind,
@@ -2747,8 +2748,8 @@ describe('multiTierStreamManagement', () => {
 
     it('starts both tiers\' demands for a Start of a tier other than the sound tier, answers it once its own tier has started while the sound tier\'s '
       + 'start is pending, and sends its session the sound tier\'s sound and none of its own tier\'s', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service, table } = harness({ tiers: SHARED_TIERS })
@@ -2776,7 +2777,7 @@ describe('multiTierStreamManagement', () => {
         })
       }
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.audio.length === 1)
       await settle()
 
@@ -2852,8 +2853,8 @@ describe('multiTierStreamManagement', () => {
       { cause: 'a cut at its bound' },
     ])('streams a view of another tier on with its own pictures and no sound after $cause of the sound tier\'s start, and takes its sound back once it '
       + 'asks for the sound tier again a second later', async ({ cause }) => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2897,19 +2898,19 @@ describe('multiTierStreamManagement', () => {
 
       // The view's own tier writes a keyframe, timed past every picture it handed over through the bound, which the view is sent with no sound.
       writeTierFrame(streamOf(delegate, 2), 'video', keyframeWithSets(sliceFrame(300, DELEGATE_CALL_TIMEOUT * 1000)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => unprotected(answer, from, 'video').length === 1)
       await settle()
 
       expect(unprotected(answer, from, 'audio')).toEqual([])
 
       // A second after the loss the view's sound asks for the sound tier again, whose new stream writes a sound the view is sent.
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       writeTierFrame(streamOf(delegate, 1), 'audio', {
         data: Buffer.alloc(60, 1),
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => unprotected(answer, from, 'audio').length === 1)
 
       expect([
@@ -2928,8 +2929,8 @@ describe('multiTierStreamManagement', () => {
 
     it('streams a view of another tier on silent once the sound tier\'s stream fails mid-view, ends the sound tier\'s demand once, at the release its '
       + 'other holder makes, and takes the sound back a second after the failure', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2943,7 +2944,7 @@ describe('multiTierStreamManagement', () => {
         data: Buffer.alloc(60, 1),
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.audio.length === 1)
 
       streamOf(delegate, 1).fail('The sound encoder crashed.')
@@ -2953,7 +2954,7 @@ describe('multiTierStreamManagement', () => {
 
       // The view's own tier streams on, its keyframe sent.
       writeTierFrame(streamOf(delegate, 2), 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => unprotected(answer, from, 'video').length === 1)
 
       other.release()
@@ -2964,12 +2965,12 @@ describe('multiTierStreamManagement', () => {
       expect(warn).toHaveBeenCalledOnce()
 
       // A second after the failure the view's sound asks for the sound tier again, whose new stream's sound the view is sent.
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       writeTierFrame(streamOf(delegate, 1), 'audio', {
         data: Buffer.alloc(60, 3),
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.audio.length === 2)
 
       expect([
@@ -3063,8 +3064,8 @@ describe('multiTierStreamManagement', () => {
 
     it('answers a keyframe request of a view of another tier from that tier\'s buffer, writing one keyframe-request debug event of outcome answered for '
       + 'that tier', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
@@ -3078,15 +3079,15 @@ describe('multiTierStreamManagement', () => {
       expect(streamsOf(delegate).map(stream => stream.tier.id)).toEqual([2, 1])
 
       writeTierFrame(streamOf(delegate, 2), 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => unprotected(answer, from, 'video').length === 1)
 
       // The request opens the view again from the keyframe, which a live picture written after the turn a millisecond on hands it.
       sendDatagram(from, answer, 'video', new ReferenceSRTP(CONTROLLER_KEYS.video).protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
       await until(() => unprotect.mock.calls.length === 1)
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       writeTierFrame(streamOf(delegate, 2), 'video', sliceFrame(300, 33333))
-      await vi.advanceTimersByTimeAsync(200)
+      await fakeTime.advanceAsync(200)
       await until(() => unprotected(answer, from, 'video').length >= 2)
 
       const [live, opened] = unprotected(answer, from, 'video')
@@ -3100,8 +3101,8 @@ describe('multiTierStreamManagement', () => {
 
     it('sends a view of another tier no sound of the sound tier while the camera\'s Microphone is muted, no consumer taking that tier\'s picture, and its '
       + 'sound again once unmuted', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service, table } = harness({ tiers: SHARED_TIERS })
@@ -3116,7 +3117,7 @@ describe('multiTierStreamManagement', () => {
         data: Buffer.alloc(60, 1),
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       await settle()
 
       expect(from.received.audio).toEqual([])
@@ -3126,7 +3127,7 @@ describe('multiTierStreamManagement', () => {
         data: Buffer.alloc(60, 2),
         time: 20000,
       })
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       await until(() => from.received.audio.length === 1)
 
       expect(unprotected(answer, from, 'audio').map(packet => packet.subarray(12))).toEqual([
@@ -3189,8 +3190,8 @@ describe('multiTierStreamManagement', () => {
       },
     ])('releases both standing joins of a view of another tier that ends at $path with its sound tier\'s ask armed, and asks for no tier in the minute '
       + 'after', async ({ ending }) => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -3212,7 +3213,7 @@ describe('multiTierStreamManagement', () => {
 
       const starts = delegate.tierDemandStarted.mock.calls.length
 
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect([
         armed,
@@ -3235,8 +3236,8 @@ describe('multiTierStreamManagement', () => {
 
     it('joins no sound tier, tells of no view and asks for nothing in the minute after, for a session plugin code ends inside the start of its picture\'s '
       + 'tier, its Start answered Unknown Session Identifier', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const onLiveViewStarted = vi.fn()
@@ -3252,7 +3253,7 @@ describe('multiTierStreamManagement', () => {
 
       const status = await start(service, connection, sessionIdentifier, 2)
 
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect([
         status,
@@ -3275,8 +3276,8 @@ describe('multiTierStreamManagement', () => {
 
     it('tells no loss and asks for no tier in the minute after a view of another tier ends as the camera goes out of service, both of its tiers\' starts '
       + 'pending and withdrawn in the turn its end begins', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const events = captureDebugEvents('HAP-NodeJS:Camera:MultiTier')
@@ -3292,7 +3293,7 @@ describe('multiTierStreamManagement', () => {
       // one turn.
       global.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
       table.withdraw('as the camera went out of service: every join waiting on it is refused')
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect([
         events.filter(({ kind }) => kind === 'stream-lost'),
@@ -3314,8 +3315,8 @@ describe('multiTierStreamManagement', () => {
 
   describe('holds on the tier table', () => {
     it('answers cut to both holders waiting on one pending demand when its bound withdraws it, though the delegate\'s start resolves after', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -3332,7 +3333,7 @@ describe('multiTierStreamManagement', () => {
 
       expect([first.waiting, second.waiting]).toEqual([true, true])
 
-      await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT)
+      await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT)
       pending.resolve()
 
       expect(await answers).toEqual(['cut', 'cut'])
@@ -3386,8 +3387,8 @@ describe('multiTierStreamManagement', () => {
 
     it('hands a frame consumer joining a tier whose start is pending every frame written during the wait, and answers it started once the start resolves',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         const { delegate, table } = harness()
@@ -3400,7 +3401,7 @@ describe('multiTierStreamManagement', () => {
 
         writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
         writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-        await vi.advanceTimersByTimeAsync(34)
+        await fakeTime.advanceAsync(34)
 
         expect(hold.waiting).toBe(true)
         expect(consumer.taken.map(({ frame }) => frame.time)).toEqual([0, 33333])
@@ -3415,8 +3416,8 @@ describe('multiTierStreamManagement', () => {
       })
 
     it('answers refused to a frame consumer joining a tier whose start rejects, sends no demand end and hands it no frame written after', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -3430,7 +3431,7 @@ describe('multiTierStreamManagement', () => {
       expect(await hold.answer()).toBe('refused')
 
       writeTierFrame(streamOf(delegate), 'video', sliceFrame(300))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       hold.release()
       await settle()
 
@@ -3496,8 +3497,8 @@ describe('multiTierStreamManagement', () => {
 
     it('answers cut to both of two frame consumers joining one pending demand when its bound withdraws it, though the start resolves after',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
         fakeTimeoutSignals()
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -3511,7 +3512,7 @@ describe('multiTierStreamManagement', () => {
         ]
         const answers = Promise.all(holds.map(async hold => hold.answer()))
 
-        await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT)
+        await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT)
         pending.resolve()
 
         expect(await answers).toEqual(['cut', 'cut'])
@@ -3532,8 +3533,8 @@ describe('multiTierStreamManagement', () => {
 
   describe('fan-out', () => {
     it('sends each session the packets ffmpeg cuts written frames into as SRTP under its own key, SSRC and the tier\'s payload type, numbered on', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -3552,7 +3553,7 @@ describe('multiTierStreamManagement', () => {
         keyframe: true,
       })
       writeTierFrame(stream, 'video', vectorFrame(HEVC, 1, 66667))
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
       await until(() => firstEndpoint.received.video.length === cuts.length && secondEndpoint.received.video.length === cuts.length)
 
       for (const [answer, from] of [
@@ -3578,8 +3579,8 @@ describe('multiTierStreamManagement', () => {
 
     it('drops and counts a malformed sample of the stream, a picture whose unit runs past its end and a sound of no octets, throwing nothing, and sends '
       + 'every session the next', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -3621,7 +3622,7 @@ describe('multiTierStreamManagement', () => {
         ],
         pictureTime: 3000n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => firstEndpoint.received.video.length === 1 && secondEndpoint.received.video.length === 1)
 
       for (const [answer, from] of [
@@ -3644,8 +3645,8 @@ describe('multiTierStreamManagement', () => {
 
     it('grows a sender\'s pool for a frame of 300 packets and three of 700 written in one turn, which leave in three, sending each whole with every datagram '
       + 'intact at its completion', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -3658,7 +3659,7 @@ describe('multiTierStreamManagement', () => {
       const sent: Buffer[] = []
 
       writeTierFrame(stream, 'video', burstKeyframe(frames[0], 0))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       sent.push(...held.map(send => send.sent))
 
       expect(complete(held)).toBe(frames[0])
@@ -3669,7 +3670,7 @@ describe('multiTierStreamManagement', () => {
 
       // Written in one turn, each frame leaves at its time's distance from the first, with no send completing between them, the last 200.001 ms after it
       // and so at the pacer's turn of the next whole millisecond.
-      await vi.advanceTimersByTimeAsync(201)
+      await fakeTime.advanceAsync(201)
       sent.push(...held.map(send => send.sent))
 
       expect(complete(held)).toBe(1000 - frames[0])
@@ -3695,8 +3696,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('keeps every datagram in flight intact and completing in order when its pool grows with its ring\'s oldest buffer the hundred-and-first', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -3707,19 +3708,19 @@ describe('multiTierStreamManagement', () => {
       const stream = streamOf(delegate)
 
       writeTierFrame(stream, 'video', burstKeyframe(100, 0))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(complete(held)).toBe(100)
 
       // The burst grows the pool past the ring's end, and the frame after part of it completes takes the buffers those completions free.
       writeTierFrame(stream, 'video', burstFrame(450, 66667))
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
 
       expect(held).toHaveLength(450)
       expect(complete(held, 200)).toBe(200)
 
       writeTierFrame(stream, 'video', burstFrame(100, 133333))
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
 
       expect(held).toHaveLength(350)
       expect(complete(held)).toBe(350)
@@ -3727,8 +3728,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('grows a video sender\'s pool for a burst of 300 packets in one allocation of as many buffers again as it holds, 256 buffers\' octets', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -3749,7 +3750,7 @@ describe('multiTierStreamManagement', () => {
       const alloc = vi.spyOn(Buffer, 'alloc')
 
       stream.write(burst)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       // Each pooled buffer holds the largest packet the demand cuts and its SRTP tag.
       expect(alloc.mock.calls).toEqual([
@@ -3759,8 +3760,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('counts each send whose completion reports an error, logging the first at debug and the rest as a count at the end, and streams on', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -3773,14 +3774,14 @@ describe('multiTierStreamManagement', () => {
       const lines = captureDebug('HAP-NodeJS:Camera:MultiTier')
 
       writeTierFrame(stream, 'video', burstKeyframe(3))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       for (const send of held.splice(0)) {
         send.fail(Object.assign(new Error('send EHOSTUNREACH 127.0.0.1'), { code: 'EHOSTUNREACH' }))
       }
 
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(held).toHaveLength(1)
       expect(complete(held)).toBe(1)
@@ -3791,8 +3792,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('refuses and counts each packet a burst sends past its pool\'s ceiling, and sends a later frame whole', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -3803,14 +3804,14 @@ describe('multiTierStreamManagement', () => {
       const stream = streamOf(delegate)
 
       writeTierFrame(stream, 'video', burstKeyframe(2100, 0))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(held).toHaveLength(2048)
       expect(stream.statistics()).toMatchObject({ packets: 2048, drops: 2100 - 2048 })
       expect(complete(held)).toBe(2048)
 
       writeTierFrame(stream, 'video', burstFrame(10, 66667))
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
 
       expect(held).toHaveLength(10)
       expect(complete(held)).toBe(10)
@@ -3819,8 +3820,8 @@ describe('multiTierStreamManagement', () => {
 
     it('numbers each packet a session\'s sender refuses at its pool\'s ceiling, and that session reads a gap of exactly the refused packets, while a session '
       + 'beside it with room reads its numbering unbroken', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -3837,17 +3838,17 @@ describe('multiTierStreamManagement', () => {
 
       // A keyframe of 2000 packets fills most of each session's pool, and the second session's sends complete while the first session's stay in flight.
       writeTierFrame(stream, 'video', burstKeyframe(2000, 0))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       secondSent.push(...flush(secondHeld))
 
       // A burst of 100 meets the first session's pool at its ceiling after 48 packets, which means its sender refuses the 52 after them, while the second session
       // has room for all of them. A burst of 3 once every send has completed reaches each session whole.
       writeTierFrame(stream, 'video', burstFrame(100, 66667))
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
       firstSent.push(...flush(firstHeld))
       secondSent.push(...flush(secondHeld))
       writeTierFrame(stream, 'video', burstFrame(3, 133333))
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
       firstSent.push(...flush(firstHeld))
       secondSent.push(...flush(secondHeld))
 
@@ -3879,8 +3880,8 @@ describe('multiTierStreamManagement', () => {
 
     it('hands a session joining a running tier its opening across turns, more packets than its video pool\'s ceiling with none refused, its sound joining '
       + 'the live releases, while the session streaming beside it reads its numbering unbroken', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -3909,7 +3910,7 @@ describe('multiTierStreamManagement', () => {
       }
 
       for (let step = 0; step < 60; step++) {
-        await vi.advanceTimersByTimeAsync(50)
+        await fakeTime.advanceAsync(50)
 
         for (const medium of MEDIA) {
           firstSent[medium].push(...flush(firstHeld[medium]))
@@ -3924,18 +3925,18 @@ describe('multiTierStreamManagement', () => {
 
       // The opening takes its start in its first turn, a millisecond after the join, past every picture placed, which means it hands nothing before a live picture
       // moves the edge. The sound joins the live releases, sent none of the sound the buffer kept.
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect([secondHeld.video.length, secondHeld.audio.length]).toEqual([0, 0])
 
       // A live picture moves the edge past the whole stretch, and its release reaches each session: the opening's turn hands the keyframe and the next
       // picture, and the turns after it hand nothing while no send completes.
       writeTierFrame(stream, 'video', sliceFrame(300, 3000000))
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect([secondHeld.video.length, secondHeld.audio.length]).toEqual([1800, 0])
 
-      await vi.advanceTimersByTimeAsync(5)
+      await fakeTime.advanceAsync(5)
 
       expect(secondHeld.video).toHaveLength(1800)
 
@@ -3943,7 +3944,7 @@ describe('multiTierStreamManagement', () => {
         secondSent[medium].push(...flush(secondHeld[medium]))
       }
 
-      await vi.advanceTimersByTimeAsync(20)
+      await fakeTime.advanceAsync(20)
 
       for (const medium of MEDIA) {
         firstSent[medium].push(...flush(firstHeld[medium]))
@@ -3976,8 +3977,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('numbers each session\'s packets from a start of its own, and a session streaming beside one that opens reads its numbering unbroken', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -3991,15 +3992,15 @@ describe('multiTierStreamManagement', () => {
         keyframe: true,
       })
       writeTierFrame(stream, 'video', burstFrame(2, 33333))
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
 
       // The second session opens on the keyframe and the picture after it while a live picture reaches each session.
       const secondAnswer = await streaming(service, buildEmitterConnection(), second)
 
       writeTierFrame(stream, 'video', burstFrame(2, 66667))
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       writeTierFrame(stream, 'video', burstFrame(2, 100000))
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       await until(() => (first.received.video.length === 9) && (second.received.video.length === 9))
 
       for (const [answer, from] of [
@@ -4011,8 +4012,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('numbers a session\'s packets on across frames from the start its sender holds, wrapping from 65535 to 0', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, management, service } = harness()
@@ -4027,7 +4028,7 @@ describe('multiTierStreamManagement', () => {
 
       writeTierFrame(stream, 'video', burstKeyframe(4, 0))
       writeTierFrame(stream, 'video', burstFrame(1, 33333))
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       await until(() => from.received.video.length === 5)
 
       expect(unprotected(answer, from, 'video').map(packet => packet.readUInt16BE(2))).toEqual([
@@ -4041,8 +4042,8 @@ describe('multiTierStreamManagement', () => {
 
     it('sends a session behind the live releases its first sender report at its first report moment after its first packet, its opening still behind',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -4060,9 +4061,9 @@ describe('multiTierStreamManagement', () => {
           keyframe: true,
         })
         writeTierFrame(stream, 'video', burstFrame(1000, 66667))
-        await vi.advanceTimersByTimeAsync(50)
+        await fakeTime.advanceAsync(50)
         flush(firstHeld.video)
-        await vi.advanceTimersByTimeAsync(50)
+        await fakeTime.advanceAsync(50)
         flush(firstHeld.video)
 
         // The second session's room takes the keyframe and not the picture after it: it stays behind past its first report's moment, 2.5 seconds after
@@ -4074,12 +4075,12 @@ describe('multiTierStreamManagement', () => {
         const reports = (): number => vi.mocked(secondSockets.video.send).mock.calls.filter(([, completion]) => typeof completion !== 'function').length
 
         writeTierFrame(stream, 'video', sliceFrame(300, 200000))
-        await vi.advanceTimersByTimeAsync(2499)
+        await fakeTime.advanceAsync(2499)
 
         expect(secondHeld.video).toHaveLength(1300)
         expect(reports()).toBe(0)
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect(secondHeld.video).toHaveLength(1300)
         expect(reports()).toBe(1)
@@ -4087,8 +4088,8 @@ describe('multiTierStreamManagement', () => {
 
     it('sends a session behind the live releases a frame of its opening larger than its sender\'s pool at once, the packets past the pool\'s ceiling '
       + 'counted as drops, then the frame after it, with no turn left to run', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -4107,7 +4108,7 @@ describe('multiTierStreamManagement', () => {
         keyframe: true,
       })
       writeTierFrame(stream, 'video', burstFrame(10, 33333))
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
 
       const answer = await streaming(service, buildEmitterConnection(), from)
       const held = heldSockets(accessorySockets(createSocket))
@@ -4120,19 +4121,19 @@ describe('multiTierStreamManagement', () => {
       // A live picture written after the join moves the edge past the stretch at 67 ms, and that turn sends the keyframe's packets to the pool's ceiling
       // and counts the rest as drops, and the picture behind it waits for room, which the turn after the sends complete hands it with the live picture.
       writeTierFrame(stream, 'video', sliceFrame(300, 66667))
-      await vi.advanceTimersByTimeAsync(17)
+      await fakeTime.advanceAsync(17)
 
       expect(held.video).toHaveLength(2048)
       expect(stream.statistics().drops).toBe(52)
 
       flush(held.video)
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(held.video).toHaveLength(11)
 
       flush(held.video)
       released.mockClear()
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(released).not.toHaveBeenCalled()
     })
@@ -4141,8 +4142,8 @@ describe('multiTierStreamManagement', () => {
       { ending: 'reset' },
       { ending: 'destroy' },
     ])('ends a session\'s opening at a $ending, sending it nothing after and throwing nothing from a turn', async ({ ending }) => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -4160,9 +4161,9 @@ describe('multiTierStreamManagement', () => {
         keyframe: true,
       })
       writeTierFrame(stream, 'video', burstFrame(1000, 66667))
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       flush(firstHeld.video)
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       flush(firstHeld.video)
       await streaming(service, buildEmitterConnection(), second)
 
@@ -4170,7 +4171,7 @@ describe('multiTierStreamManagement', () => {
 
       // A live picture written after the join moves the edge at 200 ms, which starts the opening before the ending, its room taking the keyframe alone.
       writeTierFrame(stream, 'video', sliceFrame(300, 200000))
-      await vi.advanceTimersByTimeAsync(105)
+      await fakeTime.advanceAsync(105)
 
       expect(secondHeld.video).toHaveLength(1300)
 
@@ -4182,7 +4183,7 @@ describe('multiTierStreamManagement', () => {
 
       await until(() => endedCalls(delegate) === 1)
       flush(secondHeld.video)
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       await settle()
 
       expect(secondHeld.video).toHaveLength(0)
@@ -4190,8 +4191,8 @@ describe('multiTierStreamManagement', () => {
 
     it('opens the picture of the one session whose controller reports a lost picture again from the latest keyframe released, past every timestamp its tier '
       + 'has placed, while its sound and a session beside it take the live releases alone', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -4238,7 +4239,7 @@ describe('multiTierStreamManagement', () => {
       sound(0)
       writeTierFrame(stream, 'video', sliceFrame(301, 33333))
       sound(20000)
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       collect()
 
       // The first session's controller reports a lost picture, and a picture written after the turn a millisecond on moves the live edge past the stretch.
@@ -4246,7 +4247,7 @@ describe('multiTierStreamManagement', () => {
       await until(() => unprotect.mock.calls.length === 1)
       writeTierFrame(stream, 'video', sliceFrame(302, 66667))
       sound(40000)
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       collect()
 
       const stamp = (packet: Buffer): number => packet.readUInt32BE(4)
@@ -4266,8 +4267,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('stamps the answer to a lost picture at home over a stretch past the heaviest maximum at the speed that holds its burst to fifty times it', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -4293,14 +4294,14 @@ describe('multiTierStreamManagement', () => {
 
       writeTierFrame(stream, 'video', keyframe)
       writeTierFrame(stream, 'video', picture)
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       collect()
 
       // The controller reports a lost picture, and a picture written after the turn a millisecond on moves the live edge past the stretch.
       sendDatagram(from, answer, 'video', new ReferenceSRTP(CONTROLLER_KEYS.video).protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
       await until(() => unprotect.mock.calls.length === 1)
       writeTierFrame(stream, 'video', sliceFrame(302, 66667))
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       collect()
 
       // Each frame's timestamp once, in the order its packets were sent: the keyframe and the picture live, and then the answer's stretch.
@@ -4313,8 +4314,8 @@ describe('multiTierStreamManagement', () => {
 
     it('passes by a request while a session\'s own opening waits on its room, the opening running on unrestarted, and answers one once the session is level',
       async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -4335,9 +4336,9 @@ describe('multiTierStreamManagement', () => {
           keyframe: true,
         })
         writeTierFrame(stream, 'video', burstFrame(1000, 66667))
-        await vi.advanceTimersByTimeAsync(50)
+        await fakeTime.advanceAsync(50)
         flush(firstHeld.video)
-        await vi.advanceTimersByTimeAsync(50)
+        await fakeTime.advanceAsync(50)
         flush(firstHeld.video)
 
         // The second session's room takes the keyframe and not the picture after it, which a live picture written after its join moves the edge to.
@@ -4345,7 +4346,7 @@ describe('multiTierStreamManagement', () => {
         const secondHeld = heldSockets(accessorySockets(createSocket))
 
         writeTierFrame(stream, 'video', sliceFrame(300, 200000))
-        await vi.advanceTimersByTimeAsync(105)
+        await fakeTime.advanceAsync(105)
 
         expect(secondHeld.video).toHaveLength(1300)
 
@@ -4354,7 +4355,7 @@ describe('multiTierStreamManagement', () => {
         sendDatagram(second, secondAnswer, 'video', reference.protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
         await until(() => unprotect.mock.calls.length === 1)
         flush(secondHeld.video)
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect(secondHeld.video).toHaveLength(1001)
 
@@ -4363,16 +4364,16 @@ describe('multiTierStreamManagement', () => {
         flush(secondHeld.video)
         sendDatagram(second, secondAnswer, 'video', reference.protectRTCP(Buffer.from(PICTURE_LOSS, 'hex')))
         await until(() => unprotect.mock.calls.length === 2)
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
         writeTierFrame(stream, 'video', sliceFrame(301, 400000))
-        await vi.advanceTimersByTimeAsync(200)
+        await fakeTime.advanceAsync(200)
 
         expect(secondHeld.video).toHaveLength(1300)
       })
 
     it('writes one debug line for each authenticated picture loss indication, naming the session, its video tier and what the request came to', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
@@ -4398,9 +4399,9 @@ describe('multiTierStreamManagement', () => {
         ...sliceFrame(300, 0),
         keyframe: true,
       })
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       const secondAnswer = await streaming(service, buildEmitterConnection(), second, 3)
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await request(second, secondAnswer)
       await request(first, firstAnswer)
       await request(first, firstAnswer)
@@ -4421,8 +4422,8 @@ describe('multiTierStreamManagement', () => {
 
   describe('session ends', () => {
     it('ends a session and its tier\'s demand, ignores a stale stream, logs a throwing demand end, and answers no such stream and unknown', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -4457,7 +4458,7 @@ describe('multiTierStreamManagement', () => {
         ...vectorFrame(HEVC, 0),
         keyframe: true,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => next.received.video.length === 1)
       await settle()
 
@@ -4546,8 +4547,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('keeps every session on a tier its stream fails, with one warning, and asks the plugin for the tier once a second later for both', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -4568,7 +4569,7 @@ describe('multiTierStreamManagement', () => {
         endedCalls(delegate),
       ]
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         failed,
@@ -4599,8 +4600,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('warns nothing and ends no session for a stale stream\'s fail after its demand ended, a later session on the tier streaming on', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -4618,7 +4619,7 @@ describe('multiTierStreamManagement', () => {
       stale.fail('The stopped encoder crashed.')
       await settle()
       writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => next.received.video.length === 1)
 
       expect(warn).not.toHaveBeenCalled()
@@ -4627,8 +4628,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('throws nothing from a frame written at every turn while a streaming session\'s exit runs', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -4662,12 +4663,12 @@ describe('multiTierStreamManagement', () => {
       while (running()) {
         for (let step = 0; step < 50 && running(); step++) {
           write()
-          vi.advanceTimersByTime(33.333)
+          fakeTime.advance(33.333)
           await Promise.resolve()
         }
 
         write()
-        await vi.advanceTimersByTimeAsync(33.333)
+        await fakeTime.advanceAsync(33.333)
         await settle()
       }
 
@@ -4679,8 +4680,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('throws nothing from a frame written at every turn while a session answered at once exits as its demand\'s start pends', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -4720,12 +4721,12 @@ describe('multiTierStreamManagement', () => {
       while (running()) {
         for (let step = 0; step < 50 && running(); step++) {
           write()
-          vi.advanceTimersByTime(33.333)
+          fakeTime.advance(33.333)
           await Promise.resolve()
         }
 
         write()
-        await vi.advanceTimersByTimeAsync(33.333)
+        await fakeTime.advanceAsync(33.333)
         await settle()
       }
 
@@ -4763,8 +4764,8 @@ describe('multiTierStreamManagement', () => {
       { ending: 'reset' },
       { ending: 'destroy' },
     ])('sends nothing a tier\'s pacer still holds after a $ending, and leaves it no timer to run', async ({ ending }) => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, management, service } = harness()
@@ -4778,7 +4779,7 @@ describe('multiTierStreamManagement', () => {
       // A keyframe sent at once and the next picture, written in the same moment, held a frame's length behind it when the session ends.
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 1)
 
       if (ending === 'reset') {
@@ -4789,7 +4790,7 @@ describe('multiTierStreamManagement', () => {
 
       await until(() => endedCalls(delegate) === 1)
       released.mockClear()
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       await settle()
 
       expect(released).not.toHaveBeenCalled()
@@ -4800,8 +4801,8 @@ describe('multiTierStreamManagement', () => {
 
   describe('rtcp', () => {
     it('reads authenticated reports for liveness and keyframe requests, and drops a tampered and a replayed one', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const unprotect = vi.spyOn(SRTPContext.prototype, 'unprotectRTCP')
@@ -4849,8 +4850,8 @@ describe('multiTierStreamManagement', () => {
 
     it('ends a session that never reports at the liveness window from its Start and not before, and one silent for the window after a report at the '
       + 'window from that report', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -4889,8 +4890,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('sends a video sender report at 2.5 seconds with its SSRC and counts, none for silent audio, and wraps the NTP seconds in 2036', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -4900,14 +4901,14 @@ describe('multiTierStreamManagement', () => {
 
       // One keyframe of a 300-octet slice and its parameter sets, which goes as one aggregation packet.
       writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 1)
-      await vi.advanceTimersByTimeAsync(2499)
+      await fakeTime.advanceAsync(2499)
       await settle()
 
       expect(reports()).toEqual([])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await until(() => reports().length === 1)
 
       const reference = new ReferenceSRTP(answer.videoSRTPParameters)
@@ -4923,7 +4924,7 @@ describe('multiTierStreamManagement', () => {
       // The clock answers 2036 only while the next report's timer fires, because the test runner reads Date.now too.
       const in2036 = Date.UTC(2036, 1, 8)
       const now = vi.spyOn(Date, 'now').mockReturnValue(in2036)
-      await vi.advanceTimersByTimeAsync(7000)
+      await fakeTime.advanceAsync(7000)
       now.mockRestore()
       await until(() => reports().length >= 2)
 
@@ -4932,8 +4933,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('writes the video sender report\'s NTP fraction from the milliseconds past the clock\'s second', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -4942,12 +4943,12 @@ describe('multiTierStreamManagement', () => {
       const reports = (): Buffer[] => from.received.video.filter(datagram => datagram[1] === 200)
 
       writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 1)
 
       // The clock answers three milliseconds past a second only while the report's timer fires, because the test runner reads Date.now too.
       const now = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2036, 1, 8) + 3)
-      await vi.advanceTimersByTimeAsync(2500)
+      await fakeTime.advanceAsync(2500)
       now.mockRestore()
       await until(() => reports().length === 1)
 
@@ -4956,8 +4957,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('writes the video sender report\'s RTP timestamp as the last frame\'s, advanced by the time since its write at the clock\'s rate', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -4968,14 +4969,14 @@ describe('multiTierStreamManagement', () => {
 
       // The steady clock moves only as the row advances it: the frames are written 1460 and 1500 milliseconds into the session, a second before its first
       // report at 2.5 seconds.
-      await vi.advanceTimersByTimeAsync(1460)
+      await fakeTime.advanceAsync(1460)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(40)
+      await fakeTime.advanceAsync(0)
+      await fakeTime.advanceAsync(40)
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 2)
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       await until(() => reports().length === 1)
 
       const reference = new ReferenceSRTP(answer.videoSRTPParameters)
@@ -4986,8 +4987,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('advances a report\'s RTP timestamp by the steady time since the write when the time of day steps back an hour, stating that time\'s NTP time', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -4995,16 +4996,16 @@ describe('multiTierStreamManagement', () => {
       const answer = await streaming(service, buildEmitterConnection(), from)
       const reports = (): Buffer[] => from.received.video.filter(datagram => datagram[1] === 200)
 
-      await vi.advanceTimersByTimeAsync(1500)
+      await fakeTime.advanceAsync(1500)
       writeTierFrame(streamOf(delegate), 'video', keyframeWithSets(sliceFrame(300)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 1)
 
       // The time of day stands an hour behind only while the report's timer fires, a second of the steady clock after the write, because the test runner
       // reads Date.now too.
       const stepped = Date.now() - 3600 * 1000
       const now = vi.spyOn(Date, 'now').mockReturnValue(stepped)
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       now.mockRestore()
       await until(() => reports().length === 1)
 
@@ -5019,8 +5020,8 @@ describe('multiTierStreamManagement', () => {
 
   describe('frame consumers', () => {
     it('hands a frame consumer beside a session every frame the session is sent, whole with its flags, timestamp and run, and no malformed one', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service, table } = harness()
@@ -5052,7 +5053,7 @@ describe('multiTierStreamManagement', () => {
       }
 
       // The discontinuity ends the run before the turn, which is why its frames leave at once with the run opened after it.
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 3)
 
       const timestamps = unprotected(answer, from, 'video').map(packet => packet.readUInt32BE(4))
@@ -5068,8 +5069,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('raises a demand for a frame consumer alone, hands it frames and cuts none, and ends the demand once at its release', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const cut = vi.spyOn(FrameCutter.prototype, 'cut')
@@ -5082,7 +5083,7 @@ describe('multiTierStreamManagement', () => {
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(consumer.taken).toHaveLength(2)
       expect(cut).not.toHaveBeenCalled()
@@ -5110,8 +5111,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('calls a frame consumer\'s route once and keeps the session beside it when the tier\'s stream fails', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -5131,8 +5132,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('logs a frame consumer\'s throwing hand-over once and ends it through its route, the write throwing nothing and the next consumer taking the frame', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -5153,7 +5154,7 @@ describe('multiTierStreamManagement', () => {
 
       expect(() => writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))).not.toThrow()
       expect(() => writeTierFrame(stream, 'video', sliceFrame(300, 33333))).not.toThrow()
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
       expect(error).toHaveBeenCalledOnce()
       expect(String(error.mock.calls[0][0])).toMatch(/^A frame consumer of the picture of the video tier 1 of the video sensor ".+" failed to take a frame, and it /)
       expect(throwingHolder.tierFailed).toHaveBeenCalledOnce()
@@ -5161,8 +5162,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('completes the walk past a frame consumer whose hand-over ends its own holder, and passes it over once its release has run', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, table } = harness()
@@ -5189,7 +5190,7 @@ describe('multiTierStreamManagement', () => {
 
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect([
         ended.taken.length,
@@ -5198,7 +5199,7 @@ describe('multiTierStreamManagement', () => {
 
       await settle()
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect([
         ended.taken.length,
@@ -5208,8 +5209,8 @@ describe('multiTierStreamManagement', () => {
 
     it('hands a frame consumer joining a video tier another consumer streams none of the frames released before its join, counting in consumers from '
       + 'it', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, table } = harness()
@@ -5229,7 +5230,7 @@ describe('multiTierStreamManagement', () => {
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'audio', sound(0))
       writeTierFrame(stream, 'audio', sound(33333))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(stream.statistics().consumers).toBe(1)
 
@@ -5239,15 +5240,15 @@ describe('multiTierStreamManagement', () => {
       expect(stream.statistics().consumers).toBe(2)
 
       writeTierFrame(stream, 'audio', sound(66667))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(consumer.taken.map(({ frame }) => frame.time)).toEqual([66667])
       expect(streamer.taken.map(({ frame }) => frame.time)).toEqual([0, 33333, 66667])
     })
 
     it('hands a frame consumer carrying a member named send every frame through its join, and sends it no packet', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, table } = harness()
@@ -5262,7 +5263,7 @@ describe('multiTierStreamManagement', () => {
       const stream = streamOf(delegate)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(consumer.taken.map(({ frame }) => frame.time)).toEqual([0, 33333])
       expect(send).not.toHaveBeenCalled()
@@ -5270,8 +5271,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('hands a frame consumer raising a demand the stream written inside its tierDemandStarted', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, table } = harness()
@@ -5288,7 +5289,7 @@ describe('multiTierStreamManagement', () => {
       })
 
       expect(await table.joinFrames(tier, 'video', scriptedHolder(), raiser).answer()).toBe('started')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(raiser.taken.map(({ frame }) => frame.time)).toEqual([0])
     })
   })
@@ -5299,8 +5300,8 @@ describe('multiTierStreamManagement', () => {
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. Its
       // origin is a whole millisecond, which is why the sound's due moment stands exactly two seconds after its picture's: on a fractional origin that sum can round
       // up, which arms the pacer's timer a millisecond past the row's two-second step and leaves the sound unsent.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
@@ -5320,12 +5321,12 @@ describe('multiTierStreamManagement', () => {
         data: Buffer.alloc(80, 0x78),
         time: 7000000,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       // The sound, in a fragment of its own, falls due on its picture's schedule two seconds after that picture, and the steady clock stands half a second
       // past that as the pacer releases it: its release stands apart from its presentation's distance and only one run places it two seconds on.
       now.mockReturnValue(origin + 3500)
-      await vi.advanceTimersByTimeAsync(2000)
+      await fakeTime.advanceAsync(2000)
       now.mockRestore()
       await until(() => firstEndpoint.received.video.length === 1 && secondEndpoint.received.video.length === 1 && firstEndpoint.received.audio.length === 1)
 
@@ -5343,8 +5344,8 @@ describe('multiTierStreamManagement', () => {
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. The
       // clock's origin is held at a whole millisecond as the table is made, and each moment the row compares stands whole milliseconds after it, which
       // puts no timestamp on a half tick, where the timestamps the row compares could round apart and miss their distance by one.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
@@ -5365,10 +5366,10 @@ describe('multiTierStreamManagement', () => {
       })
       now.mockReturnValue(moment + 3000)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 10000000)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockReturnValue(moment + 20000)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 10000000, true)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockRestore()
       await until(() => from.received.video.length === 2)
 
@@ -5382,8 +5383,8 @@ describe('multiTierStreamManagement', () => {
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone, each turn at the moment the spy holds. The
       // clock's origin is held at a whole millisecond as the table is made, and each moment the row compares stands whole milliseconds after it, which
       // puts no timestamp on a half tick, where the timestamps the row compares could round apart and miss their distance by one.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const origin = Math.ceil(performance.now())
@@ -5401,14 +5402,14 @@ describe('multiTierStreamManagement', () => {
       const now = vi.spyOn(performance, 'now').mockReturnValue(steady)
       const time = vi.spyOn(Date, 'now').mockReturnValue(day)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockReturnValue(steady + 40)
       time.mockReturnValue(day - 3600 * 1000)
       writeTierFrame(stream, 'video', sliceFrame(300, 33333))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockReturnValue(steady + 5040)
       writeTierFrame(stream, 'video', keyframeWithSets(sliceFrame(300, 0, true)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockRestore()
       time.mockRestore()
       await until(() => from.received.video.length === 3)
@@ -5420,8 +5421,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('keeps one run for sixty frames of a 30 fps source written in one turn, each frame\'s packet 3000 ticks after the one before, warning nothing', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -5442,7 +5443,7 @@ describe('multiTierStreamManagement', () => {
           : picture)
       }
 
-      await vi.advanceTimersByTimeAsync(1967)
+      await fakeTime.advanceAsync(1967)
 
       const reference = new ReferenceSRTP(answer.videoSRTPParameters)
       const timestamps = held.map(send => reference.unprotect(send.sent)!.readUInt32BE(4))
@@ -5484,8 +5485,8 @@ describe('multiTierStreamManagement', () => {
       + 'picture parameter sets, in its sample or its initialization segment, which a viewer needs to decode it, and the keyframe is sent as it stands.'
 
     it('sends a session and hands a frame consumer a keyframe without its sequence parameter set as written, warning once for the demand', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -5498,14 +5499,14 @@ describe('multiTierStreamManagement', () => {
       const lacking = keyframeOf([32, 34])
 
       writeTierFrame(stream, 'video', lacking)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(warn.mock.calls).toEqual([
         [sentence],
       ])
 
       writeTierFrame(stream, 'video', keyframeOf([32, 34], 33333))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
       await until(() => from.received.video.length === 2 * payloadsOf(lacking).length)
 
       expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).toString('hex'))).toEqual([
@@ -5517,8 +5518,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('warns nothing for a keyframe carrying all three sets, a frame not marked a keyframe or an audio frame', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -5537,15 +5538,15 @@ describe('multiTierStreamManagement', () => {
         keyframe: true,
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(warn).not.toHaveBeenCalled()
     })
 
     it('reads a stream\'s keyframe with the parameter sets its initialization segment carries, sending them in it and warning nothing, and warns once for '
       + 'a keyframe whose segment and sample hold none', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -5570,7 +5571,7 @@ describe('multiTierStreamManagement', () => {
         }))
       }
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(consumers.map(({ taken }) => taken.map(({ data }) => data.toString('hex')))).toEqual([
         [
@@ -5589,8 +5590,8 @@ describe('multiTierStreamManagement', () => {
 
     it('sends a session each parameter set once in the packets of a keyframe that holds them over a stream whose initialization segment carries them too, '
       + 'and hands a frame consumer the keyframe as its sample holds it', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -5610,7 +5611,7 @@ describe('multiTierStreamManagement', () => {
           pictureSample(holding.data, true),
         ],
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === payloadsOf(holding).length)
 
       expect(unprotected(answer, from, 'video').map(packet => packet.subarray(12).toString('hex'))).toEqual(payloadsOf(holding))
@@ -5621,8 +5622,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('warns again for the first such keyframe of a new demand of the tier', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -5634,14 +5635,14 @@ describe('multiTierStreamManagement', () => {
 
       writeTierFrame(streamOf(delegate), 'video', keyframeOf([33, 34]))
       writeTierFrame(streamOf(delegate), 'video', keyframeOf([33, 34], 33333))
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
       first.release()
       await settle()
 
       expect(await table.joinFrames(tier, 'video', scriptedHolder(), scriptedFrameConsumer()).answer()).toBe('started')
 
       writeTierFrame(streamOf(delegate), 'video', keyframeOf([33, 34]))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
       expect(warn.mock.calls).toEqual([
@@ -5975,8 +5976,8 @@ describe('multiTierStreamManagement', () => {
 
     it('restarts no liveness window with talkback: a session silent in RTCP after one report ends at the window from that report and one that only talks '
       + 'at the window from its Start', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const createSocket = vi.spyOn(dgram, 'createSocket')
@@ -6026,8 +6027,8 @@ describe('multiTierStreamManagement', () => {
 
     it('starts no talkback in an exit, ends at once a sink whose delegate ended the session, and keeps the session and its sink through a write that '
       + 'fails its stream', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -6345,8 +6346,8 @@ describe('multiTierStreamManagement', () => {
     })
 
     it('prepares, starts, streams to and ends a session for a paired controller, its answer read on its connection and its start in the write response', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       const { delegate, service } = harness()
@@ -6414,7 +6415,7 @@ describe('multiTierStreamManagement', () => {
         data: tierFrameData([unit]),
         time: 0,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await until(() => from.received.video.length === 1)
 
       const plain = new ReferenceSRTP(answer.videoSRTPParameters).unprotect(from.received.video[0])!

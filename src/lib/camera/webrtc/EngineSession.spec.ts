@@ -9,6 +9,7 @@ import { Buffer } from 'node:buffer'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
 import { RTP_VECTORS, vectorFrameData } from '../../../test-utils/rtpVectors.js'
@@ -69,7 +70,7 @@ function engineSession(): EngineSession {
 }
 
 afterEach(() => {
-  vi.useRealTimers()
+  fakeTime.uninstall()
   vi.restoreAllMocks()
 })
 
@@ -108,8 +109,8 @@ describe('engineSession', () => {
   })
 
   it('settles its teardown within the call budget when the connection\'s close never settles', async () => {
-    vi.useFakeTimers({
-      toFake: ['setTimeout', 'clearTimeout', 'performance'],
+    fakeTime.install({
+      fake: ['setTimeout', 'performance'],
     })
     fakeTimeoutSignals()
 
@@ -124,11 +125,11 @@ describe('engineSession', () => {
       settled = true
     })
 
-    await vi.advanceTimersByTimeAsync(CALL_TIMEOUT - 1)
+    await fakeTime.advanceAsync(CALL_TIMEOUT - 1)
 
     expect(settled).toBe(false)
 
-    await vi.advanceTimersByTimeAsync(1)
+    await fakeTime.advanceAsync(1)
     await teardown
 
     expect(settled).toBe(true)

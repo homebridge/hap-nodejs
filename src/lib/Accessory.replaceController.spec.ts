@@ -31,6 +31,7 @@ import {
   streamsOf,
 } from '../test-utils/cameraFixtures.js'
 import { CertificateAuthority } from '../test-utils/certificateAuthority.js'
+import { fakeTime } from '../test-utils/clock/fakeTime.js'
 import { deferred, settle } from '../test-utils/settle.js'
 import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from './Accessory.js'
 import { Bridge } from './Bridge.js'
@@ -531,8 +532,8 @@ describe('Accessory.replaceController', () => {
       ],
     ] as const)('moves as a restart would at %s, once at the next configuration pass, alone and through a bridge', async (_, change, raised) => {
       // A faked clock runs each pass the accessory debounces, which is why every accessory of the row is built under it.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
 
       try {
@@ -542,25 +543,25 @@ describe('Accessory.replaceController', () => {
 
           accessory.configureController(first.camera)
           await publish(host, username())
-          await vi.advanceTimersByTimeAsync(CONFIGURATION_PASS_WAIT)
+          await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
 
           const number = host._accessoryInfo!.getConfigVersion()
 
           accessory.replaceController(first.camera, modern({ occupancy: false, ...change }).camera)
-          await vi.advanceTimersByTimeAsync(CONFIGURATION_PASS_WAIT)
+          await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
 
           expect(host._accessoryInfo!.getConfigVersion() - number).toBe(raised)
         }
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
     // A camera with neither recording nor zones nor a sensor beside motion raises no configuration change of its own as its replacement configures, which
     // is why its pass comes from the replacement's own request.
     it('moves once at a changed tier of a camera that only streams, at the next configuration pass, alone and through a bridge', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
 
       try {
@@ -571,19 +572,19 @@ describe('Accessory.replaceController', () => {
 
           accessory.configureController(first.camera)
           await publish(host, username())
-          await vi.advanceTimersByTimeAsync(CONFIGURATION_PASS_WAIT)
+          await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
 
           const number = host._accessoryInfo!.getConfigVersion()
 
           const tiers = recordingUses([1]).filter(tier => tier.id !== 3)
 
           accessory.replaceController(first.camera, modern({ ...streaming, tiers }).camera)
-          await vi.advanceTimersByTimeAsync(CONFIGURATION_PASS_WAIT)
+          await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
 
           expect(host._accessoryInfo!.getConfigVersion() - number).toBe(1)
         }
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 

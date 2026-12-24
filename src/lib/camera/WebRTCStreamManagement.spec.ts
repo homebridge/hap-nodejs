@@ -45,6 +45,7 @@ import {
   tierSetOf,
   videoSensor,
 } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
 import { detachedReporter, problemsOf } from '../../test-utils/reporterFixtures.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
@@ -328,7 +329,7 @@ function countChanges(service: CameraWebRTCStreamManagement): unknown[] {
 }
 
 afterEach(() => {
-  vi.useRealTimers()
+  fakeTime.uninstall()
   vi.restoreAllMocks()
 })
 
@@ -1771,8 +1772,8 @@ describe('webRTCStreamManagement', () => {
 
   describe('bounded waits', () => {
     beforeEach(() => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
     })
@@ -1786,13 +1787,13 @@ describe('webRTCStreamManagement', () => {
 
       const cut = solicit(service, connection)
       const queued = solicit(service, connection)
-      await vi.advanceTimersByTimeAsync(29999)
+      await fakeTime.advanceAsync(29999)
       const [[request]] = engine.createOffer.mock.calls
 
       expect(warn).not.toHaveBeenCalled()
       expect(engine.createOffer).toHaveBeenCalledTimes(1)
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(warn.mock.calls).toEqual([
         [`The WebRTC engine did not settle createOffer for WebRTC session ${request.sessionIdentifier} within 30 seconds, and the session ends without it.`],
@@ -1803,7 +1804,7 @@ describe('webRTCStreamManagement', () => {
 
       const sessionIdentifier = sessionOf(await queued)
       late.resolve({ ...OFFER })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(engine.createOffer).toHaveBeenCalledTimes(2)
       expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(request.sessionIdentifier, REPORTER)
@@ -1829,15 +1830,15 @@ describe('webRTCStreamManagement', () => {
       void solicit(service, connection).then((response) => {
         answers.push(response)
       })
-      await vi.advanceTimersByTimeAsync(29999)
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(29999)
+      await fakeTime.advanceAsync(1)
 
       expect(warn).toHaveBeenCalledTimes(1)
       expect(engine.endSession).toHaveBeenCalledOnce()
       expect(answers).toEqual([])
 
       teardown.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(answers).toEqual([
         { status: WebRTCSolicitOfferStatus.ERROR },
@@ -1859,13 +1860,13 @@ describe('webRTCStreamManagement', () => {
       void solicit(service, connection).then((response) => {
         answers.solicit = response
       })
-      await vi.advanceTimersByTimeAsync(29999)
+      await fakeTime.advanceAsync(29999)
 
       expect(answers).toEqual({})
       expect(engine.createOffer).toHaveBeenCalledTimes(1)
       expect(warn).not.toHaveBeenCalled()
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(answers.end).toEqual({ sessionIdentifier, status: WebRTCStreamingStatus.SUCCESS })
       expect(engine.createOffer).toHaveBeenCalledTimes(2)
@@ -1889,11 +1890,11 @@ describe('webRTCStreamManagement', () => {
       const [, [connectedRequest]] = engine.createOffer.mock.calls
       const changes = countChanges(service)
 
-      await vi.advanceTimersByTimeAsync(59999)
+      await fakeTime.advanceAsync(59999)
 
       expect(warn).not.toHaveBeenCalled()
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(warn.mock.calls).toEqual([
         [`WebRTC session ${offered} had no answer to its offer accepted within 60 seconds. The session ends.`],
@@ -1903,7 +1904,7 @@ describe('webRTCStreamManagement', () => {
       expect(activeSessions(service)).toBe(1)
       expect(connectedRequest.signal.aborted).toBe(false)
 
-      await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+      await fakeTime.advanceAsync(10 * 60 * 1000)
 
       expect(warn).toHaveBeenCalledTimes(1)
       expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(offered, REPORTER)
@@ -1924,12 +1925,12 @@ describe('webRTCStreamManagement', () => {
 
       const soliciting = solicit(service, asker)
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const [[request]] = engine.createOffer.mock.calls
 
       asker.emit('closed')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(engine.endSession).not.toHaveBeenCalled()
       expect(request.signal.aborted).toBe(false)
@@ -1950,13 +1951,13 @@ describe('webRTCStreamManagement', () => {
       const offered = sessionOf(await solicit(service, opener))
 
       opener.emit('closed')
-      await vi.advanceTimersByTimeAsync(59999)
+      await fakeTime.advanceAsync(59999)
 
       expect(opener.listenerCount('closed')).toBe(0)
       await expect(solicitOffer.handleGetRequest(opener)).resolves.toBe('')
       expect(engine.endSession).toHaveBeenCalledOnce()
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(engine.endSession).toHaveBeenLastCalledWith(offered, reporter)
       expect(problems).toEqual([
@@ -1975,7 +1976,7 @@ describe('webRTCStreamManagement', () => {
         raise: async ({ service }: Harness): Promise<string> => {
           const sessionIdentifier = sessionOf(await solicit(service, buildEmitterConnection()))
 
-          await vi.advanceTimersByTimeAsync(60000)
+          await fakeTime.advanceAsync(60000)
 
           return sessionIdentifier
         },
@@ -1989,7 +1990,7 @@ describe('webRTCStreamManagement', () => {
 
           const cut = solicit(service, buildEmitterConnection())
 
-          await vi.advanceTimersByTimeAsync(30000)
+          await fakeTime.advanceAsync(30000)
           await cut
 
           return engine.createOffer.mock.calls[0][0].sessionIdentifier

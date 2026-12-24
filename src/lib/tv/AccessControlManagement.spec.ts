@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
 import { Accessory } from '../Accessory.js'
@@ -32,11 +33,11 @@ async function writePasswordSetting(management: AccessControlManagement, passwor
 
 describe('AccessControlManagement', () => {
   beforeEach(() => {
-    vi.useFakeTimers()
+    fakeTime.install()
   })
 
   afterEach(() => {
-    vi.useRealTimers()
+    fakeTime.uninstall()
   })
 
   describe('the service', () => {
@@ -80,7 +81,7 @@ describe('AccessControlManagement', () => {
       expect(management.getAccessLevel()).toBe(AccessLevel.HOME_MEMBERS_ONLY)
       expect(listener).not.toHaveBeenCalled()
 
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledExactlyOnceWith(AccessLevel.HOME_MEMBERS_ONLY)
     })
 
@@ -91,7 +92,7 @@ describe('AccessControlManagement', () => {
 
       await writeAccessLevel(management, AccessLevel.HOME_MEMBERS_ONLY)
       await writeAccessLevel(management, AccessLevel.ANYONE)
-      vi.runAllTimers()
+      fakeTime.runAll()
 
       expect(listener.mock.calls).toEqual([
         [AccessLevel.HOME_MEMBERS_ONLY],
@@ -130,12 +131,12 @@ describe('AccessControlManagement', () => {
 
       try {
         await writePasswordSetting(management, 'secret', true)
-        vi.runAllTimers()
+        fakeTime.runAll()
         listener.mockClear()
 
         expect(await hubWrite(accessory, characteristic, Buffer.from(passwordSetting('changed', false), 'base64').subarray(0, -1).toString('base64')))
           .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        vi.runAllTimers()
+        fakeTime.runAll()
         expect([
           management.getPassword(),
           listener.mock.calls,
@@ -169,12 +170,12 @@ describe('AccessControlManagement', () => {
 
       try {
         await writePasswordSetting(management, 'secret', true)
-        vi.runAllTimers()
+        fakeTime.runAll()
         listener.mockClear()
 
         expect(await hubWrite(accessory, characteristic, withEmptyEntry(Buffer.from(passwordSetting('changed', true), 'base64'), [0x02]).toString('base64')))
           .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        vi.runAllTimers()
+        fakeTime.runAll()
         expect([
           management.getPassword(),
           listener.mock.calls,
@@ -219,11 +220,11 @@ describe('AccessControlManagement', () => {
 
       try {
         await writePasswordSetting(management, 'secret', true)
-        vi.runAllTimers()
+        fakeTime.runAll()
         management.on(AccessControlEvent.PASSWORD_SETTING_UPDATED, listener)
 
         expect(await hubWrite(accessory, characteristic, rewritten(passwordSetting('change', true)))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        vi.runAllTimers()
+        fakeTime.runAll()
         expect([
           management.getPassword(),
           characteristic.value,
@@ -254,7 +255,7 @@ describe('AccessControlManagement', () => {
       expect(management.getPassword()).toBe('secret')
       expect(listener).not.toHaveBeenCalled()
 
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledExactlyOnceWith('secret', true)
     })
 
@@ -264,7 +265,7 @@ describe('AccessControlManagement', () => {
       management.on(AccessControlEvent.PASSWORD_SETTING_UPDATED, listener)
 
       await writePasswordSetting(management, 'secret', false)
-      vi.runAllTimers()
+      fakeTime.runAll()
 
       expect(management.getPassword()).toBeUndefined()
       expect(listener).toHaveBeenCalledExactlyOnceWith('secret', false)
@@ -274,11 +275,11 @@ describe('AccessControlManagement', () => {
       const management = new AccessControlManagement(true)
       const listener = vi.fn()
       await writePasswordSetting(management, 'secret', true)
-      vi.runAllTimers()
+      fakeTime.runAll()
       management.on(AccessControlEvent.PASSWORD_SETTING_UPDATED, listener)
 
       await writePasswordSetting(management, undefined, false)
-      vi.runAllTimers()
+      fakeTime.runAll()
 
       expect(management.getPassword()).toBeUndefined()
       expect(listener).toHaveBeenCalledExactlyOnceWith(undefined, false)
@@ -291,7 +292,7 @@ describe('AccessControlManagement', () => {
 
       await writePasswordSetting(management, 'first', true)
       await writePasswordSetting(management, undefined, false)
-      vi.runAllTimers()
+      fakeTime.runAll()
 
       expect(listener.mock.calls).toEqual([
         ['first', true],
@@ -320,7 +321,7 @@ describe('AccessControlManagement', () => {
       management.destroy()
       await writeAccessLevel(management, AccessLevel.HOME_MEMBERS_ONLY)
       await writePasswordSetting(management, 'secret', true)
-      vi.runAllTimers()
+      fakeTime.runAll()
 
       expect(management.getAccessLevel()).toBe(AccessLevel.ANYONE)
       expect(management.getPassword()).toBeUndefined()

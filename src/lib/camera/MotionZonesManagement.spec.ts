@@ -22,6 +22,7 @@ import {
   twoSensorCameraOptions,
   webRTCStreamingOptions,
 } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { detachedReporter } from '../../test-utils/reporterFixtures.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
 import { Characteristic, Formats, Perms } from '../Characteristic.js'
@@ -91,7 +92,7 @@ afterEach(() => {
     management.destroy()
   }
 
-  vi.useRealTimers()
+  fakeTime.uninstall()
   vi.restoreAllMocks()
 })
 
@@ -421,8 +422,8 @@ describe('motionZonesManagement', () => {
     })
 
     it('fails a write the delegate never settles at the delegate call bound with one warning, and runs the next write', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const { management, motionZones, saves, active, zones } = harness()
@@ -430,11 +431,11 @@ describe('motionZonesManagement', () => {
       motionZones.mockReturnValueOnce(deferred().promise)
 
       const write = answerOf(zones.handleSetRequest(TRIANGLE, buildEmitterConnection()))
-      await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - 1)
+      await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 1)
 
       expect(write.answer).toBeUndefined()
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(write.answer).toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       expect(warn).toHaveBeenCalledTimes(1)
@@ -492,8 +493,8 @@ describe('motionZonesManagement', () => {
     })
 
     it('applies a write whose delegate settles after the accessory would have answered it as timed out and inside the bound', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const { motionZones, saves, zones } = harness()
@@ -502,12 +503,12 @@ describe('motionZonesManagement', () => {
 
       // The accessory answers a write it is still waiting on as timed out once its warning and its timeout after the warning have passed.
       const write = answerOf(zones.handleSetRequest(TRIANGLE, buildEmitterConnection()))
-      await vi.advanceTimersByTimeAsync(10 * 1000)
+      await fakeTime.advanceAsync(10 * 1000)
 
       expect(write.answer).toBeUndefined()
 
       held.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(write.answer).toBe('resolved')
       expect(zones.value).toBe(TRIANGLE)
@@ -556,8 +557,8 @@ describe('motionZonesManagement', () => {
     })
 
     it('gives a write queued behind one the delegate holds for most of the bound its own whole bound, counted from its delegate call', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const { management, motionZones, saves, active, zones } = harness()
@@ -567,20 +568,20 @@ describe('motionZonesManagement', () => {
 
       const first = answerOf(zones.handleSetRequest(TRIANGLE, buildEmitterConnection()))
       const second = answerOf(active.handleSetRequest(Characteristic.Active.INACTIVE, buildEmitterConnection()))
-      await vi.advanceTimersByTimeAsync(25 * 1000)
+      await fakeTime.advanceAsync(25 * 1000)
       firstHeld.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(first.answer).toBe('resolved')
       expect(motionZones).toHaveBeenCalledTimes(2)
 
       // The second write arrived with the first, and a bound counted from its arrival would have cut it here.
-      await vi.advanceTimersByTimeAsync(10 * 1000)
+      await fakeTime.advanceAsync(10 * 1000)
 
       expect(second.answer).toBeUndefined()
 
       secondHeld.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(second.answer).toBe('resolved')
       expect(management.serialize()).toEqual({ active: false, zones: TRIANGLE })
@@ -828,8 +829,8 @@ describe('motionZonesManagement', () => {
 
     it('hands a write\'s call a signal of its own, aborted while the call is unsettled at its bound, a factory reset and a destroy, each failing the write, '
       + 'and never once the call settled, a rejection after the abort writing no line', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       fakeTimeoutSignals()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -843,11 +844,11 @@ describe('motionZonesManagement', () => {
       await settle()
       const boundedSignal = bounded.motionZones.mock.calls[0][2]
 
-      await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - 1)
+      await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 1)
 
       expect(boundedSignal.aborted).toBe(false)
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       boundedCall.reject(new Error('The detector stopped.'))
       await settle()
 
@@ -906,7 +907,7 @@ describe('motionZonesManagement', () => {
 
         expect(generationListeners(built.management)).toBe(0)
 
-        await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT)
+        await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT)
         built.management.handleFactoryReset()
         built.management.destroy()
 

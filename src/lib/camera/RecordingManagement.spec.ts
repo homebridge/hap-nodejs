@@ -27,6 +27,7 @@ import {
   NUMBERED_ACCESSORY_UUID,
   SECOND_VIDEO_SENSOR,
 } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { DataStreamClient } from '../../test-utils/dataStreamClient.js'
 import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
@@ -1188,15 +1189,15 @@ describe('RecordingManagement', () => {
 
   describe('a recording over a data stream connection', () => {
     beforeEach(() => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
     })
 
     // A spy on the fake setTimeout is restored ahead of the real timers, which its restore would otherwise put the fake back over.
     afterEach(() => {
       vi.restoreAllMocks()
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     it('answers the open, then sends each packet in chunks of 256 KiB labeled by position, numbered and sized as the hub reads them', async () => {
@@ -1436,7 +1437,7 @@ describe('RecordingManagement', () => {
           { endOfStream: true, sequence: 3 },
         ])
 
-      vi.advanceTimersByTime(CLOSE_WAIT)
+      fakeTime.advance(CLOSE_WAIT)
 
       expect(closeEvents(client)).toEqual([
         { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
@@ -1516,7 +1517,7 @@ describe('RecordingManagement', () => {
       open(firstClient)
       await settle()
       acknowledge(firstClient, 99)
-      vi.advanceTimersByTime(CLOSE_WAIT)
+      fakeTime.advance(CLOSE_WAIT)
 
       expect(finished.acknowledgeStream).not.toHaveBeenCalled()
       expect(closeEvents(firstClient)).toEqual([
@@ -1702,12 +1703,12 @@ describe('RecordingManagement', () => {
 
         open(client)
         await settle()
-        vi.advanceTimersByTime(11999)
+        fakeTime.advance(11999)
 
         expect(closeEvents(client)).toEqual([])
         expect(delegate.closeRecordingStream).not.toHaveBeenCalled()
 
-        vi.advanceTimersByTime(1)
+        fakeTime.advance(1)
 
         expect(closeEvents(client)).toEqual([
           { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
@@ -1739,11 +1740,11 @@ describe('RecordingManagement', () => {
       await settle()
       hubClose(firstClient, 1, HDSProtocolSpecificErrorReason.NORMAL)
       await settle()
-      vi.advanceTimersByTime(9999)
+      fakeTime.advance(9999)
 
       expect(error).not.toHaveBeenCalled()
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
 
       expect(error.mock.calls).toEqual([
         [
@@ -1764,7 +1765,7 @@ describe('RecordingManagement', () => {
       await settle()
       hubClose(secondClient, 1, HDSProtocolSpecificErrorReason.NORMAL)
       await settle()
-      vi.advanceTimersByTime(10000)
+      fakeTime.advance(10000)
 
       expect(error).not.toHaveBeenCalled()
     })
@@ -1808,12 +1809,12 @@ describe('RecordingManagement', () => {
 
       open(client)
       await settle()
-      vi.advanceTimersByTime(11999)
+      fakeTime.advance(11999)
 
       expect(closeEvents(client)).toEqual([])
       expect(closedSocket.closeRecordingStream).not.toHaveBeenCalled()
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
 
       expect(closeEvents(client)).toEqual([
         { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 1 },
@@ -1991,7 +1992,7 @@ describe('RecordingManagement', () => {
       expect(socket.end).toHaveBeenCalledOnce()
       expect(listeners()).toEqual([counts[0] + 1, counts[1] + 1])
 
-      vi.advanceTimersByTime(5000)
+      fakeTime.advance(5000)
       await settle()
 
       expect(socket.destroy).toHaveBeenCalledOnce()
@@ -2023,7 +2024,7 @@ describe('RecordingManagement', () => {
 
       const stream = recordingStreamOf(management)
 
-      vi.advanceTimersByTime(CLOSE_WAIT - 1)
+      fakeTime.advance(CLOSE_WAIT - 1)
       await settle()
 
       expect([
@@ -2034,7 +2035,7 @@ describe('RecordingManagement', () => {
         [],
       ])
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
       await settle()
 
       // Each timer of the close wait the row armed, read through the handle setTimeout answered: the wait's own, and no other.
@@ -2083,20 +2084,20 @@ describe('RecordingManagement', () => {
       await settle()
 
       // A drain a second short of the first wait's bound sends the next chunk, which the socket answers full again.
-      vi.advanceTimersByTime(CLOSE_WAIT - 1000)
+      fakeTime.advance(CLOSE_WAIT - 1000)
       client.socket.emit('drain')
       await settle()
-      vi.advanceTimersByTime(1000)
+      fakeTime.advance(1000)
       await settle()
 
       const pastFirst = closes()
 
-      vi.advanceTimersByTime(CLOSE_WAIT - 2000)
+      fakeTime.advance(CLOSE_WAIT - 2000)
       await settle()
 
       const insideSecond = closes()
 
-      vi.advanceTimersByTime(1000)
+      fakeTime.advance(1000)
       await settle()
 
       expect([
@@ -2124,7 +2125,7 @@ describe('RecordingManagement', () => {
       })
       const management = recordingCamera(delegate)
       const client = await DataStreamClient.connect(management.dataStreamManagement)
-      const timers = vi.getTimerCount()
+      const timers = fakeTime.pending
 
       client.socket.write.mockReturnValue(false)
       open(client)
@@ -2132,9 +2133,9 @@ describe('RecordingManagement', () => {
       hubClose(client, 1, HDSProtocolSpecificErrorReason.NORMAL)
       await settle()
 
-      const left = vi.getTimerCount()
+      const left = fakeTime.pending
 
-      vi.advanceTimersByTime(CLOSE_WAIT)
+      fakeTime.advance(CLOSE_WAIT)
       await settle()
 
       expect([
@@ -2307,7 +2308,7 @@ describe('RecordingManagement', () => {
       open(client, 2)
       await settle()
       acknowledge(client, 2)
-      vi.advanceTimersByTime(CLOSE_WAIT)
+      fakeTime.advance(CLOSE_WAIT)
 
       expect(delegate.acknowledgeStream.mock.calls).toEqual([
         [1],
@@ -2409,7 +2410,7 @@ describe('RecordingManagement', () => {
 
   describe('a recording\'s timers', () => {
     afterEach(() => {
-      vi.useRealTimers()
+      fakeTime.uninstall()
       vi.restoreAllMocks()
     })
 
@@ -2444,19 +2445,19 @@ describe('RecordingManagement', () => {
         const management = recordingCamera(delegate)
         const client = await DataStreamClient.connect(management.dataStreamManagement)
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
 
-        const before = vi.getTimerCount()
+        const before = fakeTime.pending
 
         open(client)
         await settle()
         close(client)
         await settle()
 
-        expect(vi.getTimerCount()).toBe(before)
-        vi.useRealTimers()
+        expect(fakeTime.pending).toBe(before)
+        fakeTime.uninstall()
       }
     })
   })
@@ -2474,8 +2475,8 @@ describe('RecordingManagement', () => {
     let logged: string[]
 
     beforeEach(() => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       unhandled.length = 0
       process.on('unhandledRejection', collect)
@@ -2484,7 +2485,7 @@ describe('RecordingManagement', () => {
 
     afterEach(() => {
       process.off('unhandledRejection', collect)
-      vi.useRealTimers()
+      fakeTime.uninstall()
       vi.restoreAllMocks()
     })
 
@@ -2806,8 +2807,8 @@ describe('RecordingManagement', () => {
     const cameras: CameraController[] = []
 
     beforeEach(() => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
     })
 
@@ -2817,7 +2818,7 @@ describe('RecordingManagement', () => {
       }
 
       vi.restoreAllMocks()
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     type SnapshotHandler = CameraStreamingDelegate['handleSnapshotRequest']
@@ -3278,11 +3279,11 @@ describe('RecordingManagement', () => {
       openSnapshot(client, 3)
       await settle()
       client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 2 })
-      await vi.advanceTimersByTimeAsync(11999)
+      await fakeTime.advanceAsync(11999)
 
       expect(client.events(Protocols.DATA_SEND, Topics.CLOSE)).toEqual([])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(client.events(Protocols.DATA_SEND, Topics.CLOSE)).toEqual([
         { reason: HDSProtocolSpecificErrorReason.CANCELLED, streamId: 3 },
@@ -3462,7 +3463,7 @@ describe('RecordingManagement', () => {
       expect(error).not.toHaveBeenCalled()
       // @ts-expect-error: private access
       expect(camera.snapshotCalls.size).toBe(0)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('keeps an answered snapshot function\'s signal unaborted through the close of its stream after the picture, by the hub\'s ack, the hub\'s close '
@@ -3478,7 +3479,7 @@ describe('RecordingManagement', () => {
         const closers = {
           ack: async () => client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 2 }),
           hub: async () => hubClose(client, 2, HDSProtocolSpecificErrorReason.NORMAL),
-          wait: async () => await vi.advanceTimersByTimeAsync(CLOSE_WAIT),
+          wait: async () => await fakeTime.advanceAsync(CLOSE_WAIT),
         }
 
         expect(streamEvents(client, Topics.DATA)).toHaveLength(1)

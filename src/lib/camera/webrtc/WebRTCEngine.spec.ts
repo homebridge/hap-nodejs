@@ -26,6 +26,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { RtcpPacketConverter, RtpHeader, RtpPacket } from 'werift'
 
 import { advanceAsync, keepStreaming, recordedAlone, streamsOf } from '../../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { captureDebug, captureDebugEvents } from '../../../test-utils/engineDebug.js'
 import { pictureSample, soundSample, tierStreamFragment, tierStreamInitialization, withParameterSets, writeTierFrame } from '../../../test-utils/mp4Fixtures.js'
@@ -749,7 +750,7 @@ beforeEach(() => {
 // The mocks are restored before the real timers return, which means a row that spies on a mock timer leaves the real one in place for the rows after it.
 afterEach(async () => {
   vi.restoreAllMocks()
-  vi.useRealTimers()
+  fakeTime.uninstall()
   configs.length = 0
 
   for (const peer of peers.splice(0)) {
@@ -896,8 +897,8 @@ describe('webRTCEngine', () => {
       const { end, engine, request } = signaling()
       const offerRequest = request()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -909,11 +910,11 @@ describe('webRTCEngine', () => {
       void offer.catch(() => undefined)
 
       await until(() => gather.mock.calls.length > 0)
-      await vi.advanceTimersByTimeAsync(OFFER_TIMEOUT - 1)
+      await fakeTime.advanceAsync(OFFER_TIMEOUT - 1)
 
       expect(settled).toBe(false)
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await expect(offer).rejects.toThrow(`The offer of WebRTC session ${offerRequest.sessionIdentifier} was cut at the gather by its budget of 5 seconds.`)
 
       expect(peers).toHaveLength(1)
@@ -1276,8 +1277,8 @@ describe('webRTCEngine', () => {
       const stuck = await offered()
 
       apply.mockImplementation(async () => new Promise(() => undefined))
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -1285,11 +1286,11 @@ describe('webRTCEngine', () => {
 
       void accepting.catch(() => undefined)
 
-      await vi.advanceTimersByTimeAsync(CALL_TIMEOUT)
+      await fakeTime.advanceAsync(CALL_TIMEOUT)
       await expect(accepting).rejects.toThrow(
         `The answer of WebRTC session ${stuck.offerRequest.sessionIdentifier} was cut at the answer's apply by its budget of 2 seconds.`,
       )
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await failing.end(failing.offerRequest)
       await stuck.end(stuck.offerRequest)
     })
@@ -1299,21 +1300,21 @@ describe('webRTCEngine', () => {
       const late = await offered()
       const prompt = await offered()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       await answered(late.engine, late.offerRequest)
       await answered(prompt.engine, prompt.offerRequest)
-      await vi.advanceTimersByTimeAsync(CONNECT_TIMEOUT - 1000)
+      await fakeTime.advanceAsync(CONNECT_TIMEOUT - 1000)
       prompt.peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(999)
+      await fakeTime.advanceAsync(999)
 
       expect(late.ends).not.toHaveBeenCalled()
 
       // Every tier the connected session joined hands over pictures through the wait, which keeps each demand inside its silence bounds and leaves the
       // connect bound alone to end a session.
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await keepStreaming(streamsOf(prompt.delegate), CONNECT_TIMEOUT, { advance: advanceAsync })
 
       expect(late.ends).toHaveBeenCalledExactlyOnceWith(SENSOR_UUID, late.offerRequest.sessionIdentifier)
@@ -1322,7 +1323,7 @@ describe('webRTCEngine', () => {
         `WebRTC session ${late.offerRequest.sessionIdentifier} did not connect within 30 seconds of its accepted answer. The session ends.`,
       )
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await prompt.end(prompt.offerRequest)
     })
 
@@ -1332,8 +1333,8 @@ describe('webRTCEngine', () => {
       const { delegate, end, ends, engine, offerRequest, peer } = await offered()
 
       vi.spyOn(prototype, 'setRemoteDescription').mockReturnValueOnce(held.promise)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -1349,7 +1350,7 @@ describe('webRTCEngine', () => {
 
       expect(ends).not.toHaveBeenCalled()
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -1357,8 +1358,8 @@ describe('webRTCEngine', () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const { end, ends, engine, offerRequest } = await offered()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       await answered(engine, offerRequest)
@@ -1368,16 +1369,16 @@ describe('webRTCEngine', () => {
 
       expect(getEventListeners(signal, 'abort')).toHaveLength(1)
 
-      await vi.advanceTimersByTimeAsync(CONNECT_TIMEOUT / 3)
+      await fakeTime.advanceAsync(CONNECT_TIMEOUT / 3)
 
       const ending = end(offerRequest)
 
-      await vi.advanceTimersByTimeAsync(CALL_TIMEOUT)
+      await fakeTime.advanceAsync(CALL_TIMEOUT)
       await ending
 
       expect(getEventListeners(signal, 'abort')).toHaveLength(0)
 
-      await vi.advanceTimersByTimeAsync(CONNECT_TIMEOUT)
+      await fakeTime.advanceAsync(CONNECT_TIMEOUT)
 
       expect(ends).toHaveBeenCalledOnce()
       expect(warn).not.toHaveBeenCalled()
@@ -1577,8 +1578,8 @@ describe('webRTCEngine', () => {
     it('joins every tier at connected and sends each frame after it sealed whole through its tier\'s sender, none released before', async () => {
       const { delegate, end, offer, offerRequest, peer, sent, ssrcs, table } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const key = Buffer.from(offer.sframeConfiguration?.key ?? Buffer.alloc(0))
@@ -1602,7 +1603,7 @@ describe('webRTCEngine', () => {
         data: Buffer.alloc(60, 9),
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       peer.connectionStateChange.execute('connected')
       await settle()
 
@@ -1616,7 +1617,7 @@ describe('webRTCEngine', () => {
 
       writeTierFrame(stream, 'video', { data: frames[0], keyframe: true, time: 33333 })
       writeTierFrame(stream, 'video', { data: frames[1], time: 66667 })
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
 
       const packets = sent.filter(({ ssrc }) => ssrc === ssrcs[0])
       const first = packets[0].packet.header.sequenceNumber
@@ -1643,7 +1644,7 @@ describe('webRTCEngine', () => {
       }))).toEqual(frames)
 
       watching.release()
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -1651,8 +1652,8 @@ describe('webRTCEngine', () => {
       + 'as sound', async () => {
       const { delegate, end, offer, offerRequest, peer, sent, ssrcs, table } = await sending({ tiers: LATER_BEST_TIERS })
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const key = Buffer.from(offer.sframeConfiguration?.key ?? Buffer.alloc(0))
@@ -1668,7 +1669,7 @@ describe('webRTCEngine', () => {
         })
       }
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(table.soundTier.tierId).toBe(3)
       expect(Array.from(table.offeredTiers.values()).map((tier, index) => [
@@ -1692,7 +1693,7 @@ describe('webRTCEngine', () => {
         Buffer.alloc(60, 3),
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -1701,8 +1702,8 @@ describe('webRTCEngine', () => {
       const tiers = sharedTiers(2)
       const { delegate, end, offer, offerRequest, peer, sent, ssrcs, table } = await sending({ tiers })
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const key = Buffer.from(offer.sframeConfiguration?.key ?? Buffer.alloc(0))
@@ -1718,7 +1719,7 @@ describe('webRTCEngine', () => {
         })
       }
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(table.soundTier.tierId).toBe(2)
       expect([1, 2, 3].map(tierId => table.videoTiers.get(tierId)!.buffer.tracks?.audio !== undefined)).toEqual([false, true, false])
@@ -1733,7 +1734,7 @@ describe('webRTCEngine', () => {
         Buffer.alloc(60, 2),
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -1742,8 +1743,8 @@ describe('webRTCEngine', () => {
       const tiers = recordedAloneTiers()
       const { delegate, end, offer, offerRequest, peer, sent, ssrcs, table } = await sending({ tiers })
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const key = Buffer.from(offer.sframeConfiguration?.key ?? Buffer.alloc(0))
@@ -1755,7 +1756,7 @@ describe('webRTCEngine', () => {
         data: Buffer.alloc(60, 4),
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect([
         table.soundTier.tierId,
@@ -1776,7 +1777,7 @@ describe('webRTCEngine', () => {
         Buffer.alloc(60, 4),
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -1785,8 +1786,8 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, sent, ssrcs, table } = await sending()
 
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -1805,7 +1806,7 @@ describe('webRTCEngine', () => {
         ],
         pictureTime: 90000n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockReturnValue(moment + 500)
       stream.write(tierStreamFragment({
         picture: [
@@ -1817,7 +1818,7 @@ describe('webRTCEngine', () => {
         ],
         soundTime: 48960n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockRestore()
 
       // The run opened at the first picture's arrival: the sound stands 20 ms of its own ticks after that moment, not at its own arrival.
@@ -1834,7 +1835,7 @@ describe('webRTCEngine', () => {
         ],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -1843,8 +1844,8 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, sent, ssrcs, table } = await sending()
 
       // The row reads the steady clock through its own spies: the mock clock runs the pacer's timer alone.
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -1872,9 +1873,9 @@ describe('webRTCEngine', () => {
         ],
         soundTime: 48000n,
       }))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       now.mockReturnValue(moment + 500)
-      await vi.advanceTimersByTimeAsync(20)
+      await fakeTime.advanceAsync(20)
 
       expect([
         headers(ssrcs[0]).length,
@@ -1894,7 +1895,7 @@ describe('webRTCEngine', () => {
       }))
       // The sound falls due by its own decode time, 7 ms after the fragment's picture.
       now.mockReturnValue(moment + 510)
-      await vi.advanceTimersByTimeAsync(10)
+      await fakeTime.advanceAsync(10)
       now.mockRestore()
 
       // The sound sent is the one written once the mute was off, 40 ms of its own ticks after the moment the run opened at, and it carries no marker, since
@@ -1912,15 +1913,15 @@ describe('webRTCEngine', () => {
         ],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
     it('hands a view the picture and the sound the plugin writes inside the best tier\'s start, in a turn after every join of the view', async () => {
       const { delegate, end, offer, offerRequest, peer, sent, ssrcs } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const key = Buffer.from(offer.sframeConfiguration?.key ?? Buffer.alloc(0))
@@ -1944,7 +1945,7 @@ describe('webRTCEngine', () => {
       expect(sent).toEqual([])
 
       await settle()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[0]).length).toBeGreaterThan(0)
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[3]).map(packet => openSFrameReference({
@@ -1957,7 +1958,7 @@ describe('webRTCEngine', () => {
         Buffer.alloc(60, 2),
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -1969,8 +1970,8 @@ describe('webRTCEngine', () => {
         Buffer.alloc(80, 8),
       ]
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -1979,7 +1980,7 @@ describe('webRTCEngine', () => {
 
       writeTierFrame(stream, 'audio', { data: frames[0], time: 0 })
       writeTierFrame(stream, 'audio', { data: frames[1], time: 20000 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const packets = sent.filter(({ ssrc }) => ssrc === ssrcs[3])
 
@@ -1994,7 +1995,7 @@ describe('webRTCEngine', () => {
         tagLength: 4,
       }))).toEqual(frames)
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2009,8 +2010,8 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending()
       const sequences = (ssrc: number): number[] => sent.filter(packet => packet.ssrc === ssrc).map(({ packet }) => packet.header.sequenceNumber)
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -2030,20 +2031,20 @@ describe('webRTCEngine', () => {
         data: Buffer.alloc(60, 3),
         time: 20000,
       })
-      await vi.advanceTimersByTimeAsync(20)
+      await fakeTime.advanceAsync(20)
 
       expect(sequences(ssrcs[0])).toEqual([SEQUENCE_RANGE - 1, 0])
       expect(sequences(ssrcs[3])).toEqual([SEQUENCE_RANGE - 1, 0])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
     it('runs each stream\'s count from zero across a keyframe request and a discontinuity', async () => {
       const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -2055,31 +2056,31 @@ describe('webRTCEngine', () => {
         keyframe: true,
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       peer.getSenders()[1].onKeyFrameRequest.execute('pli')
       writeTierFrame(stream, 'video', {
         data: picture(100, 2),
         time: 33333,
       })
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
       writeTierFrame(stream, 'video', {
         data: withParameterSets(picture(100, 3)),
         keyframe: true,
         time: 5000000,
         discontinuity: true,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       writeTierFrame(stream, 'video', {
         data: picture(100, 4),
         time: 5033333,
       })
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       // The request finds the stream's keyframe released and opens the stream again from it. The stream seals that keyframe a second time, its count
       // running on across the answer and the discontinuity.
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[1]).map(packet => counterOf(ciphertextOf([packet])))).toEqual([0n, 1n, 2n, 3n, 4n])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2089,12 +2090,12 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending()
       const take = vi.spyOn(EngineStream.prototype, 'take')
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       // Tiers 1 and 2 each release a keyframe and a picture after it, every frame one packet, and after tier 2's sender reports a lost picture, a picture
       // written to each moves the live edge.
@@ -2110,11 +2111,11 @@ describe('webRTCEngine', () => {
 
       write(0, true)
       write(33333)
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
 
       peer.getSenders()[1].onKeyFrameRequest.execute('pli')
       write(66667)
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
 
       const live = handed(take, 1)
       const answered = handed(take, 2)
@@ -2129,7 +2130,7 @@ describe('webRTCEngine', () => {
       ])
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[1]).map(packet => counterOf(ciphertextOf([packet])))).toEqual([0n, 1n, 2n, 3n, 4n])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
 
       // After the session's end a report on the sender reaches nothing.
@@ -2143,12 +2144,12 @@ describe('webRTCEngine', () => {
       async () => {
         const { delegate, end, offerRequest, peer } = await sending()
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         const lines = captureDebug()
 
@@ -2159,7 +2160,7 @@ describe('webRTCEngine', () => {
           keyframe: true,
           time: 0,
         })
-        await vi.advanceTimersByTimeAsync(50)
+        await fakeTime.advanceAsync(50)
         peer.getSenders()[1].onKeyFrameRequest.execute('pli')
         peer.getSenders()[1].onKeyFrameRequest.execute('pli')
 
@@ -2169,7 +2170,7 @@ describe('webRTCEngine', () => {
           'answered from this keyframe already',
         ].map(outcome => `WebRTC session ${offerRequest.sessionIdentifier} takes a keyframe request on video tier 2: ${outcome}.`))
 
-        vi.useRealTimers()
+        fakeTime.uninstall()
         await end(offerRequest)
       })
 
@@ -2178,15 +2179,15 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, table } = await sending()
       const take = vi.spyOn(EngineStream.prototype, 'take')
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
       // The library holds tier 2, whose stream releases a keyframe and a picture before the session connects. The session's picture stream of tier 2
       // joins with an opening from that keyframe. Each frame written falls due as it arrives.
       table.hold(table.videoTiers.get(2)!, rowHolder(), 'recording')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const stream = streamOf(delegate, 2)
       let seed = 0
@@ -2198,7 +2199,7 @@ describe('webRTCEngine', () => {
           keyframe,
           time,
         })
-        await vi.advanceTimersByTimeAsync(40)
+        await fakeTime.advanceAsync(40)
       }
       // The frames the stream was handed since the last reading.
       const since = (): number => {
@@ -2211,13 +2212,13 @@ describe('webRTCEngine', () => {
       // A viewer's request, and the turn a millisecond after it that takes its opening's start.
       const request = async (): Promise<void> => {
         peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
       }
 
       await write(0, { keyframe: true })
       await write(33333)
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await write(66667)
 
       const steps = [
@@ -2244,7 +2245,7 @@ describe('webRTCEngine', () => {
       // The join's opening, the first answer's stretch, a request passed by, the next keyframe live, its answer, the restart's keyframe live and its answer.
       expect(steps).toEqual([3, 4, 1, 1, 2, 1, 2])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2252,13 +2253,13 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, table } = await sending()
       const take = vi.spyOn(EngineStream.prototype, 'take')
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       table.videoTiers.get(2)!.buffer.span = 5000
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const stream = streamOf(delegate, 2)
 
@@ -2272,22 +2273,22 @@ describe('webRTCEngine', () => {
         data: picture(100, 2),
         time: 33333,
       })
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
       writeTierFrame(stream, 'video', {
         data: picture(100, 3),
         keyframe: true,
         time: 1000000,
       })
-      await vi.advanceTimersByTimeAsync(10)
+      await fakeTime.advanceAsync(10)
 
       const before = handed(take, 2).length
 
       peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-      await vi.advanceTimersByTimeAsync(1100)
+      await fakeTime.advanceAsync(1100)
 
       expect(handed(take, 2).slice(before).map(({ time }) => time)).toEqual([0, 33, 1000])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2298,12 +2299,12 @@ describe('webRTCEngine', () => {
         // The timestamp each picture of tier 2 was placed at, by its time in milliseconds, which a frame consumer of the live releases is handed.
         const placed = new Map<number, number>()
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         table.joinFrames(table.videoTiers.get(2)!, 'video', rowHolder(), {
           take: (frame, timestamp) => placed.set(Math.round(frame.time / 1000), timestamp),
         })
@@ -2316,12 +2317,12 @@ describe('webRTCEngine', () => {
             keyframe,
             time,
           })
-          await vi.advanceTimersByTimeAsync(40)
+          await fakeTime.advanceAsync(40)
         }
         // A viewer's request, and the turn a millisecond after it that takes its opening's start.
         const request = async (): Promise<void> => {
           peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-          await vi.advanceTimersByTimeAsync(1)
+          await fakeTime.advanceAsync(1)
         }
 
         await write(0, true)
@@ -2358,7 +2359,7 @@ describe('webRTCEngine', () => {
           ],
         ])
 
-        vi.useRealTimers()
+        fakeTime.uninstall()
         await end(offerRequest)
       })
 
@@ -2366,12 +2367,12 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, table } = await sending()
       const take = vi.spyOn(EngineStream.prototype, 'take')
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       table.hold(table.videoTiers.get(2)!, rowHolder(), 'recording')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const stream = streamOf(delegate, 2)
       let seed = 0
@@ -2381,7 +2382,7 @@ describe('webRTCEngine', () => {
           keyframe,
           time,
         })
-        await vi.advanceTimersByTimeAsync(40)
+        await fakeTime.advanceAsync(40)
       }
 
       // The session's picture stream of tier 2 joins with an opening from the keyframe the library's hold released, which a keyframe falling due as it
@@ -2389,7 +2390,7 @@ describe('webRTCEngine', () => {
       await write(0, true)
       await write(33333)
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await write(66667, true)
       await write(100000)
 
@@ -2397,7 +2398,7 @@ describe('webRTCEngine', () => {
 
       // A request once level, and the turn a millisecond after it that takes its opening's start.
       peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await write(133333)
 
       expect([
@@ -2408,7 +2409,7 @@ describe('webRTCEngine', () => {
         [67, 100, 133],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2418,12 +2419,12 @@ describe('webRTCEngine', () => {
       const take = vi.spyOn(EngineStream.prototype, 'take')
       const placed: number[] = []
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       table.joinFrames(table.videoTiers.get(2)!, 'video', rowHolder(), {
         take: (_frame, timestamp) => placed.push(timestamp),
       })
@@ -2437,12 +2438,12 @@ describe('webRTCEngine', () => {
         time: 0,
       })
       peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-      await vi.advanceTimersByTimeAsync(10)
+      await fakeTime.advanceAsync(10)
       writeTierFrame(stream, 'video', {
         data: picture(100, 2),
         time: 33333,
       })
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
 
       const answered = handed(take, 2)
 
@@ -2452,7 +2453,7 @@ describe('webRTCEngine', () => {
         timestamp: openingStamp(placed[0], distance),
       })))
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2462,15 +2463,15 @@ describe('webRTCEngine', () => {
       const events = captureDebugEvents()
       const { delegate, end, ends, offerRequest, peer } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
       const starts = startsTimed(delegate, tierId => tierId > 1)
 
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         ends.mock.calls.length,
@@ -2502,7 +2503,7 @@ describe('webRTCEngine', () => {
         })),
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2519,15 +2520,15 @@ describe('webRTCEngine', () => {
       const { problems, reporter } = heardProblems()
       const { delegate, end, ends, offerRequest, peer } = await sending({ reporter })
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
       const starts = startsTimed(delegate, tierId => refused.includes(tierId))
 
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         ends.mock.calls.length,
@@ -2544,7 +2545,7 @@ describe('webRTCEngine', () => {
         ])),
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2557,12 +2558,12 @@ describe('webRTCEngine', () => {
         delegate.tierDemandStarted.mockImplementation(async ({ tier }) => tier.id === 3
           ? new Promise(() => undefined)
           : undefined)
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         // Tiers 1 and 2 hand over pictures through the bound, which keeps each within its silence bounds.
         await keepStreaming([
@@ -2572,11 +2573,11 @@ describe('webRTCEngine', () => {
 
         const atCut = [ends.mock.calls.length, table.videoTiers.get(3)?.demand, streamsOf(delegate, 3).length]
 
-        await vi.advanceTimersByTimeAsync(999)
+        await fakeTime.advanceAsync(999)
 
         const before = streamsOf(delegate, 3).length
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect([
           atCut,
@@ -2604,7 +2605,7 @@ describe('webRTCEngine', () => {
           ],
         ])
 
-        vi.useRealTimers()
+        fakeTime.uninstall()
         await end(offerRequest)
       })
 
@@ -2618,23 +2619,23 @@ describe('webRTCEngine', () => {
       delegate.tierDemandStarted.mockImplementation(async ({ tier }) => tier.id === 3
         ? new Promise(() => undefined)
         : undefined)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
       // The library holds tier 3, whose start never settles, and leaves it at 10 seconds. The session's join at 20 seconds takes the demand back.
       const held = table.hold(table.videoTiers.get(3)!, rowHolder(), 'recording')
 
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
       held.release()
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
 
       const atCut = [ends.mock.calls.length, warn.mock.calls.length, streamsOf(delegate, 3).length]
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         atCut,
@@ -2662,7 +2663,7 @@ describe('webRTCEngine', () => {
         ],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2670,20 +2671,20 @@ describe('webRTCEngine', () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const { delegate, end, ends, offerRequest, peer, sent, ssrcs } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       streamOf(delegate, 2).fail('a synthetic failure')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       writeTierFrame(streamsOf(delegate, 2).at(-1)!, 'video', {
         data: withParameterSets(picture(500, 1)),
         keyframe: true,
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect([
         ends.mock.calls.length,
@@ -2704,7 +2705,7 @@ describe('webRTCEngine', () => {
         ],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2715,31 +2716,31 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending()
       const ofTier = (): SentPacket[] => sent.filter(({ ssrc }) => ssrc === ssrcs[1])
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       writeTierFrame(streamOf(delegate, 2), 'video', {
         data: withParameterSets(picture(500, 1)),
         keyframe: true,
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const before = ofTier()
 
       streamOf(delegate, 2).fail('a synthetic failure')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       peer.getSenders()[1].onKeyFrameRequest.execute('pli')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       writeTierFrame(streamsOf(delegate, 2).at(-1)!, 'video', {
         data: withParameterSets(picture(500, 2)),
         keyframe: true,
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const after = ofTier().slice(before.length)
 
@@ -2763,7 +2764,7 @@ describe('webRTCEngine', () => {
         ],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2774,22 +2775,22 @@ describe('webRTCEngine', () => {
         const events = captureDebugEvents()
         const { delegate, end, offerRequest, peer, sent, ssrcs } = await sending()
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
 
         const starts = startsTimed(delegate, (tierId, start) => (tierId === 1) && (start > 0) && (start < 3))
 
         peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         streamOf(delegate, 1).fail('a synthetic failure')
-        await vi.advanceTimersByTimeAsync(7000)
+        await fakeTime.advanceAsync(7000)
         writeTierFrame(streamsOf(delegate, 1).at(-1)!, 'audio', {
           data: Buffer.alloc(60, 5),
           time: 0,
         })
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         expect([
           starts.get(1),
@@ -2809,7 +2810,7 @@ describe('webRTCEngine', () => {
           1,
         ])
 
-        vi.useRealTimers()
+        fakeTime.uninstall()
         await end(offerRequest)
       })
 
@@ -2827,16 +2828,16 @@ describe('webRTCEngine', () => {
             stream.fail('a failure inside the start')
           }
         })
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
         peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         const inPass = streamsOf(delegate).map(({ tier }) => tier.id)
 
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         expect([
           ends.mock.calls.length,
@@ -2860,7 +2861,7 @@ describe('webRTCEngine', () => {
           ],
         ])
 
-        vi.useRealTimers()
+        fakeTime.uninstall()
         await end(offerRequest)
       })
 
@@ -2899,12 +2900,12 @@ describe('webRTCEngine', () => {
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const { delegate, end, engine, offerRequest, peer } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       // @ts-expect-error: private access
       const stack = heldSession(engine, offerRequest.sessionIdentifier)!.stack as AsyncDisposableStack
@@ -2924,7 +2925,7 @@ describe('webRTCEngine', () => {
           time: 0,
         })
         stream.fail('a synthetic failure')
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
       }
 
       expect([
@@ -2935,7 +2936,7 @@ describe('webRTCEngine', () => {
         [0, 0, 0],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -2944,15 +2945,15 @@ describe('webRTCEngine', () => {
         const { problems, reporter } = heardProblems()
         const { delegate, end, ends, offerRequest, peer } = await sending({ reporter })
 
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
 
         const starts = startsTimed(delegate, () => true)
 
         peer.connectionStateChange.execute('connected')
-        await vi.advanceTimersByTimeAsync(60000)
+        await fakeTime.advanceAsync(60000)
 
         expect([
           starts,
@@ -2967,7 +2968,7 @@ describe('webRTCEngine', () => {
           [],
         ])
 
-        vi.useRealTimers()
+        fakeTime.uninstall()
         await end(offerRequest)
       })
 
@@ -2976,8 +2977,8 @@ describe('webRTCEngine', () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const { delegate, end, ends, offerRequest, peer, table } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -2993,16 +2994,16 @@ describe('webRTCEngine', () => {
       })
 
       keeper.raise('recording')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       writeTierFrame(streamOf(delegate, 1), 'video', {
         data: withParameterSets(picture(100, 1)),
         keyframe: true,
         time: 0,
       })
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       streamOf(delegate, 1).fail('a synthetic failure')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       writeTierFrame(streamsOf(delegate, 1).at(-1)!, 'video', {
         data: withParameterSets(picture(100, 2)),
         keyframe: true,
@@ -3010,7 +3011,7 @@ describe('webRTCEngine', () => {
       })
 
       // Past the gap the recording's first picture would have opened, had its tier not come back.
-      await vi.advanceTimersByTimeAsync(9500)
+      await fakeTime.advanceAsync(9500)
 
       expect([
         streamsOf(delegate, 1).map(({ reason }) => reason),
@@ -3023,7 +3024,7 @@ describe('webRTCEngine', () => {
       ])
 
       keeper[Symbol.dispose]()
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -3033,8 +3034,8 @@ describe('webRTCEngine', () => {
       const sender = peer.getSenders()[0]
 
       vi.mocked(sender.sendRtp).mockRejectedValueOnce(new Error('The send failed.'))
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -3043,13 +3044,13 @@ describe('webRTCEngine', () => {
         keyframe: true,
         time: 0,
       })).not.toThrow()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await settle()
 
       expect(sender.sendRtp).toHaveBeenCalledTimes(3)
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[0])).toHaveLength(2)
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
 
       expect(lines).toContainEqual(expect.stringContaining(`WebRTC session ${offerRequest.sessionIdentifier} sealed 1 frame and handed werift 3 packets, 1 of `
@@ -3080,8 +3081,8 @@ describe('webRTCEngine', () => {
       delegate.tierDemandStarted.mockImplementation(async ({ tier }) => tier.id === 1
         ? new Promise(() => undefined)
         : undefined)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -3091,20 +3092,20 @@ describe('webRTCEngine', () => {
       })
 
       expect(() => peer.connectionStateChange.execute('connected')).not.toThrow()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('The WebRTC engine failed to wait on the start of video tier 1 for the video '
         + `stream of WebRTC session ${offerRequest.sessionIdentifier}: Error: The answer could not be read.`))
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
     it('hands each packet a payload buffer of its own, shared with no other packet and unchanged after its send', async () => {
       const { delegate, end, offerRequest, peer, sent } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -3125,7 +3126,7 @@ describe('webRTCEngine', () => {
         data: Buffer.alloc(60, 9),
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const payloads = sent.map(({ packet }) => packet.payload)
       const overlapping = payloads.some((payload, index) => payloads.slice(index + 1).some(other => (other.buffer === payload.buffer)
@@ -3135,7 +3136,7 @@ describe('webRTCEngine', () => {
       expect(overlapping).toBe(false)
       expect(sent.every(({ packet, sentPayload }) => packet.payload.equals(sentPayload))).toBe(true)
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
   })
@@ -3146,8 +3147,8 @@ describe('webRTCEngine', () => {
       const key = offer.sframeConfiguration?.key ?? Buffer.alloc(0)
       const keyCopy = Buffer.from(key)
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -3159,7 +3160,7 @@ describe('webRTCEngine', () => {
         keyframe: true,
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await reofferSteps(peer)
       await expect(engine.reoffer(offerRequest.sessionIdentifier, {
         sdpOffer: REOFFER_SDP,
@@ -3171,13 +3172,13 @@ describe('webRTCEngine', () => {
         data: picture(100, 2),
         time: 33333,
       })
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[0]).map(packet => counterOf(ciphertextOf([packet])))).toEqual([0n, 1n])
       expect(key.equals(keyCopy)).toBe(true)
       expect(deriveStreamKeys).toHaveBeenCalledTimes(4)
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -3207,8 +3208,8 @@ describe('webRTCEngine', () => {
     it('rolls back a Reoffer that fails at werift\'s answer and answers a later one, streaming throughout', async () => {
       const { delegate, end, engine, offerRequest, peer, sent, ssrcs } = await sending()
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       peer.connectionStateChange.execute('connected')
       await settle()
@@ -3222,7 +3223,7 @@ describe('webRTCEngine', () => {
         keyframe: true,
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await expect(engine.reoffer(offerRequest.sessionIdentifier, {
         sdpOffer: REOFFER_SDP,
         options: { sframeEnabled: false },
@@ -3238,7 +3239,7 @@ describe('webRTCEngine', () => {
         data: picture(100, 2),
         time: 33333,
       })
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
       await expect(engine.reoffer(offerRequest.sessionIdentifier, {
         sdpOffer: REOFFER_SDP,
         options: { sframeEnabled: false },
@@ -3249,11 +3250,11 @@ describe('webRTCEngine', () => {
         data: picture(100, 3),
         time: 66667,
       })
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[0]).map(packet => counterOf(ciphertextOf([packet])))).toEqual([0n, 1n, 2n])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -3285,8 +3286,8 @@ describe('webRTCEngine', () => {
       const held = deferred()
 
       steps.answer.mockImplementationOnce(async () => held.promise)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -3297,16 +3298,16 @@ describe('webRTCEngine', () => {
 
       void reoffering.catch(() => undefined)
 
-      await vi.advanceTimersByTimeAsync(CALL_TIMEOUT)
+      await fakeTime.advanceAsync(CALL_TIMEOUT)
       await expect(reoffering).rejects.toThrow(`The reoffer of WebRTC session ${offerRequest.sessionIdentifier} was cut at werift's answer by its budget of 2 seconds.`)
       held.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(steps.rollbacks).toBe(1)
       expect(steps.local).not.toHaveBeenCalled()
       expect(peer.signalingState).toBe('stable')
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -3322,8 +3323,8 @@ describe('webRTCEngine', () => {
         process.off('unhandledRejection', unhandled)
       })
       steps.apply.mockImplementationOnce(async () => applying.promise).mockImplementationOnce(async () => refusing.promise)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -3345,7 +3346,7 @@ describe('webRTCEngine', () => {
 
         void reoffering.catch(() => undefined)
 
-        await vi.advanceTimersByTimeAsync(CALL_TIMEOUT)
+        await fakeTime.advanceAsync(CALL_TIMEOUT)
         await expect(reoffering).rejects.toThrow(
           `The reoffer of WebRTC session ${offerRequest.sessionIdentifier} was cut at the reoffer's apply by its budget of 2 seconds.`,
         )
@@ -3353,7 +3354,7 @@ describe('webRTCEngine', () => {
         expect(steps.rollbacks).toBe(0)
 
         settleHeld()
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         expect(steps.rollbacks).toBe(taken)
         expect(peer.signalingState).toBe('stable')
@@ -3367,7 +3368,7 @@ describe('webRTCEngine', () => {
         'rollback',
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await settle()
 
       expect(unhandled).not.toHaveBeenCalled()
@@ -3382,8 +3383,8 @@ describe('webRTCEngine', () => {
       let answered: unknown
 
       steps.local.mockImplementationOnce(async () => held.promise)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -3394,7 +3395,7 @@ describe('webRTCEngine', () => {
         answered = answer
       })
 
-      await vi.advanceTimersByTimeAsync(CALL_TIMEOUT * 2)
+      await fakeTime.advanceAsync(CALL_TIMEOUT * 2)
 
       expect(steps.local).toHaveBeenCalledOnce()
       expect(answered).toBeUndefined()
@@ -3405,7 +3406,7 @@ describe('webRTCEngine', () => {
       expect(answered).toStrictEqual({ sdpAnswer: REOFFER_ANSWER_SDP })
       expect(steps.rollbacks).toBe(0)
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -3634,8 +3635,8 @@ describe('webRTCEngine', () => {
         await settle()
       }
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -3644,7 +3645,7 @@ describe('webRTCEngine', () => {
           data: picture(100, 1),
           time: 0,
         })
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
       }
 
       let settled = false
@@ -3652,7 +3653,7 @@ describe('webRTCEngine', () => {
         settled = true
       })
 
-      await vi.advanceTimersByTimeAsync(CALL_TIMEOUT)
+      await fakeTime.advanceAsync(CALL_TIMEOUT)
       await teardown
       await offering
 
@@ -3665,7 +3666,7 @@ describe('webRTCEngine', () => {
       expect(made.length > 0).toBe(!['an offer pending', 'offered'].includes(state))
       expect(made.filter(unSubscribe => unSubscribe.mock.calls.length === 0)).toHaveLength(0)
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     it('releases every join before its connection closes at the End of a view one of whose streams was lost, its tier\'s ask armed, and asks for '
@@ -3674,20 +3675,20 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, table } = await sending()
 
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       streamOf(delegate, 2).fail('a synthetic failure')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const armed = table.videoTiers.get(2)!.asks.armed
       const close = vi.spyOn(prototype, 'close').mockImplementation(async () => new Promise(() => undefined))
 
       void end(offerRequest)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect([
         armed,
@@ -3705,11 +3706,11 @@ describe('webRTCEngine', () => {
         false,
       ])
 
-      await vi.advanceTimersByTimeAsync(CALL_TIMEOUT)
+      await fakeTime.advanceAsync(CALL_TIMEOUT)
 
       expect(streamsOf(delegate)).toHaveLength(3)
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     it.each([
@@ -3740,20 +3741,20 @@ describe('webRTCEngine', () => {
       const { delegate, peer, table } = session
 
       accepted(peer)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
       const starts = startsTimed(delegate, tierId => tierId === 2)
 
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const armed = table.videoTiers.get(2)!.asks.armed
 
       ending(session)
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect([
         armed,
@@ -3774,7 +3775,7 @@ describe('webRTCEngine', () => {
         ],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     it('tells no loss and asks for no tier in the minute after a sealed view of several tiers ends as the camera goes out of service, every tier\'s start '
@@ -3783,17 +3784,17 @@ describe('webRTCEngine', () => {
       const { delegate, end, offerRequest, peer, table } = await sending()
 
       delegate.tierDemandStarted.mockImplementation(async () => new Promise(() => undefined))
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       peer.connectionStateChange.execute('connected')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       // A camera stated out of service ends each of its sessions and then withdraws every start still pending on its tables, all in one turn.
       void end(offerRequest)
       table.withdraw('as the camera went out of service: every join waiting on it is refused')
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect([
         streamLife(events),
@@ -3811,7 +3812,7 @@ describe('webRTCEngine', () => {
         ],
       ])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     it('publishes the debug event of an end and of a key update that find no session through the reporter their caller hands, naming its camera', async () => {
@@ -3923,8 +3924,8 @@ describe('webRTCEngine', () => {
       await engine.createOffer(offerRequest)
 
       vi.spyOn(prototype, 'close').mockImplementation(async () => new Promise(() => undefined))
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -3933,11 +3934,11 @@ describe('webRTCEngine', () => {
         settled = true
       })
 
-      await vi.advanceTimersByTimeAsync(CALL_TIMEOUT - 1)
+      await fakeTime.advanceAsync(CALL_TIMEOUT - 1)
 
       expect(settled).toBe(false)
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       await teardown
 
       expect(settled).toBe(true)
@@ -4347,8 +4348,8 @@ describe('webRTCEngine', () => {
       + 'sound in one', async () => {
       const { delegate, end, offerRequest, peer, sent, ssrcs, table } = await sending({ paired: false })
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const placed: number[] = []
@@ -4373,7 +4374,7 @@ describe('webRTCEngine', () => {
       writeTierFrame(stream, 'video', { data: frames[0], keyframe: true, time: 33333 })
       writeTierFrame(stream, 'audio', { data: sound, time: 33333 })
       writeTierFrame(stream, 'video', { data: frames[1], time: 66667 })
-      await vi.advanceTimersByTimeAsync(67)
+      await fakeTime.advanceAsync(67)
 
       const cuts = frames.map(cutPicture)
       const packets = sent.filter(({ ssrc }) => ssrc === ssrcs[0])
@@ -4391,15 +4392,15 @@ describe('webRTCEngine', () => {
       ])
 
       watching.release()
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
     it('hands each packet of a plain view a payload buffer of its own, shared with no other packet and unchanged after its send', async () => {
       const { delegate, end, offerRequest, peer, sent } = await sending({ paired: false })
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       accepted(peer)
       peer.connectionStateChange.execute('connected')
@@ -4421,7 +4422,7 @@ describe('webRTCEngine', () => {
         data: Buffer.alloc(60, 9),
         time: 0,
       })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       const payloads = sent.map(({ packet }) => packet.payload)
       const overlapping = payloads.some((payload, index) => payloads.slice(index + 1).some(other => (other.buffer === payload.buffer)
@@ -4431,7 +4432,7 @@ describe('webRTCEngine', () => {
       expect(overlapping).toBe(false)
       expect(sent.every(({ packet, sentPayload }) => packet.payload.equals(sentPayload))).toBe(true)
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -4441,8 +4442,8 @@ describe('webRTCEngine', () => {
 
       vi.spyOn(connection, 'isAuthenticated').mockReturnValue(true)
       connection.emit(HAPConnectionEvent.AUTHENTICATED, CONTROLLER_USERNAME)
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       accepted(peer)
       peer.connectionStateChange.execute('connected')
@@ -4451,13 +4452,13 @@ describe('webRTCEngine', () => {
       const frame = withParameterSets(picture(3000, 4))
 
       writeTierFrame(streamOf(delegate, 1), 'video', { data: frame, keyframe: true, time: 0 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[0]).map(({ sentPayload }) => sentPayload.toString('hex'))).toEqual(cutPicture(frame))
       expect(deriveStreamKeys).not.toHaveBeenCalled()
       expect(getEventListeners(connection, HAPConnectionEvent.AUTHENTICATED)).toEqual([])
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -4496,8 +4497,8 @@ describe('webRTCEngine', () => {
     it('answers a plain view\'s Reoffer with its text and no key, and goes on sending each picture cut after it', async () => {
       const { delegate, end, engine, offerRequest, peer, sent, ssrcs } = await sending({ paired: false })
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       accepted(peer)
       peer.connectionStateChange.execute('connected')
@@ -4510,7 +4511,7 @@ describe('webRTCEngine', () => {
       ]
 
       writeTierFrame(stream, 'video', { data: frames[0], keyframe: true, time: 0 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await reofferSteps(peer)
       await expect(engine.reoffer(offerRequest.sessionIdentifier, {
         sdpOffer: REOFFER_SDP,
@@ -4519,12 +4520,12 @@ describe('webRTCEngine', () => {
         sdpAnswer: REOFFER_ANSWER_SDP,
       })
       writeTierFrame(stream, 'video', { data: frames[1], time: 33333 })
-      await vi.advanceTimersByTimeAsync(34)
+      await fakeTime.advanceAsync(34)
 
       expect(sent.filter(({ ssrc }) => ssrc === ssrcs[0]).map(({ sentPayload }) => sentPayload.toString('hex'))).toEqual(frames.flatMap(cutPicture))
       expect(deriveStreamKeys).not.toHaveBeenCalled()
 
-      vi.useRealTimers()
+      fakeTime.uninstall()
       await end(offerRequest)
     })
 
@@ -4536,15 +4537,15 @@ describe('webRTCEngine', () => {
         .map(line => line.slice(line.indexOf(':') + 1))
       const frame = withParameterSets(picture(3000, 6))
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       accepted(peer)
       peer.connectionStateChange.execute('connected')
       await settle()
       writeTierFrame(streamOf(delegate, 1), 'video', { data: frame, keyframe: true, time: 0 })
-      await vi.advanceTimersByTimeAsync(0)
-      vi.useRealTimers()
+      await fakeTime.advanceAsync(0)
+      fakeTime.uninstall()
       await end(offerRequest)
 
       const packets = cutPicture(frame).length
@@ -4842,8 +4843,8 @@ describe('webRTCEngine', () => {
 
       const session = heldSession(engine, offerRequest.sessionIdentifier)
 
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       accepted(peer)
       peer.connectionStateChange.execute('connected')
@@ -4857,8 +4858,8 @@ describe('webRTCEngine', () => {
         time: 0,
       })
       writeTierFrame(streamOf(delegate, 1), 'audio', { data: sound, time: 0 })
-      await vi.advanceTimersByTimeAsync(0)
-      vi.useRealTimers()
+      await fakeTime.advanceAsync(0)
+      fakeTime.uninstall()
       await end(offerRequest)
 
       expect(sectionsOf(offer.sdpOffer).at(-1)).toContain('a=sendonly')

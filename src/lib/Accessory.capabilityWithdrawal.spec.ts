@@ -15,6 +15,7 @@ import {
   idleStreaming,
   numbersOf,
 } from '../test-utils/cameraFixtures.js'
+import { fakeTime } from '../test-utils/clock/fakeTime.js'
 import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from './Accessory.js'
 import { Bridge } from './Bridge.js'
 import { Characteristic, Perms } from './Characteristic.js'
@@ -51,13 +52,13 @@ const cameras: CameraController[] = []
 
 beforeEach(() => {
   // A faked clock runs each wait and each configuration pass, which is why it is set before any accessory of the row is built.
-  vi.useFakeTimers({
-    toFake: ['setTimeout', 'clearTimeout', 'Date'],
+  fakeTime.install({
+    fake: ['setTimeout', 'Date'],
   })
 })
 
 afterEach(() => {
-  vi.useRealTimers()
+  fakeTime.uninstall()
   vi.restoreAllMocks()
 })
 
@@ -114,7 +115,7 @@ function restarts(topology: Topology, count = 1, start: Start = 'restored'): Rig
   let last: Run | undefined
 
   onTestFinished(async () => {
-    vi.useRealTimers()
+    fakeTime.uninstall()
     await last?.host.destroy()
 
     for (const camera of cameras.splice(0)) {
@@ -159,7 +160,7 @@ function restarts(topology: Topology, count = 1, start: Start = 'restored'): Rig
       pincode: '031-45-154',
       username: name,
     })
-    await vi.advanceTimersByTimeAsync(PASS_WAIT)
+    await fakeTime.advanceAsync(PASS_WAIT)
   }
 
   return Object.assign(async (...configured: Configured): Promise<Run> => {
@@ -274,7 +275,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       + 'any wait with no read', async (topology) => {
       const { accessory, host } = await returned(topology)
 
-      await vi.advanceTimersByTimeAsync(HOUR)
+      await fakeTime.advanceAsync(HOUR)
 
       expect(keptOf(accessory)).toEqual([true, true])
       expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
@@ -292,20 +293,20 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const others = Object.fromEntries(Object.entries(numbersOf(accessory)).filter(([id]) => !id.startsWith(Service.CameraCapabilities.UUID)))
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT - 1000)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1000)
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT - 1000)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1000)
 
       expect(keptOf(accessory)).toEqual([true, true])
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(keptOf(accessory)).toEqual([false, false])
       expect(numbersOf(accessory)).toEqual(others)
       expect(waiting(host)).toBe(false)
       expect(heldOf(host)).toBe(0)
 
-      await vi.advanceTimersByTimeAsync(PASS_WAIT)
+      await fakeTime.advanceAsync(PASS_WAIT)
 
       expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
     })
@@ -320,7 +321,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const passes = vi.spyOn(host._accessoryInfo!, 'checkForCurrentConfigurationNumberIncrement')
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       expect(accessories.map(accessory => keptOf(accessory))).toEqual([
         [false, false],
@@ -341,7 +342,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       })
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       expect(replacement).toBeDefined()
       expect(keptOf(accessory)).toEqual([true, true])
@@ -357,7 +358,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       })
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       expect(failures).toHaveBeenCalledWith(expect.stringContaining('The removal of the kept Camera Capabilities service failed: Error: A listener failed.'))
       expect(keptOf(accessory)).toEqual([false, false])
@@ -370,13 +371,13 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
       const answered = read(host)
 
-      await vi.advanceTimersByTimeAsync(SLOW_READ)
+      await fakeTime.advanceAsync(SLOW_READ)
       await answered
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT - 1)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1)
 
       expect(keptOf(accessory)).toEqual([true, true])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(keptOf(accessory)).toEqual([false, false])
     })
@@ -388,7 +389,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
       expect(waiting(host)).toBe(false)
 
-      await vi.advanceTimersByTimeAsync(HOUR)
+      await fakeTime.advanceAsync(HOUR)
 
       expect(keptOf(accessory)).toEqual([true, true])
     })
@@ -402,12 +403,12 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const answered = read(host, connection)
 
       connection.emit(HAPConnectionEvent.CLOSED)
-      await vi.advanceTimersByTimeAsync(SLOW_READ)
+      await fakeTime.advanceAsync(SLOW_READ)
       await answered
 
       expect(waiting(host)).toBe(false)
 
-      await vi.advanceTimersByTimeAsync(HOUR)
+      await fakeTime.advanceAsync(HOUR)
 
       expect(keptOf(accessory)).toEqual([true, true])
     })
@@ -421,7 +422,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(await errorOf(host)).toMatchObject({ httpCode: HAPHTTPCode.INTERNAL_SERVER_ERROR })
       expect(waiting(host)).toBe(false)
 
-      await vi.advanceTimersByTimeAsync(HOUR)
+      await fakeTime.advanceAsync(HOUR)
 
       expect(keptOf(accessory)).toEqual([true, true])
     })
@@ -437,9 +438,9 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const { accessories: [first, second], host } = await run(legacy(), staying)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT / 2)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
       second.replaceController(staying, legacy())
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT / 2)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
 
       expect([
         keptOf(first),
@@ -451,7 +452,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(capabilitiesOf(second)).toBe(NO_SENSORS)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
       expect(keptOf(second)).toEqual([false, false])
     })
@@ -464,12 +465,12 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const { accessories: [first, second], host } = await run(legacy(), legacy())
       const offending = second.addService(Service.Switch, 'Offending', 'offending').getCharacteristic(Characteristic.On)
 
-      await vi.advanceTimersByTimeAsync(PASS_WAIT)
+      await fakeTime.advanceAsync(PASS_WAIT)
       ;(offending.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       expect([
         keptOf(first),
@@ -521,7 +522,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const failures = vi.spyOn(console, 'error')
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT / 2)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
       await act({
         accessories: [accessory],
         host,
@@ -529,7 +530,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
       const numbers = numbersOf(accessory)
 
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       expect(numbersOf(accessory)).toEqual(numbers)
       expect(failures).not.toHaveBeenCalled()
@@ -544,9 +545,9 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const kept = accessory.getService(Service.CameraCapabilities)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT / 2)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
       accessory.replaceController(camera, modern())
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
       expect(accessory.getService(Service.CameraCapabilities)).toBe(kept)
       expect(keptOf(accessory)).toEqual([true, true])
@@ -608,7 +609,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
       expect(waiting(host)).toBe(false)
 
-      await vi.advanceTimersByTimeAsync(HOUR)
+      await fakeTime.advanceAsync(HOUR)
 
       expect(numbersOf(accessory)).toEqual(numbers)
       expect(keptOf(accessory)).toEqual([holds, holds])
@@ -627,7 +628,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const { accessories: [accessory], host } = await run(made(new DoorbellController(createCameraControllerOptions())))
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
       expect(keptOf(accessory)).toEqual([false, false])
       expect(Accessory.serialize(accessory).services.filter(service => service.primaryService).map(service => service.UUID)).toEqual([Service.Doorbell.UUID])
@@ -639,7 +640,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const kept = accessory.getService(Service.CameraCapabilities)!.iid!
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       const held = numbersOf(accessory)
       const number = host._accessoryInfo!.getConfigVersion()
@@ -675,11 +676,11 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(mapOf(accessory)[CAMERA_CAPABILITIES]).toBe(service)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT - 1)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1)
 
       expect(keptOf(accessory)).toEqual([true, true])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(keptOf(accessory)).toEqual([false, false])
     })
@@ -698,7 +699,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(capabilityNumbersOf(again.accessories[0])).toEqual(numbers)
 
       await read(again.host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       const after = await run(legacy())
 
@@ -714,7 +715,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         const number = host._accessoryInfo!.getConfigVersion()
 
         await read(host)
-        await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
         expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
       })
@@ -729,7 +730,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const restarted = host._accessoryInfo!.getConfigVersion()
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       expect([number - before, restarted - number, host._accessoryInfo!.getConfigVersion() - restarted]).toEqual([1, 0, 1])
     })
@@ -751,7 +752,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         const { accessory, host, run } = await builtAnew(topology)
 
         await read(host)
-        await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
         await host.unpublish()
         await run.publish(host)
 
@@ -763,7 +764,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const { accessory, host, run } = await builtAnew(topology)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
       expect(keptOf(accessory)).toEqual([false, false])
 
@@ -774,7 +775,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
       expect(keptOf(accessory)).toEqual([false, false])
     })
@@ -799,7 +800,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(keptOf(accessory)).toEqual([true, true])
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
       expect(keptOf(accessory)).toEqual([false, false])
     })
@@ -919,7 +920,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       const { accessories: [accessory] } = await run(undefined)
 
       accessory.configureController(legacy())
-      await vi.advanceTimersByTimeAsync(PASS_WAIT)
+      await fakeTime.advanceAsync(PASS_WAIT)
 
       expect(keptOf(accessory)).toEqual([false, false])
     })
@@ -935,7 +936,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       host.removeBridgedAccessory(accessory)
       await run.publish(host)
       host.addBridgedAccessory(accessory)
-      await vi.advanceTimersByTimeAsync(PASS_WAIT)
+      await fakeTime.advanceAsync(PASS_WAIT)
 
       expect(keptOf(accessory)).toEqual([false, false])
     })
@@ -945,7 +946,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         const { accessory, host } = await builtAnew(topology)
 
         await read(host, buildEmitterConnection('IPv6', { paired: false }))
-        await vi.advanceTimersByTimeAsync(HOUR)
+        await fakeTime.advanceAsync(HOUR)
 
         expect(waiting(host)).toBe(false)
         expect(keptOf(accessory)).toEqual([true, true])
@@ -967,7 +968,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(capabilitiesOf(second)).toBe(NO_SENSORS)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       expect([
         keptOf(first),
@@ -997,7 +998,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
       expect(keptOf(accessory)).toEqual([false, false])
     })
@@ -1015,7 +1016,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         expect(capabilitiesOf(accessory)).not.toBe(NO_SENSORS)
 
         await read(host)
-        await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
         expect(accessory.getService(Service.CameraCapabilities)).toBe(given)
       })
@@ -1035,7 +1036,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(primary()).toEqual([Service.Doorbell.UUID])
 
       await read(host)
-      await vi.advanceTimersByTimeAsync(WITHDRAWAL_WAIT)
+      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
       expect(keptOf(accessory)).toEqual([false, false])
       expect(primary()).toEqual([Service.Doorbell.UUID])

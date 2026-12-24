@@ -62,6 +62,7 @@ import {
   videoSensor,
 } from '../../test-utils/cameraFixtures.js'
 import { CertificateAuthority } from '../../test-utils/certificateAuthority.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { DataStreamClient } from '../../test-utils/dataStreamClient.js'
 import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
 import { TIER_STREAM_PARAMETER_SETS, tierPicture, tierStreamFragment, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
@@ -4384,11 +4385,11 @@ describe('CameraController', () => {
         readonly reasons: () => string[]
         readonly stream: () => TierStream
       } {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         onTestFinished(() => {
-          vi.useRealTimers()
+          fakeTime.uninstall()
         })
         vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
@@ -4424,11 +4425,11 @@ describe('CameraController', () => {
         + 'at its join after a factory reset', async () => {
         const held = recordedTier({ prebuffer: 2000 }, { allowFirst: true, marked: true })
 
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         held.stream().fail('The camera went away.')
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
         held.camera.handleFactoryReset()
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         expect(held.reasons()).toEqual(['keepRunning', 'keepRunning', 'keepRunning'])
       })
@@ -4437,11 +4438,11 @@ describe('CameraController', () => {
         async () => {
           const held = recordedTier({}, {})
 
-          await vi.advanceTimersByTimeAsync(0)
+          await fakeTime.advanceAsync(0)
           held.allow()
-          await vi.advanceTimersByTimeAsync(0)
+          await fakeTime.advanceAsync(0)
           held.stream().fail('The camera went away.')
-          await vi.advanceTimersByTimeAsync(1000)
+          await fakeTime.advanceAsync(1000)
 
           expect(held.reasons()).toEqual(['keepRunning', 'keepRunning'])
         })
@@ -4449,11 +4450,11 @@ describe('CameraController', () => {
 
     it('raises no stream-fault under strict for a tier no viewer is offered whose stream runs past twice its peak, a recording served from it, since the '
       + 'check reads a view\'s opening alone', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       onTestFinished(() => {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       })
 
       const lines = captureDebug('HAP-NodeJS:Camera:Tier')
@@ -4479,14 +4480,14 @@ describe('CameraController', () => {
       strict.configureServices()
       handPublishedContext(strict)
       strict.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       // The tier recorded alone, whose peak is its class's maximum of 5000 kbps, is written a second and a half at 12000 kbps, which serves the recording.
       const served = streamsOf(delegate, 4)[0]
 
       served.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
       frames(served, 0, 45, { octets: 50000 })
-      await vi.advanceTimersByTimeAsync(1500)
+      await fakeTime.advanceAsync(1500)
 
       const admission = (strict.recordingManagement!.delegate as BufferRecorder).admit(1) as Extract<RecordingAdmission, { admitted: true }>
       const packets: unknown[] = []
@@ -4498,7 +4499,7 @@ describe('CameraController', () => {
         }
       })().catch(() => undefined)
       frames(served, 45, 90, { octets: 50000 })
-      await vi.advanceTimersByTimeAsync(1500)
+      await fakeTime.advanceAsync(1500)
 
       expect([
         admission.admitted,
@@ -4510,11 +4511,11 @@ describe('CameraController', () => {
     })
 
     it('warns once of a stream past twice its tier\'s peak for a camera given strict, writing no debug line', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       onTestFinished(() => {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       })
 
       const lines = captureDebug('HAP-NodeJS:Camera:Tier')
@@ -4550,11 +4551,11 @@ describe('CameraController', () => {
           tierPicture({ inBand: true, keyframe: true, octets: 625000 }),
         ],
       }))
-      await vi.advanceTimersByTimeAsync(50)
+      await fakeTime.advanceAsync(50)
 
       const opening = table.joinFrames(tier, 'video', holder, consumer)
 
-      await vi.advanceTimersByTimeAsync(10)
+      await fakeTime.advanceAsync(10)
       opening.release()
       live.release()
 
@@ -4840,11 +4841,11 @@ describe('CameraController', () => {
 
       it('leaves an open on demand waiting on the served tier alone, the pictures of every other tier it records opening nothing, until its failsafe ends '
         + 'it', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         onTestFinished(() => {
-          vi.useRealTimers()
+          fakeTime.uninstall()
         })
 
         const { client, delegate, ends } = await recordingTiers({ prebuffer: false })
@@ -4856,11 +4857,11 @@ describe('CameraController', () => {
           begin(streamsOf(delegate, tierId)[0])
         }
 
-        await vi.advanceTimersByTimeAsync(29999)
+        await fakeTime.advanceAsync(29999)
 
         const waiting = ends.length
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
         await settle()
 
         expect([
@@ -4881,11 +4882,11 @@ describe('CameraController', () => {
       })
 
       it('ends no recording at the long gap of a tier it records other than the served one, the recording running on and telling of no end', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         onTestFinished(() => {
-          vi.useRealTimers()
+          fakeTime.uninstall()
         })
 
         const { delegate, ends, recorder } = await recordingTiers({ prebuffer: 1000 })
@@ -4907,7 +4908,7 @@ describe('CameraController', () => {
         // The served tier hands over its pictures a second at a time while every other tier stays silent past the long-gap time.
         for (let second = 0; second < 12; second++) {
           frames(served, 45 + (second * 30), 75 + (second * 30))
-          await vi.advanceTimersByTimeAsync(1000)
+          await fakeTime.advanceAsync(1000)
         }
 
         // @ts-expect-error: private access
@@ -5145,11 +5146,11 @@ describe('CameraController', () => {
 
       it('holds every tier at motion\'s fall while a recording served from its buffered tier is open, and arms no failsafe for that recording, which runs '
         + 'on past 30 seconds', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         onTestFinished(() => {
-          vi.useRealTimers()
+          fakeTime.uninstall()
         })
 
         const { client, delegate, ends, made } = await recordingTiers(MIXED, MIXED_TIERS)
@@ -5167,7 +5168,7 @@ describe('CameraController', () => {
         // The served tier hands over its pictures a second at a time past the failsafe's 30 seconds.
         for (let second = 0; second < 31; second++) {
           frames(served, 45 + (second * 30), 75 + (second * 30))
-          await vi.advanceTimersByTimeAsync(1000)
+          await fakeTime.advanceAsync(1000)
         }
 
         expect([
@@ -5181,11 +5182,11 @@ describe('CameraController', () => {
 
       it('ends no recording served from its buffered tier at the long gap or the failure of a tier it records on demand, the recording running on and '
         + 'telling of no end', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         onTestFinished(() => {
-          vi.useRealTimers()
+          fakeTime.uninstall()
         })
 
         const { client, delegate, ends, recorder } = await recordingTiers(MIXED, MIXED_TIERS)
@@ -5201,7 +5202,7 @@ describe('CameraController', () => {
 
         for (let second = 0; second < 12; second++) {
           frames(served, 45 + (second * 30), 75 + (second * 30))
-          await vi.advanceTimersByTimeAsync(1000)
+          await fakeTime.advanceAsync(1000)
         }
 
         // @ts-expect-error: private access
@@ -5236,11 +5237,11 @@ describe('CameraController', () => {
 
       it('records a camera that states a prebuffer and every tier it records recordOnDemand as one on demand: no tier held before an open, no decline on '
         + 'an empty buffer, each tier started at the open, the recording waiting until its failsafe ends it, and a target duration of 10 seconds', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         onTestFinished(() => {
-          vi.useRealTimers()
+          fakeTime.uninstall()
         })
 
         const { alerts, client, delegate, ends, made } = await recordingTiers({ prebuffer: 5000 }, {
@@ -5253,7 +5254,7 @@ describe('CameraController', () => {
 
         const opened = startsOf(delegate)
 
-        await vi.advanceTimersByTimeAsync(30000)
+        await fakeTime.advanceAsync(30000)
         await settle()
 
         expect([
@@ -5841,7 +5842,7 @@ describe('CameraController', () => {
       const NO_PICTURE = '[Camera] The snapshot function answered no picture, and the snapshot failed.'
 
       afterEach(() => {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       })
 
       interface Snapshotting {
@@ -6160,8 +6161,8 @@ describe('CameraController', () => {
 
       it('warns of a function that never settles at 8 seconds and fails its snapshot as timed out at 25, aborting its signal then, dropping its later '
         + 'answer and logging no later rejection', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
 
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -6180,23 +6181,23 @@ describe('CameraController', () => {
 
         const signals = snapshot.mock.calls.map(([, signal]) => signal)
 
-        await vi.advanceTimersByTimeAsync(7999)
+        await fakeTime.advanceAsync(7999)
 
         expect(warn).not.toHaveBeenCalled()
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect(warn.mock.calls).toEqual([
           [SLOW],
           [SLOW],
         ])
 
-        await vi.advanceTimersByTimeAsync(16999)
+        await fakeTime.advanceAsync(16999)
 
         expect(settled).toEqual([])
         expect(signals.map(signal => signal.aborted)).toEqual([false, false])
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect(settled).toEqual([HAPStatus.OPERATION_TIMED_OUT, HAPStatus.OPERATION_TIMED_OUT])
         expect(signals.map(signal => signal.aborted)).toEqual([true, true])
@@ -6215,8 +6216,8 @@ describe('CameraController', () => {
 
       it('reports a function that never settles as the plugin\'s failure on the channel of the camera\'s accessory at 8 seconds and at 25, printing '
         + 'nothing while the channel has a subscriber', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
 
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -6232,11 +6233,11 @@ describe('CameraController', () => {
         snapshot.mockImplementationOnce(async () => await answer.promise)
         outcomes(made.handleSnapshotRequest(360, 640, 'Front Door'), settled)
 
-        await vi.advanceTimersByTimeAsync(8000)
+        await fakeTime.advanceAsync(8000)
 
         expect(problems.map(({ sentence }) => sentence)).toEqual([SLOW_SENTENCE])
 
-        await vi.advanceTimersByTimeAsync(17000)
+        await fakeTime.advanceAsync(17000)
 
         expect(settled).toEqual([HAPStatus.OPERATION_TIMED_OUT])
         expect(problems).toEqual([
@@ -6307,8 +6308,8 @@ describe('CameraController', () => {
 
       it('settles a pending call at once when its asker goes at 1 second and when the camera is removed, each leaving the timers as they stood before it '
         + 'and drawing no warning through 30 seconds', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
 
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -6318,28 +6319,28 @@ describe('CameraController', () => {
 
         snapshot.mockImplementation(async () => await deferred<Buffer>().promise)
 
-        const timers = vi.getTimerCount()
+        const timers = fakeTime.pending
 
         outcomes(made.handleSnapshotRequest(360, 640, 'Front Door', undefined, asker.signal), settled)
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         expect(settled).toEqual([])
 
         asker.abort()
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         expect(settled).toEqual([HAPStatus.SERVICE_COMMUNICATION_FAILURE])
-        expect(vi.getTimerCount()).toBe(timers)
+        expect(fakeTime.pending).toBe(timers)
 
         outcomes(made.handleSnapshotRequest(360, 640, 'Front Door'), settled)
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
         made.handleControllerRemoved()
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         expect(settled).toEqual([HAPStatus.SERVICE_COMMUNICATION_FAILURE, HAPStatus.SERVICE_COMMUNICATION_FAILURE])
-        expect(vi.getTimerCount()).toBe(timers)
+        expect(fakeTime.pending).toBe(timers)
 
-        await vi.advanceTimersByTimeAsync(30000)
+        await fakeTime.advanceAsync(30000)
 
         expect(warn).not.toHaveBeenCalled()
         expect(snapshot.mock.calls.map(([, signal]) => signal.aborted)).toEqual([true, true])
@@ -6476,8 +6477,8 @@ describe('CameraController', () => {
 
       it('tells no snapshot-refused event for a snapshot the gates let through, whether its function rejects, throws, answers or never settles, over a '
         + 'resource request and the data stream alike', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
         vi.spyOn(console, 'error').mockImplementation(() => undefined)
         vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -6516,7 +6517,7 @@ describe('CameraController', () => {
         // A function that never settles fails its resource request at its bound of 25 seconds.
         snapshot.mockImplementationOnce(async () => await deferred<Buffer>().promise)
         outcomes(made.handleSnapshotRequest(360, 640, 'Front Door', ResourceRequestReason.EVENT), settled)
-        await vi.advanceTimersByTimeAsync(25000)
+        await fakeTime.advanceAsync(25000)
 
         expect([
           opened,

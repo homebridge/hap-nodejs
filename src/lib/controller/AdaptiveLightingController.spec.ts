@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
 import { Accessory, AccessoryEventTypes } from '../Accessory.js'
@@ -147,11 +148,11 @@ async function writeTransitionControl(lightbulb: Service, value: string): Promis
 
 describe('AdaptiveLightingController', () => {
   beforeEach(() => {
-    vi.useFakeTimers()
+    fakeTime.install()
   })
 
   afterEach(() => {
-    vi.useRealTimers()
+    fakeTime.uninstall()
   })
 
   it('should stay active when the curve is renewed with a shorter curve', async () => {
@@ -159,7 +160,7 @@ describe('AdaptiveLightingController', () => {
     const start = Date.now()
 
     await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(10)))
-    vi.setSystemTime(start + 8.5 * HOUR)
+    fakeTime.setWall(start + 8.5 * HOUR)
     expect(controller.getCurrentAdaptiveLightingTransitionPoint()).toBeDefined()
 
     // the home hub renews the schedule with a curve which starts now
@@ -176,7 +177,7 @@ describe('AdaptiveLightingController', () => {
 
     // @ts-expect-error: private access
     expect(controller.updateTimeout.hasRef()).toBe(false)
-    vi.advanceTimersByTime(60000)
+    fakeTime.advance(60000)
     // @ts-expect-error: private access
     expect(controller.updateTimeout.hasRef()).toBe(false)
     controller.disableAdaptiveLighting()
@@ -193,7 +194,7 @@ describe('AdaptiveLightingController', () => {
       expect(controller.getAdaptiveLightingUpdateInterval()).toBe(0xFFFFFFFF)
 
       const update = vi.spyOn(controller, 'scheduleNextUpdate')
-      vi.advanceTimersByTime(100)
+      fakeTime.advance(100)
 
       expect(update).not.toHaveBeenCalled()
     } finally {
@@ -561,7 +562,7 @@ describe('AdaptiveLightingController', () => {
       const { lightbulb, controller } = createController(AdaptiveLightingControllerMode.MANUAL)
       const start = EPOCH_MILLIS_2001_01_01 + 0x04030201
 
-      vi.setSystemTime(start)
+      fakeTime.setWall(start)
       await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(5), undefined, undefined, writers))
 
       expect(controller.getAdaptiveLightingBrightnessMultiplierRange()).toEqual(multiplierRange)
@@ -580,8 +581,8 @@ describe('AdaptiveLightingController', () => {
       const start = Date.now()
       await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(5)))
 
-      vi.setSystemTime(start - 10 * 60000)
-      await vi.advanceTimersByTimeAsync(61000) // the next scheduled update
+      fakeTime.setWall(start - 10 * 60000)
+      await fakeTime.advanceAsync(61000) // the next scheduled update
 
       expect(controller.isAdaptiveLightingActive()).toBeTruthy()
       expect(controller.getCurrentAdaptiveLightingTransitionPoint()?.lowerBound.temperature).toBe(200)
@@ -677,14 +678,14 @@ describe('AdaptiveLightingController', () => {
       await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
 
       lightbulb.getCharacteristic(Characteristic.Brightness).value = Number.NaN
-      expect(() => vi.advanceTimersByTime(60000)).not.toThrow()
+      expect(() => fakeTime.advance(60000)).not.toThrow()
       expect(controller.isAdaptiveLightingActive()).toBeTruthy()
       // @ts-expect-error: private access
       expect(controller.updateTimeout.hasRef()).toBe(false)
 
       // the update loop keeps running once the brightness is a number again
       lightbulb.getCharacteristic(Characteristic.Brightness).value = 100
-      vi.advanceTimersByTime(60000)
+      fakeTime.advance(60000)
       expect(lightbulb.getCharacteristic(Characteristic.ColorTemperature).value).toBe(150)
       controller.disableAdaptiveLighting()
     })
@@ -725,10 +726,10 @@ describe('AdaptiveLightingController', () => {
       colorTemperature.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
 
       // The curve's next step, past the threshold the controller notifies at, which the next timed update reaches.
-      vi.setSystemTime(start + HOUR)
+      fakeTime.setWall(start + HOUR)
 
       try {
-        expect(() => vi.advanceTimersByTime(60000)).not.toThrow()
+        expect(() => fakeTime.advance(60000)).not.toThrow()
         expect(warnings).toEqual([WARNING])
         // @ts-expect-error: private access
         expect(controller.updateTimeout).toBeDefined()

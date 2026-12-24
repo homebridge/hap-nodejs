@@ -21,6 +21,7 @@ import {
   SETUP_ENDPOINTS_HUB_REQUEST,
   SETUP_ENDPOINTS_NARROW_PORTS,
 } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
@@ -1651,7 +1652,7 @@ describe('RTPStreamManagement', () => {
     }
 
     beforeEach(() => {
-      vi.useFakeTimers()
+      fakeTime.install()
       build()
       requests = recordStreamRequests()
     })
@@ -1659,7 +1660,7 @@ describe('RTPStreamManagement', () => {
     afterEach(() => {
       vi.restoreAllMocks()
       controller.handleFactoryReset()
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     // Collects each prepare callback the delegate is handed, answering none.
@@ -1681,20 +1682,20 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, connection)
-      await vi.advanceTimersByTimeAsync(8999)
+      await fakeTime.advanceAsync(8999)
 
       expect(callback).not.toHaveBeenCalled()
       expect(requests).toEqual([])
       expect(rtp.streamStatus).toBe(1) // StreamingStatus.IN_USE
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(callback).not.toHaveBeenCalled()
       expect(requests).toEqual([`stop:${SESSION}`])
       expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
       expect(connection.listenerCount('closed')).toBe(listeners)
       expect(connection.getMaxListeners()).toBe(allowance)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('should clear the cut of a prepare answered with success after the call, and stop nothing', async () => {
@@ -1705,13 +1706,13 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(callback).toHaveBeenCalledTimes(1)
       expect(callback.mock.calls[0][0]).toBeUndefined()
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
-      await vi.advanceTimersByTimeAsync(8000)
+      await fakeTime.advanceAsync(8000)
 
       expect(requests).toEqual([])
       expect(rtp.sessionIdentifier).toBe(SESSION)
@@ -1723,13 +1724,13 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(callback).toHaveBeenCalledTimes(1)
       expect(callback.mock.calls[0][0]).toBeUndefined()
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
-      await vi.advanceTimersByTimeAsync(9000)
+      await fakeTime.advanceAsync(9000)
 
       expect(requests).toEqual([])
       expect(rtp.sessionIdentifier).toBe(SESSION)
@@ -1763,13 +1764,13 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), vi.fn(), connection)
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       end(rtp, connection)
 
       expect(requests).toEqual([`stop:${SESSION}`])
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
-      await vi.advanceTimersByTimeAsync(8000)
+      await fakeTime.advanceAsync(8000)
 
       expect(requests).toEqual([`stop:${SESSION}`])
     })
@@ -1781,19 +1782,19 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), vi.fn(), connectionA)
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       connectionA.close()
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, sessionB), vi.fn(), buildClosableConnection())
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       prepareOk(undefined, callbacks[0])
-      await vi.advanceTimersByTimeAsync(7999)
+      await fakeTime.advanceAsync(7999)
 
       // The first session heard its STOP at the close and a second one after its late success, and the second session has heard nothing.
       expect(requests).toEqual([`stop:${SESSION}`, `stop:${SESSION}`])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(requests).toEqual([`stop:${SESSION}`, `stop:${SESSION}`, `stop:${sessionB}`])
     })
@@ -1818,7 +1819,7 @@ describe('RTPStreamManagement', () => {
       for (const resolve of bound.reverse()) {
         resolve()
       }
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(prepareStream).toHaveBeenCalledTimes(1)
       expect((prepareStream.mock.calls[0] as unknown[])[0]).toMatchObject({ sessionID: sessionB })
@@ -1826,7 +1827,7 @@ describe('RTPStreamManagement', () => {
       rtp.forceStop()
 
       expect(requests).toEqual([`stop:${SESSION}`, `stop:${sessionB}`])
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('should keep the cut of a pending session when a setup finds the stream busy', async () => {
@@ -1835,13 +1836,13 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), vi.fn(), buildClosableConnection())
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, '22222222-2222-2222-2222-222222222222'), busy, buildClosableConnection())
 
       expect(decodeSetupEndpointsResponse(busy.mock.calls[0][1] as string)).toMatchObject({ status: SetupEndpointsStatus.BUSY })
 
-      await vi.advanceTimersByTimeAsync(8000)
+      await fakeTime.advanceAsync(8000)
 
       expect(requests).toEqual([`stop:${SESSION}`])
     })
@@ -1852,7 +1853,7 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
-      await vi.advanceTimersByTimeAsync(9000)
+      await fakeTime.advanceAsync(9000)
 
       expect(requests).toEqual([`stop:${SESSION}`])
       expect(() => prepareOk(undefined, callbacks[0])).not.toThrow()
@@ -1867,7 +1868,7 @@ describe('RTPStreamManagement', () => {
 
   describe('a prepare the delegate never answers, written through the accessory', () => {
     it('should leave the write to the accessory, which answers it as timed out with its warning, and end the session once it has', async () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       const accessory = new Accessory('Cam', uuid.generate('a prepare the delegate never answers'))
       const controller = new CameraController(buildControllerOptions(mockStreamingOptions))
       accessory.configureController(controller)
@@ -1892,13 +1893,13 @@ describe('RTPStreamManagement', () => {
             },
           ],
         }, callback)
-        await vi.advanceTimersByTimeAsync(8999)
+        await fakeTime.advanceAsync(8999)
 
         expect(callback).not.toHaveBeenCalled()
         expect(requests).toEqual([])
         expect(rtp.streamStatus).toBe(1) // StreamingStatus.IN_USE
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect(callback).toHaveBeenCalledExactlyOnceWith(undefined, {
           characteristics: [
@@ -1911,7 +1912,7 @@ describe('RTPStreamManagement', () => {
       } finally {
         vi.restoreAllMocks()
         controller.handleFactoryReset()
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
   })
@@ -1926,7 +1927,7 @@ describe('RTPStreamManagement', () => {
     let lines: string[]
 
     beforeEach(() => {
-      vi.useFakeTimers()
+      fakeTime.install()
       controller = new CameraController(buildControllerOptions(mockStreamingOptions))
       controller.constructServices()
       controller.configureServices()
@@ -1939,7 +1940,7 @@ describe('RTPStreamManagement', () => {
     afterEach(() => {
       vi.restoreAllMocks()
       controller.handleFactoryReset()
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     it.each([
@@ -1961,7 +1962,7 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(callback).toHaveBeenCalledExactlyOnceWith(FAILURE)
       expect(error.mock.calls).toEqual([
@@ -1974,7 +1975,7 @@ describe('RTPStreamManagement', () => {
       expect(rtp.streamStatus).toBe(0) // StreamingStatus.AVAILABLE
       expect(rtp.sessionIdentifier).toBeUndefined()
       expect(requests).toEqual([])
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it.each([
@@ -1998,7 +1999,7 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callback, buildMockConnection())
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(callback).toHaveBeenCalledTimes(1)
       expect(callback.mock.calls[0][0]).toBeUndefined()
@@ -2010,7 +2011,7 @@ describe('RTPStreamManagement', () => {
       expect(rtp.sessionIdentifier).toBe(SESSION)
       expect(rtp.streamStatus).toBe(1) // StreamingStatus.IN_USE
       expect(requests).toEqual([])
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('should answer the write once and leave the next session standing when a prepare rejects after its HAP connection closed and the next session '
@@ -2025,13 +2026,13 @@ describe('RTPStreamManagement', () => {
 
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(), callbackA, connectionA)
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       connectionA.close()
       // @ts-expect-error: private method access
       rtp.handleSetupEndpoints(buildSetupEndpointsTlv(true, sessionB), vi.fn(), buildClosableConnection())
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       rejections[0](FAILURE)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(callbackA).toHaveBeenCalledTimes(1)
       expect(requests).toEqual([`stop:${SESSION}`])

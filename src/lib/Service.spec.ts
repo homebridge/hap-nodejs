@@ -6,6 +6,7 @@ import type { HAPConnection } from './util/eventedhttp.js'
 
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { fakeTime } from '../test-utils/clock/fakeTime.js'
 import { CharacteristicWarningType } from './Accessory.js'
 import { Characteristic, CharacteristicEventTypes, Formats, Perms } from './Characteristic.js'
 import { Service, ServiceEventTypes } from './Service.js'
@@ -382,7 +383,7 @@ describe('Service', () => {
     })
 
     it('should reject, not throw from its timer, when a characteristic which timed out cannot be represented', async () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       try {
         const service = new Service.Switch('Slow')
         service.iid = 8
@@ -400,15 +401,15 @@ describe('Service', () => {
           throw new Error('cannot be represented')
         })
 
-        await vi.advanceTimersByTimeAsync(9000)
+        await fakeTime.advanceAsync(9000)
         await expect(settled).resolves.toBe('cannot be represented')
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
     it('should not keep the process alive while it waits for a slow read handler', async () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
       try {
         const service = new Service.Switch('Slow')
@@ -424,15 +425,15 @@ describe('Service', () => {
         expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
         expect(setTimeoutSpy.mock.results[0].value.hasRef()).toBe(false) // the slow warning
 
-        await vi.advanceTimersByTimeAsync(3000)
+        await fakeTime.advanceAsync(3000)
         expect(setTimeoutSpy).toHaveBeenCalledTimes(2)
         expect(setTimeoutSpy.mock.results[1].value.hasRef()).toBe(false) // the timeout
 
-        await vi.advanceTimersByTimeAsync(6000)
+        await fakeTime.advanceAsync(6000)
         await expect(response).resolves.toMatchObject({ iid: 8 })
       } finally {
         setTimeoutSpy.mockRestore()
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
   })

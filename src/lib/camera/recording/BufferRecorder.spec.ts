@@ -40,6 +40,7 @@ import {
   streamsOf,
   UNREAD_SOUND,
 } from '../../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { DataStreamClient } from '../../../test-utils/dataStreamClient.js'
 import { captureDebugEvents } from '../../../test-utils/engineDebug.js'
 import {
@@ -109,7 +110,7 @@ afterEach(() => {
   }
 
   vi.restoreAllMocks()
-  vi.useRealTimers()
+  fakeTime.uninstall()
 })
 
 /* The fixture's two-sensor camera with the camera capabilities block, recording from its camera buffer the tiers of its first video sensor given by
@@ -1562,8 +1563,8 @@ describe('bufferRecorder', () => {
 
     it('runs the picture\'s decode times on from zero without a break across a discontinuity in mid-segment and a short gap, which reads as the duration '
       + 'of the picture before it, each segment\'s producer reference time box carrying its decode time, and places its sound against its opening keyframe', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const opened = rig({ prebuffer: 2000 })
@@ -1586,7 +1587,7 @@ describe('bufferRecorder', () => {
       stream.discontinuity()
       frames(stream, 0, 61)
       // A short gap of a second and a half, the stream's times and its arrival moving on together, inside the segment from the restart's keyframe.
-      vi.advanceTimersByTime(1500)
+      fakeTime.advance(1500)
       frames(stream, 105, 241)
       await settle()
 
@@ -1654,11 +1655,10 @@ describe('bufferRecorder', () => {
         false,
       ],
     ] as const)('stamps a recording %s', async (_name, stamped, options, paced) => {
-      vi.useFakeTimers({
+      fakeTime.install({
         now: Date.parse('2026-11-12T00:00:00.000Z'),
-        toFake: [
+        fake: [
           'setTimeout',
-          'clearTimeout',
           'performance',
           'Date',
         ],
@@ -1670,7 +1670,7 @@ describe('bufferRecorder', () => {
       // Hands each frame from one index up to another over at its own time, the first whole millisecond of the steady clock at or after it.
       const handPaced = (from: number, to: number): void => {
         for (let index = from; index < to; index++) {
-          vi.advanceTimersByTime(Math.ceil(index * 100 / 3) - performance.now())
+          fakeTime.advance(Math.ceil(index * 100 / 3) - performance.now())
           frames(stream, index, index + 1, options)
         }
       }
@@ -1686,9 +1686,9 @@ describe('bufferRecorder', () => {
         handPaced(0, 61)
       } else {
         frames(stream, 0, 30, options)
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
         frames(stream, 30, 61, options)
-        vi.advanceTimersByTime(1500)
+        fakeTime.advance(1500)
       }
 
       const client = await DataStreamClient.connect(camera.recordingManagement!.dataStreamManagement)
@@ -2078,14 +2078,14 @@ describe('bufferRecorder', () => {
           // The failed demand leaves its tier once the keeper's join is released, the keeper asks for the tier again after its first wait, and the plugin
           // starts the new stream with its initialization segment.
           await settle()
-          vi.advanceTimersByTime(1000)
+          fakeTime.advance(1000)
           initialize(stream())
         },
       ],
     ] as const)('closes the segment in progress at %s in mid-segment with the sound timed before its last picture\'s end alone, its last sound ending no '
       + 'later, each sample at the stream\'s own composition offset and each track\'s decode times rising across the cut', async (_cut, cut) => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       vi.spyOn(console, 'warn').mockImplementation(() => {})
 
@@ -2484,13 +2484,13 @@ describe('bufferRecorder', () => {
       [
         'a long gap',
         async (): Promise<void> => {
-          vi.advanceTimersByTime(10000)
+          fakeTime.advance(10000)
         },
       ],
     ] as const)('closes a segment as it stands at %s at its limit where its stretch reaches back exactly that far, its newest picture left out and '
       + 'counted as dropped', async (_cut, cut) => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const events = captureDebugEvents('HAP-NodeJS:Camera:BufferRecorder')
@@ -2960,7 +2960,7 @@ describe('bufferRecorder', () => {
     it.each([
       {
         end: (): void => {
-          vi.advanceTimersByTime(10000)
+          fakeTime.advance(10000)
         },
         outcome: 'gap',
         why: 'a long gap',
@@ -2977,8 +2977,8 @@ describe('bufferRecorder', () => {
       },
     ] as const)('leaves the hub reading the segment in progress closed as it stands on its last data event, marked as the end of the stream with no end '
       + 'marker after it and no close, at $why', async ({ end, outcome }) => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const opened = await hubRecording()
@@ -3007,13 +3007,13 @@ describe('bufferRecorder', () => {
 
     it('raises no recording-timed-out and tells no second end at a hub\'s close with the reason TIMEOUT of a recording a long gap ended with its last '
       + 'fragment', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const opened = await recording()
 
-      vi.advanceTimersByTime(10000)
+      fakeTime.advance(10000)
       opened.admission.hubClosed(HDSProtocolSpecificErrorReason.TIMEOUT)
       await settle()
 
@@ -3292,13 +3292,13 @@ describe('bufferRecorder', () => {
     })
 
     it('ends once at a long gap, as a gap, with its segment in progress closed as it stands as its last fragment and no end marker after it', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const opened = await recording()
 
-      vi.advanceTimersByTime(10000)
+      fakeTime.advance(10000)
       opened.recorder.acknowledgeStream(1)
       await settle()
 
@@ -3366,8 +3366,8 @@ describe('bufferRecorder', () => {
       },
     ])('ends once as a gap 30 seconds after a reconnect told to $first first, after the segment in progress closed as it stands',
       async ({ first, last }) => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
 
         const opened = await recording()
@@ -3384,7 +3384,7 @@ describe('bufferRecorder', () => {
           keeper.sourceRecovering()
         }
 
-        await vi.advanceTimersByTimeAsync(30000)
+        await fakeTime.advanceAsync(30000)
         opened.recorder.acknowledgeStream(1)
         await settle()
 
@@ -3568,8 +3568,8 @@ describe('bufferRecorder', () => {
     })
 
     it('counts no silence on a demand a recording-ended listener ended inside the trim that ended its recording, the tier\'s next silence still told', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       vi.spyOn(console, 'warn').mockImplementation(() => {})
 
@@ -3584,9 +3584,9 @@ describe('bufferRecorder', () => {
       frames(opened.stream(), 1, 302, { gop: 1000 })
 
       // Past the long-gap time of the picture the ended demand took last, then the source back and a fresh demand that hands over nothing.
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
       opened.camera.updateSourceState('available')
-      await vi.advanceTimersByTimeAsync(31000)
+      await fakeTime.advanceAsync(31000)
 
       expect(opened.alerts.map(({ kind }) => kind)).toEqual([
         'buffer-trimmed',
@@ -3890,18 +3890,18 @@ describe('bufferRecorder', () => {
       })
 
       it('ends a recording its shouldRecord bounds with AbortSignal.timeout as the bound passes, and not before', async () => {
-        vi.useFakeTimers({
-          toFake: ['setTimeout', 'clearTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
         fakeTimeoutSignals()
 
         const opened = await recording({}, undefined, () => AbortSignal.timeout(5000))
 
-        await vi.advanceTimersByTimeAsync(4999)
+        await fakeTime.advanceAsync(4999)
 
         const before = opened.ends.length
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect([
           before,
@@ -3953,8 +3953,8 @@ describe('bufferRecorder', () => {
       { prebuffer: undefined, supply: 'a tier on demand marked keepRunning' },
     ])('carries a recording that has opened across its stream\'s failure on $supply, telling of no end, and resumes it at the next keyframe the keeper\'s '
       + 'next ask brings', async ({ prebuffer }) => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
@@ -3971,7 +3971,7 @@ describe('bufferRecorder', () => {
       const before = segmentsOf(reading).length
 
       opened.stream().fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       initialize(opened.stream())
       frames(opened.stream(), 0, 160)
       await settle()
@@ -3988,8 +3988,8 @@ describe('bufferRecorder', () => {
      * buffer holds closing no segment at the four-second target. The hub's client opened it, and reads what the camera sent.
      */
     async function initialized(): Promise<Rig & { client: DataStreamClient }> {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const opened = ready({ prebuffer: 1000 })
@@ -4015,7 +4015,7 @@ describe('bufferRecorder', () => {
           vi.spyOn(opened.buffer()!, 'walk').mockImplementation(() => {
             throw new Error('The walk failed.')
           })
-          vi.advanceTimersByTime(10000)
+          fakeTime.advance(10000)
         },
         failure: ['library-failure'],
         outcome: 'gap',
@@ -4065,7 +4065,7 @@ describe('bufferRecorder', () => {
       + 'segment alone, as a gap of one segment', async () => {
       const opened = await initialized()
 
-      vi.advanceTimersByTime(10000)
+      fakeTime.advance(10000)
       await settle()
 
       expect([
@@ -4098,8 +4098,8 @@ describe('bufferRecorder', () => {
       motion?: boolean
       shouldRecord?: CameraBufferRecordingOptions['shouldRecord']
     } = {}): Promise<Rig & { client: DataStreamClient }> {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       if (bounded) {
@@ -4162,11 +4162,11 @@ describe('bufferRecorder', () => {
      * and the ends told once that moment has passed: an end that left the failsafe standing leaves it among those timers.
      */
     async function atFailsafe({ ends }: Rig, open: number): Promise<number[]> {
-      await vi.advanceTimersByTimeAsync(open + 29999 - performance.now())
+      await fakeTime.advanceAsync(open + 29999 - performance.now())
 
-      const pending = vi.getTimerCount()
+      const pending = fakeTime.pending
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       return [pending, ends.length]
     }
@@ -4314,8 +4314,8 @@ describe('bufferRecorder', () => {
 
     it('serves an open of a tier held under keepRunning while the pacer holds the tier\'s newest keyframe back from the buffer\'s head, that newest '
       + 'keyframe, its first segment carrying no picture before it', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const opened = rig()
@@ -4360,18 +4360,17 @@ describe('bufferRecorder', () => {
     // Writes the frames from one index up to another in real time, the clock moving a frame's length before each.
     function inRealTime(stream: TierStream, from: number, to: number): void {
       for (let index = from; index < to; index++) {
-        vi.advanceTimersByTime(100 / 3)
+        fakeTime.advance(100 / 3)
         frames(stream, index, index + 1, { clock: BEHIND, inBand: true })
       }
     }
 
     it('opens a waiting recording at the first decodable keyframe of the lead-up its stream brings, dated when that keyframe was taken, and ends nothing',
       async () => {
-        vi.useFakeTimers({
+        fakeTime.install({
           now: MOMENT,
-          toFake: [
+          fake: [
             'setTimeout',
-            'clearTimeout',
             'performance',
             'Date',
           ],
@@ -4394,11 +4393,10 @@ describe('bufferRecorder', () => {
 
     it('carries an opened recording across its stream\'s failure from the first keyframe the restart brings, its lead-up\'s, repeating the video the '
       + 'restart hands over again and leaving out none', async () => {
-      vi.useFakeTimers({
+      fakeTime.install({
         now: MOMENT,
-        toFake: [
+        fake: [
           'setTimeout',
-          'clearTimeout',
           'performance',
           'Date',
         ],
@@ -4414,7 +4412,7 @@ describe('bufferRecorder', () => {
       inRealTime(opened.stream(), 90, 240)
       await settle()
       opened.stream().fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       // The keeper's ask a second after the failure raises the restart, whose stream hands over at once the video its camera kept since frame 195.
       const restart = opened.stream()
@@ -4445,11 +4443,10 @@ describe('bufferRecorder', () => {
 
     it('ends the sound of an opened recording whose Recording Audio Active turns off while it waits between runs after its stream\'s failure, the '
       + 'restart\'s segments carrying none', async () => {
-      vi.useFakeTimers({
+      fakeTime.install({
         now: MOMENT,
-        toFake: [
+        fake: [
           'setTimeout',
-          'clearTimeout',
           'performance',
           'Date',
         ],
@@ -4465,7 +4462,7 @@ describe('bufferRecorder', () => {
       inRealTime(opened.stream(), 90, 240)
       await settle()
       opened.stream().fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       // The recording waits between runs, holding no keyframe, as the setting turns off, and the restart's first keyframe opens its next run.
       recordingAudioActive(opened).updateValue(false)
 
@@ -4485,11 +4482,10 @@ describe('bufferRecorder', () => {
     })
 
     it('carries on a recording whose sound ended when its stream\'s restart describes its sound anew, since it carries no sound to match', async () => {
-      vi.useFakeTimers({
+      fakeTime.install({
         now: MOMENT,
-        toFake: [
+        fake: [
           'setTimeout',
-          'clearTimeout',
           'performance',
           'Date',
         ],
@@ -4505,7 +4501,7 @@ describe('bufferRecorder', () => {
       inRealTime(opened.stream(), 90, 240)
       await settle()
       opened.stream().fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       recordingAudioActive(opened).updateValue(false)
 
       // The restart's initialization segment states its sound at a timescale of 16000, a description the recording's opened sound track would not match.
@@ -4535,7 +4531,7 @@ describe('bufferRecorder', () => {
       openRecording(opened.client, 1)
       await settle()
       opened.stream().fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         reasonsOf(opened),
@@ -4557,7 +4553,7 @@ describe('bufferRecorder', () => {
       const ended = opened.ends.map(({ outcome }) => outcome)
 
       opened.stream().fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         ended,
@@ -4579,7 +4575,7 @@ describe('bufferRecorder', () => {
       const atOpen = reasonsOf(opened)
 
       opened.stream().fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect([
         atOpen,
@@ -4639,7 +4635,7 @@ describe('bufferRecorder', () => {
 
       openRecording(opened.client, 1)
       await settle()
-      await vi.advanceTimersByTimeAsync(16500)
+      await fakeTime.advanceAsync(16500)
 
       if (cleared) {
         opened.camera.updateMotionDetected(false)
@@ -4670,7 +4666,7 @@ describe('bufferRecorder', () => {
         return
       }
 
-      await vi.advanceTimersByTimeAsync(5000)
+      await fakeTime.advanceAsync(5000)
       picture(opened.stream())
       openRecording(opened.client, 2)
       await settle()
@@ -4695,11 +4691,11 @@ describe('bufferRecorder', () => {
       frames(stream, 0, 15)
 
       for (let index = 15; index < 495; index += 15) {
-        await vi.advanceTimersByTimeAsync(500)
+        await fakeTime.advanceAsync(500)
         frames(stream, index, index + 15)
       }
 
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
       await settle()
 
@@ -4897,7 +4893,7 @@ describe('bufferRecorder', () => {
 
           const refused = [opened.ends.length, streamsOf(opened.delegate).length]
 
-          await vi.advanceTimersByTimeAsync(1000)
+          await fakeTime.advanceAsync(1000)
           picture(opened.stream())
           await settle()
 
@@ -4938,15 +4934,15 @@ describe('bufferRecorder', () => {
 
         openRecording(opened.client, 1)
         await settle()
-        await vi.advanceTimersByTimeAsync(29999)
+        await fakeTime.advanceAsync(29999)
 
         const waiting = [opened.ends.length, moments().length]
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         const ended = opened.ends.map(end => ({ ...end }))
 
-        await vi.advanceTimersByTimeAsync(31000)
+        await fakeTime.advanceAsync(31000)
 
         expect([
           waiting,
@@ -4973,11 +4969,11 @@ describe('bufferRecorder', () => {
           pendingStart(opened.delegate)
           openRecording(opened.client, 1)
           await settle()
-          await vi.advanceTimersByTimeAsync(29999)
+          await fakeTime.advanceAsync(29999)
 
           const waiting = opened.ends.length
 
-          await vi.advanceTimersByTimeAsync(1)
+          await fakeTime.advanceAsync(1)
 
           expect([
             waiting,
@@ -4997,13 +4993,13 @@ describe('bufferRecorder', () => {
 
         openRecording(opened.client, 1)
         await settle()
-        await vi.advanceTimersByTimeAsync(5000)
+        await fakeTime.advanceAsync(5000)
         pending.resolve()
-        await vi.advanceTimersByTimeAsync(24999)
+        await fakeTime.advanceAsync(24999)
 
         const waiting = opened.ends.length
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect([
           waiting,
@@ -5030,15 +5026,15 @@ describe('bufferRecorder', () => {
         frames(stream, 0, 15)
 
         for (let index = 15; index < 900; index += 15) {
-          await vi.advanceTimersByTimeAsync(500)
+          await fakeTime.advanceAsync(500)
           frames(stream, index, index + 15)
         }
 
-        await vi.advanceTimersByTimeAsync(499)
+        await fakeTime.advanceAsync(499)
 
         const waiting = opened.ends.length
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect([
           waiting,
@@ -5063,17 +5059,17 @@ describe('bufferRecorder', () => {
           tierFailed: () => undefined,
         }, 'recording')
         opened.stream().fail('The camera went away.')
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
         openRecording(opened.client, 1)
         await settle()
 
         const joined = streamsOf(opened.delegate).length
 
-        await vi.advanceTimersByTimeAsync(29999)
+        await fakeTime.advanceAsync(29999)
 
         const waiting = opened.ends.length
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect([
           joined,
@@ -5094,7 +5090,7 @@ describe('bufferRecorder', () => {
       it.each([
         {
           after: async (opened: Rig): Promise<void> => {
-            await vi.advanceTimersByTimeAsync(1000)
+            await fakeTime.advanceAsync(1000)
             initialize(opened.stream())
           },
           before: async (): Promise<void> => undefined,
@@ -5119,7 +5115,7 @@ describe('bufferRecorder', () => {
         const write = async (): Promise<void> => {
           frames(opened.stream(), next, next + 15)
           next += 15
-          await vi.advanceTimersByTimeAsync(500)
+          await fakeTime.advanceAsync(500)
         }
 
         await before(opened, write)
@@ -5152,19 +5148,19 @@ describe('bufferRecorder', () => {
         pendingStart(opened.delegate)
         openRecording(opened.client, 1)
         await settle()
-        await vi.advanceTimersByTimeAsync(16500)
+        await fakeTime.advanceAsync(16500)
         hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
-        await vi.advanceTimersByTimeAsync(5000)
+        await fakeTime.advanceAsync(5000)
         openRecording(opened.client, 2)
         await settle()
 
         const joined = streamsOf(opened.delegate).length
 
-        await vi.advanceTimersByTimeAsync(9000)
+        await fakeTime.advanceAsync(9000)
 
         const cut = opened.ends.length
 
-        await vi.advanceTimersByTimeAsync(500)
+        await fakeTime.advanceAsync(500)
         picture(opened.stream())
         await settle()
 
@@ -5224,9 +5220,9 @@ describe('bufferRecorder', () => {
 
         const waiting = [opened.starts.length, opened.ends.length]
 
-        await vi.advanceTimersByTimeAsync(500)
+        await fakeTime.advanceAsync(500)
         settleStart()
-        await vi.advanceTimersByTimeAsync(500)
+        await fakeTime.advanceAsync(500)
         picture(opened.stream())
         await settle()
 
@@ -5248,9 +5244,9 @@ describe('bufferRecorder', () => {
 
         openRecording(opened.client, 1)
         await settle()
-        await vi.advanceTimersByTimeAsync(16500)
+        await fakeTime.advanceAsync(16500)
         hubClose(opened.client, 1, HDSProtocolSpecificErrorReason.TIMEOUT)
-        await vi.advanceTimersByTimeAsync(5000)
+        await fakeTime.advanceAsync(5000)
 
         const before = moments().length
 
@@ -5259,7 +5255,7 @@ describe('bufferRecorder', () => {
 
         const inServing = moments().slice(before)
 
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         expect([
           inServing,
@@ -5323,14 +5319,14 @@ describe('bufferRecorder', () => {
 
         for (let index = 0; index < last; index += 15) {
           frames(stream, index, Math.min(index + 15, last))
-          await vi.advanceTimersByTimeAsync(500)
+          await fakeTime.advanceAsync(500)
         }
 
-        await vi.advanceTimersByTimeAsync(from + before - 1 - performance.now())
+        await fakeTime.advanceAsync(from + before - 1 - performance.now())
 
         const early = [opened.ends.length, streamsOf(opened.delegate).length]
 
-        await vi.advanceTimersByTimeAsync(after - before + 1)
+        await fakeTime.advanceAsync(after - before + 1)
 
         expect([
           early,
@@ -5504,7 +5500,7 @@ describe('bufferRecorder', () => {
       const busy = openRecording(opened.client, 2)
 
       await settle()
-      await vi.advanceTimersByTimeAsync(30000)
+      await fakeTime.advanceAsync(30000)
       await settle()
 
       const admitted = openRecording(opened.client, 3)
@@ -7508,8 +7504,8 @@ describe('bufferRecorder', () => {
 
     it('releases at Motion Detected\'s fall the tier on demand of each sensor whose own recording is not open, and keeps that of a sensor whose recording '
       + 'is open', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -7592,8 +7588,8 @@ describe('bufferRecorder', () => {
     })
 
     it('ends at a long gap on one sensor\'s stream that sensor\'s recording alone, as a gap, and the other sensor\'s recording runs on', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const made = twoSensors()
@@ -7605,7 +7601,7 @@ describe('bufferRecorder', () => {
       // The first sensor's stream runs on, a second of its pictures at a time, while the second's stands quiet past the long gap.
       for (let from = 45; from < 405; from += 30) {
         frames(first, from, from + 30)
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
       }
 
       expect([

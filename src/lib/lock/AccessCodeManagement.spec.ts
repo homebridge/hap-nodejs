@@ -6,6 +6,7 @@ import { inspect } from 'node:util'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { deferred } from '../../test-utils/settle.js'
 import { Characteristic } from '../Characteristic.js'
@@ -144,12 +145,12 @@ const LATE_RECORD_FAILURE = /^\[Access Code\] HAP-NodeJS could not record a late
 async function cutChange(management: AccessCodeManagement, request: string): Promise<void> {
   const change = tracked(write(management, request))
 
-  await vi.advanceTimersByTimeAsync(8999)
+  await fakeTime.advanceAsync(8999)
   expect(change.settled).toBeUndefined()
-  await vi.advanceTimersByTimeAsync(1)
+  await fakeTime.advanceAsync(1)
   expect(change.settled).toEqual({ status: HAPStatus.OPERATION_TIMED_OUT })
   // the turn after the cut, at whose end a call still unanswered is warned of
-  await vi.advanceTimersByTimeAsync(1)
+  await fakeTime.advanceAsync(1)
 }
 
 /** The response a write tracked by {@link tracked} was answered with, which fails the row for a write not answered. */
@@ -247,11 +248,11 @@ function skippedListWarnings(identifier: unknown): unknown[] {
 
 describe('AccessCodeManagement', () => {
   beforeEach(() => {
-    vi.useFakeTimers()
+    fakeTime.install()
   })
 
   afterEach(() => {
-    vi.useRealTimers()
+    fakeTime.uninstall()
   })
 
   describe('the service', () => {
@@ -461,7 +462,7 @@ describe('AccessCodeManagement', () => {
       expect(management.getService().getCharacteristic(Characteristic.ConfigurationState).value).toBe(1)
       expect(listener).not.toHaveBeenCalled() // not in sync with the HAP request
 
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledExactlyOnceWith([
         { identifier: 0, accessCode: '1234' },
       ])
@@ -476,7 +477,7 @@ describe('AccessCodeManagement', () => {
       await write(management, '010102 0203 010100')
       await write(management, '010103 0206 020431323334') // a duplicate
       await write(management, '010105 0203 010109') // does not exist
-      vi.runAllTimers()
+      fakeTime.runAll()
 
       expect(management.getService().getCharacteristic(Characteristic.ConfigurationState).value).toBe(0)
       expect(listener).not.toHaveBeenCalled()
@@ -489,7 +490,7 @@ describe('AccessCodeManagement', () => {
 
       await write(management, '010103 0206 020431323334')
       await write(management, '010103 0206 020435353535')
-      vi.runAllTimers()
+      fakeTime.runAll()
 
       expect(listener).toHaveBeenNthCalledWith(1, [
         { identifier: 0, accessCode: '1234' },
@@ -514,7 +515,7 @@ describe('AccessCodeManagement', () => {
         { identifier: 20, accessCode: '5678' },
       ])
       expect(configurationState()).toBe(1)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledOnce()
     })
 
@@ -644,7 +645,7 @@ describe('AccessCodeManagement', () => {
       await expect(write(management, '010103 0206 020435363738  0000 0206 020439393939')).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       expect(management.getAccessCodes().map(code => code.accessCode)).toEqual(['1234', '5678'])
       expect(configurationState()).toBe(1)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledWith([
         { identifier: 7, accessCode: '1234' },
         { identifier: 20, accessCode: '5678' },
@@ -689,7 +690,7 @@ describe('AccessCodeManagement', () => {
       ])
       expect(warn).not.toHaveBeenCalled()
       expect(lock.configurationState()).toBe(2)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledOnce()
       warn.mockRestore()
     })
@@ -715,7 +716,7 @@ describe('AccessCodeManagement', () => {
       ])
       expect(warn).toHaveBeenCalledExactlyOnceWith(refused('an add with the identifier 20', 'another identifier holds the same code'))
       expect(lock.configurationState()).toBe(1)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).not.toHaveBeenCalled()
       warn.mockRestore()
     })
@@ -774,7 +775,7 @@ describe('AccessCodeManagement', () => {
       expect(lock.management.getAccessCodes()).toEqual([])
       expect(warn).toHaveBeenCalledExactlyOnceWith(refused('an update of the identifier 7', 'no code is held under that identifier'))
       expect(lock.configurationState()).toBe(1)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).not.toHaveBeenCalled()
       warn.mockRestore()
     })
@@ -835,17 +836,17 @@ describe('AccessCodeManagement', () => {
       })
 
       const one = write(management, ADD_5678)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       await expect(write(management, ADD_9999)).rejects.toBe(HAPStatus.RESOURCE_BUSY)
       const list = tracked(write(management, LIST))
       const read = tracked(write(management, '010102 0203 010114'))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect([list.settled, read.settled]).toEqual([undefined, undefined])
       expect(calls).toEqual(['prepare ADD', 'add 5678'])
 
       first.resolve({ identifier: 20 })
       await one
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(answers(responseOf(list))).toEqual([
         { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
         { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
@@ -872,14 +873,14 @@ describe('AccessCodeManagement', () => {
           return new Promise<never>(() => {})
         },
       })
-      const timers = vi.getTimerCount()
+      const timers = fakeTime.pending
 
       await cutChange(management, ADD_5678)
       expect(warn).toHaveBeenCalledExactlyOnceWith(cutWarning('an add'))
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       const busy = write(management, ADD_9999)
-      expect(vi.getTimerCount()).toBe(timers)
+      expect(fakeTime.pending).toBe(timers)
       await expect(busy).rejects.toBe(HAPStatus.RESOURCE_BUSY)
       expect(answers(await write(management, LIST))).toEqual([
         { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
@@ -888,7 +889,7 @@ describe('AccessCodeManagement', () => {
         { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
       ])
       expect(calls).toEqual(['prepare ADD', 'add 5678'])
-      expect(vi.getTimerCount()).toBe(timers)
+      expect(fakeTime.pending).toBe(timers)
       expect(warn).toHaveBeenCalledOnce()
       warn.mockRestore()
     })
@@ -915,7 +916,7 @@ describe('AccessCodeManagement', () => {
       expect(calls).toEqual(['prepare ADD'])
 
       first.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(answers(await write(management, ADD_9999))).toEqual([
         { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
       ])
@@ -959,15 +960,15 @@ describe('AccessCodeManagement', () => {
       await cutChange(management, ADD_5678)
       expect(configurationState()).toBe(0)
 
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       late.resolve({ identifier: 20 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
         { identifier: 20, accessCode: '5678' },
       ])
       expect(configurationState()).toBe(1)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledExactlyOnceWith(management.getAccessCodes())
 
       expect(answers(await write(management, ADD_9999))).toEqual([
@@ -986,14 +987,14 @@ describe('AccessCodeManagement', () => {
       management.on(AccessCodeManagementEvent.ACCESS_CODES_UPDATED, listener)
 
       await cutChange(management, UPDATE_7)
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       late.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '4321' },
       ])
       expect(configurationState()).toBe(1)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledExactlyOnceWith(management.getAccessCodes())
 
       expect(answers(await write(management, ADD_9999))).toEqual([
@@ -1012,12 +1013,12 @@ describe('AccessCodeManagement', () => {
       management.on(AccessCodeManagementEvent.ACCESS_CODES_UPDATED, listener)
 
       await cutChange(management, REMOVE_7)
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       late.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([])
       expect(configurationState()).toBe(1)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledExactlyOnceWith([])
 
       expect(answers(await write(management, ADD_9999))).toEqual([
@@ -1042,15 +1043,15 @@ describe('AccessCodeManagement', () => {
       ])
       expect(configurationState()).toBe(1)
 
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       late.resolve({ identifier: 20 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
         { identifier: 20, accessCode: '5678' },
       ])
       expect(configurationState()).toBe(2)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledOnce()
       expect(warn).toHaveBeenCalledExactlyOnceWith(cutWarning('an add'))
       warn.mockRestore()
@@ -1085,8 +1086,8 @@ describe('AccessCodeManagement', () => {
 
       addLate.resolve({ identifier: 20 })
       updateLate.resolve()
-      await vi.advanceTimersByTimeAsync(0)
-      vi.runAllTimers()
+      await fakeTime.advanceAsync(0)
+      fakeTime.runAll()
 
       expect(warn.mock.calls.map(([line]) => line)).toEqual([
         cutWarning('an add'),
@@ -1133,7 +1134,7 @@ describe('AccessCodeManagement', () => {
       await cutChange(management, ADD_5678)
       management.setAccessCodes(reported)
       late.resolve({ identifier: 20 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(warn.mock.calls.at(-1)?.[0]).toBe(skippedWarning('an add with the identifier 20', cause))
       expect(management.getAccessCodes()).toEqual(reported)
       warn.mockRestore()
@@ -1153,10 +1154,10 @@ describe('AccessCodeManagement', () => {
       expect(configurationState()).toBe(1)
 
       late.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([])
       expect(configurationState()).toBe(2)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledExactlyOnceWith([])
       expect(warn).toHaveBeenCalledExactlyOnceWith(cutWarning('a remove of the identifier 7'))
       warn.mockRestore()
@@ -1187,12 +1188,12 @@ describe('AccessCodeManagement', () => {
         await cutChange(management, ADD_5678)
       }
 
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       failed.resolve({ status: AccessCodeResponseStatus.UNKNOWN })
       thrown.resolve()
       rejected.reject(new Error('The lock went away.'))
-      await vi.advanceTimersByTimeAsync(0)
-      vi.runAllTimers()
+      await fakeTime.advanceAsync(0)
+      fakeTime.runAll()
 
       expect(warn.mock.calls.map(([line]) => line)).toEqual(Array.from({ length: 3 }, () => cutWarning('an add')))
       expect(locks.map(({ management }) => management.getAccessCodes())).toEqual(Array.from({ length: 3 }, () => [
@@ -1234,8 +1235,8 @@ describe('AccessCodeManagement', () => {
 
       await cutChange(management, ADD_5678)
       late.resolve({ identifier: 20 })
-      await vi.advanceTimersByTimeAsync(0)
-      vi.runAllTimers()
+      await fakeTime.advanceAsync(0)
+      fakeTime.runAll()
       expect(warnings).toEqual([LISTENER_FAILURE])
       expect(error).not.toHaveBeenCalled()
       expect(management.getAccessCodes()).toEqual([
@@ -1275,7 +1276,7 @@ describe('AccessCodeManagement', () => {
 
       await cutChange(management, ADD_5678)
       late.resolve(undefined as unknown as AccessCodeAddResult)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(LATE_RECORD_FAILURE))
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
@@ -1346,20 +1347,20 @@ describe('AccessCodeManagement', () => {
       ])
       expect(configurationState()).toBe(1)
 
-      await vi.advanceTimersByTimeAsync(200)
+      await fakeTime.advanceAsync(200)
       expect(listener).toHaveBeenCalledOnce()
       await expect(write(management, '010103 0206 020431313131')).rejects.toBe(HAPStatus.RESOURCE_BUSY)
 
-      await vi.advanceTimersByTimeAsync(300)
+      await fakeTime.advanceAsync(300)
       second.resolve({ identifier: 21 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
         { identifier: 20, accessCode: '5678' },
         { identifier: 21, accessCode: '9999' },
       ])
       expect(configurationState()).toBe(2)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).toHaveBeenCalledTimes(2)
 
       expect(answers(await write(management, '010103 0206 020431313131'))).toEqual([
@@ -1388,16 +1389,16 @@ describe('AccessCodeManagement', () => {
       })
 
       const pending = tracked(write(management, '010103 0206 020435363738  0000 0206 020439393939'))
-      await vi.advanceTimersByTimeAsync(8999)
+      await fakeTime.advanceAsync(8999)
       expect(signal?.aborted).toBe(false)
       expect(pending.settled).toBeUndefined()
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       expect(signal?.aborted).toBe(true)
       expect(pending.settled).toEqual({ status: HAPStatus.OPERATION_TIMED_OUT })
 
       // The change already asked for finishes late and is held, and the next code is not asked for.
       first.resolve({ identifier: 20 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(calls).toEqual(['prepare ADD', 'add 5678'])
       expect(management.getAccessCodes().map(code => code.accessCode)).toEqual(['1234', '5678'])
       warn.mockRestore()
@@ -1415,14 +1416,14 @@ describe('AccessCodeManagement', () => {
       })
 
       const pending = tracked(write(management, ADD_5678))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       management.destroy()
       expect(signal?.aborted).toBe(true)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(pending.settled).toEqual({ status: HAPStatus.SERVICE_COMMUNICATION_FAILURE })
 
       first.resolve({ identifier: 20 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
       ])
@@ -1519,16 +1520,16 @@ describe('AccessCodeManagement', () => {
       })
 
       const add = write(management, ADD_5678)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       const list = tracked(write(management, LIST))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(list.settled).toBeUndefined()
 
       first.resolve({ identifier: 20 })
       expect(answers(await add)).toEqual([
         { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
       ])
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(answers(responseOf(list))).toEqual([
         { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
         { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
@@ -1550,12 +1551,12 @@ describe('AccessCodeManagement', () => {
 
       const one = tracked(write(management, LIST))
       const two = tracked(write(management, LIST))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect([one.settled, two.settled]).toEqual([undefined, undefined])
       expect(calls).toEqual(['prepare LIST'])
 
       first.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       for (const list of [one, two]) {
         expect(answers(responseOf(list))).toEqual([
           { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
@@ -1581,7 +1582,7 @@ describe('AccessCodeManagement', () => {
       expect(calls).toEqual(['prepare LIST'])
 
       first.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(answers(responseOf(list))).toEqual([
         { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
       ])
@@ -1605,18 +1606,18 @@ describe('AccessCodeManagement', () => {
 
       const list = tracked(write(management, LIST))
       const add = tracked(write(management, ADD_5678))
-      await vi.advanceTimersByTimeAsync(8999)
+      await fakeTime.advanceAsync(8999)
       expect([list.settled, add.settled]).toEqual([undefined, undefined])
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       expect(list.settled).toEqual({ status: HAPStatus.OPERATION_TIMED_OUT })
       expect(add.settled).toEqual({ status: HAPStatus.RESOURCE_BUSY })
       expect(calls).toEqual(['prepare LIST'])
       // the turn after the cut, at whose end a call still unanswered is warned of
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       expect(warn).toHaveBeenCalledExactlyOnceWith(cutWarning('the prepareRequest of a list'))
 
       first.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(answers(await write(management, ADD_9999))).toEqual([
         { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
       ])
@@ -1641,7 +1642,7 @@ describe('AccessCodeManagement', () => {
       expect(calls).toEqual(['prepare ADD', 'add 5678'])
 
       late.resolve({ status: AccessCodeResponseStatus.UNKNOWN })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(answers(await write(management, LIST))).toEqual([
         { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
       ])
@@ -1666,9 +1667,9 @@ describe('AccessCodeManagement', () => {
       })
 
       const add = tracked(write(management, ADD_5678))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       const list = tracked(write(management, LIST))
-      await vi.advanceTimersByTimeAsync(9000)
+      await fakeTime.advanceAsync(9000)
       expect(add.settled).toEqual({ status: HAPStatus.OPERATION_TIMED_OUT })
       // The list is answered with its prepareRequest or from the codes held, by whichever of the add's settlement and the list's turn comes first.
       expect(answers(responseOf(list))).toEqual([
@@ -1687,7 +1688,7 @@ describe('AccessCodeManagement', () => {
       expect(calls.filter(call => call === 'prepare LIST').length).toBeLessThanOrEqual(1)
       expect(flight.most).toBe(1)
       // the add's call answered as its signal aborted, so the turn after the cut finds no call left unanswered
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       expect(warn).not.toHaveBeenCalled()
       warn.mockRestore()
     })
@@ -1705,13 +1706,13 @@ describe('AccessCodeManagement', () => {
       })
 
       const writes = [LIST, ADD_5678, LIST, READ_7].map(request => tracked(write(management, request)))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       management.destroy()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(writes.map(({ settled }) => settled)).toEqual(Array.from({ length: 4 }, () => ({ status: HAPStatus.SERVICE_COMMUNICATION_FAILURE })))
 
       first.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
       ])
@@ -1736,12 +1737,12 @@ describe('AccessCodeManagement', () => {
       })
 
       const [list, add, second, read, last] = [LIST, ADD_5678, ADD_9999, READ_7, LIST].map(request => tracked(write(management, request)))
-      await vi.advanceTimersByTimeAsync(8999)
+      await fakeTime.advanceAsync(8999)
       for (const unsettled of [list, add, read, last]) {
         expect(unsettled.settled).toBeUndefined()
       }
       expect(second.settled).toEqual({ status: HAPStatus.RESOURCE_BUSY })
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       expect(list.settled).toEqual({ status: HAPStatus.OPERATION_TIMED_OUT })
       expect(add.settled).toEqual({ status: HAPStatus.RESOURCE_BUSY })
       for (const answered of [read, last]) {
@@ -1751,9 +1752,9 @@ describe('AccessCodeManagement', () => {
       }
       expect(prepares).toBe(1)
 
-      await vi.advanceTimersByTimeAsync(1500)
+      await fakeTime.advanceAsync(1500)
       const later = [ADD_5678, LIST].map(request => tracked(write(management, request)))
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       expect(answers(responseOf(later[0]))).toEqual([
         { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
       ])
@@ -1795,7 +1796,7 @@ describe('AccessCodeManagement', () => {
         })
 
         const pending = tracked(write(lock.management, '010103 0206 020435363738  0000 0206 020439393939'))
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         expect(pending.settled).toBeDefined()
         endedBetween ||= asked.join() === '5678' && lock.management.hasAccessCode('5678')
       }
@@ -1817,15 +1818,15 @@ describe('AccessCodeManagement', () => {
 
       const one = tracked(write(management, LIST))
       const two = tracked(write(management, LIST))
-      await vi.advanceTimersByTimeAsync(5000)
+      await fakeTime.advanceAsync(5000)
       expect(answers(responseOf(one))).toEqual([
         { identifier: 7, status: AccessCodeResponseStatus.SUCCESS },
       ])
       expect(two.settled).toBeUndefined()
       expect(prepares).toBe(2)
-      await vi.advanceTimersByTimeAsync(3999)
+      await fakeTime.advanceAsync(3999)
       expect(two.settled).toBeUndefined()
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
       expect(two.settled).toEqual({ status: HAPStatus.OPERATION_TIMED_OUT })
       warn.mockRestore()
     })
@@ -1867,17 +1868,17 @@ describe('AccessCodeManagement', () => {
       const list = tracked(write(management, LIST))
       const first = tracked(write(management, ADD_5678))
       prepared.resolve()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(status(responseOf(list))).toBe(AccessCodeResponseStatus.SUCCESS)
       expect(calls).toEqual(['prepare LIST', 'prepare ADD', 'add 5678'])
 
       // the list's end leaves the mark of the add that waited behind it
       const second = tracked(write(management, ADD_9999))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(second.settled).toEqual({ status: HAPStatus.RESOURCE_BUSY })
 
       added.resolve({ identifier: 20 })
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(answers(responseOf(first))).toEqual([
         { identifier: 20, status: AccessCodeResponseStatus.SUCCESS },
       ])
@@ -1909,7 +1910,7 @@ describe('AccessCodeManagement', () => {
 
       await cutChange(management, UPDATE_7)
       late.resolve(AccessCodeResponseStatus.UNKNOWN)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
       ])
@@ -1927,7 +1928,7 @@ describe('AccessCodeManagement', () => {
 
       await cutChange(management, REMOVE_7)
       late.resolve(AccessCodeResponseStatus.UNKNOWN)
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       expect(management.getAccessCodes()).toEqual([
         { identifier: 7, accessCode: '1234' },
       ])
@@ -1969,7 +1970,7 @@ describe('AccessCodeManagement', () => {
         { identifier: 5, accessCode: '0000' },
       ])
       expect(configurationState()).toBe(1)
-      vi.runAllTimers()
+      fakeTime.runAll()
       expect(listener).not.toHaveBeenCalled()
     })
 
@@ -1983,7 +1984,7 @@ describe('AccessCodeManagement', () => {
       expect(warn).toHaveBeenCalledExactlyOnceWith(UNEVEN_LIST_WARNING)
       expect(configurationState()).toBe(1)
 
-      vi.advanceTimersByTime(HOUR)
+      fakeTime.advance(HOUR)
       management.setAccessCodes([
         { identifier: 4, accessCode: '6666' },
       ])
@@ -2012,14 +2013,14 @@ describe('AccessCodeManagement', () => {
       management.setAccessCodes([
         { identifier: -1, accessCode: '3333' },
       ])
-      vi.advanceTimersByTime(HOUR - 1)
+      fakeTime.advance(HOUR - 1)
       management.setAccessCodes([
         { identifier: -1, accessCode: '3333' },
         { identifier: 2, accessCode: '4444' },
       ])
       expect(warn).toHaveBeenCalledOnce()
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
       management.setAccessCodes([
         { identifier: -1, accessCode: '3333' },
       ])

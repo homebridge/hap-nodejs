@@ -57,6 +57,7 @@ import { validateVideoSensors } from '../lib/camera/StreamingOptions.js'
 import { IdentifierCache } from '../lib/model/IdentifierCache.js'
 import { Service } from '../lib/Service.js'
 import * as uuid from '../lib/util/uuid.js'
+import { fakeTime } from './clock/fakeTime.js'
 import { prft, soundSample, TIER_STREAM_PICTURE, tierPicture, tierStreamFragment, writeTierFrame } from './mp4Fixtures.js'
 import { deferred } from './settle.js'
 
@@ -633,7 +634,7 @@ export function frames(stream: TierStream, from: number, to: number, options: Fr
 
 // The fake clock's asynchronous advance, which runs each due timer's reactions before the next timer is due, for a row that keeps a stream through it.
 export async function advanceAsync(step: number): Promise<void> {
-  await vi.advanceTimersByTimeAsync(step)
+  await fakeTime.advanceAsync(step)
 }
 
 /**
@@ -664,7 +665,7 @@ export function keepStreaming(streams: readonly TierStream[], time: number, opti
 Promise<void>
 export function keepStreaming(streams: readonly TierStream[], time: number, options?: KeptStreamOptions): void
 export function keepStreaming(streams: readonly TierStream[], time: number, options: KeptStreamOptions = {}): Promise<void> | void {
-  const { advance = (step: number): unknown => vi.advanceTimersByTime(step), from = 0 } = options
+  const { advance = (step: number): unknown => fakeTime.advance(step), from = 0 } = options
   const { data } = tierPicture()
   const run = (elapsed: number): Promise<void> | void => {
     let moved = elapsed

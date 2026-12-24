@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
@@ -641,7 +642,7 @@ describe('RemoteController', () => {
 
   describe('buttons', () => {
     it('should not throw from the release timer when the remote was set inactive in the meantime', async () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       try {
         const controller = createController()
         await writeTargetControl(controller, Operation.ADD, targetTLV(1, 'Living Room', [
@@ -656,9 +657,9 @@ describe('RemoteController', () => {
         connection.emit(HAPConnectionEvent.CLOSED)
         expect(controller.isActive()).toBeFalsy()
 
-        expect(() => vi.advanceTimersByTime(200)).not.toThrow()
+        expect(() => fakeTime.advance(200)).not.toThrow()
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
   })
@@ -683,23 +684,23 @@ describe('RemoteController', () => {
     }
 
     it('should not keep the process alive and still release the button', async () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       try {
         const { controller, timer } = await pushMenuFor(5000)
         const release = vi.spyOn(controller, 'releaseButton')
 
         expect(timer.hasRef()).toBe(false)
-        vi.advanceTimersByTime(5000)
+        fakeTime.advance(5000)
         expect(release).toHaveBeenCalledExactlyOnceWith(ButtonType.MENU)
         // @ts-expect-error: private access
         expect(controller.buttonReleaseTimeouts.size).toBe(0)
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
     it('should not release the button after 1 ms when the time is longer than a timer can wait', async () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       try {
         const controller = createController()
         await writeTargetControl(controller, Operation.ADD, targetTLV(1, 'Living Room', [
@@ -710,12 +711,12 @@ describe('RemoteController', () => {
         const release = vi.spyOn(controller, 'releaseButton')
 
         controller.pushAndReleaseButton(ButtonType.MENU, 2 ** 32)
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(release).not.toHaveBeenCalled()
         controller.handleControllerRemoved()
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
@@ -729,17 +730,17 @@ describe('RemoteController', () => {
         remove: (controller: RemoteController) => controller.handleFactoryReset(),
       },
     ])('should be cancelled when $name', async ({ remove }) => {
-      vi.useFakeTimers()
+      fakeTime.install()
       try {
         const { controller } = await pushMenuFor(5000)
         const release = vi.spyOn(controller, 'releaseButton')
 
         remove(controller)
-        vi.advanceTimersByTime(5000)
+        fakeTime.advance(5000)
 
         expect(release).not.toHaveBeenCalled()
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
   })

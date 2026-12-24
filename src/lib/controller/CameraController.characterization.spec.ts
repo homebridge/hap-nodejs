@@ -19,6 +19,7 @@ import {
   mockStreamingOptions,
   savedMapOf,
 } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { settle } from '../../test-utils/settle.js'
 import { Accessory } from '../Accessory.js'
 import { decodeSetupEndpointsResponse, SetupEndpointsStatus } from '../camera/capabilities/setupEndpoints.js'
@@ -544,7 +545,7 @@ describe('camera controller characterization', () => {
     const SILENT = '[test] The image snapshot handler for the given accessory didn\'t respond at all! See https://homebridge.io/w/JtMGR for more info.'
 
     afterEach(() => {
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     // A legacy camera whose streaming delegate answers each snapshot request as the row's handler does.
@@ -558,8 +559,8 @@ describe('camera controller characterization', () => {
 
     it('warns of a handler that never answers at 8 seconds and not before, and fails its snapshot as timed out at 25 seconds and not before, warning '
       + 'again', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -570,21 +571,21 @@ describe('camera controller characterization', () => {
         outcomes.push(status)
       })
 
-      await vi.advanceTimersByTimeAsync(7999)
+      await fakeTime.advanceAsync(7999)
 
       expect(warn).not.toHaveBeenCalled()
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(warn.mock.calls).toEqual([
         [SLOW],
       ])
 
-      await vi.advanceTimersByTimeAsync(16999)
+      await fakeTime.advanceAsync(16999)
 
       expect(outcomes).toEqual([])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(outcomes).toEqual([HAPStatus.OPERATION_TIMED_OUT])
       expect(warn.mock.calls).toEqual([
@@ -616,8 +617,8 @@ describe('camera controller characterization', () => {
 
     it('fails a snapshot at once whose async handler rejects before it answers, with the status its HapStatusError names or a communication failure and '
       + 'the warning of a handler that throws, clearing its bound\'s timers', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -626,7 +627,7 @@ describe('camera controller characterization', () => {
         throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
       })
       const failing = answering(rejectsWith('The camera has no picture.'))
-      const timers = vi.getTimerCount()
+      const timers = fakeTime.pending
       const outcomes: unknown[] = []
 
       for (const camera of [busy, failing]) {
@@ -638,7 +639,7 @@ describe('camera controller characterization', () => {
       await settle()
 
       expect(outcomes).toEqual([HAPStatus.RESOURCE_BUSY, HAPStatus.SERVICE_COMMUNICATION_FAILURE])
-      expect(vi.getTimerCount()).toBe(timers)
+      expect(fakeTime.pending).toBe(timers)
       expect(warn.mock.calls).toEqual([
         [
           expect.stringMatching(/^\[test\] Unhandled error thrown inside snapshot request handler: HapStatusError: HAP Status Error: -70403\n/),

@@ -4,8 +4,9 @@ import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import { fakeTime } from './clock/fakeTime.js'
 import { HAPHTTPClient } from './HAPHTTPClient.js'
 
 // A message's bytes from its lines, each ended in CRLF but the last.
@@ -153,19 +154,19 @@ describe('HAPHTTPClient', () => {
 
     // The clock a wait's time runs on is faked and nothing else is, which leaves the connection its own real reads and writes.
     beforeEach(() => {
-      vi.useFakeTimers({
-        toFake: ['clearTimeout', 'Date', 'setTimeout'],
+      fakeTime.install({
+        fake: ['Date', 'setTimeout'],
       })
     })
 
     afterEach(() => {
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     it.each(waits)('$name given no time still waits after a minute and settles once the server acts', async ({ wait, settle, answer }) => {
       const outcome = outcomeOf(wait())
 
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect(outcome.read()).toBe('waiting')
 
@@ -178,11 +179,11 @@ describe('HAPHTTPClient', () => {
     it.each(waits)('$name given a time waits until that time and fails at it', async ({ wait, sentence }) => {
       const outcome = outcomeOf(wait(5000))
 
-      await vi.advanceTimersByTimeAsync(4999)
+      await fakeTime.advanceAsync(4999)
 
       expect(outcome.read()).toBe('waiting')
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(outcome.read()).toEqual({ failure: sentence })
     })

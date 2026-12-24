@@ -9,6 +9,7 @@ import { getEventListeners } from 'node:events'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { captureDebugEvents } from '../../../test-utils/engineDebug.js'
 import { initializationSegment, mediaFragment, skeletonPackets, STYP } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
@@ -151,7 +152,7 @@ function octetsOf(feed: ServedRecordings): number {
 
 describe('servedRecording', () => {
   afterEach(() => {
-    vi.useRealTimers()
+    fakeTime.uninstall()
   })
 
   describe('the timeline', () => {
@@ -631,13 +632,13 @@ describe('servedRecording', () => {
 
   describe('the grace', () => {
     it('keeps an ended recording for the grace, a reader holding it until the grace after its end, the last of two readers arming it', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
 
       const feed = Object.assign(quietFeed(), { holding: true })
       const recording = recorded(stream(2), feed)
 
       recording.end()
-      vi.advanceTimersByTime(SERVED_RECORDING_GRACE - 1)
+      fakeTime.advance(SERVED_RECORDING_GRACE - 1)
 
       expect(feed.fragmentAt(P0 + D, 'start')?.recording).toBe(recording)
       expect(feed.judged(P0 + D, true)).toEqual({ index: 1, recording })
@@ -645,24 +646,24 @@ describe('servedRecording', () => {
       const first = recording.read(1)
       const second = recording.read(1)
 
-      vi.advanceTimersByTime(SERVED_RECORDING_GRACE)
+      fakeTime.advance(SERVED_RECORDING_GRACE)
       first.end()
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
       second.end()
-      vi.advanceTimersByTime(SERVED_RECORDING_GRACE - 1)
+      fakeTime.advance(SERVED_RECORDING_GRACE - 1)
 
       expect(feed.fragmentAt(P0 + D, 'start')?.recording).toBe(recording)
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
 
       expect(feed.fragmentAt(P0 + D, 'start')).toBeUndefined()
       expect(recording.length).toBe(0)
     })
 
     it('leaves no timer after a clear with a reader open on an ended recording, or after disposal', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
 
       const feed = Object.assign(quietFeed(), { holding: true })
       const read = recorded(stream(1), feed)
@@ -671,21 +672,21 @@ describe('servedRecording', () => {
       read.end()
       recorded(stream(1), feed).end()
 
-      expect(vi.getTimerCount()).toBe(1)
+      expect(fakeTime.pending).toBe(1)
 
       feed.clear()
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
       {
         using disposed = quietFeed()
 
         recorded(stream(1), disposed).end()
 
-        expect(vi.getTimerCount()).toBe(1)
+        expect(fakeTime.pending).toBe(1)
       }
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
   })
 

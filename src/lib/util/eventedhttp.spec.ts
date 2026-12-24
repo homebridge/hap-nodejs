@@ -8,6 +8,7 @@ import os from 'node:os'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
 import { HAPHTTPCode } from '../HAPServer.js'
@@ -548,7 +549,7 @@ describe('eventedhttp', () => {
 describe('EventedHTTPServer', () => {
   describe('idle connection timeout', () => {
     it('should schedule the next check for the connection which becomes idle first', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       const server = new EventedHTTPServer()
       try {
         // @ts-expect-error: private access
@@ -576,7 +577,7 @@ describe('EventedHTTPServer', () => {
         // @ts-expect-error: private access
         clearTimeout(server.connectionIdleTimeout)
         vi.restoreAllMocks()
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
   })

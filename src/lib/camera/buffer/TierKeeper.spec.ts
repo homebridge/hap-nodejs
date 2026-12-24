@@ -22,6 +22,7 @@ import {
   streamsOf,
   tierSetOf,
 } from '../../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { captureDebug } from '../../../test-utils/engineDebug.js'
 import {
   pictureSample,
@@ -181,14 +182,14 @@ afterEach(() => {
   }
 
   vi.restoreAllMocks()
-  vi.useRealTimers()
+  fakeTime.uninstall()
 })
 
 describe('tierKeeper', () => {
   it('raises its tier\'s demand with no connection, calling tierDemandStarted once, and a session at home joining later cuts at its own server\'s size',
     async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       for (const [family, sizes] of [
@@ -237,7 +238,7 @@ describe('tierKeeper', () => {
         })
         // A picture of one slice of 1300 octets, whole under IPv4's packets and in two fragments under IPv6's.
         stream.write(fragmentAt(0.5, false, 4 + 1300))
-        await vi.advanceTimersByTimeAsync(500)
+        await fakeTime.advanceAsync(500)
 
         // The session opens behind the keyframe the library's hold let go, which it is handed first, its parameter sets and its slice in one aggregation
         // packet.
@@ -257,8 +258,8 @@ describe('tierKeeper', () => {
     })
 
   it('keeps each sample as the stream reader handed it over, a view of the written chunk or the reader\'s own joined copy, and copies none', async () => {
-    vi.useFakeTimers({
-      toFake: ['setTimeout', 'clearTimeout', 'performance'],
+    fakeTime.install({
+      fake: ['setTimeout', 'performance'],
     })
 
     const { buffer, delegate, keeper, table } = rig()
@@ -282,7 +283,7 @@ describe('tierKeeper', () => {
 
     stream.write(spanning.subarray(0, cut))
     stream.write(spanning.subarray(cut))
-    await vi.advanceTimersByTimeAsync(500)
+    await fakeTime.advanceAsync(500)
 
     const [joined] = buffer()!.samples.slice(2)
 
@@ -522,8 +523,8 @@ describe('tierKeeper', () => {
     })
 
     it('tells each place in its tier\'s buffer of a sample before any packet of it is sent', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
 
       const { buffer, delegate, keeper, table } = rig()
@@ -558,7 +559,7 @@ describe('tierKeeper', () => {
         'told audio',
       ])
 
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(order).toEqual([
         'told video',
@@ -628,8 +629,8 @@ describe('tierKeeper', () => {
 
     // A keeper of the prebuffer given on the fake clock, whose tier's failed streams warn on no console.
     function fakedKeeper(prebuffer: number): Rig {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
@@ -667,7 +668,7 @@ describe('tierKeeper', () => {
       keeper.raise('recording')
       await settle()
       streamOf(delegate).fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(reasons(delegate)).toEqual(['keepRunning', recording])
     })
@@ -679,7 +680,7 @@ describe('tierKeeper', () => {
       keeper.raise('keepRunning')
       await settle()
       streamOf(delegate).fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(10)
+      await fakeTime.advanceAsync(10)
       keeper.raiseNow('recording')
 
       expect(reasons(delegate)).toEqual(['keepRunning', recording])
@@ -744,8 +745,8 @@ describe('tierKeeper', () => {
     })
 
     it('lets no wait left from an earlier raise act on a later one, which its own bound withdraws', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -754,7 +755,7 @@ describe('tierKeeper', () => {
       const start = pendingStart(delegate)
 
       keeper.raise('recording')
-      await vi.advanceTimersByTimeAsync(20000)
+      await fakeTime.advanceAsync(20000)
       keeper.release('recording')
       keeper.raise('recording')
 
@@ -769,7 +770,7 @@ describe('tierKeeper', () => {
       // The stream runs on, a keyframe a second, up to the moment the start's bound falls, 30 seconds from its call and 10 from the later raise's join.
       const runFor = async (from: number, to: number): Promise<void> => {
         for (let second = from; second <= to; second++) {
-          await vi.advanceTimersByTimeAsync(1000)
+          await fakeTime.advanceAsync(1000)
           stream.write(fragmentAt(second, true))
         }
       }
@@ -813,8 +814,8 @@ describe('tierKeeper', () => {
 
     it('raises one tier-failed alert at 30 seconds, saying the start did not settle, for a keeper raised at 20 seconds onto a pending demand another hold '
       + 'left at 10 seconds, the demand\'s one warning beside it, and asks again', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -825,15 +826,15 @@ describe('tierKeeper', () => {
 
       const other = table.hold(table.videoTiers.get(1)!, scriptedHolder(), 'recording')
 
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
       other.release()
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
       keeper.raise('recording')
-      await vi.advanceTimersByTimeAsync(9999)
+      await fakeTime.advanceAsync(9999)
 
       expect([alerts, warn.mock.calls.length, delegate.tierDemandStarted.mock.calls.length]).toEqual([[], 0, 1])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(alerts.map(({ kind, sentence }) => [kind, sentence])).toEqual([
         [
@@ -850,14 +851,14 @@ describe('tierKeeper', () => {
       ])
 
       // The keeper asks again once its first wait passes, which raises the tier's demand anew.
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
     })
 
     it('raises one tier-failed alert saying the start was refused for a keeper whose pending start rejects, with no warning, and asks again', async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
 
@@ -882,7 +883,7 @@ describe('tierKeeper', () => {
       expect(warn).not.toHaveBeenCalled()
 
       // The keeper asks again once its first wait passes, which raises the tier's demand anew.
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
     })
@@ -893,8 +894,8 @@ describe('tierKeeper', () => {
 
     // The fake clock the clocks run on, the bound on a start among them.
     function fakeClock(): void {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      fakeTime.install({
+        fake: ['setTimeout', 'performance'],
       })
       fakeTimeoutSignals()
     }
@@ -923,9 +924,9 @@ describe('tierKeeper', () => {
 
       delegate.tierDemandStarted.mockReturnValueOnce(start.promise)
       keeper.raise('recording')
-      await vi.advanceTimersByTimeAsync(3000)
+      await fakeTime.advanceAsync(3000)
       start.resolve()
-      await vi.advanceTimersByTimeAsync(3000)
+      await fakeTime.advanceAsync(3000)
 
       expect(alerts).toEqual([])
 
@@ -933,11 +934,11 @@ describe('tierKeeper', () => {
 
       stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
       stream.write(fragmentAt(0, true))
-      await vi.advanceTimersByTimeAsync(1999)
+      await fakeTime.advanceAsync(1999)
 
       expect(alerts).toEqual([])
 
-      await vi.advanceTimersByTimeAsync(4001)
+      await fakeTime.advanceAsync(4001)
       stream.write(fragmentAt(0.5))
       stream.write(fragmentAt(1))
 
@@ -967,7 +968,7 @@ describe('tierKeeper', () => {
       const { alerts, delegate, stream } = await running()
 
       for (let seconds = 1; seconds <= 40; seconds++) {
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
         stream.write(fragmentAt(seconds, seconds % 4 === 0))
       }
 
@@ -991,7 +992,7 @@ describe('tierKeeper', () => {
       // Each start's stream hands over sound and a picture that is no keyframe before it fails, and the fourth a keyframe as well.
       for (let start = 1; start <= 4; start++) {
         while (delegate.tierDemandStarted.mock.calls.length < start) {
-          await vi.advanceTimersByTimeAsync(100)
+          await fakeTime.advanceAsync(100)
         }
 
         const stream = streamOf(delegate)
@@ -1006,7 +1007,7 @@ describe('tierKeeper', () => {
         stream.fail('The camera went away.')
       }
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(moments.slice(1).map((moment, index) => moment - moments[index])).toEqual([
         1000,
@@ -1027,7 +1028,7 @@ describe('tierKeeper', () => {
       const view = table.joinFrames(table.videoTiers.get(1)!, 'video', viewer, keepingConsumer())
 
       viewer.tierFailed.mockImplementation(() => queueMicrotask(() => view.release()))
-      await vi.advanceTimersByTimeAsync(9999)
+      await fakeTime.advanceAsync(9999)
 
       expect([
         kinds(alerts),
@@ -1039,7 +1040,7 @@ describe('tierKeeper', () => {
         2,
       ])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       // The tier table reports through a reporter of no camera, which prints its one stream-failed problem.
       expect({
@@ -1061,16 +1062,16 @@ describe('tierKeeper', () => {
       })
       expect(alerts[1].sentence).toBe(`The stream of ${name(table.sensorUUID)}, which HAP-NodeJS holds, failed, and HAP-NodeJS asks for it again.`)
 
-      await vi.advanceTimersByTimeAsync(999)
+      await fakeTime.advanceAsync(999)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(1)
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
 
       // The next demand hands over nothing and ends at its first-sample bound, its silence the tier's told already and the outage's failure raised.
-      await vi.advanceTimersByTimeAsync(30000)
+      await fakeTime.advanceAsync(30000)
 
       expect([
         kinds(alerts),
@@ -1082,7 +1083,7 @@ describe('tierKeeper', () => {
         1,
       ])
 
-      await vi.advanceTimersByTimeAsync(2000)
+      await fakeTime.advanceAsync(2000)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(3)
     })
@@ -1097,11 +1098,11 @@ describe('tierKeeper', () => {
       const view = table.joinFrames(table.videoTiers.get(1)!, 'video', viewer, keepingConsumer())
 
       viewer.tierFailed.mockImplementation(() => queueMicrotask(() => view.release()))
-      await vi.advanceTimersByTimeAsync(2000)
+      await fakeTime.advanceAsync(2000)
 
       const stalled = kinds(alerts)
 
-      await vi.advanceTimersByTimeAsync(8000)
+      await fakeTime.advanceAsync(8000)
 
       // The gap is told before the demand's end releases what its start registered, the keeper reading each picture ahead of the demand.
       expect({
@@ -1120,11 +1121,11 @@ describe('tierKeeper', () => {
         gapBeforeEnd: true,
       })
 
-      await vi.advanceTimersByTimeAsync(999)
+      await fakeTime.advanceAsync(999)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(1)
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       const next = streamOf(delegate)
 
@@ -1153,9 +1154,9 @@ describe('tierKeeper', () => {
 
       // The viewer's demand starts at once and hands over nothing, and the keeper joins it ten seconds on.
       viewer.tierFailed.mockImplementation(() => queueMicrotask(() => view.release()))
-      await vi.advanceTimersByTimeAsync(10000)
+      await fakeTime.advanceAsync(10000)
       keeper.raise('recording')
-      await vi.advanceTimersByTimeAsync(19999)
+      await fakeTime.advanceAsync(19999)
 
       expect([
         kinds(alerts),
@@ -1163,7 +1164,7 @@ describe('tierKeeper', () => {
         warn.mock.calls.length,
       ]).toEqual([[], 1, 0])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect({
         alerts: kinds(alerts),
@@ -1179,7 +1180,7 @@ describe('tierKeeper', () => {
         ],
       })
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
     })
@@ -1193,7 +1194,7 @@ describe('tierKeeper', () => {
       // Writes a fragment of sound alone each half second after the keyframe, from one half second to another.
       const sounds = async (from: number, to: number): Promise<void> => {
         for (let half = from; half <= to; half++) {
-          await vi.advanceTimersByTimeAsync(500)
+          await fakeTime.advanceAsync(500)
           stream.write(soundAt(half / 2))
         }
       }
@@ -1203,7 +1204,7 @@ describe('tierKeeper', () => {
       const stalled = kinds(alerts)
 
       await sounds(5, 19)
-      await vi.advanceTimersByTimeAsync(499)
+      await fakeTime.advanceAsync(499)
 
       expect([
         stalled,
@@ -1217,7 +1218,7 @@ describe('tierKeeper', () => {
         0,
       ])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect({
         alerts: kinds(alerts),
@@ -1239,12 +1240,12 @@ describe('tierKeeper', () => {
 
       const { alerts, stream } = await running()
 
-      await vi.advanceTimersByTimeAsync(2500)
+      await fakeTime.advanceAsync(2500)
       stream.write(soundAt(2.5))
 
       const sounded = kinds(alerts)
 
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
       stream.write(fragmentAt(3))
 
       expect([
@@ -1272,14 +1273,14 @@ describe('tierKeeper', () => {
         }
       })
       keeper.raise('recording')
-      await vi.advanceTimersByTimeAsync(91000)
+      await fakeTime.advanceAsync(91000)
 
       const stream = streamOf(delegate)
 
       stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
       stream.write(fragmentAt(0, true))
       stream.fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       expect(moments.slice(1).map((moment, index) => moment - moments[index])).toEqual([
         1000,
@@ -1318,7 +1319,7 @@ describe('tierKeeper', () => {
 
       pending.keeper.release('recording')
       removed.keeper[Symbol.dispose]()
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect([failed, running2, pending, removed].map(({ alerts, delegate, gap }) => [
         kinds(alerts),
@@ -1367,13 +1368,13 @@ describe('tierKeeper', () => {
         [
           'the bound',
           async () => {
-            await vi.advanceTimersByTimeAsync(30000)
+            await fakeTime.advanceAsync(30000)
           },
         ],
         [
           'the first sample',
           async () => {
-            await vi.advanceTimersByTimeAsync(30000)
+            await fakeTime.advanceAsync(30000)
           },
         ],
       ]
@@ -1390,11 +1391,11 @@ describe('tierKeeper', () => {
 
         kept.keeper.raise('recording')
         await fail(kept)
-        await vi.advanceTimersByTimeAsync(999)
+        await fakeTime.advanceAsync(999)
 
         const before = kept.delegate.tierDemandStarted.mock.calls.length
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
         readings.push([
           failure,
           kinds(kept.alerts),
@@ -1417,7 +1418,7 @@ describe('tierKeeper', () => {
       delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
       delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
       keeper.raise('recording')
-      await vi.advanceTimersByTimeAsync(7000)
+      await fakeTime.advanceAsync(7000)
 
       const stream = streamOf(delegate)
 
@@ -1442,11 +1443,11 @@ describe('tierKeeper', () => {
 
       stream.write(fragmentAt(0.5))
       stream.write(fragmentAt(0.5))
-      await vi.advanceTimersByTimeAsync(999)
+      await fakeTime.advanceAsync(999)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(1)
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(alerts).toEqual([
         {
@@ -1474,7 +1475,7 @@ describe('tierKeeper', () => {
       viewer.tierFailed.mockImplementation(() => {
         setTimeout(() => view.release(), 1500)
       })
-      await vi.advanceTimersByTimeAsync(11000)
+      await fakeTime.advanceAsync(11000)
 
       expect([
         kinds(alerts),
@@ -1486,7 +1487,7 @@ describe('tierKeeper', () => {
         0,
       ])
 
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
 
       expect([
         kinds(alerts),
@@ -1512,13 +1513,13 @@ describe('tierKeeper', () => {
         moments.push(performance.now())
       })
       stream.fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
       // The keeper's join on the failed demand is released: the viewer's release ends the demand, and the keeper joins the next at once.
       expect(endsOf(delegate)).toBe(0)
 
       view.release()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect([
         endsOf(delegate),
@@ -1527,7 +1528,7 @@ describe('tierKeeper', () => {
 
       // The next stream fails at once, and the keeper asks again after the wait the first failure doubled, and once only.
       streamOf(delegate).fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(5000)
+      await fakeTime.advanceAsync(5000)
 
       expect(moments.slice(1).map((moment, index) => moment - moments[index])).toEqual([2000])
       expect(kinds(alerts)).toEqual(['tier-failed'])
@@ -1542,10 +1543,10 @@ describe('tierKeeper', () => {
       const view = table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), keepingConsumer())
 
       stream.fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       keeper.release('recording')
       view.release()
-      await vi.advanceTimersByTimeAsync(60000)
+      await fakeTime.advanceAsync(60000)
 
       expect([
         kinds(alerts),
@@ -1591,7 +1592,7 @@ describe('tierKeeper', () => {
         throw onEnd
       })
       stream.fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       view.release()
 
       const tierName = `the video tier 1 of the video sensor "${table.sensorUUID}"`
@@ -1632,12 +1633,12 @@ describe('tierKeeper', () => {
 
       // The keeper's first ask waits for the failed demand's end, and a release and a raise in one turn leave that wait stale behind a fresh one.
       stream.fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
       keeper.release('recording')
       keeper.raise('recording')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
       view.release()
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect([
         delegate.tierDemandStarted.mock.calls.length,
@@ -1646,7 +1647,7 @@ describe('tierKeeper', () => {
 
       // The demand ends at the final release itself, read before any of the keeper's clocks could end a hold a stale wait left behind.
       keeper.release('recording')
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect([
         delegate.tierDemandStarted.mock.calls.length,
@@ -1666,9 +1667,9 @@ describe('tierKeeper', () => {
       await settle()
       keeper.release('recording')
       stream.write(fragmentAt(0.5))
-      await vi.advanceTimersByTimeAsync(15000)
+      await fakeTime.advanceAsync(15000)
       delegate.tierDemandStarted.mock.calls.find(([stream]) => stream.tier.id === 2)![0].fail('The camera went away.')
-      await vi.advanceTimersByTimeAsync(15000)
+      await fakeTime.advanceAsync(15000)
 
       expect(alerts).toEqual([])
     })
@@ -1680,7 +1681,7 @@ describe('tierKeeper', () => {
       // Writes a fragment each second from one time to another, a keyframe at the first alone: the buffer reaches back past its ceiling.
       const runFor = async (stream: TierStream, from: number, to: number): Promise<void> => {
         for (let seconds = from; seconds <= to; seconds++) {
-          await vi.advanceTimersByTimeAsync(1000)
+          await fakeTime.advanceAsync(1000)
           stream.write(fragmentAt(seconds, seconds === from))
         }
       }
@@ -1719,7 +1720,7 @@ describe('tierKeeper', () => {
       viewed.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
 
       for (let seconds = 1; seconds <= 30; seconds++) {
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
         stream.write(fragmentAt(seconds, seconds === 1))
         viewed.write(fragmentAt(seconds, seconds === 1))
       }
@@ -1741,7 +1742,7 @@ describe('tierKeeper', () => {
       stream.fail('The camera went away.')
       stream.write(fragmentAt(1, true))
       stream.write(fragmentAt(1.5))
-      await vi.advanceTimersByTimeAsync(500)
+      await fakeTime.advanceAsync(500)
 
       expect({
         alerts: kinds(alerts),
@@ -1773,7 +1774,7 @@ describe('tierKeeper', () => {
           stream.fail('The camera went away.')
         }
 
-        await vi.advanceTimersByTimeAsync(10000)
+        await fakeTime.advanceAsync(10000)
 
         const before = buffer().samples.length
 
@@ -1797,7 +1798,7 @@ describe('tierKeeper', () => {
         throw new Error('The keeper failed to read its clock.')
       })
       stream.write(fragmentAt(0.5))
-      await vi.advanceTimersByTimeAsync(999)
+      await fakeTime.advanceAsync(999)
 
       expect([alerts, delegate.tierDemandStarted.mock.calls.length, error.mock.calls.length]).toEqual([
         [
@@ -1815,7 +1816,7 @@ describe('tierKeeper', () => {
         1,
       ])
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
     })
@@ -1834,7 +1835,7 @@ describe('tierKeeper', () => {
         // The keeper is told and then the tier table, as the camera controller tells them.
         keeper.sourceRecovering()
         table.sourceRecovering()
-        await vi.advanceTimersByTimeAsync(29999)
+        await fakeTime.advanceAsync(29999)
 
         const waiting = [
           gap.mock.calls.length,
@@ -1842,7 +1843,7 @@ describe('tierKeeper', () => {
           endsOf(delegate),
         ]
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         const lapsed = [
           gap.mock.calls.length,
@@ -1850,7 +1851,7 @@ describe('tierKeeper', () => {
           endsOf(delegate),
         ]
 
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         expect([
           waiting,
@@ -1886,7 +1887,7 @@ describe('tierKeeper', () => {
 
         recovering(resumed)
         recovering(repeated)
-        await vi.advanceTimersByTimeAsync(5000)
+        await fakeTime.advanceAsync(5000)
         resumed.stream.write(fragmentAt(1))
         recovering(repeated)
 
@@ -1895,7 +1896,7 @@ describe('tierKeeper', () => {
         const readings: number[][] = []
 
         for (const step of [1999, 1, 7999, 1, 14999, 1]) {
-          await vi.advanceTimersByTimeAsync(step)
+          await fakeTime.advanceAsync(step)
           readings.push([
             resumed.alerts.length,
             resumed.gap.mock.calls.length,
@@ -1943,7 +1944,7 @@ describe('tierKeeper', () => {
           keeper.sourceRecovering()
         }
 
-        await vi.advanceTimersByTimeAsync(29999)
+        await fakeTime.advanceAsync(29999)
 
         const waiting = [
           kinds(alerts),
@@ -1951,7 +1952,7 @@ describe('tierKeeper', () => {
           endsOf(delegate),
         ]
 
-        await vi.advanceTimersByTimeAsync(1001)
+        await fakeTime.advanceAsync(1001)
 
         expect({
           waiting,
@@ -1983,17 +1984,17 @@ describe('tierKeeper', () => {
         const { alerts, delegate, gap, keeper, stream } = await running()
 
         keeper.sourceRecovering()
-        await vi.advanceTimersByTimeAsync(5000)
+        await fakeTime.advanceAsync(5000)
         stream.fail('The camera went away.')
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         const asked = delegate.tierDemandStarted.mock.calls.length
 
-        await vi.advanceTimersByTimeAsync(23999)
+        await fakeTime.advanceAsync(23999)
 
         const waiting = gap.mock.calls.length
 
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
 
         expect([
           kinds(alerts),
@@ -2025,7 +2026,7 @@ describe('tierKeeper', () => {
           released.keeper.sourceRecovering()
           released.keeper.release('recording')
           released.keeper.sourceRecovering()
-          await vi.advanceTimersByTimeAsync(60000)
+          await fakeTime.advanceAsync(60000)
 
           expect([waiting, released].map(({ alerts, delegate, gap }) => [
             kinds(alerts),
@@ -2089,15 +2090,15 @@ describe('tierKeeper', () => {
 
         closed.delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
         closed.keeper.raise('recording')
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         closed.keeper.close()
         closed.keeper.raiseNow('recording')
 
         const calls = [closed.delegate.tierDemandStarted.mock.calls.length]
 
-        await vi.advanceTimersByTimeAsync(999)
+        await fakeTime.advanceAsync(999)
         calls.push(closed.delegate.tierDemandStarted.mock.calls.length)
-        await vi.advanceTimersByTimeAsync(1)
+        await fakeTime.advanceAsync(1)
         calls.push(closed.delegate.tierDemandStarted.mock.calls.length)
 
         expect(calls).toEqual([1, 1, 2])
@@ -2116,12 +2117,12 @@ describe('tierKeeper', () => {
 
         refusing(delegate)
         keeper.raise(reason)
-        await vi.advanceTimersByTimeAsync(500)
+        await fakeTime.advanceAsync(500)
         keeper.raiseNow('recording')
 
         const inTurn = startsFrom(from)
 
-        await vi.advanceTimersByTimeAsync(2500)
+        await fakeTime.advanceAsync(2500)
 
         expect([
           inTurn,
@@ -2161,7 +2162,7 @@ describe('tierKeeper', () => {
             streamOf(delegate).write(fragmentAt(0, true))
             table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), keepingConsumer())
             streamOf(delegate).fail('The camera went away.')
-            await vi.advanceTimersByTimeAsync(1000)
+            await fakeTime.advanceAsync(1000)
           },
         },
       ])('leaves a hold that stands as it stands on a keeper with $hold, calling no tierDemandStarted, joining no second hold and setting the span',
@@ -2203,7 +2204,7 @@ describe('tierKeeper', () => {
         const view = table.joinFrames(table.videoTiers.get(1)!, 'video', scriptedHolder(), keepingConsumer())
 
         streamOf(delegate).fail('The camera went away.')
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         const before = delegate.tierDemandStarted.mock.calls.length
 
@@ -2214,7 +2215,7 @@ describe('tierKeeper', () => {
 
         view.release()
         await settle()
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         await settle()
 
         expect([
@@ -2234,7 +2235,7 @@ describe('tierKeeper', () => {
 
         refusing(delegate)
         keeper.raise('recording')
-        await vi.advanceTimersByTimeAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
         // The third start, at 3 seconds after refusals at 0 and 1, pends until the row refuses it.
         const pending = deferred()
@@ -2243,14 +2244,14 @@ describe('tierKeeper', () => {
           started.push(performance.now())
           await pending.promise
         })
-        await vi.advanceTimersByTimeAsync(2500)
+        await fakeTime.advanceAsync(2500)
         keeper.raiseNow('recording')
 
         const inTurn = startsFrom(from)
 
-        await vi.advanceTimersByTimeAsync(500)
+        await fakeTime.advanceAsync(500)
         pending.reject(new Error('The camera is busy.'))
-        await vi.advanceTimersByTimeAsync(2000)
+        await fakeTime.advanceAsync(2000)
 
         expect([
           inTurn,
@@ -2283,7 +2284,7 @@ describe('tierKeeper', () => {
           asking(keeper),
         ]
 
-        await vi.advanceTimersByTimeAsync(4000)
+        await fakeTime.advanceAsync(4000)
 
         expect([
           inTurn,
@@ -2306,7 +2307,7 @@ describe('tierKeeper', () => {
 
         delegate.tierDemandStarted.mockRejectedValueOnce(new Error('The camera is busy.'))
         keeper.raise('recording')
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
 
         const pending = pendingStart(delegate)
 

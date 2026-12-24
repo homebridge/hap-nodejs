@@ -2,6 +2,7 @@ import type { BoundedSettlement } from './settleWithin.js'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { fakeTimeoutSignals } from '../../../test-utils/settle.js'
 import { DELEGATE_CALL_TIMEOUT, settleWithinBound } from './settleWithin.js'
 
@@ -23,14 +24,14 @@ function recorded<T>(settlement: Promise<BoundedSettlement<T>>): { settled?: Bou
 
 describe('settleWithinBound', () => {
   beforeEach(() => {
-    vi.useFakeTimers({
-      toFake: ['setTimeout', 'clearTimeout'],
+    fakeTime.install({
+      fake: ['setTimeout'],
     })
     fakeTimeoutSignals()
   })
 
   afterEach(() => {
-    vi.useRealTimers()
+    fakeTime.uninstall()
     vi.restoreAllMocks()
   })
 
@@ -49,14 +50,14 @@ describe('settleWithinBound', () => {
     const controller = new AbortController()
     const first = recorded(settleWithinBound(never(), controller.signal))
 
-    await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - 1)
+    await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 1)
     controller.abort()
-    await vi.advanceTimersByTimeAsync(0)
+    await fakeTime.advanceAsync(0)
 
     expect(first.settled).toEqual({ cutAtBound: false, outcome: undefined })
 
     const aborted = recorded(settleWithinBound(never(), AbortSignal.abort()))
-    await vi.advanceTimersByTimeAsync(0)
+    await fakeTime.advanceAsync(0)
 
     expect(aborted.settled).toEqual({ cutAtBound: false, outcome: undefined })
   })
@@ -65,11 +66,11 @@ describe('settleWithinBound', () => {
     for (const signal of [undefined, new AbortController().signal]) {
       const settlement = recorded(settleWithinBound(never(), signal))
 
-      await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - 1)
+      await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 1)
 
       expect(settlement.settled).toBeUndefined()
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
       expect(settlement.settled).toEqual({ cutAtBound: true, outcome: undefined })
     }
@@ -79,22 +80,22 @@ describe('settleWithinBound', () => {
     const apart = 10 * 1000
     const first = recorded(settleWithinBound(never()))
 
-    await vi.advanceTimersByTimeAsync(apart)
+    await fakeTime.advanceAsync(apart)
     const second = recorded(settleWithinBound(never()))
-    await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - apart - 1)
+    await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - apart - 1)
 
     expect(first.settled).toBeUndefined()
 
-    await vi.advanceTimersByTimeAsync(1)
+    await fakeTime.advanceAsync(1)
 
     expect(first.settled).toEqual({ cutAtBound: true, outcome: undefined })
     expect(second.settled).toBeUndefined()
 
-    await vi.advanceTimersByTimeAsync(apart - 1)
+    await fakeTime.advanceAsync(apart - 1)
 
     expect(second.settled).toBeUndefined()
 
-    await vi.advanceTimersByTimeAsync(1)
+    await fakeTime.advanceAsync(1)
 
     expect(second.settled).toEqual({ cutAtBound: true, outcome: undefined })
   })

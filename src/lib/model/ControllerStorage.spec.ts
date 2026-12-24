@@ -2,6 +2,7 @@ import type { ControllerIdentifier, ControllerServiceMap, SerializableController
 
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { storedText } from '../../test-utils/storeFixtures.js'
 import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
 import { Bridge } from '../Bridge.js'
@@ -159,7 +160,7 @@ describe('ControllerStorage', () => {
   })
 
   it('stored data which the restored controller has no use for is removed', async () => {
-    vi.useFakeTimers()
+    fakeTime.install()
     try {
       const username = 'AA:BB:CC:00:00:0B'
       const lightbulb = new Service.Lightbulb('Light')
@@ -211,12 +212,12 @@ describe('ControllerStorage', () => {
       // the file held the expired schedule alone, which leaves nothing to keep
       expect(storedText(ControllerStorage.persistKey(username))).toBeUndefined()
     } finally {
-      vi.useRealTimers()
+      fakeTime.uninstall()
     }
   })
 
   it('restores a running schedule whose Color Temperature listener throws at the restore\'s notification, reporting the throw as its warning', async () => {
-    vi.useFakeTimers()
+    fakeTime.install()
 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const lightbulb = new Service.Lightbulb('Light')
@@ -282,12 +283,12 @@ describe('ControllerStorage', () => {
     } finally {
       controller.disableAdaptiveLighting()
       warn.mockRestore()
-      vi.useRealTimers()
+      fakeTime.uninstall()
     }
   })
 
   it('a save which is still queued does not bring back the data of a destroyed accessory', async () => {
-    vi.useFakeTimers()
+    fakeTime.install()
     try {
       const username = 'AA:BB:CC:00:00:08'
       const accessory = new Accessory('Test', uuid.generate('controller-storage-destroyed'))
@@ -306,12 +307,12 @@ describe('ControllerStorage', () => {
       expect(HAPStorage.storage().getItem(ControllerStorage.persistKey(username))).toBeUndefined()
       expect(storedText(ControllerStorage.persistKey(username))).toBeUndefined()
     } finally {
-      vi.useRealTimers()
+      fakeTime.uninstall()
     }
   })
 
   it('a state change after a destroy writes nothing back, a bridged accessory\'s after its bridge\'s destroy among them', async () => {
-    vi.useFakeTimers()
+    fakeTime.install()
     const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
     try {
       const username = 'AA:BB:CC:00:00:09'
@@ -343,7 +344,7 @@ describe('ControllerStorage', () => {
       expect(keys.map(key => storedText(key))).toEqual([undefined, undefined])
     } finally {
       setItem.mockRestore()
-      vi.useRealTimers()
+      fakeTime.uninstall()
     }
   })
 

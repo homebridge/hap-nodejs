@@ -43,6 +43,7 @@ import {
   snapshotFunction,
 } from '../test-utils/cameraFixtures.js'
 import { CertificateAuthority } from '../test-utils/certificateAuthority.js'
+import { fakeTime } from '../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
 import { setupWrite } from '../test-utils/dataStreamClient.js'
 import { captureDebug } from '../test-utils/engineDebug.js'
@@ -416,7 +417,7 @@ describe('Accessory', () => {
     })
 
     it('slow and timed out handlers are reported through the bridged accessory', async () => {
-      vi.useFakeTimers()
+      fakeTime.install()
 
       try {
         const bridge = new Bridge('TestBridge', uuid.generate('bridge test'))
@@ -451,7 +452,7 @@ describe('Accessory', () => {
             { aid: accessory.aid!, iid: on.iid!, value: true },
           ],
         }, vi.fn())
-        vi.advanceTimersByTime(9000)
+        fakeTime.advance(9000)
 
         expect(accessoryWarnings.map(([type]) => type)).toEqual([
           CharacteristicWarningType.SLOW_READ,
@@ -461,7 +462,7 @@ describe('Accessory', () => {
         ])
         expect(accessoryWarnings[0][1]).toContain(accessory.displayName)
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
   })
@@ -481,7 +482,7 @@ describe('Accessory', () => {
     }
 
     it('setProps after publish increments the configuration number, unless nothing changed', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
 
       try {
         // created under the fake timers, so its queued configuration updates can be run
@@ -489,25 +490,25 @@ describe('Accessory', () => {
         const brightness = light.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.Brightness)
         const updateAdvertisement = setUp(light)
         const configVersion = light._accessoryInfo!.getConfigVersion()
-        vi.advanceTimersByTime(1000) // the update queued by adding the service changes nothing
+        fakeTime.advance(1000) // the update queued by adding the service changes nothing
         expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion)
 
         brightness.setProps({ minValue: 0, maxValue: 100 }) // the defaults: nothing changes
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
         expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion)
         expect(updateAdvertisement).not.toHaveBeenCalled()
 
         brightness.setProps({ maxValue: 50 })
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
         expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
         expect(updateAdvertisement).toHaveBeenCalledTimes(1)
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
     it('setProps on a bridged accessory increments the configuration number of the bridge', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
 
       try {
         const bridge = new Bridge('TestBridge', uuid.generate('bridge test'))
@@ -516,15 +517,15 @@ describe('Accessory', () => {
         bridge.addBridgedAccessory(light)
         const updateAdvertisement = setUp(bridge)
         const configVersion = bridge._accessoryInfo!.getConfigVersion()
-        vi.advanceTimersByTime(1000) // the update queued by adding the accessory changes nothing
+        fakeTime.advance(1000) // the update queued by adding the accessory changes nothing
         expect(bridge._accessoryInfo!.getConfigVersion()).toBe(configVersion)
 
         brightness.setProps({ minStep: 5 })
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
         expect(bridge._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
         expect(updateAdvertisement).toHaveBeenCalledTimes(1)
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
@@ -533,7 +534,7 @@ describe('Accessory', () => {
       ['bridged', true],
     ])('a changed value that states a camera\'s configuration increments the configuration number once, one made before the server runs and one made with '
       + 'omitEventUpdate included, and an unchanged value and another type\'s changed value ask for no pass, the accessory %s', (_, bridged) => {
-      vi.useFakeTimers()
+      fakeTime.install()
 
       try {
         const camera = new Accessory('Camera', uuid.generate('configuration value'))
@@ -549,7 +550,7 @@ describe('Accessory', () => {
           passes.mockClear()
           change()
           const asked = passes.mock.calls.length
-          vi.advanceTimersByTime(1000)
+          fakeTime.advance(1000)
 
           return { asked, raised: host._accessoryInfo!.getConfigVersion() - configVersion }
         }
@@ -561,7 +562,7 @@ describe('Accessory', () => {
         }
 
         setUp(host)
-        vi.advanceTimersByTime(1000) // the update queued by adding the services changes nothing
+        fakeTime.advance(1000) // the update queued by adding the services changes nothing
 
         // As while a publish waits for its server.
         expect(outcomeOf(() => data.updateValue('AQEC'))).toEqual({ asked: 1, raised: 1 })
@@ -573,12 +574,12 @@ describe('Accessory', () => {
         expect(outcomeOf(() => data.updateValue('AQEE'))).toEqual({ asked: 0, raised: 0 })
         expect(outcomeOf(() => brightness.updateValue(40))).toEqual({ asked: 0, raised: 0 })
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
     it('a removed service draws a configuration change from the service that linked it alone and increments the configuration number once', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
 
       try {
         const light = new Accessory('Light', uuid.generate('configuration of a removed service'))
@@ -595,15 +596,15 @@ describe('Accessory', () => {
           service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, () => reporting.push(service))
         }
 
-        vi.advanceTimersByTime(1000) // the update queued by adding the services changes nothing
+        fakeTime.advance(1000) // the update queued by adding the services changes nothing
         light.removeService(removed)
         expect(reporting).toEqual([linking])
 
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
         expect(light._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
         expect(updateAdvertisement).toHaveBeenCalledTimes(1)
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
@@ -620,7 +621,7 @@ describe('Accessory', () => {
 
     it('a changed value increments the configuration number once where its characteristic is of the base class and its UUID alone names a type that '
       + 'states a camera\'s configuration', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
 
       try {
         const camera = new Accessory('Camera', uuid.generate('configuration value of the base class'))
@@ -631,15 +632,15 @@ describe('Accessory', () => {
           }))
         const updateAdvertisement = setUp(camera)
         const configVersion = camera._accessoryInfo!.getConfigVersion()
-        vi.advanceTimersByTime(1000) // the update queued by adding the service changes nothing
+        fakeTime.advance(1000) // the update queued by adding the service changes nothing
         expect(camera._accessoryInfo!.getConfigVersion()).toBe(configVersion)
 
         data.updateValue('AQEB')
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
         expect(camera._accessoryInfo!.getConfigVersion()).toBe(configVersion + 1)
         expect(updateAdvertisement).toHaveBeenCalledTimes(1)
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
   })
@@ -1508,11 +1509,11 @@ describe('Accessory', () => {
     })
 
     it('should report a service without characteristics added after publish instead of throwing from the timer', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       try {
         accessory = new Accessory(TEST_DISPLAY_NAME, TEST_UUID)
-        vi.advanceTimersByTime(1500) // the configuration update queued by the constructor
+        fakeTime.advance(1500) // the configuration update queued by the constructor
         const advertiser = {
           updateAdvertisement: vi.fn(),
           destroy: vi.fn(),
@@ -1524,12 +1525,12 @@ describe('Accessory', () => {
 
         accessory.addService(emptyService())
 
-        expect(() => vi.advanceTimersByTime(1500)).not.toThrow()
+        expect(() => fakeTime.advance(1500)).not.toThrow()
         expect(error).toHaveBeenCalledWith(expect.stringMatching(/\[Test Accessory\].*does not have any characteristics/))
         expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
       } finally {
         error.mockRestore()
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
@@ -1908,7 +1909,7 @@ describe('Accessory', () => {
 
       afterEach(() => {
         held.restore()
-        vi.useRealTimers()
+        fakeTime.uninstall()
       })
 
       /* An accessory's second publish, held at its wait for the identity record's write, which it makes only where the record changed: a new display name
@@ -1925,8 +1926,8 @@ describe('Accessory', () => {
 
         const lastRun = target._accessoryInfo!.getConfigVersion()
 
-        vi.useFakeTimers({
-          toFake: ['clearTimeout', 'setTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
         sinceLastRun?.()
         target.displayName = 'Renamed'
@@ -1959,7 +1960,7 @@ describe('Accessory', () => {
         expect(raised()).toBe(1)
 
         const updateAdvertisement = vi.spyOn(camera._advertiser!, 'updateAdvertisement')
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(raised()).toBe(1)
         expect(updateAdvertisement).not.toHaveBeenCalled()
@@ -1992,7 +1993,7 @@ describe('Accessory', () => {
         const { publishing, raised } = await secondPublish(bridge)
 
         change(bridge, light)
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(raised()).toBe(0)
 
@@ -2001,7 +2002,7 @@ describe('Accessory', () => {
 
         expect(raised()).toBe(1)
 
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(raised()).toBe(1)
       })
@@ -2014,7 +2015,7 @@ describe('Accessory', () => {
         camera.addService(Service.MotionSensor, 'Motion')
         held.release()
         await publishing
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(raised()).toBe(1)
       })
@@ -2043,7 +2044,7 @@ describe('Accessory', () => {
         held.release()
         await publishing
         const updateAdvertisement = vi.spyOn(camera._advertiser!, 'updateAdvertisement')
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(raised()).toBe(0)
         expect(updateAdvertisement).not.toHaveBeenCalled()
@@ -2061,7 +2062,7 @@ describe('Accessory', () => {
         expect(raised()).toBe(0)
         expect(save).not.toHaveBeenCalled()
         expect(camera._advertiser).toBeUndefined()
-        expect(vi.getTimerCount()).toBe(0)
+        expect(fakeTime.pending).toBe(0)
       })
 
       it('should reject the publish, with no advertiser and no server, where it adds a service with no characteristics, and publish once that is gone', async () => {
@@ -2122,7 +2123,7 @@ describe('Accessory', () => {
       function publishedWithSlowAdvertiser(): { updateAdvertisement: Mock } {
         // made after the timers were faked: the constructor already queues the first configuration update
         accessory = new Accessory(TEST_DISPLAY_NAME, TEST_UUID)
-        vi.advanceTimersByTime(1500)
+        fakeTime.advance(1500)
 
         const advertiser = {
           updateAdvertisement: vi.fn(),
@@ -2139,34 +2140,34 @@ describe('Accessory', () => {
       }
 
       afterEach(() => {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       })
 
       it('should not run when the change was made before destroy', async () => {
-        vi.useFakeTimers()
+        fakeTime.install()
         const advertiser = publishedWithSlowAdvertiser()
 
         accessory.addService(Service.Switch)
         const destroyed = accessory.destroy()
 
-        expect(() => vi.advanceTimersByTime(1500)).not.toThrow()
+        expect(() => fakeTime.advance(1500)).not.toThrow()
         expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
 
-        await vi.advanceTimersByTimeAsync(5000)
+        await fakeTime.advanceAsync(5000)
         await destroyed
       })
 
       it('should not run when the change was made while the goodbye is on its way', async () => {
-        vi.useFakeTimers()
+        fakeTime.install()
         const advertiser = publishedWithSlowAdvertiser()
 
         const destroyed = accessory.destroy()
         accessory.addService(Service.Switch)
 
-        expect(() => vi.advanceTimersByTime(1500)).not.toThrow()
+        expect(() => fakeTime.advance(1500)).not.toThrow()
         expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
 
-        await vi.advanceTimersByTimeAsync(5000)
+        await fakeTime.advanceAsync(5000)
         await destroyed
       })
     })
@@ -2192,7 +2193,7 @@ describe('Accessory', () => {
 
       afterEach(() => {
         ending.resolve()
-        vi.useRealTimers()
+        fakeTime.uninstall()
         vi.restoreAllMocks()
       })
 
@@ -2218,8 +2219,8 @@ describe('Accessory', () => {
       })
 
       it('should leave a publish begun meanwhile the advertiser it made, and announce a later change on it', async () => {
-        vi.useFakeTimers({
-          toFake: ['clearTimeout', 'setTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
 
         const ended = target._advertiser
@@ -2238,15 +2239,15 @@ describe('Accessory', () => {
 
         const announced = vi.spyOn(own!, 'updateAdvertisement')
         target.addService(Service.MotionSensor, 'Motion')
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(announced).toHaveBeenCalledOnce()
         expect(updateAdvertisement).not.toHaveBeenCalled()
       })
 
       it.each(['destroy', 'unpublish'] as const)('should run a configuration pass that comes due in the wait of %s over nothing, printing nothing', async (call) => {
-        vi.useFakeTimers({
-          toFake: ['clearTimeout', 'setTimeout'],
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
 
         const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -2255,7 +2256,7 @@ describe('Accessory', () => {
         const made = target[call]()
         const added = target.addService(Service.MotionSensor, 'Motion')
 
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(updateAdvertisement).not.toHaveBeenCalled()
         expect(error).not.toHaveBeenCalled()
@@ -2295,15 +2296,15 @@ describe('Accessory', () => {
 
     it.each(['destroy', 'unpublish'] as const)('should announce nothing and print no failure where a pass\'s own warning has a listener call %s', async (call) => {
       // The clock is faked before the accessories are made, as each arms a pass of its own.
-      vi.useFakeTimers({
-        toFake: ['clearTimeout', 'setTimeout'],
+      fakeTime.install({
+        fake: ['setTimeout'],
       })
       const bridge = new Bridge('Bridge', uuid.generate('taken off the network inside a pass'))
       const light = new Accessory('Light', uuid.generate('warned of inside a pass'))
       const on = light.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.On)
       bridge.addBridgedAccessory(light)
       await publish(bridge, username(54))
-      vi.advanceTimersByTime(1000)
+      fakeTime.advance(1000)
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const updateAdvertisement = vi.spyOn(bridge._advertiser!, 'updateAdvertisement')
       const record = bridge._accessoryInfo!
@@ -2316,7 +2317,7 @@ describe('Accessory', () => {
         })
         ;(on.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
         bridge.addService(Service.MotionSensor, 'Motion')
-        vi.advanceTimersByTime(1000)
+        fakeTime.advance(1000)
 
         expect(made).toBeDefined()
         expect(updateAdvertisement).not.toHaveBeenCalled()
@@ -2326,7 +2327,7 @@ describe('Accessory', () => {
         await made
       } finally {
         error.mockRestore()
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
@@ -2347,12 +2348,12 @@ describe('Accessory', () => {
             { aid: target.aid!, iid: characteristic.iid!, ev: true },
           ],
         }, done)
-        await vi.advanceTimersByTimeAsync(0)
+        await fakeTime.advanceAsync(0)
         expect(done).toHaveBeenCalled()
       }
 
       beforeEach(() => {
-        vi.useFakeTimers()
+        fakeTime.install()
 
         // made after the timers were faked: the constructors already queue the first configuration update
         bridge = new Bridge('TestBridge', uuid.generate('bridge with removed services'))
@@ -2361,7 +2362,7 @@ describe('Accessory', () => {
         on = switchService.getCharacteristic(Characteristic.On)
         lightOn = accessory.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.On)
         bridge.addBridgedAccessory(accessory)
-        vi.advanceTimersByTime(1500)
+        fakeTime.advance(1500)
 
         // a published bridge with one connected client, without the network
         server = new HAPServer(accessoryInfoUnpaired)
@@ -2385,7 +2386,7 @@ describe('Accessory', () => {
         // @ts-expect-error: private access
         server.httpServer.connections.delete(client)
         await bridge.unpublish()
-        vi.useRealTimers()
+        fakeTime.uninstall()
       })
 
       it('drops the registration for a removed service and tells its characteristic nobody listens anymore', async () => {
@@ -2396,7 +2397,7 @@ describe('Accessory', () => {
         expect([...registeredEvents]).toEqual([`${accessory.aid}.${on.iid}`, `${accessory.aid}.${lightOn.iid}`])
 
         accessory.removeService(switchService)
-        vi.advanceTimersByTime(1500) // the configuration update
+        fakeTime.advance(1500) // the configuration update
 
         expect([...registeredEvents]).toEqual([`${accessory.aid}.${lightOn.iid}`]) // the others are untouched
         expect(unsubscribed).toHaveBeenCalledTimes(1)
@@ -2406,7 +2407,7 @@ describe('Accessory', () => {
         await subscribe(accessory, on)
 
         switchService.removeCharacteristic(on)
-        vi.advanceTimersByTime(1500) // the configuration update
+        fakeTime.advance(1500) // the configuration update
 
         expect(registeredEvents.size).toBe(0)
       })
@@ -2418,7 +2419,7 @@ describe('Accessory', () => {
 
         accessory.removeService(switchService)
         accessory.addService(switchService)
-        vi.advanceTimersByTime(1500) // the configuration update
+        fakeTime.advance(1500) // the configuration update
 
         expect([...registeredEvents]).toEqual([`${accessory.aid}.${on.iid}`])
         expect(unsubscribed).not.toHaveBeenCalled()
@@ -2430,11 +2431,11 @@ describe('Accessory', () => {
         const iid = on.iid
 
         accessory.removeService(switchService)
-        vi.advanceTimersByTime(1500) // the configuration update
+        fakeTime.advance(1500) // the configuration update
         expect([...registeredEvents]).toEqual([`${accessory.aid}.${iid}`])
 
         const back = accessory.addService(Service.Switch, 'Switch').getCharacteristic(Characteristic.On)
-        vi.advanceTimersByTime(1500)
+        fakeTime.advance(1500)
         expect(back.iid).toBe(iid)
         expect([...registeredEvents]).toEqual([`${accessory.aid}.${iid}`])
       })
@@ -4273,7 +4274,7 @@ describe('Accessory', () => {
 
     describe('non-null assertions in accessory lookups', () => {
       it('slow read / timeout warning should not crash for unknown aid.iid in request', async () => {
-        vi.useFakeTimers()
+        fakeTime.install()
 
         try {
           // @ts-expect-error: private access
@@ -4290,21 +4291,21 @@ describe('Accessory', () => {
 
           // 3s slow read warning fires; without the fix this would throw on
           // `accessory!.getCharacteristicByIID(...)` or `characteristic!.displayName`.
-          vi.advanceTimersByTime(3000)
+          fakeTime.advance(3000)
           // 6s later the timeout warning fires and the response is emitted.
-          vi.advanceTimersByTime(6000)
+          fakeTime.advance(6000)
 
           await callbackPromise
           expect(callback).toHaveBeenCalledTimes(1)
           // unknown ids are skipped, so the response has no characteristics
           expect(callback.mock.calls[0][1].characteristics).toEqual([])
         } finally {
-          vi.useRealTimers()
+          fakeTime.uninstall()
         }
       })
 
       it('slow write / timeout warning should not crash for unknown aid.iid in request', async () => {
-        vi.useFakeTimers()
+        fakeTime.install()
 
         try {
           // @ts-expect-error: private access
@@ -4315,13 +4316,13 @@ describe('Accessory', () => {
             ],
           }, callback)
 
-          vi.advanceTimersByTime(3000)
-          vi.advanceTimersByTime(6000)
+          fakeTime.advance(3000)
+          fakeTime.advance(6000)
 
           await callbackPromise
           expect(callback).toHaveBeenCalledTimes(1)
         } finally {
-          vi.useRealTimers()
+          fakeTime.uninstall()
         }
       })
     })
@@ -5855,7 +5856,7 @@ describe('Accessory', () => {
 
     afterEach(() => {
       warn.mockRestore()
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     // A television of the name given, its access control's password setting on.
@@ -5883,8 +5884,8 @@ describe('Accessory', () => {
     })
 
     it('warns of a characteristic\'s unreadable writes at the first, and after it only once an hour has passed, counting every such write since', async () => {
-      vi.useFakeTimers({
-        toFake: ['Date'],
+      fakeTime.install({
+        fake: ['Date'],
       })
 
       const { accessory: watched, password } = television('Television')
@@ -5893,7 +5894,7 @@ describe('Accessory', () => {
 
       // At the first refusal, a millisecond on, a millisecond before the hour, at the hour, and with the clock set back to an hour before the first.
       for (const at of [0, 1, HOUR - 1, HOUR, -HOUR]) {
-        vi.setSystemTime(start + at)
+        fakeTime.setWall(start + at)
 
         expect(await hubWrite(watched, password, CUT_SHORT)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
       }

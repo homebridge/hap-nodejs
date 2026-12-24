@@ -11,6 +11,7 @@ import net from 'node:net'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import {
   DataStreamClient,
   encryptedFrame,
@@ -78,11 +79,11 @@ function identifiedSession(): TestSession {
 
 describe('DataStreamServer', () => {
   beforeEach(() => {
-    vi.useFakeTimers()
+    fakeTime.install()
   })
 
   afterEach(() => {
-    vi.useRealTimers()
+    fakeTime.uninstall()
     vi.restoreAllMocks()
   })
 
@@ -112,7 +113,7 @@ describe('DataStreamServer', () => {
     })
 
     it('should keep running when the listening server reports an error', async () => {
-      vi.useRealTimers()
+      fakeTime.uninstall()
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       try {
         const server = new DataStreamServer()
@@ -171,7 +172,7 @@ describe('DataStreamServer', () => {
 
   describe('destroy of a server which is still binding', () => {
     it('should answer every waiting session once with an error', async () => {
-      vi.useRealTimers()
+      fakeTime.uninstall()
       const server = new DataStreamServer()
       const first = vi.fn()
       const second = vi.fn()
@@ -205,7 +206,7 @@ describe('DataStreamServer', () => {
       // The server binds (state 1) with the first prepare waiting for its port. That session's connect timer runs out before the server listens, which
       // answers it, and the server begins to close (state 3).
       expect((server as any).state).toBe(1)
-      vi.advanceTimersByTime(10000)
+      fakeTime.advance(10000)
       expect((server as any).state).toBe(3)
       expect(first).toHaveBeenCalledExactlyOnceWith(new Error('The data stream session timed out before its controller connected.'))
 
@@ -221,7 +222,7 @@ describe('DataStreamServer', () => {
 
       // Nothing starts once the closing server closed.
       await closed
-      vi.advanceTimersByTime(10)
+      fakeTime.advance(10)
       expect((server as any).tcpServer).toBeUndefined()
       expect(callback).toHaveBeenCalledTimes(1)
     })
@@ -419,7 +420,7 @@ describe('DataStreamServer', () => {
       expect(socket.end).toHaveBeenCalledTimes(1)
       expect(socket.destroy).not.toHaveBeenCalled()
 
-      vi.advanceTimersByTime(5000)
+      fakeTime.advance(5000)
       expect(socket.destroy).toHaveBeenCalledTimes(1)
     })
 
@@ -429,7 +430,7 @@ describe('DataStreamServer', () => {
       connection.close()
       socket.emit('close')
 
-      vi.advanceTimersByTime(5000)
+      fakeTime.advance(5000)
       expect(socket.destroy).not.toHaveBeenCalled()
     })
 
@@ -448,7 +449,7 @@ describe('DataStreamServer', () => {
   describe('a drain wait', () => {
     // A wait that has nothing to wait for settles within a turn of the event loop, which a turn of the real timers measures.
     beforeEach(() => {
-      vi.useRealTimers()
+      fakeTime.uninstall()
     })
 
     it.each([
@@ -497,10 +498,10 @@ describe('DataStreamServer', () => {
     it('should end a connection that sends no hello at 10 seconds, not before', () => {
       const { socket } = setupSession()
 
-      vi.advanceTimersByTime(9999)
+      fakeTime.advance(9999)
       expect(socket.destroy).not.toHaveBeenCalled()
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
       expect(socket.destroy).toHaveBeenCalledTimes(1)
     })
 
@@ -508,9 +509,9 @@ describe('DataStreamServer', () => {
       const { socket } = setupSession()
 
       socket.emit('close')
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
-      vi.advanceTimersByTime(10000)
+      fakeTime.advance(10000)
       expect(socket.write).not.toHaveBeenCalled()
       expect(socket.end).not.toHaveBeenCalled()
     })
@@ -595,10 +596,10 @@ describe('DataStreamServer', () => {
 
       server.destroy()
       expect(server.preparedSessions).toHaveLength(0)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
 
       tcpServers[0].emit('close')
-      expect(() => vi.advanceTimersByTime(10000)).not.toThrow()
+      expect(() => fakeTime.advance(10000)).not.toThrow()
       expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
       expect(tcpServers).toHaveLength(1)
     })
@@ -616,7 +617,7 @@ describe('DataStreamServer', () => {
       expect(second).toHaveBeenCalledExactlyOnceWith(first.mock.calls[0][0])
       expect(prepare(server)).toHaveBeenCalledExactlyOnceWith(first.mock.calls[0][0])
       expect(server.preparedSessions).toHaveLength(0)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
       expect(tcpServers).toHaveLength(1)
     })
 
@@ -645,7 +646,7 @@ describe('DataStreamServer', () => {
       expect(() => server.prepareSession(verifiedConnection(), crypto.randomBytes(32), callback)).not.toThrow()
       expect(callback).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
       expect(server.preparedSessions).toHaveLength(0)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
       expect(tcpServers).toHaveLength(created)
     })
 
@@ -687,10 +688,10 @@ describe('DataStreamServer', () => {
       const callback = prepare(server)
       tcpServers[0].emit('close')
 
-      vi.advanceTimersByTime(9)
+      fakeTime.advance(9)
       expect(tcpServers).toHaveLength(1)
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
       expect(tcpServers).toHaveLength(2)
 
       tcpServers[1].address.mockReturnValue({ address: '0.0.0.0', family: 'IPv4', port: FAKE_SERVER_PORT + 1 })
@@ -702,10 +703,10 @@ describe('DataStreamServer', () => {
       const server = new DataStreamServer()
       const callback = prepare(server)
 
-      vi.advanceTimersByTime(9999)
+      fakeTime.advance(9999)
       expect(callback).not.toHaveBeenCalled()
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
       expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The data stream session timed out before its controller connected.'))
       expect((server as any).pendingBinds).toHaveLength(0)
       expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
@@ -726,14 +727,14 @@ describe('DataStreamServer', () => {
       expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
 
       const callback = prepare(server)
-      vi.advanceTimersByTime(10000)
+      fakeTime.advance(10000)
       expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The data stream session timed out before its controller connected.'))
 
       tcpServers[0].emit('close')
-      vi.advanceTimersByTime(10)
+      fakeTime.advance(10)
 
       expect(tcpServers).toHaveLength(1)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
       expect(callback).toHaveBeenCalledTimes(1)
     })
 
@@ -746,11 +747,11 @@ describe('DataStreamServer', () => {
       tcpServers[0].emit('close')
 
       // The first server's close arms the restart, and a prepare before the restart comes due starts a server at once, which the restart then leaves alone.
-      vi.advanceTimersByTime(5)
+      fakeTime.advance(5)
       const later = prepare(server)
       expect(tcpServers).toHaveLength(2)
 
-      vi.advanceTimersByTime(5)
+      fakeTime.advance(5)
       expect(tcpServers).toHaveLength(2)
 
       tcpServers[1].address.mockReturnValue({ address: '0.0.0.0', family: 'IPv4', port: FAKE_SERVER_PORT + 1 })
@@ -771,7 +772,7 @@ describe('DataStreamServer', () => {
       expect(again).toHaveBeenCalledExactlyOnceWith(new Error('The data stream server was destroyed.'))
       expect(server.preparedSessions).toHaveLength(0)
       expect((server as any).pendingBinds).toHaveLength(0)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('should answer a prepare still waiting for the port once with the HAP-closed error when its HAP connection closes, and close the binding TCP server', () => {
@@ -788,7 +789,7 @@ describe('DataStreamServer', () => {
 
       expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The HAP connection of the data stream session closed before its controller connected.'))
       expect(server.preparedSessions).toHaveLength(0)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
       expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
     })
 
@@ -804,7 +805,7 @@ describe('DataStreamServer', () => {
 
       expect(callback).toHaveBeenCalledTimes(1)
       expect(server.preparedSessions).toHaveLength(0)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
       expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
     })
 
@@ -825,7 +826,7 @@ describe('DataStreamServer', () => {
       socket.emit('close')
 
       expect(tcpServers[0].close).toHaveBeenCalledTimes(1)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('should leave an unidentified connection standing when a HAP connection closes while another session is prepared', () => {
@@ -873,10 +874,10 @@ describe('DataStreamServer', () => {
       expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The HAP connection of the data stream session closed before its controller connected.'))
 
       tcpServers[0].emit('close')
-      vi.advanceTimersByTime(10)
+      fakeTime.advance(10)
 
       expect(tcpServers).toHaveLength(1)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
       expect(callback).toHaveBeenCalledTimes(1)
     })
 
@@ -888,14 +889,14 @@ describe('DataStreamServer', () => {
       const callback = prepare(server, hapConnection)
 
       tcpServers[0].emit('close')
-      vi.advanceTimersByTime(5)
+      fakeTime.advance(5)
       hapConnection.emit(HAPConnectionEvent.CLOSED)
       expect(callback).toHaveBeenCalledExactlyOnceWith(new Error('The HAP connection of the data stream session closed before its controller connected.'))
 
-      vi.advanceTimersByTime(5)
+      fakeTime.advance(5)
 
       expect(tcpServers).toHaveLength(1)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
       expect(callback).toHaveBeenCalledTimes(1)
     })
 
@@ -904,7 +905,7 @@ describe('DataStreamServer', () => {
         'its timeout',
         (server: DataStreamServer, hapConnection: HAPConnection): void => {
           prepare(server, hapConnection)
-          vi.advanceTimersByTime(10000)
+          fakeTime.advance(10000)
         },
       ],
       [
@@ -1070,7 +1071,7 @@ describe('DataStreamServer', () => {
 
       expect(() => session.connection.sendResponse('control', 'hello', 1)).toThrow(HDSConnectionError)
       expect(() => session.connection.sendRequest('dataSend', 'open', {}, callback)).toThrow('not identified yet')
-      vi.advanceTimersByTime(11000)
+      fakeTime.advance(11000)
       expect(callback).not.toHaveBeenCalled()
     })
 
@@ -1085,7 +1086,7 @@ describe('DataStreamServer', () => {
       })
       session.connection.sendRequest('dataSend', 'open', {}, callback)
 
-      expect(() => vi.advanceTimersByTime(10001)).not.toThrow()
+      expect(() => fakeTime.advance(10001)).not.toThrow()
       expect(callback).toHaveBeenCalledTimes(1)
     })
 
@@ -1102,18 +1103,18 @@ describe('DataStreamServer', () => {
 
       expect(callback).toHaveBeenCalledTimes(1)
       expect(callback.mock.calls[0][0]).toBeInstanceOf(Error)
-      vi.advanceTimersByTime(11000)
+      fakeTime.advance(11000)
       expect(callback).toHaveBeenCalledTimes(1)
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('should stop waiting for the hello message when the socket closes', () => {
       const session = setupSession()
-      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      expect(fakeTime.pending).toBeGreaterThan(0)
 
       session.socket.emit('close')
 
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('should only throw, and not time out later, for a request on a closing connection', () => {
@@ -1122,7 +1123,7 @@ describe('DataStreamServer', () => {
       const callback = vi.fn()
 
       expect(() => session.connection.sendRequest('dataSend', 'open', {}, callback)).toThrow('closing/closed socket')
-      vi.advanceTimersByTime(11000)
+      fakeTime.advance(11000)
 
       expect(callback).not.toHaveBeenCalled()
       // @ts-expect-error: private property access
@@ -1139,7 +1140,7 @@ describe('DataStreamServer', () => {
         data: Buffer.alloc(0x100000),
       }, callback))
         .toThrow('larger than the maximum')
-      vi.advanceTimersByTime(11000)
+      fakeTime.advance(11000)
 
       expect(callback).not.toHaveBeenCalled()
       expect(session.socket.end).not.toHaveBeenCalled() // the timeout would have closed the connection
@@ -1385,7 +1386,7 @@ describe('DataStreamServer', () => {
 
       expect(header).toMatchObject({ protocol: 'test', request: 'ping' })
       expect(handler).toHaveBeenCalledExactlyOnceWith(undefined, HDSStatus.SUCCESS, { value: 2 })
-      expect(vi.getTimerCount()).toBe(0)
+      expect(fakeTime.pending).toBe(0)
     })
 
     it('should end the socket at a request unanswered for 10 seconds and tell its handler of the timeout', () => {
@@ -1394,11 +1395,11 @@ describe('DataStreamServer', () => {
 
       session.connection.sendRequest('test', 'ping', {}, handler)
 
-      vi.advanceTimersByTime(9999)
+      fakeTime.advance(9999)
       expect(session.socket.end).not.toHaveBeenCalled()
       expect(handler).not.toHaveBeenCalled()
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
       expect(session.socket.end).toHaveBeenCalledTimes(1)
       expect(handler).toHaveBeenCalledExactlyOnceWith(new Error('timeout'), undefined, {})
     })
@@ -1591,7 +1592,7 @@ describe('DataStreamServer', () => {
         throw new Error('The handler rejected.')
       })
       session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'fail', id: 7 })))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(session.socket.write).toHaveBeenCalledTimes(2) // the hello response and the answer
       expect(sentFrame(session, 1)).toEqual({
@@ -1619,7 +1620,7 @@ describe('DataStreamServer', () => {
         },
       })
       session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'fail', id: 7 })))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(session.socket.write).toHaveBeenCalledTimes(2) // the hello response and the answer
       expect(sentFrame(session, 1)).toEqual({
@@ -1654,7 +1655,7 @@ describe('DataStreamServer', () => {
       })
       session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'global', id: 7 })))
       session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'local', request: 'own', id: 8 })))
-      await vi.advanceTimersByTimeAsync(0)
+      await fakeTime.advanceAsync(0)
 
       expect(session.socket.write).toHaveBeenCalledTimes(3) // the hello response and each handler's own answer
       expect(sentFrame(session, 1).header).toEqual({
