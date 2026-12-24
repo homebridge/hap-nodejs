@@ -92,3 +92,15 @@ export enum HAPMimeTypes {
   HAP_JSON = 'application/hap+json',
   IMAGE_JPEG = 'image/jpeg',
 }
+
+/**
+ * The time a characteristic's handler may take before it is reported as slow, in milliseconds.
+ * @private
+ */
+export const CHARACTERISTIC_TIMEOUT_WARNING = 3000
+
+/**
+ * The time after {@link CHARACTERISTIC_TIMEOUT_WARNING} at which a request whose handler is still running is answered as timed out, in milliseconds.
+ * @private
+ */
+export const CHARACTERISTIC_TIMEOUT_AFTER_WARNING = 6000

@@ -50,6 +50,7 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
 
+import { CHARACTERISTIC_TIMEOUT_AFTER_WARNING, CHARACTERISTIC_TIMEOUT_WARNING } from '../internal-types.js'
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -93,8 +94,6 @@ import { once } from './util/once.js'
 import { callDelegate, callFactoryReset } from './util/promise-utils.js'
 import { RepeatedWarning } from './util/repeatedWarning.js'
 import {
-  CHARACTERISTIC_TIMEOUT_AFTER_WARNING,
-  CHARACTERISTIC_TIMEOUT_WARNING,
   extractHAPStatusFromError,
   formatOutgoingCharacteristicValue,
 } from './util/request-util.js'
