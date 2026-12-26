@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { parseHTTPResponse } from './httpResponse.js'
 
@@ -115,17 +116,19 @@ describe('parseHTTPResponse', () => {
     })
   })
 
-  it.each([
+  for (const [statusCode, reason] of [
     [100, 'Continue'],
     [304, 'Not Modified'],
-  ])('reads no body for a %i, a Content-Length notwithstanding', (statusCode, reason) => {
-    const head = message(`HTTP/1.1 ${statusCode} ${reason}`, 'Content-Length: 5', '', '')
-    const after = Buffer.from('Hello')
-    const parsed = parseHTTPResponse(Buffer.concat([head, after]))
+  ]) {
+    it(`reads no body for a ${statusCode}, a Content-Length notwithstanding`, () => {
+      const head = message(`HTTP/1.1 ${statusCode} ${reason}`, 'Content-Length: 5', '', '')
+      const after = Buffer.from('Hello')
+      const parsed = parseHTTPResponse(Buffer.concat([head, after]))
 
-    expect(parsed?.length).toBe(head.length)
-    expect(parsed?.response.body).toEqual(Buffer.alloc(0))
-  })
+      expect(parsed?.length).toBe(head.length)
+      expect(parsed?.response.body).toEqual(Buffer.alloc(0))
+    })
+  }
 
   it('reads a chunked body chunk by chunk, its framing field in any case, each extension ignored and the trailer section dropped', () => {
     expect(parseHTTPResponse(SEVERAL_CHUNKS)).toEqual({
@@ -151,23 +154,27 @@ describe('parseHTTPResponse', () => {
     expect(parsed?.response.headers).toEqual({ 'X-Test': 'last', 'x-test': 'lower', 'Content-Length': '0' })
   })
 
-  it.each(RESPONSES)('reads undefined for every prefix of %s until its last byte', (_name, response) => {
-    const prefixes = Array.from({ length: response.length }, (_, end) => parseHTTPResponse(response.subarray(0, end)))
+  for (const [name, response] of RESPONSES) {
+    it(`reads undefined for every prefix of ${name} until its last byte`, () => {
+      const prefixes = Array.from({ length: response.length }, (_, end) => parseHTTPResponse(response.subarray(0, end)))
 
-    expect(prefixes.findIndex(parsed => parsed !== undefined)).toBe(-1)
-    expect(parseHTTPResponse(response)?.length).toBe(response.length)
-  })
+      expect(prefixes.findIndex(parsed => parsed !== undefined)).toBe(-1)
+      expect(parseHTTPResponse(response)?.length).toBe(response.length)
+    })
+  }
 
-  it.each(RESPONSES)('leaves the bytes after %s out of its length', (_name, response) => {
-    const received = Buffer.concat([response, EVENT])
-    const parsed = parseHTTPResponse(received)
+  for (const [name, response] of RESPONSES) {
+    it(`leaves the bytes after ${name} out of its length`, () => {
+      const received = Buffer.concat([response, EVENT])
+      const parsed = parseHTTPResponse(received)
 
-    expect(parsed).toEqual(parseHTTPResponse(response))
-    expect(received.subarray(parsed?.length)).toEqual(EVENT)
-  })
+      expect(parsed).toEqual(parseHTTPResponse(response))
+      expect(received.subarray(parsed?.length)).toEqual(EVENT)
+    })
+  }
 
   // Each row is a message's text, read as latin1, and the reason its error names.
-  it.each([
+  for (const [name, text, reason] of [
     ['a status line of another protocol', 'EVENT/1.0 200 OK\r\n\r\n', 'the status line "EVENT/1.0 200 OK" is malformed'],
     ['a status code out of range', 'HTTP/1.1 600 Unknown\r\n\r\n', 'the status line "HTTP/1.1 600 Unknown" is malformed'],
     ['a field line with no colon', 'HTTP/1.1 200 OK\r\nContent-Length 0\r\n\r\n', 'the field line "Content-Length 0" is malformed'],
@@ -180,10 +187,12 @@ describe('parseHTTPResponse', () => {
       'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nHello',
       'the body is framed by neither a chunked Transfer-Encoding nor a Content-Length',
     ],
-  ])('throws on %s', (_name, text, reason) => {
-    const data = Buffer.from(text, 'latin1')
+  ]) {
+    it(`throws on ${name}`, () => {
+      const data = Buffer.from(text, 'latin1')
 
-    expect(() => parseHTTPResponse(data)).toThrow(TypeError)
-    expect(() => parseHTTPResponse(data)).toThrow(`Failed to parse HTTP response: ${reason}.`)
-  })
+      expect(() => parseHTTPResponse(data)).toThrow(TypeError)
+      expect(() => parseHTTPResponse(data)).toThrow(`Failed to parse HTTP response: ${reason}.`)
+    })
+  }
 })

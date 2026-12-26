@@ -3,8 +3,9 @@ import type { StreamTierMedium, TierFrame } from '../StreamingOptions.js'
 import type { Mp4StreamAudioTrack, Mp4StreamConsumer, Mp4StreamSample, Mp4StreamTracks, Mp4StreamVideoTrack } from './Mp4StreamReader.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   avcC,
@@ -479,7 +480,7 @@ describe('mp4StreamReader', () => {
         expect(handedOf(chunks, [after])).toEqual(expected)
       }
     }
-  }, 30000)
+  })
 
   it('reads a stream with no Opus track as picture alone and hands on a stream with no video track with the tracks it has, failing neither, and leaves '
     + 'the refusal of a stream that lacks a track to its consumer', () => {
@@ -1375,7 +1376,7 @@ describe('the live path\'s frames', () => {
       expect(reasons).toEqual([])
       expect(frames).toEqual(whole)
     }
-  }, 30000)
+  })
 
   it('writes a fragment\'s three video samples beside its audio run to a video reader, and its Opus samples alone to an audio reader', () => {
     const opus = [
@@ -1878,7 +1879,7 @@ describe('the live path\'s frames', () => {
   ))
   const limitReason = 'An MP4 fragment holds more samples of a track than the 4096 its reader takes from one fragment.'
 
-  it.each([
+  for (const [what, medium, chunks, reason] of [
     [
       'a fragment before any initialization segment',
       'video',
@@ -2011,19 +2012,20 @@ describe('the live path\'s frames', () => {
       ],
       limitReason,
     ],
-  ] as [string, StreamTierMedium, Buffer[], string][])('fails the stream once for %s, throwing nothing and ignoring every later chunk', (_name, medium, chunks,
-    reason) => {
-    const { frames, reader, reasons } = readFrames(medium, ...chunks)
+  ] as [string, StreamTierMedium, Buffer[], string][]) {
+    it(`fails the stream once for ${what}, throwing nothing and ignoring every later chunk`, () => {
+      const { frames, reader, reasons } = readFrames(medium, ...chunks)
 
-    expect(() => {
-      reader.write(INITIALIZATION)
-      reader.write(videoFragment(0n, picture(HEVC[0].slice(3), true)))
-      reader.discontinuity()
-      reader.write(videoFragment(0n, picture(HEVC[0].slice(3), true)))
-    }).not.toThrow()
-    expect(reasons).toEqual([reason])
-    expect(frames).toEqual([])
-  })
+      expect(() => {
+        reader.write(INITIALIZATION)
+        reader.write(videoFragment(0n, picture(HEVC[0].slice(3), true)))
+        reader.discontinuity()
+        reader.write(videoFragment(0n, picture(HEVC[0].slice(3), true)))
+      }).not.toThrow()
+      expect(reasons).toEqual([reason])
+      expect(frames).toEqual([])
+    })
+  }
 
   it('times frames by decode times of both tfdt versions and their composition offsets, a run with no tfdt continuing from the last, and from zero after a '
     + 'discontinuity', () => {

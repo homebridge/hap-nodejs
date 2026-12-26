@@ -1,6 +1,7 @@
 import { getEventListeners } from 'node:events'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { onAbort } from './onAbort.js'
 

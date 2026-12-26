@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 // we just test that we can import index e.g. without any cyclic imports
 import { HAPLibraryVersion } from './index.js'

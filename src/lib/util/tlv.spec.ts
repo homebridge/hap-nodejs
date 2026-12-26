@@ -1,7 +1,9 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import {
   decode,
   decodeCanonicalBase64,
@@ -305,18 +307,22 @@ describe('tlv', () => {
   })
 
   describe('decodeCanonicalBase64', () => {
-    it.each([
+    for (const { name, value, hex } of [
       { name: 'the empty value', value: '', hex: '' },
       { name: 'a value that ends on a whole group', value: 'AQEA', hex: '010100' },
       { name: 'a value that ends on padding and holds no whole TLV8 item', value: '/w==', hex: 'ff' },
-    ])('the base64 decoder answers the bytes of $name', ({ value, hex }) => {
-      expect(decodeCanonicalBase64(value).toString('hex')).toBe(hex)
-    })
+    ]) {
+      it(`the base64 decoder answers the bytes of ${titleValue(name)}`, () => {
+        expect(decodeCanonicalBase64(value).toString('hex')).toBe(hex)
+      })
+    }
 
-    it.each(NOT_CANONICAL)('the base64 decoder refuses $name with a type error that quotes none of the value', ({ value }) => {
-      expect(() => decodeCanonicalBase64(value)).toThrow(TypeError)
-      expect(() => decodeCanonicalBase64(value)).toThrow(NOT_CANONICAL_SENTENCE)
-    })
+    for (const { name, value } of NOT_CANONICAL) {
+      it(`the base64 decoder refuses ${name} with a type error that quotes none of the value`, () => {
+        expect(() => decodeCanonicalBase64(value)).toThrow(TypeError)
+        expect(() => decodeCanonicalBase64(value)).toThrow(NOT_CANONICAL_SENTENCE)
+      })
+    }
   })
 
   describe('padUIntLE', () => {
@@ -325,26 +331,30 @@ describe('tlv', () => {
       expect(() => padUIntLE(Buffer.alloc(0), 4)).toThrow('An integer takes at least 1 byte, but its value is empty.')
     })
 
-    it.each([
+    for (const { length, value, padded } of [
       { length: 1, value: '7f', padded: '7f000000' },
       { length: 2, value: '017f', padded: '017f0000' },
       { length: 3, value: '01027f', padded: '01027f00' },
-    ])('answers a value of $length of its 4 bytes with the missing high bytes zero, the value as it was', ({ value, padded }) => {
-      const buffer = Buffer.from(value, 'hex')
+    ]) {
+      it(`answers a value of ${length} of its 4 bytes with the missing high bytes zero, the value as it was`, () => {
+        const buffer = Buffer.from(value, 'hex')
 
-      expect(padUIntLE(buffer, 4).toString('hex')).toBe(padded)
-      expect(buffer.toString('hex')).toBe(value)
-    })
+        expect(padUIntLE(buffer, 4).toString('hex')).toBe(padded)
+        expect(buffer.toString('hex')).toBe(value)
+      })
+    }
 
-    it.each([
+    for (const { name, value } of [
       { name: 'the width', value: '0102037f' },
       { name: 'more than the width', value: '01020304057f' },
-    ])('answers a value of $name as the same buffer', ({ value }) => {
-      const buffer = Buffer.from(value, 'hex')
+    ]) {
+      it(`answers a value of ${name} as the same buffer`, () => {
+        const buffer = Buffer.from(value, 'hex')
 
-      expect(padUIntLE(buffer, 4)).toBe(buffer)
-      expect(buffer.toString('hex')).toBe(value)
-    })
+        expect(padUIntLE(buffer, 4)).toBe(buffer)
+        expect(buffer.toString('hex')).toBe(value)
+      })
+    }
   })
 
   describe('buffer', () => {
@@ -379,30 +389,36 @@ describe('tlv', () => {
       expect(readVariableUIntLE(buffer64)).toBe(input64)
     })
 
-    it.each([
+    for (const { width, value, expected } of [
       { width: 3, value: '010203', expected: 0x030201 },
       { width: 5, value: '0102030405', expected: 0x0504030201 },
       { width: 6, value: '010203040506', expected: 0x060504030201 },
       { width: 7, value: '01020304050607', expected: 0x07060504030201 },
-    ])('readVariableUIntLE reads an integer of $width bytes, a width writeVariableUIntLE never writes', ({ value, expected }) => {
-      expect(readVariableUIntLE(Buffer.from(value, 'hex'))).toBe(expected)
-    })
+    ]) {
+      it(`readVariableUIntLE reads an integer of ${width} bytes, a width writeVariableUIntLE never writes`, () => {
+        expect(readVariableUIntLE(Buffer.from(value, 'hex'))).toBe(expected)
+      })
+    }
 
-    it.each([0, 9])('readVariableUIntLE refuses a value of %d bytes', (length) => {
-      expect(() => readVariableUIntLE(Buffer.alloc(length))).toThrow(`Can't read uint LE with length ${length}`)
-    })
+    for (const length of [0, 9]) {
+      it(`readVariableUIntLE refuses a value of ${length} bytes`, () => {
+        expect(() => readVariableUIntLE(Buffer.alloc(length))).toThrow(`Can't read uint LE with length ${length}`)
+      })
+    }
 
     // A list's length is its number of entries, which reads as a width unless the entries themselves are refused.
-    it.each([2, 3, 8, 9])('readVariableUIntLE refuses an entry repeated %d times, which decodes as a list of values', (length) => {
-      const entries = decodeWithLists(encode(1, Array.from<number>({ length }).fill(1)))[1]
+    for (const length of [2, 3, 8, 9]) {
+      it(`readVariableUIntLE refuses an entry repeated ${length} times, which decodes as a list of values`, () => {
+        const entries = decodeWithLists(encode(1, Array.from<number>({ length }).fill(1)))[1]
 
-      expect(entries).toHaveLength(length)
-      expect(() => readVariableUIntLE(entries as Buffer)).toThrow()
-    })
+        expect(entries).toHaveLength(length)
+        expect(() => readVariableUIntLE(entries as Buffer)).toThrow()
+      })
+    }
   })
 
   describe('bigint', () => {
-    it.each([
+    for (const [name, value, hex] of [
       ['0', 0n, '0000000000000000'],
       ['1', 1n, '0100000000000000'],
       ['255', 255n, 'ff00000000000000'],
@@ -412,10 +428,12 @@ describe('tlv', () => {
       ['2^53 + 1', 2n ** 53n + 1n, '0100000000002000'],
       ['2^63', 2n ** 63n, '0000000000000080'],
       ['2^64 - 1', 2n ** 64n - 1n, 'ffffffffffffffff'],
-    ])('writeBigUInt64LE and readBigUInt64LE round-trip %s exactly', (_, value, hex) => {
-      expect(writeBigUInt64LE(value).toString('hex')).toBe(hex)
-      expect(readBigUInt64LE(Buffer.from(hex, 'hex'))).toBe(value)
-    })
+    ] as [string, bigint, string][]) {
+      it(`writeBigUInt64LE and readBigUInt64LE round-trip ${name} exactly`, () => {
+        expect(writeBigUInt64LE(value).toString('hex')).toBe(hex)
+        expect(readBigUInt64LE(Buffer.from(hex, 'hex'))).toBe(value)
+      })
+    }
 
     it('readBigUInt64LE reads 2^53 + 1 exactly, where readUInt64LE rounds it to 2^53', () => {
       const buffer = Buffer.from('0100000000002000', 'hex')

@@ -4,8 +4,9 @@ import type { StreamTierMedium } from '../StreamingOptions.js'
 import type { BufferedSample } from './CameraBuffer.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   prft,

@@ -1,6 +1,7 @@
 import os from 'node:os'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { findLoopbackAddress } from './net-utils.js'
 

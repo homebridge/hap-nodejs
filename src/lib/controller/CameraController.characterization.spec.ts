@@ -3,8 +3,9 @@ import type { HAPConnection } from '../util/eventedhttp.js'
 import type { CameraControllerLegacyOptions, CameraControllerOptions, CameraControllerServiceMap, CameraControllerState, PrepareStreamCallback } from './index.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   buildMockConnection,
@@ -1232,7 +1233,7 @@ describe('camera controller characterization', () => {
       }
     }
 
-    it.each([
+    for (const { label, streamManagements, active } of [
       {
         label: 'absent',
         streamManagements: undefined,
@@ -1258,19 +1259,21 @@ describe('camera controller characterization', () => {
         ],
         active: [true, false],
       },
-    ])('restores the operating mode and the selected configuration of a stored state whose stream managements are $label', ({ streamManagements, active }) => {
-      const { state, warnings } = restoredOver({
-        ...storedState(),
-        streamManagements,
+    ]) {
+      it(`restores the operating mode and the selected configuration of a stored state whose stream managements are ${label}`, () => {
+        const { state, warnings } = restoredOver({
+          ...storedState(),
+          streamManagements,
+        })
+
+        expect(warnings).toEqual([])
+        expect(state.operatingMode!.homeKitCameraActive).toBe(false)
+        expect(state.recordingManagement!.selectedConfiguration).toBe(SELECTED_CONFIGURATION)
+        expect(state.streamManagements.map(stream => stream.active)).toEqual(active)
       })
+    }
 
-      expect(warnings).toEqual([])
-      expect(state.operatingMode!.homeKitCameraActive).toBe(false)
-      expect(state.recordingManagement!.selectedConfiguration).toBe(SELECTED_CONFIGURATION)
-      expect(state.streamManagements.map(stream => stream.active)).toEqual(active)
-    })
-
-    it.each([
+    for (const { label, change } of [
       {
         label: 'is absent',
         change: () => undefined,
@@ -1291,20 +1294,22 @@ describe('camera controller characterization', () => {
         label: 'holds a number as its hash',
         change: () => ({ algorithm: 'sha256', hash: 256 }),
       },
-    ])('restores the operating mode and drops the selected configuration of a stored state whose configuration hash $label', ({ change }) => {
-      const stored = storedState()
-      const { state, warnings } = restoredOver({
-        ...stored,
-        recordingManagement: {
-          ...stored.recordingManagement!,
-          configurationHash: change(stored.recordingManagement!.configurationHash.hash),
-        },
-      })
+    ]) {
+      it(`restores the operating mode and drops the selected configuration of a stored state whose configuration hash ${label}`, () => {
+        const stored = storedState()
+        const { state, warnings } = restoredOver({
+          ...stored,
+          recordingManagement: {
+            ...stored.recordingManagement!,
+            configurationHash: change(stored.recordingManagement!.configurationHash.hash),
+          },
+        })
 
-      expect(warnings).toEqual([])
-      expect(state.operatingMode!.homeKitCameraActive).toBe(false)
-      expect(state.recordingManagement!.selectedConfiguration).toBeUndefined()
-    })
+        expect(warnings).toEqual([])
+        expect(state.operatingMode!.homeKitCameraActive).toBe(false)
+        expect(state.recordingManagement!.selectedConfiguration).toBeUndefined()
+      })
+    }
 
     // A write of this text is refused as one that is not canonical base64, and a restore reads it as it was stored.
     it('restores a stored selected configuration in base64 without its padding, its recording left on', () => {
@@ -1567,7 +1572,7 @@ describe('camera controller characterization', () => {
   })
 
   describe('delegate failures', () => {
-    // The listener collects each rejection no handler takes during a row, any of which would end a Homebridge process, and Vitest reports none of them while it stands.
+    // The listener collects each rejection no handler takes during a row, any of which would end a Homebridge process.
     const unhandled: unknown[] = []
     const collect = (reason: unknown): void => {
       unhandled.push(reason)

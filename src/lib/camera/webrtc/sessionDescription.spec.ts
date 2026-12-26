@@ -1,6 +1,8 @@
 import type { VideoStreamTier } from '../capabilities/streamTiers.js'
 
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect } from 'vitest'
 import { SessionDescription } from 'werift'
 
 import { CameraVideoQuality } from '../capabilities/streamTiers.js'

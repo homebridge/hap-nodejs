@@ -1,7 +1,9 @@
 import type { CameraBufferRecordingOptions, CameraCapabilitiesOptions, CameraControllerOptions } from '../controller/index.js'
 import type { CameraTierUse, CameraVideoSensor, CameraVideoTier, CameraVideoTierOptions, MultiTierStreamingOptions } from './StreamingOptions.js'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import {
   capabilitiesCameraOptions,
@@ -13,6 +15,7 @@ import {
   videoSensor,
 } from '../../test-utils/cameraFixtures.js'
 import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { Characteristic } from '../Characteristic.js'
 import { CameraController, DoorbellController } from '../controller/index.js'
 import * as uuid from '../util/uuid.js'
@@ -1193,31 +1196,30 @@ describe('multi-tier streaming options', () => {
     ))
   })
 
-  it.each(SOUND_CASES)('settles on its tier set the source and the sound tier of a sensor that $name', ({ audioSource, read, recording, sensors, soundTierId }) => {
-    const { tierSets } = validateVideoSensors(sensors, idleStreaming(), false, recording)
+  for (const { name, audioSource, read, recording, sensors, soundTierId } of SOUND_CASES) {
+    it(`settles on its tier set the source and the sound tier of a sensor that ${titleValue(name)}`, () => {
+      const { tierSets } = validateVideoSensors(sensors, idleStreaming(), false, recording)
 
-    expect({ audioSource: tierSets[read].audioSource, soundTierId: tierSets[read].soundTierId }).toEqual({ audioSource, soundTierId })
-  })
+      expect({ audioSource: tierSets[read].audioSource, soundTierId: tierSets[read].soundTierId }).toEqual({ audioSource, soundTierId })
+    })
+  }
 
-  it.each(SOUND_CASES)('freezes on each settled entry of a sensor that $name whether its stream must carry the sensor\'s sound', ({
-    read,
-    recording,
-    sensors,
-    sounding,
-  }) => {
-    const { tiers } = validateVideoSensors(sensors, idleStreaming(), false, recording).tierSets[read]
-    const entries = Array.from(tiers.values(), entry => ({
-      frozen: Object.isFrozen(entry),
-      sound: entry.sound,
-      tierId: entry.id,
-    }))
+  for (const { name, read, recording, sensors, sounding } of SOUND_CASES) {
+    it(`freezes on each settled entry of a sensor that ${titleValue(name)} whether its stream must carry the sensor's sound`, () => {
+      const { tiers } = validateVideoSensors(sensors, idleStreaming(), false, recording).tierSets[read]
+      const entries = Array.from(tiers.values(), entry => ({
+        frozen: Object.isFrozen(entry),
+        sound: entry.sound,
+        tierId: entry.id,
+      }))
 
-    expect(entries).toEqual(Array.from(tiers.keys(), tierId => ({
-      frozen: true,
-      sound: sounding.includes(tierId),
-      tierId,
-    })))
-  })
+      expect(entries).toEqual(Array.from(tiers.keys(), tierId => ({
+        frozen: true,
+        sound: sounding.includes(tierId),
+        tierId,
+      })))
+    })
+  }
 
   it('writes a debug line and no warning for fewer than three video tiers, and throws it under strict', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')

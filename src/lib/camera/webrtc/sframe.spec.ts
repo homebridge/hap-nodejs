@@ -3,8 +3,9 @@ import type { SFrameStreamKeys, SFrameSuite } from './sframe.js'
 
 import { Buffer } from 'node:buffer'
 import { randomBytes } from 'node:crypto'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { openSFrameReference, SFRAME_VECTORS } from '../../../test-utils/sframeVectors.js'
 import {

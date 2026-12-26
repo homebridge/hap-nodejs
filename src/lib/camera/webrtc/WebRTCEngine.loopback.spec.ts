@@ -3,23 +3,38 @@ import type * as werift from 'werift'
 import type { RTCPeerConnection } from 'werift'
 
 import type { KeepingSink } from '../../../test-utils/talkbackSink.js'
-import type { LoopbackConnections } from '../../../test-utils/webRTCEngineFixtures.js'
 import type { AccessoryInformation, CameraWebRTCStreamManagement } from '../../definitions/index.js'
-import type * as packetRules from '../rtp/packetRules.js'
 import type { TierStream } from '../StreamingOptions.js'
 import type { WebRTCOffer, WebRTCOfferRequest } from '../WebRTCStreamManagement.js'
 
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 import { H265RtpPayload } from 'werift'
 
+import { CameraController, Characteristic, Service } from '../../../index.js'
+import {
+  disposedOf,
+  endsOf,
+  FIRST_VIDEO_SENSOR,
+  handPublishedContext,
+  NUMBERED_ACCESSORY_UUID,
+  pendingStart,
+  scriptedTierDelegate,
+  SECOND_VIDEO_SENSOR,
+  signalOf,
+  streamsOf,
+  twoSensorCameraOptions,
+} from '../../../test-utils/cameraFixtures.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { withParameterSets, writeTierFrame } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { until } from '../../../test-utils/settle.js'
 import { openSFrameReference } from '../../../test-utils/sframeVectors.js'
+import { connections } from '../../../test-utils/shims/weriftLoader.js'
 import { keepingSink } from '../../../test-utils/talkbackSink.js'
 import { picture, realTimePause, SENSOR_UUID, ssrcsOf, STREAM_TIERS } from '../../../test-utils/webRTCEngineFixtures.js'
 import { TierBuffer } from '../buffer/CameraBuffer.js'
@@ -41,28 +56,8 @@ import { BETTER_VOICE, DEPENDABLE_VOICE } from './voice/ViewerVoice.js'
 import { WebRTCEngine } from './WebRTCEngine.js'
 import { loadWerift } from './werift.js'
 
-/* The suite's setup file imports the definitions, whose graph imports the engine's module through the camera controller, though nothing builds an engine
- * there. The engine and its loader stand evaluated before this file's mocks are in place. The module registry is reset first, which is why this file's imports
- * evaluate the engine over the mocked loader and the recorded draw.
- */
-vi.hoisted(() => vi.resetModules())
-
-// Every connection the mocked loader's class makes, the engine's and the far end's, in the order made.
-const connections = vi.hoisted((): LoopbackConnections => ({ configs: [], peers: [] }))
+// Every connection made through the stand-in for werift's loader, the engine's and the far end's, in the order made, each with its transports on 127.0.0.1.
 const { peers } = connections
-
-// The engine reaches werift through its one loader, mocked here to bind the loopback interface alone, and every socket of both ends stands on 127.0.0.1.
-vi.mock('./werift.js', async () => {
-  const { loopbackLoader } = await import('../../../test-utils/webRTCEngineFixtures.js')
-
-  return loopbackLoader(connections)
-})
-
-vi.mock('../rtp/packetRules.js', async (importOriginal) => {
-  const { recordedDraw } = await import('../../../test-utils/webRTCEngineFixtures.js')
-
-  return recordedDraw(await importOriginal<typeof packetRules>())
-})
 
 // The identifier the offer gives the RID header extension in every section, after the MID's.
 const RID_EXTENSION = 4
@@ -84,8 +79,9 @@ interface Loopback {
   streamOf: (tierId: number) => TierStream
 }
 
-// A far end made from the mocked loader's exports, ICE-lite as Apple's relay is: the engine nominates toward it as toward a hub's view, and it takes the
-// DTLS client's part.
+// A far end made from the exports of the loader's stand-in, ICE-lite as Apple's relay is: the engine nominates toward it as toward a hub's view, and it takes the
+// DTLS client's part. It takes no STUN server, as the engine's own connection takes none: with an empty list alone werift still looks up the public server it
+// defaults to.
 async function farEnd(): Promise<RTCPeerConnection> {
   const { RTCPeerConnection: PeerConnection, RTCRtpCodecParameters, useSdesMid, useSdesRTPStreamId } = await loadWerift()
   const extensions = [
@@ -122,6 +118,8 @@ async function farEnd(): Promise<RTCPeerConnection> {
       video: extensions,
     },
     iceLite: true,
+    iceServers: [],
+    iceUseDefaultStunServer: false,
   })
 }
 
@@ -459,17 +457,19 @@ afterEach(async () => {
 })
 
 describe('webRTCEngine over the loopback interface', () => {
-  it('connects to an ICE-lite far end, which receives every tier\'s frames and the sound, each opening to what the plugin wrote, and no stream ID', async () => {
+  it('connects to an ICE-lite far end, which receives every tier\'s frames and the sound, each opening to what the plugin wrote, and no '
+    + 'stream ID', { timeout: 20000 }, async () => {
     const { opened, streamIdentified, written } = await everyTierReceived()
 
     expect(opened).toEqual(written)
     expect(streamIdentified).toEqual([])
-  }, 20000)
+  })
 
-  it('delivers every tier\'s frames and the sound in the order written when every stream starts at the sequence range\'s last number and wraps', async () => {
+  it('delivers every tier\'s frames and the sound in the order written when every stream starts at the sequence range\'s last number and '
+    + 'wraps', { timeout: 20000 }, async () => {
     const draw = vi.mocked(firstSequence).mockReturnValue(SEQUENCE_RANGE - 1)
 
-    onTestFinished(() => {
+    afterRow(() => {
       draw.mockReset()
     })
 
@@ -477,9 +477,9 @@ describe('webRTCEngine over the loopback interface', () => {
 
     expect(draw).toHaveBeenCalled()
     expect(opened).toEqual(written)
-  }, 20000)
+  })
 
-  it('hands the far end the best tier\'s picture and the sound each with its timestamps stepping as their one run places them', async () => {
+  it('hands the far end the best tier\'s picture and the sound each with its timestamps stepping as their one run places them', { timeout: 20000 }, async () => {
     const { end, offer, received, streamOf } = await loopback()
     const ssrcs = ssrcsOf(offer.sdpOffer)
     const stream = streamOf(1)
@@ -529,10 +529,10 @@ describe('webRTCEngine over the loopback interface', () => {
       [3000, 6000],
       [960, 1920],
     ])
-  }, 20000)
+  })
 
   it('brings the far end tier 2\'s picture again from its latest keyframe released at a PLI it sends for tier 2\'s SSRC, on timestamps above the last it '
-    + 'received', async () => {
+    + 'received', { timeout: 20000 }, async () => {
     const { end, far, offer, received, streamOf } = await loopback()
     const ssrcs = ssrcsOf(offer.sdpOffer)
     const key = Buffer.from(offer.sframeConfiguration?.key ?? Buffer.alloc(0))
@@ -580,9 +580,9 @@ describe('webRTCEngine over the loopback interface', () => {
       tagLength: 10,
     }))).toEqual([frames[0], frames[1], ...frames])
     expect(packets.slice(2).map(({ header }) => ((header.timestamp - last) >>> 0) > 0 && ((header.timestamp - last) >>> 0) < 90000)).toEqual([true, true, true])
-  }, 20000)
+  })
 
-  it('closes both transports at the session\'s end, leaving no socket open', async () => {
+  it('closes both transports at the session\'s end, leaving no socket open', { timeout: 20000 }, async () => {
     expect(sockets()).toBe(0)
 
     const { end, far, near } = await loopback()
@@ -596,22 +596,10 @@ describe('webRTCEngine over the loopback interface', () => {
 
     await far.close()
     await until(() => sockets() === 0, realTimePause)
-  }, 20000)
+  })
 
   it('serves a session on a two-sensor camera\'s second sensor from that sensor\'s tiers through the camera\'s engine, and ends it through that sensor\'s '
-    + 'service when the far end closes', async () => {
-    // The camera's graph comes through the package root, which imports the definitions first as the library's entry does, since the registry reset leaves
-    // this file's graph without them. Nothing the row runs reads storage, and that graph's own storage is never opened.
-    const { CameraController, Characteristic } = await import('../../../index.js')
-    const {
-      disposedOf,
-      endsOf,
-      handPublishedContext,
-      SECOND_VIDEO_SENSOR,
-      scriptedTierDelegate,
-      streamsOf,
-      twoSensorCameraOptions,
-    } = await import('../../../test-utils/cameraFixtures.js')
+    + 'service when the far end closes', { timeout: 20000 }, async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const delegate = scriptedTierDelegate()
     const options = twoSensorCameraOptions()
@@ -627,7 +615,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       camera.handleControllerRemoved()
     })
 
@@ -677,21 +665,10 @@ describe('webRTCEngine over the loopback interface', () => {
     // Each demand of the sensor ended once, through the disposable its start registered on its own stream.
     expect(streamsOf(delegate).map(stream => disposedOf(delegate, stream))).toEqual([1, 1, 1])
     expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] WebRTC session ${sessionIdentifier} had its DTLS transport closed. The session ends.`)
-  }, 20000)
+  })
 
   it('ends a view from away whose joins wait on a pending start of its tier as the camera\'s accessory is unpublished, aborting the start\'s signal and '
-    + 'warning neither that the tier refused the session nor that the start did not settle', async () => {
-    const { CameraController, Characteristic, Service } = await import('../../../index.js')
-    const {
-      FIRST_VIDEO_SENSOR,
-      handPublishedContext,
-      NUMBERED_ACCESSORY_UUID,
-      pendingStart,
-      scriptedTierDelegate,
-      signalOf,
-      streamsOf,
-      twoSensorCameraOptions,
-    } = await import('../../../test-utils/cameraFixtures.js')
+    + 'warning neither that the tier refused the session nor that the start did not settle', { timeout: 20000 }, async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const delegate = scriptedTierDelegate()
     // The session's first join raises video tier 1, whose start stays pending, and every join on that tier waits on it.
@@ -709,7 +686,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       pending.resolve()
       camera.handleControllerRemoved()
     })
@@ -756,19 +733,10 @@ describe('webRTCEngine over the loopback interface', () => {
       signalOf(delegate, waitedOn).aborted,
       warn.mock.calls.filter(([line]) => ['refused WebRTC session', 'did not settle tierDemandStarted'].some(words => String(line).includes(words))),
     ]).toEqual([1, 0, true, []])
-  }, 20000)
+  })
 
   it('keeps a camera\'s view from away through the loss and return of a tier\'s stream, telling one live-view-started, Number of Active Sessions at one, '
-    + 'and one live-view-ended at its end', async () => {
-    const { CameraController, Characteristic } = await import('../../../index.js')
-    const {
-      FIRST_VIDEO_SENSOR,
-      handPublishedContext,
-      scriptedTierDelegate,
-      streamsOf,
-      twoSensorCameraOptions,
-    } = await import('../../../test-utils/cameraFixtures.js')
-
+    + 'and one live-view-ended at its end', { timeout: 20000 }, async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
     const delegate = scriptedTierDelegate()
@@ -785,7 +753,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       camera.handleControllerRemoved()
     })
 
@@ -843,9 +811,10 @@ describe('webRTCEngine over the loopback interface', () => {
     await until(() => activeSessions() === 0, realTimePause)
 
     expect(views).toEqual(['started away', 'ended away'])
-  }, 20000)
+  })
 
-  it('hands the plugin\'s sink the sealed voice the far end sends on both payload types and SSRCs no section names, as one stream in order', async () => {
+  it('hands the plugin\'s sink the sealed voice the far end sends on both payload types and SSRCs no section names, as one stream in '
+    + 'order', { timeout: 20000 }, async () => {
     const { end, engine, far, offer, offerRequest, talkback } = await loopback()
     const { RtpHeader } = await loadWerift()
     const key = Buffer.alloc(16, 0x4E)
@@ -946,10 +915,10 @@ describe('webRTCEngine over the loopback interface', () => {
 
     // Every packet lasts its stream's step: each one handed starts where the one before it ends, a change of stream among them.
     expect(handed.slice(1).map(({ timestamp }, index) => timestamp - handed[index].timestamp - handed[index].duration)).toEqual(handed.slice(1).map(() => 0))
-  }, 20000)
+  })
 
   it('sends a plain view asked for on an unpaired connection to an ICE-lite far end, each tier\'s pictures as a cutter of the engine\'s size cuts them, '
-    + 'read back by werift\'s reader of RFC 7798 to the units written, and the sound as written, with no stream ID', async () => {
+    + 'read back by werift\'s reader of RFC 7798 to the units written, and the sound as written, with no stream ID', { timeout: 20000 }, async () => {
     const { end, offer, received, streamOf } = await loopback({ paired: false })
     const ssrcs = ssrcsOf(offer.sdpOffer)
     const written = new Map<number, Buffer[]>([
@@ -1019,10 +988,10 @@ describe('webRTCEngine over the loopback interface', () => {
     }
 
     expect(streamIdentified).toEqual([])
-  }, 20000)
+  })
 
   it('hands the plugin\'s sink the voice a plain view\'s far end sends on its audio section answered two-way, from its first packet that says voice on and '
-    + 'under the library\'s own header, while the far end receives the sound as written', async () => {
+    + 'under the library\'s own header, while the far end receives the sound as written', { timeout: 20000 }, async () => {
     const { delegate, end, far, near, offer, received, streamOf, talkback } = await loopback({ paired: false, talks: true })
     const { RtpHeader, RtpPacket } = await loadWerift()
     const ssrcs = ssrcsOf(offer.sdpOffer)
@@ -1080,12 +1049,10 @@ describe('webRTCEngine over the loopback interface', () => {
     expect(handed.slice(1).every(({ sequenceNumber }, index) => (sequenceNumber - handed[index].sequenceNumber + SEQUENCE_RANGE) % SEQUENCE_RANGE === 1))
       .toBe(true)
     expect(inSequence(received.get(ssrcs[3])!).map(({ payload }) => payload)).toEqual(sounds)
-  }, 20000)
+  })
 
   it('answers a solicit written through a camera\'s webrtc service on an unpaired connection with no key, connecting its answer and starting three '
-    + 'demands, and one written on a paired connection with a key', async () => {
-    const { CameraController, Characteristic } = await import('../../../index.js')
-    const { SECOND_VIDEO_SENSOR, endsOf, handPublishedContext, scriptedTierDelegate, twoSensorCameraOptions } = await import('../../../test-utils/cameraFixtures.js')
+    + 'demands, and one written on a paired connection with a key', { timeout: 20000 }, async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const delegate = scriptedTierDelegate()
     const options = twoSensorCameraOptions()
@@ -1101,7 +1068,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       camera.handleControllerRemoved()
     })
 
@@ -1154,10 +1121,10 @@ describe('webRTCEngine over the loopback interface', () => {
     await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
 
     expect(warn).not.toHaveBeenCalled()
-  }, 20000)
+  })
 
   it('starts a plain view on the tiers whose sections its viewer\'s answer takes alone, its far end sent tier 1\'s picture and the sound and nothing on '
-    + 'a section refused or answered inactive', async () => {
+    + 'a section refused or answered inactive', { timeout: 20000 }, async () => {
     const { delegate, end, near, offer, received, streamOf } = await loopback({
       answer: refusedAndIdle,
       demands: 1,
@@ -1183,19 +1150,19 @@ describe('webRTCEngine over the loopback interface', () => {
     await end()
 
     expect([ssrcs[1], ssrcs[2]].map(ssrc => received.get(ssrc))).toEqual([undefined, undefined])
-  }, 20000)
+  })
 
-  it('starts a paired view on every tier whatever its viewer\'s answer takes, a section refused and another answered inactive', async () => {
+  it('starts a paired view on every tier whatever its viewer\'s answer takes, a section refused and another answered inactive', { timeout: 20000 }, async () => {
     const { delegate, end, near } = await loopback({ answer: refusedAndIdle })
 
     expect(near.getTransceivers().map(({ currentDirection }) => currentDirection)).toEqual(REFUSED_AND_IDLE_DIRECTIONS)
     expect(startedTiers(delegate)).toEqual([1, 2, 3])
 
     await end()
-  }, 20000)
+  })
 
   it('ends a plain view whose viewer\'s answer refuses every video section at its connected report, with one view-failed warning and no tier started',
-    async () => {
+    { timeout: 20000 }, async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const { delegate, near, offerRequest } = await loopback({
         answer: videoRefused,
@@ -1208,19 +1175,10 @@ describe('webRTCEngine over the loopback interface', () => {
       expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
       expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`The viewer of WebRTC session ${offerRequest.sessionIdentifier} accepted none `
         + 'of its video sections. The session ends.'))
-    }, 20000)
+    })
 
   it('serves a plain view whose answer comes through a camera\'s webrtc service on an unpaired connection other than its asker\'s, sending on past both '
-    + 'connections\' close and ending through that service at its far end\'s close', async () => {
-    const { CameraController, Characteristic } = await import('../../../index.js')
-    const {
-      endsOf,
-      handPublishedContext,
-      SECOND_VIDEO_SENSOR,
-      scriptedTierDelegate,
-      streamsOf,
-      twoSensorCameraOptions,
-    } = await import('../../../test-utils/cameraFixtures.js')
+    + 'connections\' close and ending through that service at its far end\'s close', { timeout: 20000 }, async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const delegate = scriptedTierDelegate()
     const options = twoSensorCameraOptions()
@@ -1236,7 +1194,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       camera.handleControllerRemoved()
     })
 
@@ -1298,5 +1256,5 @@ describe('webRTCEngine over the loopback interface', () => {
     await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
 
     expect(warn).not.toHaveBeenCalled()
-  }, 20000)
+  })
 })

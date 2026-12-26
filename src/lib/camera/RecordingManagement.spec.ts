@@ -11,8 +11,9 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import process from 'node:process'
 import { ReadableStream } from 'node:stream/web'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   bufferCamera,
@@ -33,6 +34,8 @@ import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.j
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
 import { initializationSegment, mediaFragment, skeletonPackets, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
 import { problemsOf, REPORTER_ACCESSORY_UUID } from '../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { deferred, settle } from '../../test-utils/settle.js'
 import { withEmptyEntry, withoutEntry } from '../../test-utils/tlvFixtures.js'
 import { Accessory } from '../Accessory.js'
@@ -316,7 +319,7 @@ describe('RecordingManagement', () => {
 
   // Each one-octet entry the selection's parse reads is named here with the types that lead to it in the value. Node's decoder reads each value that is not
   // canonical base64 as the selection it was made from, which leaves the canonical check alone to refuse it.
-  it.each([
+  for (const [how, value] of [
     ...Object.entries({
       'Media Container Type': [0x01, 0x03, 0x01],
       'Video Codec Type': [0x02, 0x01],
@@ -336,41 +339,43 @@ describe('RecordingManagement', () => {
       SELECTED_CONFIGURATION.replace(/=+$/, ''),
     ],
     ['in base64 with a line break in it', `${SELECTED_CONFIGURATION.slice(0, 76)}\n${SELECTED_CONFIGURATION.slice(76)}`],
-  ])('answers a selected recording configuration write %s as an invalid value, with no delegate call, a read answering the '
-    + 'configuration as it stood and one warning', async (_, value) => {
-    const delegate = new MockDelegate()
-    const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-    const management = recordingCamera(delegate)
-    const accessory = new Accessory('Camera', uuid.generate('recording management spec empty entry'))
-    const characteristic = management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  ]) {
+    it(`answers a selected recording configuration write ${how} as an invalid value, with no delegate call, a read answering the `
+      + 'configuration as it stood and one warning', async () => {
+      const delegate = new MockDelegate()
+      const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+      const management = recordingCamera(delegate)
+      const accessory = new Accessory('Camera', uuid.generate('recording management spec empty entry'))
+      const characteristic = management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-    accessory.addService(management.recordingManagementService)
-    updateRecordingConfiguration.mockClear()
+      accessory.addService(management.recordingManagementService)
+      updateRecordingConfiguration.mockClear()
 
-    try {
-      expect(await hubWrite(accessory, characteristic, value)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect([
-        await characteristic.handleGetRequest(),
-        updateRecordingConfiguration.mock.calls,
-        warn.mock.calls,
-      ]).toEqual([
-        SELECTED_CONFIGURATION,
-        [],
-        [
+      try {
+        expect(await hubWrite(accessory, characteristic, value)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect([
+          await characteristic.handleGetRequest(),
+          updateRecordingConfiguration.mock.calls,
+          warn.mock.calls,
+        ]).toEqual([
+          SELECTED_CONFIGURATION,
+          [],
           [
-            unreadableWriteSentence('Camera', characteristic.displayName),
+            [
+              unreadableWriteSentence('Camera', characteristic.displayName),
+            ],
           ],
-        ],
-      ])
-    } finally {
-      warn.mockRestore()
-    }
-  })
+        ])
+      } finally {
+        warn.mockRestore()
+      }
+    })
+  }
 
   // Each integer wider than one byte is written as its row's hex, and every other entry as SELECTED_CONFIGURATION writes it. An integer that takes more
   // bytes than its reader has a byte past them set. A row expects one event trigger for each bit its reader finds set.
-  describe.each([
+  for (const { form, integers, expected } of [
     {
       form: 'in fewer bytes than its table gives',
       integers: {
@@ -440,102 +445,104 @@ describe('RecordingManagement', () => {
         audioBitRate: 64,
       },
     },
-  ])('a selected recording configuration with each integer written $form', ({ integers, expected }) => {
-    const bytes = (integer: keyof typeof integers): Buffer => Buffer.from(integers[integer], 'hex')
-    const value = tlv.encode(
-      0x01, tlv.encode(
-        0x01, bytes('prebuffer'),
-        0x02, bytes('trigger'),
-        0x03, tlv.encode(0x01, 0x00, 0x02, tlv.encode(0x01, bytes('fragment'))),
-      ),
-      0x02, tlv.encode(
-        0x01, 0x00,
-        0x02, tlv.encode(0x01, 0x01, 0x02, 0x02, 0x03, bytes('bitRate'), 0x04, bytes('iFrameInterval')),
-        0x03, tlv.encode(0x01, bytes('width'), 0x02, bytes('height'), 0x03, 24),
-      ),
-      0x03, tlv.encode(0x01, 0x00, 0x02, tlv.encode(0x01, 1, 0x02, 0x00, 0x03, 0x03, 0x04, bytes('audioBitRate'))),
-    ).toString('base64')
-    const configuration: CameraRecordingConfiguration = {
-      prebufferLength: expected.prebuffer,
-      eventTriggerTypes: expected.triggers,
-      mediaContainerConfiguration: { type: MediaContainerType.FRAGMENTED_MP4, fragmentLength: expected.fragment },
-      videoCodec: {
-        type: VideoCodecType.H264,
-        parameters: {
-          profile: H264Profile.MAIN,
-          level: H264Level.LEVEL4_0,
-          bitRate: expected.bitRate,
-          iFrameInterval: expected.iFrameInterval,
-        },
-        resolution: [expected.width, expected.height, 24],
-      },
-      audioCodec: {
-        type: AudioRecordingCodecType.AAC_LC,
-        audioChannels: 1,
-        samplerate: AudioRecordingSamplerate.KHZ_32,
-        bitrateMode: AudioBitrate.VARIABLE,
-        bitrate: expected.audioBitRate,
-      },
-    }
-
-    it('is taken at a hub\'s write, the delegate told the value of each and a read answering the write', async () => {
-      const delegate = new MockDelegate()
-      const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const management = recordingCamera(delegate)
-      const accessory = new Accessory('Camera', uuid.generate('recording management widths written'))
-      const characteristic = management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
-
-      accessory.addService(management.recordingManagementService)
-      updateRecordingConfiguration.mockClear()
-
-      expect(await hubWrite(accessory, characteristic, value)).toBe(HAPStatus.SUCCESS)
-      expect(updateRecordingConfiguration.mock.calls).toEqual([
-        [configuration],
-      ])
-      expect(await characteristic.handleGetRequest()).toBe(value)
-    })
-
-    it('is restored from the accessory\'s storage, the delegate told the value of each and recording left on', () => {
-      const delegate = new MockDelegate()
-      const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
-      const storage = new ControllerStorage(new Accessory('Camera', uuid.generate('recording management widths restored')))
-      const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-
-      camera.constructServices()
-      camera.configureServices()
-      storage.trackController(camera)
-
-      const state = camera.serialize()!
-
-      try {
-        // @ts-expect-error: private access
-        storage.init([
-          {
-            type: 'camera',
-            controllerData: {
-              data: JSON.parse(JSON.stringify({
-                ...state,
-                operatingMode: { ...state.operatingMode!, recordingActive: true },
-                recordingManagement: { ...state.recordingManagement!, selectedConfiguration: value },
-              })),
-            },
+  ]) {
+    describe(`a selected recording configuration with each integer written ${form}`, () => {
+      const bytes = (integer: keyof typeof integers): Buffer => Buffer.from(integers[integer], 'hex')
+      const value = tlv.encode(
+        0x01, tlv.encode(
+          0x01, bytes('prebuffer'),
+          0x02, bytes('trigger'),
+          0x03, tlv.encode(0x01, 0x00, 0x02, tlv.encode(0x01, bytes('fragment'))),
+        ),
+        0x02, tlv.encode(
+          0x01, 0x00,
+          0x02, tlv.encode(0x01, 0x01, 0x02, 0x02, 0x03, bytes('bitRate'), 0x04, bytes('iFrameInterval')),
+          0x03, tlv.encode(0x01, bytes('width'), 0x02, bytes('height'), 0x03, 24),
+        ),
+        0x03, tlv.encode(0x01, 0x00, 0x02, tlv.encode(0x01, 1, 0x02, 0x00, 0x03, 0x03, 0x04, bytes('audioBitRate'))),
+      ).toString('base64')
+      const configuration: CameraRecordingConfiguration = {
+        prebufferLength: expected.prebuffer,
+        eventTriggerTypes: expected.triggers,
+        mediaContainerConfiguration: { type: MediaContainerType.FRAGMENTED_MP4, fragmentLength: expected.fragment },
+        videoCodec: {
+          type: VideoCodecType.H264,
+          parameters: {
+            profile: H264Profile.MAIN,
+            level: H264Level.LEVEL4_0,
+            bitRate: expected.bitRate,
+            iFrameInterval: expected.iFrameInterval,
           },
-        ])
+          resolution: [expected.width, expected.height, 24],
+        },
+        audioCodec: {
+          type: AudioRecordingCodecType.AAC_LC,
+          audioChannels: 1,
+          samplerate: AudioRecordingSamplerate.KHZ_32,
+          bitrateMode: AudioBitrate.VARIABLE,
+          bitrate: expected.audioBitRate,
+        },
+      }
 
+      it('is taken at a hub\'s write, the delegate told the value of each and a read answering the write', async () => {
+        const delegate = new MockDelegate()
+        const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+        const management = recordingCamera(delegate)
+        const accessory = new Accessory('Camera', uuid.generate('recording management widths written'))
+        const characteristic = management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)
+
+        accessory.addService(management.recordingManagementService)
+        updateRecordingConfiguration.mockClear()
+
+        expect(await hubWrite(accessory, characteristic, value)).toBe(HAPStatus.SUCCESS)
         expect(updateRecordingConfiguration.mock.calls).toEqual([
           [configuration],
         ])
-        expect([
-          camera.serialize()!.recordingManagement!.selectedConfiguration,
-          camera.serialize()!.operatingMode!.recordingActive,
-          warn.mock.calls,
-        ]).toEqual([value, true, []])
-      } finally {
-        warn.mockRestore()
-      }
+        expect(await characteristic.handleGetRequest()).toBe(value)
+      })
+
+      it('is restored from the accessory\'s storage, the delegate told the value of each and recording left on', () => {
+        const delegate = new MockDelegate()
+        const updateRecordingConfiguration = vi.spyOn(delegate, 'updateRecordingConfiguration')
+        const storage = new ControllerStorage(new Accessory('Camera', uuid.generate('recording management widths restored')))
+        const camera = new CameraController(createCameraControllerOptions(mockRecordingOptions, mockStreamingOptions, 2, delegate))
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+        camera.constructServices()
+        camera.configureServices()
+        storage.trackController(camera)
+
+        const state = camera.serialize()!
+
+        try {
+          // @ts-expect-error: private access
+          storage.init([
+            {
+              type: 'camera',
+              controllerData: {
+                data: JSON.parse(JSON.stringify({
+                  ...state,
+                  operatingMode: { ...state.operatingMode!, recordingActive: true },
+                  recordingManagement: { ...state.recordingManagement!, selectedConfiguration: value },
+                })),
+              },
+            },
+          ])
+
+          expect(updateRecordingConfiguration.mock.calls).toEqual([
+            [configuration],
+          ])
+          expect([
+            camera.serialize()!.recordingManagement!.selectedConfiguration,
+            camera.serialize()!.operatingMode!.recordingActive,
+            warn.mock.calls,
+          ]).toEqual([value, true, []])
+        } finally {
+          warn.mockRestore()
+        }
+      })
     })
-  })
+  }
 
   it('throws at the restore of a stored selection whose Profile ID entry is empty, as at one whose entry is missing, and holds no selection after '
     + 'either', () => {
@@ -2463,8 +2470,7 @@ describe('RecordingManagement', () => {
   })
 
   describe('a recording\'s failures that reach the process', () => {
-    // The listener collects each rejection no handler takes during a row, any of which would end a Homebridge process, and Vitest reports none of them while
-    // it stands.
+    // The listener collects each rejection no handler takes during a row, any of which would end a Homebridge process.
     const unhandled: unknown[] = []
     const collect = (reason: unknown): void => {
       unhandled.push(reason)
@@ -3134,7 +3140,7 @@ describe('RecordingManagement', () => {
       const told: string[] = []
       const problems = onCameraProblem(NUMBERED_ACCESSORY_UUID, ({ kind }) => told.push(kind))
 
-      onTestFinished(() => {
+      afterRow(() => {
         problems[Symbol.dispose]()
       })
       camera.on('recording-started', () => told.push('recording-started'))
@@ -3181,7 +3187,7 @@ describe('RecordingManagement', () => {
       ])
     })
 
-    it.each([
+    for (const { what, alone, keyframe, named, shown } of [
       {
         alone: false,
         keyframe: undefined,
@@ -3210,39 +3216,41 @@ describe('RecordingManagement', () => {
         shown: FIRST_VIDEO_SENSOR.uuid,
         what: 'the one sensor of a camera of one sensor',
       },
-    ])('hands the snapshot function the sensor an open names, $what', async ({ alone, keyframe, named, shown }) => {
-      const { management, snapshot } = snapshotCamera(true, PICTURE, alone)
-      const client = await DataStreamClient.connect(management.dataStreamManagement)
-      const sensor = (named === undefined)
-        ? {}
-        : {
-            sensorUUID: uuid.write(named),
-          }
+    ]) {
+      it(`hands the snapshot function the sensor an open names, ${titleValue(what)}`, async () => {
+        const { management, snapshot } = snapshotCamera(true, PICTURE, alone)
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+        const sensor = (named === undefined)
+          ? {}
+          : {
+              sensorUUID: uuid.write(named),
+            }
 
-      openSnapshot(client, 2, {
-        imageHeight: 360,
-        imageWidth: 640,
-        reason: 1,
-        ...sensor,
+        openSnapshot(client, 2, {
+          imageHeight: 360,
+          imageWidth: 640,
+          reason: 1,
+          ...sensor,
+        })
+        await settle()
+
+        // The keyframe each request carries, read by its size.
+        expect(snapshot.mock.calls.map(([request]) => ({
+          ...request,
+          keyframe: request.keyframe && { height: request.keyframe.height, width: request.keyframe.width },
+        }))).toEqual([
+          {
+            height: 360,
+            keyframe,
+            reason: ResourceRequestReason.EVENT,
+            sensorUUID: shown.toLowerCase(),
+            width: 640,
+          },
+        ])
       })
-      await settle()
+    }
 
-      // The keyframe each request carries, read by its size.
-      expect(snapshot.mock.calls.map(([request]) => ({
-        ...request,
-        keyframe: request.keyframe && { height: request.keyframe.height, width: request.keyframe.width },
-      }))).toEqual([
-        {
-          height: 360,
-          keyframe,
-          reason: ResourceRequestReason.EVENT,
-          sensorUUID: shown.toLowerCase(),
-          width: 640,
-        },
-      ])
-    })
-
-    it.each([
+    for (const [failure, fail] of [
       [
         'an empty answer',
         (snapshot: Mock<SnapshotFunction>): unknown => snapshot.mockResolvedValue(Buffer.alloc(0)),
@@ -3251,25 +3259,27 @@ describe('RecordingManagement', () => {
         'a rejection',
         (snapshot: Mock<SnapshotFunction>): unknown => snapshot.mockRejectedValue(new Error('The camera failed.')),
       ],
-    ])('names the sensor an open names in the problem of its snapshot function\'s failure, %s', async (_name, fail) => {
-      const { problems } = problemsOf(NUMBERED_ACCESSORY_UUID)
-      const { management, snapshot } = snapshotCamera()
-      const client = await DataStreamClient.connect(management.dataStreamManagement)
+    ] as const) {
+      it(`names the sensor an open names in the problem of its snapshot function's failure, ${failure}`, async () => {
+        const { problems } = problemsOf(NUMBERED_ACCESSORY_UUID)
+        const { management, snapshot } = snapshotCamera()
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
 
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      fail(snapshot)
-      openSnapshot(client, 2, {
-        imageHeight: 360,
-        imageWidth: 640,
-        reason: 1,
-        sensorUUID: uuid.write(SECOND_VIDEO_SENSOR.uuid),
+        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        fail(snapshot)
+        openSnapshot(client, 2, {
+          imageHeight: 360,
+          imageWidth: 640,
+          reason: 1,
+          sensorUUID: uuid.write(SECOND_VIDEO_SENSOR.uuid),
+        })
+        await settle()
+
+        expect(problems.filter(({ kind }) => kind === 'plugin-failure').map(problem => ('sensorUUID' in problem) && problem.sensorUUID)).toEqual([
+          SECOND_VIDEO_SENSOR.uuid.toLowerCase(),
+        ])
       })
-      await settle()
-
-      expect(problems.filter(({ kind }) => kind === 'plugin-failure').map(problem => ('sensorUUID' in problem) && problem.sensorUUID)).toEqual([
-        SECOND_VIDEO_SENSOR.uuid.toLowerCase(),
-      ])
-    })
+    }
 
     it('ends a snapshot at the hub\'s ack, sending nothing more, and closes one the hub leaves unacknowledged as cancelled twelve seconds after its send', async () => {
       const { management } = snapshotCamera()
@@ -3310,7 +3320,7 @@ describe('RecordingManagement', () => {
       ])
     })
 
-    it.each([
+    for (const [what, metadata] of [
       [
         'no size',
         { reason: 1 },
@@ -3331,24 +3341,26 @@ describe('RecordingManagement', () => {
         'a height that is no number',
         { imageHeight: 'tall', imageWidth: 640, reason: 1 },
       ],
-    ])('refuses a snapshot open naming %s as an unexpected failure, joining no stream and fetching nothing', async (_name, metadata) => {
-      const { management, snapshot } = snapshotCamera()
-      const client = await DataStreamClient.connect(management.dataStreamManagement)
-      const refused = openSnapshot(client, 2, metadata)
+    ] as const) {
+      it(`refuses a snapshot open naming ${what} as an unexpected failure, joining no stream and fetching nothing`, async () => {
+        const { management, snapshot } = snapshotCamera()
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+        const refused = openSnapshot(client, 2, metadata)
 
-      await settle()
+        await settle()
 
-      expect(answer(client, refused)).toEqual({ reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
-      expect(snapshot).not.toHaveBeenCalled()
-      expect(streamEvents(client, Topics.DATA)).toEqual([])
+        expect(answer(client, refused)).toEqual({ reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+        expect(snapshot).not.toHaveBeenCalled()
+        expect(streamEvents(client, Topics.DATA)).toEqual([])
 
-      // The refused open left no stream under its ID. An open naming the same ID with a valid size is served.
-      const served = openSnapshot(client)
+        // The refused open left no stream under its ID. An open naming the same ID with a valid size is served.
+        const served = openSnapshot(client)
 
-      await settle()
+        await settle()
 
-      expect(answer(client, served)).toEqual({ reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS })
-    })
+        expect(answer(client, served)).toEqual({ reason: HDSStatus.SUCCESS, status: HDSStatus.SUCCESS })
+      })
+    }
 
     it('closes a snapshot whose function answers an empty picture as an unexpected failure, naming the camera in its error', async () => {
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -3495,7 +3507,7 @@ describe('RecordingManagement', () => {
 
     // An ack ends the recording a later close would name, which is why the ack and the close each reach it in a case of their own. The ack reaches the
     // recorder's acknowledgeStream, and the hub's close the admission's route, which tells the recording's end the reason the hub named.
-    it.each([
+    for (const { kind, hub, reached, reason } of [
       {
         hub: (client: DataStreamClient): void => acknowledge(client),
         kind: 'ack',
@@ -3513,39 +3525,41 @@ describe('RecordingManagement', () => {
         reached: { acknowledgeStream: [], closeRecordingStream: [] },
         reason: HDSProtocolSpecificErrorReason.NORMAL,
       },
-    ])('refuses as busy a snapshot open naming the running recording\'s stream, whose $kind still reaches the recording', async ({ hub, reached, reason }) => {
-      const { camera, management, recording, snapshot } = snapshotCamera()
-      const client = await DataStreamClient.connect(management.dataStreamManagement)
-      const ends: CameraRecordingEnd[] = []
+    ]) {
+      it(`refuses as busy a snapshot open naming the running recording's stream, whose ${kind} still reaches the recording`, async () => {
+        const { camera, management, recording, snapshot } = snapshotCamera()
+        const client = await DataStreamClient.connect(management.dataStreamManagement)
+        const ends: CameraRecordingEnd[] = []
 
-      camera.on('recording-ended', end => ends.push(end))
+        camera.on('recording-ended', end => ends.push(end))
 
-      open(client)
-      await settle()
+        open(client)
+        await settle()
 
-      const id = openSnapshot(client, 1)
+        const id = openSnapshot(client, 1)
 
-      await settle()
+        await settle()
 
-      expect(answer(client, id)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
-      expect(snapshot).not.toHaveBeenCalled()
+        expect(answer(client, id)).toEqual({ reason: HDSProtocolSpecificErrorReason.BUSY, status: HDSStatus.PROTOCOL_SPECIFIC_ERROR })
+        expect(snapshot).not.toHaveBeenCalled()
 
-      hub(client)
-      await settle()
+        hub(client)
+        await settle()
 
-      expect({
-        acknowledgeStream: recording.acknowledgeStream.mock.calls,
-        closeRecordingStream: recording.closeRecordingStream.mock.calls,
-      }).toEqual(reached)
-      expect(ends.map(({ outcome, reason: named, streamId }) => ({ outcome, reason: named, streamId }))).toEqual([
-        {
-          outcome: 'ended',
-          reason,
-          streamId: 1,
-        },
-      ])
-      expect(recordingStreamOf(management)).toBeUndefined()
-    })
+        expect({
+          acknowledgeStream: recording.acknowledgeStream.mock.calls,
+          closeRecordingStream: recording.closeRecordingStream.mock.calls,
+        }).toEqual(reached)
+        expect(ends.map(({ outcome, reason: named, streamId }) => ({ outcome, reason: named, streamId }))).toEqual([
+          {
+            outcome: 'ended',
+            reason,
+            streamId: 1,
+          },
+        ])
+        expect(recordingStreamOf(management)).toBeUndefined()
+      })
+    }
 
     it('refuses as busy a recording open naming a held snapshot\'s stream, starting no recording, the picture still sent under its ID', async () => {
       const { management, snapshot } = snapshotCamera()

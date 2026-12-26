@@ -35,7 +35,7 @@ import type { Deferred } from './settle.js'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 
-import { onTestFinished, vi } from 'vitest'
+import { vi } from 'vitest'
 
 import { Accessory, Categories, MDNSAdvertiser } from '../lib/Accessory.js'
 import { encodeSetupEndpointsRequest } from '../lib/camera/capabilities/setupEndpoints.js'
@@ -59,6 +59,7 @@ import { Service } from '../lib/Service.js'
 import * as uuid from '../lib/util/uuid.js'
 import { fakeTime } from './clock/fakeTime.js'
 import { prft, soundSample, TIER_STREAM_PICTURE, tierPicture, tierStreamFragment, writeTierFrame } from './mp4Fixtures.js'
+import { afterRow } from './runner/afterRow.js'
 import { deferred } from './settle.js'
 
 export { buildEmitterConnection } from './connectionFixtures.js'
@@ -796,7 +797,7 @@ export function restartHarness(): RestartHarness {
   const cameras: CameraController[] = []
   let saved: SerializedAccessory | undefined
 
-  onTestFinished(() => {
+  afterRow(() => {
     for (const camera of cameras) {
       camera.handleControllerRemoved()
     }

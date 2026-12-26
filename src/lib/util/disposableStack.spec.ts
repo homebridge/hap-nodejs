@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect } from 'vitest'
 
 import { DisposableStack, SuppressedError } from './disposableStack.js'
 
@@ -372,8 +374,8 @@ describe('disposableStack', () => {
   })
 
   // The oracle needs the platform class to differ against, which this machine's Node ships; a runtime without it skips the describe.
-  describe.skipIf(typeof globalThis.DisposableStack !== 'function')('differential oracle against the platform global', () => {
-    it.each([
+  describe('differential oracle against the platform global', { skip: typeof globalThis.DisposableStack !== 'function' }, () => {
+    for (const { name, run } of [
       { name: 'happy last-in-first-out disposal', run: scenarioHappyLifo },
       { name: 'move then dispose both stacks', run: scenarioMoveThenDisposeBoth },
       { name: 'single failure rethrow', run: scenarioSingleThrow },
@@ -381,9 +383,11 @@ describe('disposableStack', () => {
       { name: 'use()-time capture then mutate', run: scenarioCaptureThenMutate },
       { name: 'use() null and undefined passthrough', run: scenarioUseNullPassthrough },
       { name: 'defer after dispose', run: scenarioPostDisposeDefer },
-    ] as { name: string, run: (makeStack: StackFactory) => unknown }[])('$name', ({ run }) => {
-      expect(run(() => new DisposableStack())).toStrictEqual(run(() => new globalThis.DisposableStack()))
-    })
+    ] as { name: string, run: (makeStack: StackFactory) => unknown }[]) {
+      it(`${name}`, () => {
+        expect(run(() => new DisposableStack())).toStrictEqual(run(() => new globalThis.DisposableStack()))
+      })
+    }
   })
 })
 
@@ -448,8 +452,8 @@ describe('suppressedError', () => {
   })
 
   // The oracle needs the platform constructor to differ against, which this machine's Node ships; the runtime floor this module serves lacks it.
-  describe.skipIf(typeof globalThis.SuppressedError !== 'function')('differential oracle against the platform global', () => {
-    it.each([
+  describe('differential oracle against the platform global', { skip: typeof globalThis.SuppressedError !== 'function' }, () => {
+    for (const { name, run } of [
       {
         name: 'new construction',
         run: make => shapeOf(new make('e', 's')),
@@ -466,8 +470,10 @@ describe('suppressedError', () => {
         name: 'construction from non-Error failures',
         run: make => shapeOf(new make(42, { reason: 's' })),
       },
-    ] as { name: string, run: (make: SuppressedErrorConstructor) => unknown }[])('$name', ({ run }) => {
-      expect(run(SuppressedError)).toStrictEqual(run(globalThis.SuppressedError))
-    })
+    ] as { name: string, run: (make: SuppressedErrorConstructor) => unknown }[]) {
+      it(`${name}`, () => {
+        expect(run(SuppressedError)).toStrictEqual(run(globalThis.SuppressedError))
+      })
+    }
   })
 })

@@ -4,9 +4,12 @@ import type { CharacteristicWarning } from './Accessory.js'
 import type { SerializedService } from './Service.js'
 import type { HAPConnection } from './util/eventedhttp.js'
 
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../test-utils/clock/fakeTime.js'
+import { afterRow } from '../test-utils/runner/afterRow.js'
 import { CharacteristicWarningType } from './Accessory.js'
 import { Characteristic, CharacteristicEventTypes, Formats, Perms } from './Characteristic.js'
 import { Service, ServiceEventTypes } from './Service.js'
@@ -69,33 +72,34 @@ describe('Service', () => {
   })
 
   describe('#setPrimaryService() and #setHiddenService()', () => {
-    it.each([
+    for (const [setter, flag] of [
       ['setPrimaryService', 'isPrimaryService'],
       ['setHiddenService', 'isHiddenService'],
-    ] as const)('reports a configuration change once where %s sets the flag and once where it clears it, and none where the flag already holds the value '
-      + 'given', (setter, flag) => {
-      const service = createService()
-      const reported = vi.fn()
-      service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, reported)
+    ] as const) {
+      it(`reports a configuration change once where ${setter} sets the flag and once where it clears it, and none where the flag already holds the value given`, () => {
+        const service = createService()
+        const reported = vi.fn()
+        service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, reported)
 
-      service[setter](false)
-      expect(reported).not.toHaveBeenCalled()
+        service[setter](false)
+        expect(reported).not.toHaveBeenCalled()
 
-      service[setter]()
-      expect(reported).toHaveBeenCalledTimes(1)
-      expect(service[flag]).toBe(true)
+        service[setter]()
+        expect(reported).toHaveBeenCalledTimes(1)
+        expect(service[flag]).toBe(true)
 
-      service[setter]()
-      expect(reported).toHaveBeenCalledTimes(1)
-      expect(service[flag]).toBe(true)
+        service[setter]()
+        expect(reported).toHaveBeenCalledTimes(1)
+        expect(service[flag]).toBe(true)
 
-      service[setter](false)
-      expect(reported).toHaveBeenCalledTimes(2)
-      expect(service[flag]).toBe(false)
+        service[setter](false)
+        expect(reported).toHaveBeenCalledTimes(2)
+        expect(service[flag]).toBe(false)
 
-      service[setter](false)
-      expect(reported).toHaveBeenCalledTimes(2)
-    })
+        service[setter](false)
+        expect(reported).toHaveBeenCalledTimes(2)
+      })
+    }
   })
 
   describe('#addLinkedService() and #removeLinkedService()', () => {
@@ -131,7 +135,7 @@ describe('Service', () => {
       const error = vi.spyOn(console, 'error').mockImplementation(() => {})
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
-      onTestFinished(() => {
+      afterRow(() => {
         error.mockRestore()
         warn.mockRestore()
       })

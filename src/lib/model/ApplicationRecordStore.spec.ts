@@ -2,10 +2,11 @@ import type { MemoryStore } from '../../test-utils/storeFixtures.js'
 import type { HAPStore } from './HAPStorage.js'
 
 import { execFile } from 'node:child_process'
+import { afterEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { deferred, settle } from '../../test-utils/settle.js'
 import { memoryStore } from '../../test-utils/storeFixtures.js'
@@ -112,7 +113,7 @@ describe('ApplicationRecordStore', () => {
   })
 
   describe('a key never read', () => {
-    it.each([
+    for (const [act, change, expected] of [
       [
         'a save',
         (records: ApplicationRecordStore): Promise<void> => records.setItem(KEY, CHANGED),
@@ -123,19 +124,21 @@ describe('ApplicationRecordStore', () => {
         (records: ApplicationRecordStore): Promise<void> => records.removeItem(KEY),
         undefined,
       ],
-    ])('should ask the store nothing at %s, read what memory holds and leave the store holding it', async (_, change, expected) => {
-      const store = holding(STORED)
-      const records = new ApplicationRecordStore(store)
+    ] as [string, (records: ApplicationRecordStore) => Promise<void>, unknown][]) {
+      it(`should ask the store nothing at ${act}, read what memory holds and leave the store holding it`, async () => {
+        const store = holding(STORED)
+        const records = new ApplicationRecordStore(store)
 
-      void change(records)
-      const read = records.getItem(KEY)
-      await records.idle()
+        void change(records)
+        const read = records.getItem(KEY)
+        await records.idle()
 
-      expect(read).toEqual(expected)
-      expect(store.getItem).not.toHaveBeenCalled()
-      expect(store.values.get(KEY)).toEqual(expected)
-      expect(store.values.has(KEY)).toBe(expected !== undefined)
-    })
+        expect(read).toEqual(expected)
+        expect(store.getItem).not.toHaveBeenCalled()
+        expect(store.values.get(KEY)).toEqual(expected)
+        expect(store.values.has(KEY)).toBe(expected !== undefined)
+      })
+    }
 
     it('should ask the store nothing at a mark', () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -361,7 +364,7 @@ describe('ApplicationRecordStore', () => {
       expect(warn).toHaveBeenLastCalledWith(keptAside(NO_JSON))
     })
 
-    it.each([
+    for (const [act, change, saves, removals] of [
       [
         'saved over',
         (records: ApplicationRecordStore): Promise<void> => records.setItem(KEY, FRESH),
@@ -381,31 +384,33 @@ describe('ApplicationRecordStore', () => {
           [KEY],
         ],
       ],
-    ])('should keep a marked record as a copy under a key of its own before it is %s', async (_, change, saves, removals) => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(Date, 'now').mockReturnValue(NOW)
-      const store = holding(DAMAGED)
-      const records = new ApplicationRecordStore(store)
+    ] as [string, (records: ApplicationRecordStore) => Promise<void>, unknown[][], unknown[][]][]) {
+      it(`should keep a marked record as a copy under a key of its own before it is ${act}`, async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        vi.spyOn(Date, 'now').mockReturnValue(NOW)
+        const store = holding(DAMAGED)
+        const records = new ApplicationRecordStore(store)
 
-      expect(records.getItem(KEY)).toEqual(DAMAGED)
-      records.markUnreadable(KEY)
-      expect(records.getItem(KEY)).toBeUndefined()
-      await change(records)
+        expect(records.getItem(KEY)).toEqual(DAMAGED)
+        records.markUnreadable(KEY)
+        expect(records.getItem(KEY)).toBeUndefined()
+        await change(records)
 
-      expect(store.setItem.mock.calls).toEqual(saves)
-      expect(store.removeItem.mock.calls).toEqual(removals)
-      expect(warn.mock.calls).toEqual([
-        [
-          ignored(NO_RECORD),
-        ],
-        [
-          keptAside(NO_RECORD),
-        ],
-      ])
-      expect(store.getItem.mock.calls).toEqual([
-        [KEY],
-      ])
-    })
+        expect(store.setItem.mock.calls).toEqual(saves)
+        expect(store.removeItem.mock.calls).toEqual(removals)
+        expect(warn.mock.calls).toEqual([
+          [
+            ignored(NO_RECORD),
+          ],
+          [
+            keptAside(NO_RECORD),
+          ],
+        ])
+        expect(store.getItem.mock.calls).toEqual([
+          [KEY],
+        ])
+      })
+    }
 
     it('should keep the mark where the copy\'s save fails, and save the copy again before the record at the next write', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -431,14 +436,14 @@ describe('ApplicationRecordStore', () => {
   })
 
   describe('the exit', () => {
-    // The repository's root, where the child process resolves the source and tsx.
+    // The repository's root, where the child process resolves the compiled suite.
     const ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 
     /* The child's script: a store over an application's store held in a map, and the case the row names run in it before the child ends. A save the
      * application's store holds is one whose promise never settles.
      */
     const SCRIPT = [
-      'import { ApplicationRecordStore } from \'./src/lib/model/ApplicationRecordStore.ts\'',
+      'import { ApplicationRecordStore } from \'./dist-spec/lib/model/ApplicationRecordStore.js\'',
       'const values = new Map()',
       'const store = {',
       '  getItem: key => values.get(key),',
@@ -489,11 +494,9 @@ describe('ApplicationRecordStore', () => {
       '}',
     ].join('\n')
 
-    // Runs the case in a child process of the Node line the suite runs on, its environment built from nothing but the path, tsx's cache turned off.
+    // Runs the case in a child process of the Node line the suite runs on, its environment built from nothing but the path and the case.
     async function run(name: string): Promise<{ stderr: string, stdout: string }> {
       return await promisify(execFile)(process.execPath, [
-        '--import',
-        'tsx',
         '--input-type=module',
         '-e',
         SCRIPT,
@@ -502,7 +505,6 @@ describe('ApplicationRecordStore', () => {
         env: {
           PATH: process.env.PATH,
           STORE_CASE: name,
-          TSX_DISABLE_CACHE: '1',
         },
       })
     }
@@ -513,34 +515,34 @@ describe('ApplicationRecordStore', () => {
         + 'HAP-NodeJS\'s records in a store of its own awaits unpublish() before it exits.\n'
     }
 
-    it('should warn at the exit of every record waiting, the one in the store\'s hands among them', async () => {
+    it('should warn at the exit of every record waiting, the one in the store\'s hands among them', { timeout: 30000 }, async () => {
       const { stderr } = await run('waiting')
 
       expect(stderr).toBe(exitWarning('records \'first.json\' and \'second.json\' were'))
-    }, 30000)
+    })
 
-    it('should name the record in the store\'s hands at the exit, though a later save returned memory to the state the store holds', async () => {
+    it('should name the record in the store\'s hands at the exit, though a later save returned memory to the state the store holds', { timeout: 30000 }, async () => {
       const { stderr } = await run('returned')
 
       expect(stderr).toBe(exitWarning('record \'key.json\' was'))
-    }, 30000)
+    })
 
-    it('should warn at the exit of a record whose save failed', async () => {
+    it('should warn at the exit of a record whose save failed', { timeout: 30000 }, async () => {
       const { stderr } = await run('failed')
 
       expect(stderr).toContain('The process exited before the record \'key.json\' was saved in the store given to HAPStorage.setStore().')
-    }, 30000)
+    })
 
-    it('should print nothing at an exit with every record saved', async () => {
+    it('should print nothing at an exit with every record saved', { timeout: 30000 }, async () => {
       const { stderr } = await run('saved')
 
       expect(stderr).toBe('')
-    }, 30000)
+    })
 
-    it('should print nothing at an exit in the turn whose saves returned a record to the state it was read in', async () => {
+    it('should print nothing at an exit in the turn whose saves returned a record to the state it was read in', { timeout: 30000 }, async () => {
       const { stderr } = await run('reverted')
 
       expect(stderr).toBe('')
-    }, 30000)
+    })
   })
 })

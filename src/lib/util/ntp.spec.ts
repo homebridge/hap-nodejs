@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { ntpSpan, ntpTime, wallClockOf } from './ntp.js'
 
@@ -27,13 +28,15 @@ function numberWords(now: number): string {
 describe('ntpTime', () => {
   // Each vector is the NTP field of the first box the producer reference time writer's suite writes at that wall clock, where the fragment's decode time
   // adds back what the anchor took away.
-  it.each([
+  for (const [name, wallClock, expected] of [
     ['at whole seconds', '2026-11-12T00:00:00.000Z', 'ee9f800000000000'],
     ['with the fraction floored', '2026-11-12T00:00:00.003Z', 'ee9f800000c49ba5'],
     ['at the NTP era\'s wrap', '2036-02-07T06:28:16.000Z', '0000000000000000'],
-  ])('converts a wall clock %s to the NTP field the writer\'s vectors hold', (_name, wallClock, expected) => {
-    expect(field(ntpTime(Date.parse(wallClock)))).toBe(expected)
-  })
+  ]) {
+    it(`converts a wall clock ${name} to the NTP field the writer's vectors hold`, () => {
+      expect(field(ntpTime(Date.parse(wallClock)))).toBe(expected)
+    })
+  }
 
   it('equals the two 32-bit words Number arithmetic gives, across the era\'s wrap and the fraction\'s exact eighths', () => {
     const readings = [
@@ -75,7 +78,7 @@ describe('ntpTime', () => {
 
 describe('wallClockOf', () => {
   // Each NTP field is one the vectors above hold or one beside the era's wrap, read nearest a wall clock hours away from the time it names.
-  it.each([
+  for (const [name, ntp, near, expected] of [
     [
       'at whole seconds',
       0xEE9F800000000000n,
@@ -100,9 +103,11 @@ describe('wallClockOf', () => {
       '2036-02-07T09:00:00.000Z',
       '2036-02-07T06:28:15.999Z',
     ],
-  ])('reads an NTP time %s as the wall clock it names nearest the one given', (_name, ntp, near, expected) => {
-    expect(new Date(wallClockOf(ntp, Date.parse(near))).toISOString()).toBe(expected)
-  })
+  ] as [string, bigint, string, string][]) {
+    it(`reads an NTP time ${name} as the wall clock it names nearest the one given`, () => {
+      expect(new Date(wallClockOf(ntp, Date.parse(near))).toISOString()).toBe(expected)
+    })
+  }
 
   it('reads the NTP time of a whole millisecond back as that millisecond, from a wall clock before it and after it, and across the era\'s wrap', () => {
     const readings = [

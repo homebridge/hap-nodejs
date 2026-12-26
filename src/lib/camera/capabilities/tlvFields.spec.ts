@@ -1,8 +1,10 @@
 import type { TLVField } from './tlvFields.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
+import { format } from 'node:util'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import {
   decodeBase64Fields,
@@ -40,7 +42,7 @@ const NOT_CANONICAL = [
 const NOT_CANONICAL_SENTENCE = /^The value is not canonical base64, which means its TLV8 fields cannot be read\.$/
 
 describe('tlvFields', () => {
-  it.each([
+  for (const [what, hex, entries] of [
     ['no field', '', []],
     ['a lone zero-length item', '0100', []],
     [
@@ -53,9 +55,11 @@ describe('tlvFields', () => {
       '0101aa00000101bb',
       ['aa', 'bb'],
     ],
-  ])('listField reads %s as its entries', (_, hex, entries) => {
-    expect(listField(decodeFields(Buffer.from(hex, 'hex')), 1).map(entry => entry.toString('hex'))).toEqual(entries)
-  })
+  ] as const) {
+    it(`listField reads ${what} as its entries`, () => {
+      expect(listField(decodeFields(Buffer.from(hex, 'hex')), 1).map(entry => entry.toString('hex'))).toEqual(entries)
+    })
+  }
 
   it('the uint8 reader refuses an empty field, naming it', () => {
     expect(() => readUInt8(field('Codec', ''))).toThrow(RangeError)
@@ -67,12 +71,14 @@ describe('tlvFields', () => {
     expect(() => readUInt8(field('Codec', 'aabb'))).toThrow('The Codec field is 2 bytes long, but its format takes at most 1 byte.')
   })
 
-  it.each([
+  for (const [hex, expected] of [
     ['03', 3],
     ['0300', 3],
-  ])('the uint16 reader reads %s as %s', (hex, expected) => {
-    expect(readUInt16(field('Width', hex))).toBe(expected)
-  })
+  ] as const) {
+    it(`the uint16 reader reads ${hex} as ${expected}`, () => {
+      expect(readUInt16(field('Width', hex))).toBe(expected)
+    })
+  }
 
   it('the uint16 reader refuses an empty field, naming it', () => {
     expect(() => readUInt16(field('Width', ''))).toThrow(RangeError)
@@ -85,14 +91,16 @@ describe('tlvFields', () => {
   })
 
   // The 000001 row sets only its field's top byte: a reader that stops short of the field's last byte reads it wrong.
-  it.each([
+  for (const [hex, expected] of [
     ['03', 3],
     ['030000', 3],
     ['03000000', 3],
     ['000001', 65536],
-  ])('the uint32 reader reads %s as %s', (hex, expected) => {
-    expect(readUInt32(field('Video Tier', hex))).toBe(expected)
-  })
+  ] as const) {
+    it(`the uint32 reader reads ${hex} as ${expected}`, () => {
+      expect(readUInt32(field('Video Tier', hex))).toBe(expected)
+    })
+  }
 
   it('the uint32 reader refuses an empty field, naming it', () => {
     expect(() => readUInt32(field('Video Tier', ''))).toThrow(RangeError)
@@ -105,14 +113,16 @@ describe('tlvFields', () => {
   })
 
   // The 0000000001 row sets only its field's top byte: a reader that stops short of the field's last byte reads it wrong.
-  it.each([
+  for (const [hex, expected] of [
     ['03', 3n],
     ['0300000000', 3n],
     ['0300000000000000', 3n],
     ['0000000001', 4294967296n],
-  ])('the uint64 reader reads %s as %s', (hex, expected) => {
-    expect(readUInt64(field('Key Number', hex))).toBe(expected)
-  })
+  ] as const) {
+    it(`the uint64 reader reads ${hex} as ${format(expected)}`, () => {
+      expect(readUInt64(field('Key Number', hex))).toBe(expected)
+    })
+  }
 
   it('the uint64 reader refuses an empty field, naming it', () => {
     expect(() => readUInt64(field('Key Number', ''))).toThrow(RangeError)
@@ -131,12 +141,14 @@ describe('tlvFields', () => {
     expect(() => readUUID(field('Sensor UUID', fifteenBytes))).toThrow('The Sensor UUID field is 15 bytes long, but its format takes 16 bytes.')
   })
 
-  it.each([
+  for (const [hex, expected] of [
     ['00', false],
     ['01', true],
-  ])('the boolean reader reads %s as %s', (hex, expected) => {
-    expect(readBoolean(field('Active', hex))).toBe(expected)
-  })
+  ] as const) {
+    it(`the boolean reader reads ${hex} as ${expected}`, () => {
+      expect(readBoolean(field('Active', hex))).toBe(expected)
+    })
+  }
 
   it('the boolean reader refuses a byte other than 0 or 1', () => {
     expect(() => readBoolean(field('Active', '02'))).toThrow('The Active field holds 2, but a boolean holds 0 or 1.')
@@ -158,16 +170,20 @@ describe('tlvFields', () => {
     expect(() => writeUUID('not-a-uuid', 'Session Identifier')).toThrow('The Session Identifier field takes a UUID, but "not-a-uuid" is not one.')
   })
 
-  it.each([
+  for (const { name, value, hex } of [
     { name: 'the empty value', value: '', hex: '' },
     { name: 'one empty item', value: 'AQA=', hex: '0100' },
     { name: 'one item of one byte', value: 'AQEA', hex: '010100' },
-  ])('the base64 reader decodes $name, which is canonical base64', ({ value, hex }) => {
-    expect(decodeBase64Fields(value)).toEqual(decodeFields(Buffer.from(hex, 'hex')))
-  })
+  ]) {
+    it(`the base64 reader decodes ${name}, which is canonical base64`, () => {
+      expect(decodeBase64Fields(value)).toEqual(decodeFields(Buffer.from(hex, 'hex')))
+    })
+  }
 
-  it.each(NOT_CANONICAL)('the base64 reader refuses $name with a type error that quotes none of the value', ({ value }) => {
-    expect(() => decodeBase64Fields(value)).toThrow(TypeError)
-    expect(() => decodeBase64Fields(value)).toThrow(NOT_CANONICAL_SENTENCE)
-  })
+  for (const { name, value } of NOT_CANONICAL) {
+    it(`the base64 reader refuses ${name} with a type error that quotes none of the value`, () => {
+      expect(() => decodeBase64Fields(value)).toThrow(TypeError)
+      expect(() => decodeBase64Fields(value)).toThrow(NOT_CANONICAL_SENTENCE)
+    })
+  }
 })

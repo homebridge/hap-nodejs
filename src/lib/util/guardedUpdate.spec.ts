@@ -1,6 +1,8 @@
 import type { CharacteristicChange, CharacteristicContext } from '../Characteristic.js'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { Accessory, CharacteristicWarningType } from '../Accessory.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
@@ -31,7 +33,7 @@ afterEach(() => {
 describe('guardedUpdate and guardedEventNotification', () => {
   const context: CharacteristicContext = { origin: 'example' }
 
-  it.each([
+  for (const { name, update, expected } of [
     {
       name: 'guardedUpdate',
       update: (characteristic: Characteristic) => guardedUpdate(characteristic, 40),
@@ -42,30 +44,32 @@ describe('guardedUpdate and guardedEventNotification', () => {
       update: (characteristic: Characteristic) => guardedEventNotification(characteristic, 40, context),
       expected: context,
     },
-  ])('$name reports a change listener\'s throw as the characteristic\'s warning, stores the value and calls no later listener', ({ update, expected }) => {
-    const thrown = new Error('The listener failed.')
-    const { characteristic, changes } = throwingBrightness(thrown)
-    const later = vi.fn()
-    const warnings: unknown[][] = []
+  ]) {
+    it(`${name} reports a change listener's throw as the characteristic's warning, stores the value and calls no later listener`, () => {
+      const thrown = new Error('The listener failed.')
+      const { characteristic, changes } = throwingBrightness(thrown)
+      const later = vi.fn()
+      const warnings: unknown[][] = []
 
-    characteristic.on(CharacteristicEventTypes.CHANGE, later)
-    characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (...warning) => warnings.push(warning))
+      characteristic.on(CharacteristicEventTypes.CHANGE, later)
+      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (...warning) => warnings.push(warning))
 
-    update(characteristic)
+      update(characteristic)
 
-    expect(warnings).toEqual([
-      [
-        CharacteristicWarningType.ERROR_MESSAGE,
-        `${SENTENCE}: The listener failed.`,
-        thrown.stack,
-        false,
-      ],
-    ])
-    expect(characteristic.value).toBe(40)
-    expect(later).not.toHaveBeenCalled()
-    expect(changes).toHaveLength(1)
-    expect(changes[0]?.context).toBe(expected)
-  })
+      expect(warnings).toEqual([
+        [
+          CharacteristicWarningType.ERROR_MESSAGE,
+          `${SENTENCE}: The listener failed.`,
+          thrown.stack,
+          false,
+        ],
+      ])
+      expect(characteristic.value).toBe(40)
+      expect(later).not.toHaveBeenCalled()
+      expect(changes).toHaveLength(1)
+      expect(changes[0]?.context).toBe(expected)
+    })
+  }
 
   it('reports a thrown value that is no Error by its text, with the stack of the report', () => {
     const characteristic = new Service.Lightbulb('Example Light').getCharacteristic(Characteristic.Brightness)

@@ -126,13 +126,15 @@ export default antfu(
       'test/no-disabled-tests': 'warn',
       'test/no-focused-tests': 'error',
       'test/no-identical-title': 'error',
-      'test/no-import-node-test': 'error',
+      // The specs run on Node's own test runner, whose import the preset refuses in a spec.
+      'test/no-import-node-test': 'off',
       'test/no-interpolation-in-snapshots': 'error',
       'test/no-mocks-import': 'error',
+      // A row's checks stand in Node's `it`, which the rule takes for a test block only where its options name it.
       'test/no-standalone-expect': [
         'error',
         {
-          additionalTestBlockFunctions: ['itWithSymlinks'],
+          additionalTestBlockFunctions: ['it', 'itWithSymlinks'],
         },
       ],
       'test/no-unneeded-async-expect-function': 'error',
@@ -279,13 +281,5 @@ export default antfu(
           pathPattern: '^files$',
         },
       ],
-    },
-  })
-  .append({
-    // The rows of the suite's clock run on Node's own test runner, because the clock depends on no runner and its rows are what shows it. The rule stays on for
-    // every other spec, which Vitest runs, where an import of Node's would register rows no run counts.
-    files: ['src/test-utils/clock/**/*.spec.ts'],
-    rules: {
-      'test/no-import-node-test': 'off',
     },
   })

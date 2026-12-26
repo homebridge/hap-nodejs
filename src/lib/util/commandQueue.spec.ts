@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect } from 'vitest'
 
 import { deferred, settle } from '../../test-utils/settle.js'
 import { CommandQueue } from './commandQueue.js'

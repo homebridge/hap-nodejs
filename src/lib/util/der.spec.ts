@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import * as der from './der.js'
 
@@ -35,27 +36,31 @@ describe('der', () => {
     expect(der.set(der.integer(5n), der.utf8String('a'), der.integer(1n)).toString('hex')).toBe('31090201010201050c0161')
   })
 
-  it.each([
+  for (const [length, header] of [
     [127, '0c7f'],
     [128, '0c8180'],
     [255, '0c81ff'],
     [256, '0c820100'],
     [65535, '0c82ffff'],
     [65536, '0c83010000'],
-  ])('writes the header of a UTF8String of %i octets in the shortest length form', (length, header) => {
-    const written = der.utf8String('a'.repeat(length))
+  ] as [number, string][]) {
+    it(`writes the header of a UTF8String of ${length} octets in the shortest length form`, () => {
+      const written = der.utf8String('a'.repeat(length))
 
-    expect(written.subarray(0, header.length / 2).toString('hex')).toBe(header)
-    expect(written.length).toBe(header.length / 2 + length)
-  })
+      expect(written.subarray(0, header.length / 2).toString('hex')).toBe(header)
+      expect(written.length).toBe(header.length / 2 + length)
+    })
+  }
 
   it('refuses a negative integer', () => {
     expect(() => der.integer(-1n)).toThrow(RangeError)
   })
 
-  it.each(['1', '1..2', '1.0x10', '3.1', '1.40'])('refuses the object identifier \'%s\'', (dotted) => {
-    expect(() => der.objectIdentifier(dotted)).toThrow(RangeError)
-  })
+  for (const dotted of ['1', '1..2', '1.0x10', '3.1', '1.40']) {
+    it(`refuses the object identifier '${dotted}'`, () => {
+      expect(() => der.objectIdentifier(dotted)).toThrow(RangeError)
+    })
+  }
 
   it('refuses a context tag number past the single-octet form', () => {
     expect(() => der.context(31)).toThrow(RangeError)

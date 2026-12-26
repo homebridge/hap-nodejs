@@ -1,9 +1,12 @@
 import type { CameraProblemReport } from './CameraReporter.js'
 import type { CameraProblem } from './problems.js'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { namedReporter } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { settle } from '../../../test-utils/settle.js'
 import * as uuid from '../../util/uuid.js'
 import { cameraProblemsChannel, onCameraProblem } from './problems.js'
@@ -39,7 +42,7 @@ const FAILED: CameraProblemReport = {
 function subscribed(accessoryUUID: string, subscriber: (problem: CameraProblem) => void): Disposable {
   const subscription = onCameraProblem(accessoryUUID, subscriber)
 
-  onTestFinished(() => {
+  afterRow(() => {
     subscription[Symbol.dispose]()
   })
 
@@ -90,7 +93,7 @@ describe('onCameraProblem', () => {
 
     process.on('uncaughtException', uncaught)
     process.on('unhandledRejection', unhandled)
-    onTestFinished(() => {
+    afterRow(() => {
       process.off('uncaughtException', uncaught)
       process.off('unhandledRejection', unhandled)
     })

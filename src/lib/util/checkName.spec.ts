@@ -1,6 +1,8 @@
 import type { MockInstance } from 'vitest'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { checkName } from './checkName.js'
 

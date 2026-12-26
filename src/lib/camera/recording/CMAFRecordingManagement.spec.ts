@@ -23,11 +23,12 @@ import { Buffer } from 'node:buffer'
 import { randomBytes, verify, X509Certificate } from 'node:crypto'
 import http2 from 'node:http2'
 import process from 'node:process'
+import { afterEach, describe, it } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import v8 from 'node:v8'
 import vm from 'node:vm'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   bufferCamera,
@@ -65,8 +66,11 @@ import {
   tierStreamInitialization,
 } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, namedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
+import { waitFor } from '../../../test-utils/runner/waitFor.js'
 import { openSealedSegment, openSealedStart } from '../../../test-utils/sealedValues.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
+import { countWalks } from '../../../test-utils/shims/mp4Boxes.js'
 import { failedWriteWarning, failWrites, holdWrites, storedText } from '../../../test-utils/storeFixtures.js'
 import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from '../../Accessory.js'
 import { Bridge } from '../../Bridge.js'
@@ -112,7 +116,7 @@ import { readProducerReferenceTime, readTrackSamples, walkBoxes } from '../mp4/m
 import { splitInitialization } from '../mp4/mp4TrackSplit.js'
 import { box } from '../mp4/mp4Writer.js'
 import { OperatingModePolicy } from '../OperatingModePolicy.js'
-import { EventTriggerOption, PacketDataType } from '../RecordingManagement.js'
+import { EventTriggerOption, PacketDataType, RecordingManagement } from '../RecordingManagement.js'
 import { BufferRecorder } from './BufferRecorder.js'
 import { SKIP_AHEAD } from './CameraEventQueue.js'
 import { ClipTrack, closingMediaPlaylist } from './clipPackaging.js'
@@ -659,7 +663,7 @@ async function stopAt(
 async function eventually<T>(check: () => T | Promise<T>): Promise<T> {
   const interval = 10
   const thrown: unknown[] = []
-  const waited = vi.waitFor(() => {
+  const waited = waitFor(() => {
     if (fakeTime.installed) {
       try {
         fakeTime.advance(interval)
@@ -1051,7 +1055,7 @@ describe('cMAFRecordingManagement', () => {
       await management.destroy()
     })
 
-    it.each([
+    for (const [what, cleared, told, reads] of [
       [
         'nothing where its record stands',
         false,
@@ -1064,43 +1068,45 @@ describe('cMAFRecordingManagement', () => {
         ['Camera Key ID', 'Camera Client Certificate Status'],
         { keyID: undefined, needsUpdate: true },
       ],
-    ] as const)('tells a subscriber to Camera Key ID and the certificate status of a provisioned camera\'s adopted services %s, at the first context and none '
-      + 'before it', async (_, cleared, told, reads) => {
-      const connection = buildEmitterConnection()
-      const first = published()
-      const moves: string[] = []
+    ] as const) {
+      it(`tells a subscriber to Camera Key ID and the certificate status of a provisioned camera's adopted services ${what}, at the first context and none `
+        + 'before it', async () => {
+        const connection = buildEmitterConnection()
+        const first = published()
+        const moves: string[] = []
 
-      await provision(first, connection)
-      await first.destroy()
+        await provision(first, connection)
+        await first.destroy()
 
-      if (cleared) {
-        await RecordingProvisioning.clearProvisioning(USERNAME, CAMERA)
-      }
+        if (cleared) {
+          await RecordingProvisioning.clearProvisioning(USERNAME, CAMERA)
+        }
 
-      for (const type of [Characteristic.CameraKeyID, Characteristic.CameraClientCertificateStatus]) {
-        characteristic(first, type).on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue }: CharacteristicChange) => {
-          if (newValue !== oldValue) {
-            moves.push(characteristic(first, type).displayName)
-          }
-        })
-      }
+        for (const type of [Characteristic.CameraKeyID, Characteristic.CameraClientCertificateStatus]) {
+          characteristic(first, type).on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue }: CharacteristicChange) => {
+            if (newValue !== oldValue) {
+              moves.push(characteristic(first, type).displayName)
+            }
+          })
+        }
 
-      const adopting = new CMAFRecordingManagement(options(), first.services)
-      const adopted = [...moves]
+        const adopting = new CMAFRecordingManagement(options(), first.services)
+        const adopted = [...moves]
 
-      adopting.handleAccessoryContext(context(USERNAME))
+        adopting.handleAccessoryContext(context(USERNAME))
 
-      const keyID = await read(adopting, Characteristic.CameraKeyID, connection)
+        const keyID = await read(adopting, Characteristic.CameraKeyID, connection)
 
-      expect([adopted, moves]).toEqual([[], told])
-      expect({
-        keyID: keyID === ''
-          ? undefined
-          : decodeCameraKeyID(keyID).keyID,
-        needsUpdate: await needsUpdate(adopting, connection),
-      }).toEqual(reads)
-      await adopting.destroy()
-    })
+        expect([adopted, moves]).toEqual([[], told])
+        expect({
+          keyID: keyID === ''
+            ? undefined
+            : decodeCameraKeyID(keyID).keyID,
+          needsUpdate: await needsUpdate(adopting, connection),
+        }).toEqual(reads)
+        await adopting.destroy()
+      })
+    }
 
     it('publishes each part its stored record leaves out as a part-unreadable debug event naming its camera, the part named alone', async () => {
       const events = captureDebugEvents('HAP-NodeJS:RecordingProvisioning')
@@ -1287,7 +1293,7 @@ describe('cMAFRecordingManagement', () => {
       await management.destroy()
     })
 
-    it.each([
+    for (const [how, settleWrite, storedKeyNumber] of [
       [
         'fails',
         (held: ReturnType<typeof holdWrites>) => held.fail('ENOSPC'),
@@ -1298,49 +1304,51 @@ describe('cMAFRecordingManagement', () => {
         (held: ReturnType<typeof holdWrites>) => held.release(),
         '7',
       ],
-    ])('leaves another identity\'s entry and record alone where a Camera Key write\'s save %s once the management serves that identity, the write\'s own '
-      + 'record taking nothing of that entry', async (_, settleWrite, storedKeyNumber) => {
-      const connection = buildEmitterConnection()
-      const key = RecordingProvisioning.persistKey(USERNAME)
-      let held: ReturnType<typeof holdWrites> | undefined
+    ] as const) {
+      it(`leaves another identity's entry and record alone where a Camera Key write's save ${how} once the management serves that identity, the write's own `
+        + 'record taking nothing of that entry', async () => {
+        const connection = buildEmitterConnection()
+        const key = RecordingProvisioning.persistKey(USERNAME)
+        let held: ReturnType<typeof holdWrites> | undefined
 
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      await RecordingProvisioning.save(OTHER_USERNAME, CAMERA, {
-        cameraKey: {
-          key: Buffer.alloc(32, 1),
-          keyNumber: 3n,
-        },
-      })
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        await RecordingProvisioning.save(OTHER_USERNAME, CAMERA, {
+          cameraKey: {
+            key: Buffer.alloc(32, 1),
+            keyNumber: 3n,
+          },
+        })
 
-      const management = published()
+        const management = published()
 
-      // The context's mark save lands before the record's writes are held.
-      await HAPStorage.storage().idle()
-
-      // The write's save is held, the management comes to serve the other identity, and the save then fails or lands, the stand-in taken off before any
-      // later write reaches its rename.
-      try {
-        held = holdWrites(key)
-
-        const written = writeKey(management, CAMERA_KEY, connection)
-
-        await held.reached
-        management.handleAccessoryContext(context(OTHER_USERNAME))
-        settleWrite(held)
-        held.restore()
-        await written.catch(() => undefined)
+        // The context's mark save lands before the record's writes are held.
         await HAPStorage.storage().idle()
 
-        expect(JSON.parse(storedText(key)!).accessories[CAMERA].keyNumber).toBe(storedKeyNumber)
-      } finally {
-        held?.restore()
-        await HAPStorage.storage().settled(key)
-      }
+        // The write's save is held, the management comes to serve the other identity, and the save then fails or lands, the stand-in taken off before any
+        // later write reaches its rename.
+        try {
+          held = holdWrites(key)
 
-      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(3n)
-      expect(RecordingProvisioning.load(OTHER_USERNAME, CAMERA)?.cameraKey?.keyNumber).toBe(3n)
-      await management.destroy()
-    })
+          const written = writeKey(management, CAMERA_KEY, connection)
+
+          await held.reached
+          management.handleAccessoryContext(context(OTHER_USERNAME))
+          settleWrite(held)
+          held.restore()
+          await written.catch(() => undefined)
+          await HAPStorage.storage().idle()
+
+          expect(JSON.parse(storedText(key)!).accessories[CAMERA].keyNumber).toBe(storedKeyNumber)
+        } finally {
+          held?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(3n)
+        expect(RecordingProvisioning.load(OTHER_USERNAME, CAMERA)?.cameraKey?.keyNumber).toBe(3n)
+        await management.destroy()
+      })
+    }
 
     it('changes nothing at a second factory reset in the same removal: no characteristic updated and no record written', async () => {
       const connection = buildEmitterConnection()
@@ -2452,7 +2460,7 @@ describe('cMAFRecordingManagement', () => {
       expect(startOf(camera, `session_${clipID}/index.m3u8`)).toBe(new Date(pastWrap).toISOString())
     })
 
-    it.each([
+    for (const [what, cameraKey, keyID, status, reason] of [
       [
         'no Camera Key',
         undefined,
@@ -2477,78 +2485,74 @@ describe('cMAFRecordingManagement', () => {
         false,
         'the camera cannot encrypt its video and audio with the Camera Key it holds: A Camera Key\'s number must fit in 48 bits.',
       ],
-    ] as const)('refuses a Start, uploading nothing, while the camera holds %s, warning why at the first refusal and an hour on with the count', async (
-      _name,
-      cameraKey,
-      keyID,
-      status,
-      reason,
-    ) => {
-      fakeTime.install({
-        fake: ['Date'],
-      })
+    ] as const) {
+      it(`refuses a Start, uploading nothing, while the camera holds ${what}, warning why at the first refusal and an hour on with the count`, async () => {
+        fakeTime.install({
+          fake: ['Date'],
+        })
 
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-      await using camera = await clipCamera({
-        key: false,
-        reporter: namedReporter('Front Door'),
-      })
+        await using camera = await clipCamera({
+          key: false,
+          reporter: namedReporter('Front Door'),
+        })
 
-      if (cameraKey !== undefined) {
-        await writeKey(camera.management, cameraKey, camera.connection)
-      }
-
-      camera.information.setCharacteristic(Characteristic.Name, 'Front Door')
-      serve(camera)
-      await judge(camera, 0)
-
-      // A hub's repeated Start: the second a millisecond inside the hour after the first warning, the hub having written the same key again before it,
-      // the third at the hour, the fourth an hour after that, and the last with the clock set back past the last warning.
-      const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording', 'HAP-NodeJS:Camera:Ingest', 'HAP-NodeJS:Camera:ServedRecording')
-
-      for (const wait of [0, HOUR - 1, 1, HOUR]) {
-        fakeTime.advance(wait)
-
-        if (wait === HOUR - 1 && cameraKey !== undefined) {
+        if (cameraKey !== undefined) {
           await writeKey(camera.management, cameraKey, camera.connection)
         }
 
+        camera.information.setCharacteristic(Characteristic.Name, 'Front Door')
+        serve(camera)
+        await judge(camera, 0)
+
+        // A hub's repeated Start: the second a millisecond inside the hour after the first warning, the hub having written the same key again before it,
+        // the third at the hour, the fourth an hour after that, and the last with the clock set back past the last warning.
+        const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording', 'HAP-NodeJS:Camera:Ingest', 'HAP-NodeJS:Camera:ServedRecording')
+
+        for (const wait of [0, HOUR - 1, 1, HOUR]) {
+          fakeTime.advance(wait)
+
+          if (wait === HOUR - 1 && cameraKey !== undefined) {
+            await writeKey(camera.management, cameraKey, camera.connection)
+          }
+
+          await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        }
+
+        fakeTime.setWall(Date.now() - 2 * HOUR)
         await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      }
 
-      fakeTime.setWall(Date.now() - 2 * HOUR)
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        expect(warn.mock.calls).toEqual([
+          [`[Front Door] No clip is uploaded, because ${reason}`],
+          [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 2 requests for a clip since the last warning.`],
+          [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
+          [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
+        ])
+        expect(lines.filter(line => line.includes('refuses a Start while the camera holds no Camera Key it can encrypt'))).toHaveLength(5)
+        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBeUndefined()
+        expect(await queried(camera.management, camera.connection)).toEqual([])
+        expect(camera.mock.requests).toEqual([])
+        expect(camera.feed.holding).toBe(false)
+        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.cameraKey).toEqual(cameraKey)
+        expect(await read(camera.management, Characteristic.CameraKeyID, camera.connection)).toBe(keyID)
+        expect(await needsUpdate(camera.management, camera.connection)).toBe(status)
 
-      expect(warn.mock.calls).toEqual([
-        [`[Front Door] No clip is uploaded, because ${reason}`],
-        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 2 requests for a clip since the last warning.`],
-        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
-        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
-      ])
-      expect(lines.filter(line => line.includes('refuses a Start while the camera holds no Camera Key it can encrypt'))).toHaveLength(5)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBeUndefined()
-      expect(await queried(camera.management, camera.connection)).toEqual([])
-      expect(camera.mock.requests).toEqual([])
-      expect(camera.feed.holding).toBe(false)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.cameraKey).toEqual(cameraKey)
-      expect(await read(camera.management, Characteristic.CameraKeyID, camera.connection)).toBe(keyID)
-      expect(await needsUpdate(camera.management, camera.connection)).toBe(status)
+        // A usable Camera Key holds the feed and opens a clip, the refusals having spent no clip number, and a key refused after it warns at its first refusal.
+        await writeKey(camera.management, CAMERA_KEY, camera.connection)
+        serve(camera)
+        await judge(camera, 1)
 
-      // A usable Camera Key holds the feed and opens a clip, the refusals having spent no clip number, and a key refused after it warns at its first refusal.
-      await writeKey(camera.management, CAMERA_KEY, camera.connection)
-      serve(camera)
-      await judge(camera, 1)
+        expect(await startAt(camera, placeOf(camera, 1))).toBe(1n)
 
-      expect(await startAt(camera, placeOf(camera, 1))).toBe(1n)
+        await writeKey(camera.management, SHORT_KEY, camera.connection)
+        await expect(startAt(camera, placeOf(camera, 1), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
-      await writeKey(camera.management, SHORT_KEY, camera.connection)
-      await expect(startAt(camera, placeOf(camera, 1), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-
-      expect(warn.mock.calls.slice(4)).toEqual([
-        [`[Front Door] No clip is uploaded, because ${SHORT_KEY_REASON}`],
-      ])
-    })
+        expect(warn.mock.calls.slice(4)).toEqual([
+          [`[Front Door] No clip is uploaded, because ${SHORT_KEY_REASON}`],
+        ])
+      })
+    }
 
     it('refuses a Start while a running clip holds its fragment and the Camera Key has turned unusable, spending no clip number and queuing no event', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -2734,7 +2738,7 @@ describe('cMAFRecordingManagement', () => {
       expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(4))
     })
 
-    it.each([
+    for (const [when, close, segments] of [
       [
         'a Finalize at the Pause\'s stop',
         async (camera: ClipCamera): Promise<bigint> => await stopAt(camera, endOf(camera, 1)),
@@ -2751,37 +2755,39 @@ describe('cMAFRecordingManagement', () => {
         }),
         4,
       ],
-    ] as const)('keeps a paused clip as it is at a second Pause, and finalizes it at %s', async (_name, close, segments) => {
-      await using camera = await clipCamera()
+    ] as const) {
+      it(`keeps a paused clip as it is at a second Pause, and finalizes it at ${when}`, async () => {
+        await using camera = await clipCamera()
 
-      serve(camera, 4)
-      await judge(camera, 0)
-      await judge(camera, 1)
+        serve(camera, 4)
+        await judge(camera, 0)
+        await judge(camera, 1)
 
-      const clipID = await startAt(camera, placeOf(camera, 0))
+        const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
-      await sleep(100)
+        await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await sleep(100)
 
-      const paused = paths(camera)
+        const paused = paths(camera)
 
-      expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
-      await sleep(100)
+        expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
+        await sleep(100)
 
-      expect(paths(camera)).toEqual(paused)
-      expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
-      expect(await close(camera)).toBe(clipID)
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera)).toEqual([
-        'session_1/index.m3u8',
-        'session_1/high/index.m3u8',
-        'session_1/high/high.init',
-        ...segmentsOf(1n, segments),
-        'session_1/high/index.m3u8',
-      ])
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(segments))
-    })
+        expect(paths(camera)).toEqual(paused)
+        expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
+        expect(await close(camera)).toBe(clipID)
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera)).toEqual([
+          'session_1/index.m3u8',
+          'session_1/high/index.m3u8',
+          'session_1/high/high.init',
+          ...segmentsOf(1n, segments),
+          'session_1/high/index.m3u8',
+        ])
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(segments))
+      })
+    }
 
     it('ends every open and paused clip with CMAF Error CANCELED when recording is switched off mid-upload, sending nothing more', async () => {
       await using camera = await clipCamera()
@@ -2895,7 +2901,7 @@ describe('cMAFRecordingManagement', () => {
       }
     })
 
-    it.each([
+    for (const { site, kind, raise } of [
       {
         kind: 'upload-refused',
         // A Start while the camera holds no Camera Key, which refuses the Start and uploads nothing.
@@ -2940,21 +2946,23 @@ describe('cMAFRecordingManagement', () => {
         },
         site: 'a clip whose upload fails',
       },
-    ])('raises one problem of its kind at the level warning, carrying no field but its accessory, for $site', async ({ kind, raise }) => {
-      const { problems, reporter } = problemsOf(CAMERA)
+    ]) {
+      it(`raises one problem of its kind at the level warning, carrying no field but its accessory, for ${site}`, async () => {
+        const { problems, reporter } = problemsOf(CAMERA)
 
-      await raise(reporter)
+        await raise(reporter)
 
-      // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-      expect(problems).toEqual([
-        {
-          accessoryUUID: CAMERA,
-          kind,
-          level: 'warning',
-          sentence: expect.any(String),
-        },
-      ])
-    })
+        // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
+        expect(problems).toEqual([
+          {
+            accessoryUUID: CAMERA,
+            kind,
+            level: 'warning',
+            sentence: expect.any(String),
+          },
+        ])
+      })
+    }
 
     it('answers six clips open at once under six Session IDs, two of them reading one recording, each its own Clip ID, each uploading', async () => {
       await using camera = await clipCamera()
@@ -3664,7 +3672,7 @@ describe('cMAFRecordingManagement', () => {
       expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED })
     })
 
-    it.each([
+    for (const [what, served, sent] of [
       [
         'every fragment served judged Should Record, at its last fragment',
         3,
@@ -3675,33 +3683,35 @@ describe('cMAFRecordingManagement', () => {
         4,
         2,
       ],
-    ])('finalizes a clip by the grace when its data stream connection closes mid-clip, with %s', async (_name, served, sent) => {
-      fakeTime.install({
-        paced: true,
-        fake: ['setTimeout'],
+    ] as const) {
+      it(`finalizes a clip by the grace when its data stream connection closes mid-clip, with ${what}`, async () => {
+        fakeTime.install({
+          paced: true,
+          fake: ['setTimeout'],
+        })
+
+        await using camera = await clipCamera()
+
+        serve(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        serve(camera, served - 1)
+
+        for (let index = 1; index < sent; index++) {
+          await judge(camera, index)
+        }
+
+        await eventually(() => expect(paths(camera)).toContain(segmentsOf(1n, sent).at(-1)))
+        camera.recording.end()
+        await fakeTime.advanceAsync(SERVED_RECORDING_GRACE)
+
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
       })
-
-      await using camera = await clipCamera()
-
-      serve(camera)
-      await judge(camera, 0)
-
-      const clipID = await startAt(camera, placeOf(camera, 0))
-
-      serve(camera, served - 1)
-
-      for (let index = 1; index < sent; index++) {
-        await judge(camera, index)
-      }
-
-      await eventually(() => expect(paths(camera)).toContain(segmentsOf(1n, sent).at(-1)))
-      camera.recording.end()
-      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE)
-
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
-    })
+    }
 
     it('finalizes a clip at the hub\'s Stop when it comes before the grace of a closed connection', async () => {
       fakeTime.install({
@@ -4048,61 +4058,65 @@ describe('cMAFRecordingManagement', () => {
       expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
     })
 
-    it.each([
+    for (const [what, served, sent] of [
       ['uploads on through the fragment whose end matches it', true, 4],
       ['finalizes at the recording\'s last fragment when the recording ends first', false, 3],
-    ])('keeps a Stop naming a fragment end not yet served and %s', async (_name, served, sent) => {
-      await using camera = await clipCamera()
+    ] as const) {
+      it(`keeps a Stop naming a fragment end not yet served and ${what}`, async () => {
+        await using camera = await clipCamera()
 
-      serve(camera, 2)
-      await judge(camera, 0)
-      await judge(camera, 1)
+        serve(camera, 2)
+        await judge(camera, 0)
+        await judge(camera, 1)
 
-      const clipID = await startAt(camera, placeOf(camera, 0))
+        const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
-      await stopAt(camera, endOf(camera, 1) + 2n * FRAGMENT)
-      serve(camera)
-
-      if (served) {
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await stopAt(camera, endOf(camera, 1) + 2n * FRAGMENT)
         serve(camera)
-      } else {
-        camera.recording.end()
-      }
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
-      expect(segmentsOf(1n, sent).map(path => body(camera, path))).toEqual(camera.served.slice(0, sent))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
-    })
+        if (served) {
+          serve(camera)
+        } else {
+          camera.recording.end()
+        }
 
-    it.each([
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
+        expect(segmentsOf(1n, sent).map(path => body(camera, path))).toEqual(camera.served.slice(0, sent))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
+      })
+    }
+
+    for (const [where, stop, sent] of [
       ['at the held fragment\'s end, listing the fragments before the rejected one', 1, 2],
       ['past the rejected fragment, sending it because the Stop includes it', 3, 4],
-    ])('holds a clip at the fragment before a Should Not Record verdict until its Stop, whatever a later verdict reads, and stops %s', async (_name, stop, sent) => {
-      await using camera = await clipCamera()
+    ] as const) {
+      it(`holds a clip at the fragment before a Should Not Record verdict until its Stop, whatever a later verdict reads, and stops ${where}`, async () => {
+        await using camera = await clipCamera()
 
-      serve(camera)
-      await judge(camera, 0)
+        serve(camera)
+        await judge(camera, 0)
 
-      const clipID = await startAt(camera, placeOf(camera, 0))
+        const clipID = await startAt(camera, placeOf(camera, 0))
 
-      serve(camera, 3)
-      await judge(camera, 1)
-      await judge(camera, 2, false)
-      await judge(camera, 3)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
-      await sleep(100)
+        serve(camera, 3)
+        await judge(camera, 1)
+        await judge(camera, 2, false)
+        await judge(camera, 3)
+        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await sleep(100)
 
-      expect(paths(camera)).not.toContain('session_1/high/segment_1003.m4s')
+        expect(paths(camera)).not.toContain('session_1/high/segment_1003.m4s')
 
-      await stopAt(camera, endOf(camera, stop))
+        await stopAt(camera, endOf(camera, stop))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
-      expect(segmentsOf(1n, sent).map(path => body(camera, path))).toEqual(camera.served.slice(0, sent))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
-    })
+        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
+        expect(segmentsOf(1n, sent).map(path => body(camera, path))).toEqual(camera.served.slice(0, sent))
+        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
+      })
+    }
 
     it('finalizes a held clip whose recording ended with no Stop by the grace, sending nothing past its hold', async () => {
       fakeTime.install({
@@ -6987,7 +7001,7 @@ describe('cMAFRecordingManagement', () => {
         expect(paths(camera).filter(path => path.endsWith('/index.m3u8'))).toHaveLength(1 + TRACKS.length)
       })
 
-      it.each([
+      for (const { how, close } of [
         {
           close: async (_camera: ClipCamera, clip: { end: (cmafError?: CMAFError) => void }) => clip.end(CMAFError.CANCELED),
           how: 'its own end',
@@ -7002,61 +7016,61 @@ describe('cMAFRecordingManagement', () => {
           close: async (camera: ClipCamera) => await camera.management.destroy(),
           how: 'a destroy',
         },
-      ])('ends a clip by $how with three lanes\' requests in flight, every lane ending, each late answer changing nothing and nothing rejecting', async ({
-        close,
-      }) => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
-        const late = deferred()
+      ]) {
+        it(`ends a clip by ${how} with three lanes' requests in flight, every lane ending, each late answer changing nothing and nothing rejecting`, async () => {
+          const put = vi.spyOn(IngestSession.prototype, 'put')
+          const late = deferred()
 
-        await using camera = await levelCamera({
-          answer: answers({
-            'session_1/audio1/segment_1001.m4s': [
-              { status: 201, until: late.promise },
-            ],
-            'session_1/low/segment_1001.m4s': [
-              { status: 201, until: late.promise },
-            ],
-            'session_1/mid/segment_1001.m4s': [
-              { status: 201, until: late.promise },
-            ],
-          }),
-        })
+          await using camera = await levelCamera({
+            answer: answers({
+              'session_1/audio1/segment_1001.m4s': [
+                { status: 201, until: late.promise },
+              ],
+              'session_1/low/segment_1001.m4s': [
+                { status: 201, until: late.promise },
+              ],
+              'session_1/mid/segment_1001.m4s': [
+                { status: 201, until: late.promise },
+              ],
+            }),
+          })
 
-        serveTracks(camera)
-        await judge(camera, 0)
+          serveTracks(camera)
+          await judge(camera, 0)
 
-        const clipID = await startAt(camera, placeOf(camera, 0))
-        // @ts-expect-error: private access
-        const [clip] = camera.management.clips.keys()
-        const enqueue = vi.spyOn(camera.management, 'enqueue')
-
-        // The high track's lane waits once its segment is answered, while each other lane's segment waits on its answer.
-        await answeredAt(put, 'session_1/high/segment_1001.m4s')
-        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
-
-        const rejections = await unhandledRejections(async () => {
-          const closing = close(camera, clip)
-
-          expect(await Promise.race([
-            clip.settled().then(() => 'settled'),
-            sleep(2000).then(() => 'waiting'),
-          ])).toBe('settled')
-          await closing
-
+          const clipID = await startAt(camera, placeOf(camera, 0))
           // @ts-expect-error: private access
-          const answered = clip.tracks.map(({ segments }) => segments.length)
+          const [clip] = camera.management.clips.keys()
+          const enqueue = vi.spyOn(camera.management, 'enqueue')
 
-          late.resolve()
-          await sleep(100)
+          // The high track's lane waits once its segment is answered, while each other lane's segment waits on its answer.
+          await answeredAt(put, 'session_1/high/segment_1001.m4s')
+          await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
 
-          // @ts-expect-error: private access
-          expect(clip.tracks.map(({ segments }) => segments.length)).toEqual(answered)
+          const rejections = await unhandledRejections(async () => {
+            const closing = close(camera, clip)
+
+            expect(await Promise.race([
+              clip.settled().then(() => 'settled'),
+              sleep(2000).then(() => 'waiting'),
+            ])).toBe('settled')
+            await closing
+
+            // @ts-expect-error: private access
+            const answered = clip.tracks.map(({ segments }) => segments.length)
+
+            late.resolve()
+            await sleep(100)
+
+            // @ts-expect-error: private access
+            expect(clip.tracks.map(({ segments }) => segments.length)).toEqual(answered)
+          })
+
+          expect(rejections).toEqual([])
+          expect(clip.state).toBe('ended')
+          expect(enqueue.mock.calls.filter(([event]) => 'cmafSessionID' in event && event.cmafSessionID === clipID)).toHaveLength(1)
         })
-
-        expect(rejections).toEqual([])
-        expect(clip.state).toBe('ended')
-        expect(enqueue.mock.calls.filter(([event]) => 'cmafSessionID' in event && event.cmafSessionID === clipID)).toHaveLength(1)
-      })
+      }
 
       it('moves the folder at a 208 on the multivariant playlist before any track\'s object goes', async () => {
         await using camera = await levelCamera({
@@ -7658,53 +7672,55 @@ describe('cMAFRecordingManagement', () => {
         await expect(stopAt(failed, after(failed, 300))).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
       })
 
-      it.each([
+      for (const [what, action] of [
         ['a Finalize', BufferUploadStopAction.FINALIZE],
         ['a Pause', BufferUploadStopAction.PAUSE],
-      ] as const)('finalizes a cut clip at its cut when the next clip\'s number cannot be saved and a Stop with %s past five minutes under its Session ID '
-        + 'comes while it still sends, the Stop answered its Clip ID and changing nothing', async (_name, action) => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      ] as const) {
+        it(`finalizes a cut clip at its cut when the next clip's number cannot be saved and a Stop with ${what} past five minutes under its Session ID `
+          + 'comes while it still sends, the Stop answered its Clip ID and changing nothing', async () => {
+          vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-        const key = RecordingProvisioning.persistKey(USERNAME)
-        const { problems, reporter } = problemsOf(CAMERA)
-        const answered = deferred()
+          const key = RecordingProvisioning.persistKey(USERNAME)
+          const { problems, reporter } = problemsOf(CAMERA)
+          const answered = deferred()
 
-        await using camera = await clipCamera({
-          answer: answers({
-            'session_1/high/segment_1075.m4s': [
-              { status: 201, until: answered.promise },
-            ],
-          }),
-          reporter,
+          await using camera = await clipCamera({
+            answer: answers({
+              'session_1/high/segment_1075.m4s': [
+                { status: 201, until: answered.promise },
+              ],
+            }),
+            reporter,
+          })
+          let failing: ReturnType<typeof failWrites> | undefined
+
+          await liveClip(camera, 0)
+          await HAPStorage.storage().idle()
+
+          try {
+            failing = failWrites(key, 'ENOSPC')
+            await serveLive(camera, 76)
+
+            // The storage problem is the next open's refusal, after which the chain holds no pending open and the cut clip is its last.
+            await eventually(() => expect(problems.map(({ kind }) => kind)).toEqual(['storage-failed']))
+          } finally {
+            failing?.restore()
+            await HAPStorage.storage().settled(key)
+          }
+
+          // The cut clip's last segment waits for its answer, and the Stop names the end of the fragment after the one the next clip would have opened at.
+          await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1075.m4s'))
+
+          expect(await stopAt(camera, endOf(camera, 76), action)).toBe(1n)
+
+          answered.resolve()
+
+          expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+          expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
+          expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(75))
+          expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
         })
-        let failing: ReturnType<typeof failWrites> | undefined
-
-        await liveClip(camera, 0)
-        await HAPStorage.storage().idle()
-
-        try {
-          failing = failWrites(key, 'ENOSPC')
-          await serveLive(camera, 76)
-
-          // The storage problem is the next open's refusal, after which the chain holds no pending open and the cut clip is its last.
-          await eventually(() => expect(problems.map(({ kind }) => kind)).toEqual(['storage-failed']))
-        } finally {
-          failing?.restore()
-          await HAPStorage.storage().settled(key)
-        }
-
-        // The cut clip's last segment waits for its answer, and the Stop names the end of the fragment after the one the next clip would have opened at.
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1075.m4s'))
-
-        expect(await stopAt(camera, endOf(camera, 76), action)).toBe(1n)
-
-        answered.resolve()
-
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(75))
-        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
-      })
+      }
 
       it('finalizes a paused clip at its pause\'s stop when its resume names a fragment ending past its five minutes, the Start opening the next clip '
         + 'there under its own Session ID', async () => {
@@ -7786,7 +7802,7 @@ describe('cMAFRecordingManagement', () => {
         expect(paths(camera).filter(path => path.startsWith('session_3/high/segment_'))).toEqual(segmentsOf(3n, 2))
       })
 
-      it.each([
+      for (const [when, boundary] of [
         [
           'recording switched off',
           (camera: ClipCamera): void => {
@@ -7812,31 +7828,33 @@ describe('cMAFRecordingManagement', () => {
             await camera.management.destroy()
           },
         ],
-      ] as const)('ends a cut clip still sending and its next clip with CMAF Error CANCELED at %s, each queuing its event, and settles both', async (_name, boundary) => {
-        await using camera = await clipCamera({
-          answer: answers({
-            'session_1/high/segment_1075.m4s': [
-              { hold: true },
-            ],
-          }),
+      ] as const) {
+        it(`ends a cut clip still sending and its next clip with CMAF Error CANCELED at ${when}, each queuing its event, and settles both`, async () => {
+          await using camera = await clipCamera({
+            answer: answers({
+              'session_1/high/segment_1075.m4s': [
+                { hold: true },
+              ],
+            }),
+          })
+
+          await liveClip(camera, 75)
+          await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1075.m4s', 'session_2/high/segment_1001.m4s'])))
+
+          const clips = [
+            // @ts-expect-error: private access
+            ...camera.management.clips.keys(),
+          ]
+          const enqueue = vi.spyOn(camera.management, 'enqueue')
+
+          expect(clips.map(({ state }) => state)).toEqual(['uploading', 'uploading'])
+          await boundary(camera)
+          await Promise.all(clips.map(async clip => await clip.settled()))
+
+          expect(clips.map(({ state }) => state)).toEqual(['ended', 'ended'])
+          expect(eventsOf(enqueue)).toEqual([1n, 2n].map(cmafSessionID => ({ cmafError: CMAFError.CANCELED, cmafSessionID, type: CameraBufferEventType.CMAF_ERROR })))
         })
-
-        await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1075.m4s', 'session_2/high/segment_1001.m4s'])))
-
-        const clips = [
-          // @ts-expect-error: private access
-          ...camera.management.clips.keys(),
-        ]
-        const enqueue = vi.spyOn(camera.management, 'enqueue')
-
-        expect(clips.map(({ state }) => state)).toEqual(['uploading', 'uploading'])
-        await boundary(camera)
-        await Promise.all(clips.map(async clip => await clip.settled()))
-
-        expect(clips.map(({ state }) => state)).toEqual(['ended', 'ended'])
-        expect(eventsOf(enqueue)).toEqual([1n, 2n].map(cmafSessionID => ({ cmafError: CMAFError.CANCELED, cmafSessionID, type: CameraBufferEventType.CMAF_ERROR })))
-      })
+      }
 
       it('opens no next clip after a clip that ends on a failure, the hub\'s next Start opening one of its own', async () => {
         await using camera = await clipCamera({
@@ -7964,7 +7982,7 @@ describe('cMAFRecordingManagement', () => {
         expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
       })
 
-      it.each([
+      for (const [what, boundary] of [
         [
           'a context naming another identity',
           (camera: ClipCamera): void => {
@@ -7997,34 +8015,36 @@ describe('cMAFRecordingManagement', () => {
             camera.feed.clear()
           },
         ],
-      ] as const)('opens no next clip when %s comes while its number waits for the disk', async (_name, boundary) => {
-        await using camera = await clipCamera()
-        const key = RecordingProvisioning.persistKey(USERNAME)
-        let writes: ReturnType<typeof holdWrites> | undefined
-        const enqueue = vi.spyOn(camera.management, 'enqueue')
+      ] as const) {
+        it(`opens no next clip when ${what} comes while its number waits for the disk`, async () => {
+          await using camera = await clipCamera()
+          const key = RecordingProvisioning.persistKey(USERNAME)
+          let writes: ReturnType<typeof holdWrites> | undefined
+          const enqueue = vi.spyOn(camera.management, 'enqueue')
 
-        await liveClip(camera, 0)
-        // The Start's mark save lands before the record's writes are held.
-        await HAPStorage.storage().idle()
+          await liveClip(camera, 0)
+          // The Start's mark save lands before the record's writes are held.
+          await HAPStorage.storage().idle()
 
-        const rejections = await unhandledRejections(async () => {
-          try {
-            writes = holdWrites(key)
-            await cutUnjudged(camera)
-            await writes.reached
-            await boundary(camera)
-            writes.release()
-          } finally {
-            writes?.restore()
-            await HAPStorage.storage().settled(key)
-          }
+          const rejections = await unhandledRejections(async () => {
+            try {
+              writes = holdWrites(key)
+              await cutUnjudged(camera)
+              await writes.reached
+              await boundary(camera)
+              writes.release()
+            } finally {
+              writes?.restore()
+              await HAPStorage.storage().settled(key)
+            }
+          })
+
+          expect(rejections).toEqual([])
+          expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
+          expect(eventsOf(enqueue).filter(event => (event as { cmafSessionID?: bigint }).cmafSessionID === 2n)).toEqual([])
+          expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n)
         })
-
-        expect(rejections).toEqual([])
-        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
-        expect(eventsOf(enqueue).filter(event => (event as { cmafSessionID?: bigint }).cmafSessionID === 2n)).toEqual([])
-        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n)
-      })
+      }
 
       it('opens its own clip at a Start under a new Session ID that names a later recording inside the next clip\'s five minutes', async () => {
         await using camera = await clipCamera()
@@ -9316,37 +9336,37 @@ describe('cMAFRecordingManagement', () => {
         await eventually(() => expect(clip.recording.closed).toBe(true))
       }
 
-      it.each([
+      for (const { state, available } of [
         { available: false, state: 'away' },
         { available: true, state: 'available again before the hub\'s Stop' },
-      ])('finishes a clip uploading as the source is stated away, the source $state, at the hub\'s Stop with Session Stop and its closing playlist', async ({
-        available,
-      }) => {
-        await using clip = await wiredClip()
+      ]) {
+        it(`finishes a clip uploading as the source is stated away, the source ${state}, at the hub's Stop with Session Stop and its closing playlist`, async () => {
+          await using clip = await wiredClip()
 
-        const clipID = await uploadingAway(clip)
+          const clipID = await uploadingAway(clip)
 
-        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
+          expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
 
-        await acknowledged(clip)
+          await acknowledged(clip)
 
-        if (available) {
-          clip.camera.updateSourceState('available')
-        }
+          if (available) {
+            clip.camera.updateSourceState('available')
+          }
 
-        // The Stop names the end of the last fragment served before the statement, never a moment past the recording's last.
-        await stopAt(clip, endOf(clip, SERVED - 1))
+          // The Stop names the end of the last fragment served before the statement, never a moment past the recording's last.
+          await stopAt(clip, endOf(clip, SERVED - 1))
 
-        expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
-        expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(clipID, SERVED))
-        expect(body(clip, `session_${clipID}/high/index.m3u8`).toString()).toBe(closingMediaPlaylist({
-          keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
-          segments: Array.from({ length: SERVED }, () => ({ initialization: 1, seconds: 4 })),
-          targetDuration: WIRED_TARGET_DURATION,
-          track: ClipTrack.high,
-        }))
-      })
+          expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+          expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
+          expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(clipID, SERVED))
+          expect(body(clip, `session_${clipID}/high/index.m3u8`).toString()).toBe(closingMediaPlaylist({
+            keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
+            segments: Array.from({ length: SERVED }, () => ({ initialization: 1, seconds: 4 })),
+            targetDuration: WIRED_TARGET_DURATION,
+            track: ClipTrack.high,
+          }))
+        })
+      }
 
       it('uploads the segment its recorder closes as the source is stated away as its last, once the hub judges it, and finalizes at the hub\'s Stop with '
         + 'every segment its recording served', async () => {
@@ -9402,28 +9422,30 @@ describe('cMAFRecordingManagement', () => {
         await expect(startAt(clip, placeOf(clip, 0), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       })
 
-      it.each([
+      for (const { end } of [
         { end: 'its management\'s factory reset' },
         { end: 'the controller\'s removal' },
-      ])('ends a clip uploading as the source is stated away with CMAF Error CANCELED at $end', async ({ end }) => {
-        await using clip = await wiredClip()
-        // The event each ended clip queues, read as it is queued, since a reset acknowledges the queue it empties and a removal drops the management.
-        const enqueue = vi.spyOn(clip.management, 'enqueue')
-        const clipID = await uploadingAway(clip)
+      ]) {
+        it(`ends a clip uploading as the source is stated away with CMAF Error CANCELED at ${end}`, async () => {
+          await using clip = await wiredClip()
+          // The event each ended clip queues, read as it is queued, since a reset acknowledges the queue it empties and a removal drops the management.
+          const enqueue = vi.spyOn(clip.management, 'enqueue')
+          const clipID = await uploadingAway(clip)
 
-        // The management's own reset, which the controller's runs before it turns recording off: the clip ends by the reset's path alone.
-        if (end === 'its management\'s factory reset') {
-          clip.management.handleFactoryReset()
-        } else {
-          clip.accessory.removeController(clip.camera)
-        }
+          // The management's own reset, which the controller's runs before it turns recording off: the clip ends by the reset's path alone.
+          if (end === 'its management\'s factory reset') {
+            clip.management.handleFactoryReset()
+          } else {
+            clip.accessory.removeController(clip.camera)
+          }
 
-        expect(enqueue.mock.calls.map(([event]) => event)).toContainEqual(expect.objectContaining({
-          cmafError: CMAFError.CANCELED,
-          cmafSessionID: clipID,
-          type: CameraBufferEventType.CMAF_ERROR,
-        }))
-      })
+          expect(enqueue.mock.calls.map(([event]) => event)).toContainEqual(expect.objectContaining({
+            cmafError: CMAFError.CANCELED,
+            cmafSessionID: clipID,
+            type: CameraBufferEventType.CMAF_ERROR,
+          }))
+        })
+      }
 
       it('opens a clip at a Start for a fragment served before the statement while the source is away', async () => {
         await using clip = await wiredClip()
@@ -9541,34 +9563,33 @@ describe('cMAFRecordingManagement', () => {
       expect(updateRecordingConfiguration).not.toHaveBeenCalled()
     })
 
-    it.each([
+    for (const [sensors, sensorUUID] of [
       ['first', FIRST_VIDEO_SENSOR.uuid],
       ['second', SECOND_VIDEO_SENSOR.uuid],
-    ] as const)('names the recorded sensor, the %s of two, on the line after the date line of each clip\'s multivariant playlist, its UUID in capitals', async (
-      sensors,
-      sensorUUID,
-    ) => {
-      await using clip = await wiredClip({}, { sensors })
+    ] as const) {
+      it(`names the recorded sensor, the ${sensors} of two, on the line after the date line of each clip's multivariant playlist, its UUID in capitals`, async () => {
+        await using clip = await wiredClip({}, { sensors })
 
-      await stream(clip)
-      await judge(clip, 0)
+        await stream(clip)
+        await judge(clip, 0)
 
-      const clipID = await startAt(clip, placeOf(clip, 0))
+        const clipID = await startAt(clip, placeOf(clip, 0))
 
-      await stopAt(clip, endOf(clip, 0))
+        await stopAt(clip, endOf(clip, 0))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
 
-      // The camera holds each sensor's UUID in lowercase, which the line states in capitals.
-      const lines = body(clip, `session_${clipID}/index.m3u8`).toString().split('\n')
-      const date = lines.findIndex(line => line.startsWith('#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",'))
+        // The camera holds each sensor's UUID in lowercase, which the line states in capitals.
+        const lines = body(clip, `session_${clipID}/index.m3u8`).toString().split('\n')
+        const date = lines.findIndex(line => line.startsWith('#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",'))
 
-      expect(lines.slice(date + 1, date + 4)).toEqual([
-        `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${sensorUUID.toUpperCase()}"`,
-        '',
-        expect.stringMatching(/^#EXT-X-STREAM-INF:/),
-      ])
-    })
+        expect(lines.slice(date + 1, date + 4)).toEqual([
+          `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${sensorUUID.toUpperCase()}"`,
+          '',
+          expect.stringMatching(/^#EXT-X-STREAM-INF:/),
+        ])
+      })
+    }
 
     /* A published camera that records both its sensors, the first's High tier 1 and the second's Medium tier 2 and Low tier 3, every other tier viewed
      * alone and each recorded tier kept running on demand, its HKSV3 management provisioned against a mock publishing point, with a recording of each
@@ -9657,7 +9678,7 @@ describe('cMAFRecordingManagement', () => {
       return { camera, clips, mock }
     }
 
-    it.each([
+    for (const [which, sensors] of [
       [
         'first',
         [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR],
@@ -9666,58 +9687,60 @@ describe('cMAFRecordingManagement', () => {
         'second',
         [SECOND_VIDEO_SENSOR, FIRST_VIDEO_SENSOR],
       ],
-    ])('uploads a clip of each sensor of a camera that records two, its %s sensor opened and started first, each Start 64 nanoseconds before or 700 after '
-      + 'its recording\'s first stamp, each clip of its own sensor\'s tiers, bit rates and name', async (_name, sensors) => {
-      const order = sensors.map(({ uuid: sensorUUID }) => sensorUUID.toLowerCase())
-      const { clips, mock } = await twoSensorClips(order)
-      const clipIDs = new Map<string, bigint>()
-      // A span of NTP units of the nanoseconds given, rounded down.
-      const nanoseconds = (count: number): bigint => (BigInt(count) << 32n) / 1000000000n
+    ] as const) {
+      it(`uploads a clip of each sensor of a camera that records two, its ${which} sensor opened and started first, each Start 64 nanoseconds before or 700 after `
+        + 'its recording\'s first stamp, each clip of its own sensor\'s tiers, bit rates and name', async () => {
+        const order = sensors.map(({ uuid: sensorUUID }) => sensorUUID.toLowerCase())
+        const { clips, mock } = await twoSensorClips(order)
+        const clipIDs = new Map<string, bigint>()
+        // A span of NTP units of the nanoseconds given, rounded down.
+        const nanoseconds = (count: number): bigint => (BigInt(count) << 32n) / 1000000000n
 
-      await using _ = mock
+        await using _ = mock
 
-      for (const [index, sensorUUID] of order.entries()) {
-        const clip = clips.get(sensorUUID)!
-        const stray = (index === 0)
-          ? -nanoseconds(64)
-          : nanoseconds(700)
+        for (const [index, sensorUUID] of order.entries()) {
+          const clip = clips.get(sensorUUID)!
+          const stray = (index === 0)
+            ? -nanoseconds(64)
+            : nanoseconds(700)
 
-        await judge(clip, 0)
-        clipIDs.set(sensorUUID, await startAt(clip, BigInt.asUintN(64, placeOf(clip, 0) + stray), SESSION + BigInt(index)))
-      }
+          await judge(clip, 0)
+          clipIDs.set(sensorUUID, await startAt(clip, BigInt.asUintN(64, placeOf(clip, 0) + stray), SESSION + BigInt(index)))
+        }
 
-      for (const [index, sensorUUID] of order.entries()) {
-        const clip = clips.get(sensorUUID)!
+        for (const [index, sensorUUID] of order.entries()) {
+          const clip = clips.get(sensorUUID)!
 
-        await judge(clip, 1)
-        await stopAt(clip, endOf(clip, 1), BufferUploadStopAction.FINALIZE, SESSION + BigInt(index))
-      }
+          await judge(clip, 1)
+          await stopAt(clip, endOf(clip, 1), BufferUploadStopAction.FINALIZE, SESSION + BigInt(index))
+        }
 
-      const [first, second] = [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR].map(({ uuid: sensorUUID }) => sensorUUID.toLowerCase())
-      const linesOf = (sensorUUID: string): string[] => body(clips.get(sensorUUID)!, `session_${clipIDs.get(sensorUUID)}/index.m3u8`).toString().split('\n')
+        const [first, second] = [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR].map(({ uuid: sensorUUID }) => sensorUUID.toLowerCase())
+        const linesOf = (sensorUUID: string): string[] => body(clips.get(sensorUUID)!, `session_${clipIDs.get(sensorUUID)}/index.m3u8`).toString().split('\n')
 
-      expect(await Promise.all([first, second].map(async sensorUUID => (await ended(clips.get(sensorUUID)!, clipIDs.get(sensorUUID)!)).type))).toEqual([
-        CameraBufferEventType.CMAF_SESSION_STOP,
-        CameraBufferEventType.CMAF_SESSION_STOP,
-      ])
-      expect([first, second].map(sensorUUID => linesOf(sensorUUID).filter(line => line.includes('sensor-id') || line.startsWith('#EXT-X-STREAM-INF:')
-        || line.endsWith('/index.m3u8')))).toEqual([
-        [
-          `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${first.toUpperCase()}"`,
-          expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,/),
-          'high/index.m3u8',
-        ],
-        [
-          `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${second.toUpperCase()}"`,
-          expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000,/),
-          'mid/index.m3u8',
-          expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=190000,AVERAGE-BANDWIDTH=180000,/),
-          'low/index.m3u8',
-        ],
-      ])
-      expect([first, second].map(sensorUUID => paths(clips.get(sensorUUID)!).filter(path => path.startsWith(`session_${clipIDs.get(sensorUUID)}/`)
-        && path.includes('/segment_')).length)).toEqual([2, 4])
-    })
+        expect(await Promise.all([first, second].map(async sensorUUID => (await ended(clips.get(sensorUUID)!, clipIDs.get(sensorUUID)!)).type))).toEqual([
+          CameraBufferEventType.CMAF_SESSION_STOP,
+          CameraBufferEventType.CMAF_SESSION_STOP,
+        ])
+        expect([first, second].map(sensorUUID => linesOf(sensorUUID).filter(line => line.includes('sensor-id') || line.startsWith('#EXT-X-STREAM-INF:')
+          || line.endsWith('/index.m3u8')))).toEqual([
+          [
+            `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${first.toUpperCase()}"`,
+            expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,/),
+            'high/index.m3u8',
+          ],
+          [
+            `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${second.toUpperCase()}"`,
+            expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000,/),
+            'mid/index.m3u8',
+            expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=190000,AVERAGE-BANDWIDTH=180000,/),
+            'low/index.m3u8',
+          ],
+        ])
+        expect([first, second].map(sensorUUID => paths(clips.get(sensorUUID)!).filter(path => path.startsWith(`session_${clipIDs.get(sensorUUID)}/`)
+          && path.includes('/segment_')).length)).toEqual([2, 4])
+      })
+    }
 
     it('names no sensor in the multivariant playlist of a clip of a camera of one video sensor, its date line followed by the empty line', async () => {
       await using clip = await wiredClip({}, { sensors: 'alone' })
@@ -9968,8 +9991,7 @@ describe('cMAFRecordingManagement', () => {
     })
 
     // This row sends five minutes of video through the camera's own stream path a picture at a time, on each tier it records, which is the work the
-    // five-minute cut needs. A small shared runner under coverage takes longer over it than the suite's limit allows, which is why the row states a limit
-    // of its own.
+    // five-minute cut needs. The limit it states leaves a small shared runner room for that work under coverage.
     it('ends a level that shares the served tier\'s keyframes from a later keyframe a served segment opens on with the served tier in a clip the camera cuts '
       + 'at five minutes, its keyframes standing off whole milliseconds, and a level whose keyframes the served tier does not share a segment early, as the '
       + 'five-minute rule stands', { timeout: 60000 }, async () => {
@@ -10269,64 +10291,44 @@ describe('cMAFRecordingManagement', () => {
     it('walks each packet of a capability camera\'s recording once, the served recording taking what the writer\'s walk read', async () => {
       const walks = vi.fn()
 
-      vi.resetModules()
-      vi.doMock('../mp4/mp4Boxes.js', async (importOriginal) => {
-        const original = await importOriginal<typeof import('../mp4/mp4Boxes.js')>()
+      // Every module that walks a packet's boxes takes the stand-in for mp4Boxes.ts, which calls this at each walk.
+      countWalks(walks)
+      afterRow(() => countWalks(undefined))
 
-        return {
-          ...original,
-          walkBoxes: (...parameters: Parameters<typeof original.walkBoxes>) => {
-            walks()
-
-            return original.walkBoxes(...parameters)
-          },
-        }
+      const delegate = new LiveDelegate()
+      const feed = new ServedRecordings(QUIET_FEED)
+      const begin = vi.spyOn(feed, 'begin')
+      const management = new RecordingManagement(mockRecordingOptions, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, {
+        feed,
+        recorders: new Map([
+          [QUIET_SENSOR, delegate],
+        ]),
+        reporter: detachedReporter(),
+        sensors: [QUIET_SENSOR],
       })
+      const packets = skeletonPackets()
 
-      try {
-        await import('../../definitions/index.js')
+      management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
 
-        const { RecordingManagement } = await import('../RecordingManagement.js')
-        const { ServedRecordings: FreshServedRecordings } = await import('./ServedRecording.js')
-        const { DataStreamClient: FreshDataStreamClient } = await import('../../../test-utils/dataStreamClient.js')
-        const delegate = new LiveDelegate()
-        const feed = new FreshServedRecordings(QUIET_FEED)
-        const begin = vi.spyOn(feed, 'begin')
-        const management = new RecordingManagement(mockRecordingOptions, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, {
-          feed,
-          recorders: new Map([
-            [QUIET_SENSOR, delegate],
-          ]),
-          reporter: detachedReporter(),
-          sensors: [QUIET_SENSOR],
-        })
-        const packets = skeletonPackets()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
 
-        management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
-        management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      client.request(Protocols.DATA_SEND, Topics.OPEN, {
+        reason: 'motion',
+        streamId: 1,
+        target: 'controller',
+        type: 'ipcamera.recording',
+      })
+      await settle()
+      walks.mockClear()
+      delegate.push(...packets.map((data, index) => ({ data, isLast: index === packets.length - 1 })))
+      await eventually(() => expect(client.events(Protocols.DATA_SEND, Topics.DATA)).toHaveLength(packets.length))
 
-        const client = await FreshDataStreamClient.connect(management.dataStreamManagement)
-
-        client.request(Protocols.DATA_SEND, Topics.OPEN, {
-          reason: 'motion',
-          streamId: 1,
-          target: 'controller',
-          type: 'ipcamera.recording',
-        })
-        await settle()
-        walks.mockClear()
-        delegate.push(...packets.map((data, index) => ({ data, isLast: index === packets.length - 1 })))
-        await eventually(() => expect(client.events(Protocols.DATA_SEND, Topics.DATA)).toHaveLength(packets.length))
-
-        expect(walks).toHaveBeenCalledTimes(packets.length)
-        expect((begin.mock.results[0].value as ServedRecording).length).toBe(packets.length - 1)
-        client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
-        management.destroy()
-        feed[Symbol.dispose]()
-      } finally {
-        vi.doUnmock('../mp4/mp4Boxes.js')
-        vi.resetModules()
-      }
+      expect(walks).toHaveBeenCalledTimes(packets.length)
+      expect((begin.mock.results[0].value as ServedRecording).length).toBe(packets.length - 1)
+      client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
+      management.destroy()
+      feed[Symbol.dispose]()
     })
 
     it('ends its clip and its upload at a factory reset, emptying the queue and dropping every served recording, which the recording\'s end adds '

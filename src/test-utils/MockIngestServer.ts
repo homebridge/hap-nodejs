@@ -19,9 +19,11 @@ import { setTimeout as sleep } from 'node:timers/promises'
  *   leaf server localhost server-ca "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth"
  *   leaf client 0E:AE:FC:45:7B:91 hub-ca "extendedKeyUsage=clientAuth"
  *   leaf stranger 0E:AE:FC:45:7B:92 stranger-ca "extendedKeyUsage=clientAuth"
+ *
+ * They are read from the source folder, because the compile that writes what Node's test runner runs copies none of them.
  */
 function fixture(name: string): string {
-  return readFileSync(new URL(`./ingest/${name}`, import.meta.url), 'utf8')
+  return readFileSync(new URL(`../../src/test-utils/ingest/${name}`, import.meta.url), 'utf8')
 }
 
 /**

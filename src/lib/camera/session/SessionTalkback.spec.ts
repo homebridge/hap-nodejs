@@ -3,10 +3,12 @@ import type { Mock } from 'vitest'
 import type { TalkbackSink, Talker } from '../StreamingOptions.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
 import { keepingSink } from '../../../test-utils/talkbackSink.js'
 import { DisposableStack } from '../../util/disposableStack.js'
@@ -377,7 +379,7 @@ describe('sessionTalkback', () => {
     const unhandled = vi.fn<(reason: unknown) => void>()
 
     process.on('unhandledRejection', unhandled)
-    onTestFinished(() => {
+    afterRow(() => {
       process.off('unhandledRejection', unhandled)
     })
 

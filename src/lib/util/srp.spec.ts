@@ -1,7 +1,8 @@
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { SRPClient } from '../../test-utils/SRPClient.js'
 import { R15, RECORDED_ANSWERS, RECORDED_INPUTS } from '../../test-utils/srpVectors.js'
@@ -91,7 +92,7 @@ describe('srp', () => {
     expect(B).toEqual(srp.serverPublicKey(v, srp.serverExponent(secret, v)))
   })
 
-  it.each([
+  for (const [name, A] of [
     [
       'that is empty',
       Buffer.alloc(0),
@@ -120,9 +121,11 @@ describe('srp', () => {
         R15.B,
       ]),
     ],
-  ])('refuses a client public key %s', (_name, A) => {
-    expect(() => new srp.SRPServer(salt, identity, code, secret).setA(A)).toThrow(RangeError)
-  })
+  ] as [string, Buffer][]) {
+    it(`refuses a client public key ${name}`, () => {
+      expect(() => new srp.SRPServer(salt, identity, code, secret).setA(A)).toThrow(RangeError)
+    })
+  }
 
   it('refuses a proof that differs, whatever its length', () => {
     const server = new srp.SRPServer(salt, identity, code, secret)

@@ -3,14 +3,17 @@ import type { DebugEvent, DebugLineWriter, DebugName } from './debug.js'
 import { execFile } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import process from 'node:process'
+import { beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { inspect, promisify } from 'node:util'
 
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
+import { afterRow } from '../../test-utils/runner/afterRow.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { DEBUG_NAMES, inspectInline, readDebugSetting } from './debug.js'
 
-// The repository's root, where the child process resolves the source and tsx.
+// The repository's root, where the child process resolves the compiled suite.
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 
 // A name the library writes nothing under, taken as one of its names: a DEBUG setting in the shell that runs the suite attaches no printer to it.
@@ -45,10 +48,10 @@ const TERMINAL = ['--import', 'data:text/javascript,process.stderr.isTTY=true']
  * its standard output whether each channel has a subscriber and which names the process's registry holds.
  */
 const SCRIPT = [
-  'import { attachDebugPrinters, debugChannel, debugLines } from \'./src/lib/util/debug.ts\'',
+  'import { attachDebugPrinters, debugChannel, debugLines } from \'./dist-spec/lib/util/debug.js\'',
   `let now = ${START}`,
   'Date.now = () => now',
-  'const second = await import(\'./src/lib/util/debug.ts?second\')',
+  'const second = await import(\'./dist-spec/lib/util/debug.js?second\')',
   'const debug = debugLines(\'HAP-NodeJS:Accessory\')',
   'const tier = debugChannel(\'HAP-NodeJS:Camera:Tier\')',
   'const multiTier = debugChannel(\'HAP-NodeJS:Camera:MultiTier\')',
@@ -70,19 +73,17 @@ const SCRIPT = [
 ].join('\n')
 
 /* Runs the script in a child process of the Node line the suite runs on, under the arguments given beside its own, its environment built from nothing but
- * the path, tsx's cache turned off so it writes nothing, and the variables given. Neither the shell's own DEBUG nor its color settings reach it.
+ * the path and the variables given. Neither the shell's own DEBUG nor its color settings reach it.
  */
 async function run(variables: Record<string, string> = {}, nodeArguments: string[] = []): Promise<{ stderr: string, stdout: string }> {
   return await promisify(execFile)(process.execPath, [
     ...nodeArguments,
-    '--import',
-    'tsx',
     '--input-type=module',
     '-e',
     SCRIPT,
   ], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, TSX_DISABLE_CACHE: '1', ...variables },
+    env: { PATH: process.env.PATH, ...variables },
   })
 }
 
@@ -94,18 +95,21 @@ function heard(): DebugEvent[] {
   }
 
   subscribe(SPEC_NAME, hear)
-  onTestFinished(() => {
+  afterRow(() => {
     unsubscribe(SPEC_NAME, hear)
   })
 
   return events
 }
 
-// The spec's name's writer from a copy of the module loaded for the row, which read the `DEBUG_*` variables the row stubs and none of the shell's.
-async function freshLines(): Promise<DebugLineWriter> {
-  vi.resetModules()
+// How many copies of the module the rows have loaded, each under a query of its own, which has Node load the module again.
+let copies = 0
 
-  const { debugLines } = await import('./debug.js')
+// The spec's name's writer from a copy of the module loaded for the row, which read the `DEBUG_*` variables the row sets and none of the shell's.
+async function freshLines(): Promise<DebugLineWriter> {
+  copies++
+
+  const { debugLines } = await import(`./debug.js?copy=${copies}`) as typeof import('./debug.js')
 
   return debugLines(SPEC_NAME)
 }
@@ -120,15 +124,28 @@ async function sentenceOf(...line: [unknown, ...unknown[]]): Promise<string> {
   return events[0].sentence
 }
 
+// Sets a variable of the environment, or takes it out where no value is given: a variable assigned undefined would hold that word.
+function assignVariable(name: string, value: string | undefined): void {
+  if (value === undefined) {
+    delete process.env[name]
+  } else {
+    process.env[name] = value
+  }
+}
+
+// Sets a variable of the environment, or takes it out, until the row has ended.
+function setVariable(name: string, value: string | undefined): void {
+  const before = process.env[name]
+
+  assignVariable(name, value)
+  afterRow(() => assignVariable(name, before))
+}
+
 beforeEach(() => {
   // The shell's own debug setting and options reach no row.
   for (const variable of Object.keys(process.env).filter(name => /^debug/i.test(name))) {
-    vi.stubEnv(variable, undefined)
+    setVariable(variable, undefined)
   }
-})
-
-afterEach(() => {
-  vi.unstubAllEnvs()
 })
 
 describe('the names', () => {
@@ -142,7 +159,7 @@ describe('the names', () => {
 describe('readDebugSetting', () => {
   const NAME = 'HAP-NodeJS:Accessory'
 
-  it.each([
+  for (const { enabled, listed, setting } of [
     { enabled: false, listed: false, setting: undefined },
     { enabled: false, listed: false, setting: '' },
     { enabled: false, listed: false, setting: ' , ' },
@@ -168,14 +185,16 @@ describe('readDebugSetting', () => {
     { enabled: false, listed: false, setting: 'HAP-NodeJS:*,-HAP-NodeJS:Acc*' },
     { enabled: false, listed: true, setting: `${NAME},-${NAME}` },
     { enabled: true, listed: false, setting: 'HAP-NodeJS:*,-HAP-NodeJS:Advertiser' },
-  ])('reads a name as on: $enabled, and as listed: $listed, under the setting $setting', ({ enabled, listed, setting }) => {
-    const read = readDebugSetting({ DEBUG: setting })
+  ]) {
+    it(`reads a name as on: ${titleValue(enabled)}, and as listed: ${titleValue(listed)}, under the setting ${titleValue(setting)}`, () => {
+      const read = readDebugSetting({ DEBUG: setting })
 
-    expect({
-      enabled: read.enabled(NAME),
-      listed: read.listed(NAME),
-    }).toEqual({ enabled, listed })
-  })
+      expect({
+        enabled: read.enabled(NAME),
+        listed: read.listed(NAME),
+      }).toEqual({ enabled, listed })
+    })
+  }
 
   it('reads each DEBUG_ variable as an option named in camel case, a word for on or off as a boolean, null as itself and any other value as a number', () => {
     expect(readDebugSetting({
@@ -284,7 +303,7 @@ describe('debugLines', () => {
   }
 
   // Each row is its title, the sentence, and the line's arguments.
-  it.each<[string, string, unknown, ...unknown[]]>([
+  for (const [title, sentence, ...line] of [
     ['a line with no letter', 'A line.', 'A line.'],
     [
       '%s',
@@ -380,13 +399,15 @@ describe('debugLines', () => {
       'and more',
     ],
     ['a number given first', '42', 42],
-  ])('writes %s', async (_title, sentence, ...line) => {
-    expect(await sentenceOf(...line)).toBe(sentence)
-  })
+  ] as [string, string, unknown, ...unknown[]][]) {
+    it(`writes ${title}`, async () => {
+      expect(await sentenceOf(...line)).toBe(sentence)
+    })
+  }
 
   it('shows its values under the options of the setting, without colors', async () => {
-    vi.stubEnv('DEBUG_COLORS', '1')
-    vi.stubEnv('DEBUG_DEPTH', '0')
+    setVariable('DEBUG_COLORS', '1')
+    setVariable('DEBUG_DEPTH', '0')
 
     expect(await sentenceOf('It holds %o, %O and', {
       a: { b: 1 },
@@ -404,7 +425,7 @@ describe('attachDebugPrinters', () => {
 
   it('prints each event of a name the DEBUG setting turned on at the load once, its time, its name and its sentence with every percent sign as itself, '
     + 'holds that name in the process\'s registry, under the key a released copy reads, and subscribes to no other name, nor to any with no DEBUG '
-    + 'setting', async () => {
+    + 'setting', { timeout: 60000 }, async () => {
     const [on, hidden, off] = await Promise.all([
       run({ DEBUG: 'HAP-NodeJS:Accessory,HAP-NodeJS:Camera:Tier' }),
       run({ DEBUG: 'HAP-NodeJS:Acc*ry', DEBUG_HIDE_DATE: '1' }),
@@ -435,10 +456,10 @@ describe('attachDebugPrinters', () => {
         tier: false,
       }),
     })
-  }, 60000)
+  })
 
   // Each row is where a line takes colors, the child's variables beside DEBUG, and its arguments.
-  it.each<[string, Record<string, string>, string[]]>([
+  for (const [where, variables, nodeArguments] of [
     [
       'where the setting asks for colors',
       { DEBUG_COLORS: 'yes' },
@@ -449,22 +470,24 @@ describe('attachDebugPrinters', () => {
       {},
       TERMINAL,
     ],
-  ])('prints a name in its color with the time since that name\'s last line, in milliseconds below one second and in the longest unit it reaches above, '
-    + '%s', async (_title, variables, nodeArguments) => {
-    const { stderr } = await run({ DEBUG: 'HAP-NodeJS:Accessory,HAP-NodeJS:Camera:Tier', ...variables }, nodeArguments)
+  ] as [string, Record<string, string>, string[]][]) {
+    it('prints a name in its color with the time since that name\'s last line, in milliseconds below one second and in the longest unit it reaches above, '
+      + `${where}`, { timeout: 60000 }, async () => {
+      const { stderr } = await run({ DEBUG: 'HAP-NodeJS:Accessory,HAP-NodeJS:Camera:Tier', ...variables }, nodeArguments)
 
-    expect(stderr).toBe([
-      ...[
-        '0ms',
-        '999ms',
-        '1s',
-        '1s',
-        '2m',
-        '2h',
-        '2d',
-      ].map((elapsed, index) =>
-        `  \u001B[31;1mHAP-NodeJS:Accessory \u001B[0m${lineAt(STEPS[index])} \u001B[31m+${elapsed}\u001B[0m\n`),
-      `  \u001B[33;1mHAP-NodeJS:Camera:Tier \u001B[0m${SENTENCE} \u001B[33m+0ms\u001B[0m\n`,
-    ].join(''))
-  }, 60000)
+      expect(stderr).toBe([
+        ...[
+          '0ms',
+          '999ms',
+          '1s',
+          '1s',
+          '2m',
+          '2h',
+          '2d',
+        ].map((elapsed, index) =>
+          `  \u001B[31;1mHAP-NodeJS:Accessory \u001B[0m${lineAt(STEPS[index])} \u001B[31m+${elapsed}\u001B[0m\n`),
+        `  \u001B[33;1mHAP-NodeJS:Camera:Tier \u001B[0m${SENTENCE} \u001B[33m+0ms\u001B[0m\n`,
+      ].join(''))
+    })
+  }
 })

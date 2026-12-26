@@ -1,6 +1,8 @@
 import type { CameraBufferEvent } from '../capabilities/cameraBuffer.js'
 
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect } from 'vitest'
 
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
 import { CameraBufferEventType, CMAFError } from '../capabilities/cameraBuffer.js'

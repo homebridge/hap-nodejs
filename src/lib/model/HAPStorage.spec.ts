@@ -8,10 +8,12 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { createCameraControllerOptions } from '../../test-utils/cameraFixtures.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
 import { deferred, settle, until } from '../../test-utils/settle.js'
 import { memoryStore } from '../../test-utils/storeFixtures.js'
 import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
@@ -148,7 +150,7 @@ describe('HAPStorage', () => {
       storage.setStore(store)
       const previous = processStorage.INSTANCE
       processStorage.INSTANCE = storage
-      onTestFinished(() => {
+      afterRow(() => {
         processStorage.INSTANCE = previous
       })
     }
@@ -174,7 +176,7 @@ describe('HAPStorage', () => {
       vi.restoreAllMocks()
     })
 
-    it.each([
+    for (const [described, given, lacking] of [
       ['no method', {}, 'getItem, setItem, and removeItem functions'],
       ['null', null, 'getItem, setItem, and removeItem functions'],
       [
@@ -192,13 +194,15 @@ describe('HAPStorage', () => {
         },
         'removeItem function',
       ],
-    ])('should refuse a store with %s, naming what it lacks, and then take a whole store', (_, given, lacking) => {
-      const storage = new HAPStorage()
+    ]) {
+      it(`should refuse a store with ${described}, naming what it lacks, and then take a whole store`, () => {
+        const storage = new HAPStorage()
 
-      expect(() => storage.setStore(given as unknown as HAPStore)).toThrow(new TypeError('HAPStorage.setStore() takes a store that implements HAPStore, '
-        + `and the store given has no ${lacking}.`))
-      expect(() => storage.setStore(memoryStore())).not.toThrow()
-    })
+        expect(() => storage.setStore(given as unknown as HAPStore)).toThrow(new TypeError('HAPStorage.setStore() takes a store that implements HAPStore, '
+          + `and the store given has no ${lacking}.`))
+        expect(() => storage.setStore(memoryStore())).not.toThrow()
+      })
+    }
 
     it('should refuse a second store', () => {
       const storage = new HAPStorage()
@@ -313,7 +317,7 @@ describe('HAPStorage', () => {
       expect(store.setItem).toHaveBeenCalledExactlyOnceWith(IdentifierCache.persistKey(USERNAME), { cache: cache._cache })
     })
 
-    it.each([
+    for (const [record, key, load, save] of [
       [
         'pairing record',
         AccessoryInfo.persistKey(USERNAME),
@@ -326,33 +330,35 @@ describe('HAPStorage', () => {
         (): unknown => IdentifierCache.load(USERNAME),
         (): Promise<void> => new IdentifierCache(USERNAME).save(),
       ],
-    ])('should load no %s from a given store holding no record of its kind, and save its copy before a created record', async (_, key, load, save) => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const store = memoryStore(new Map([
-        [
-          key,
-          { oops: true },
-        ],
-      ]))
-      useStore(store)
+    ] as [string, string, () => unknown, () => Promise<void>][]) {
+      it(`should load no ${record} from a given store holding no record of its kind, and save its copy before a created record`, async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const store = memoryStore(new Map([
+          [
+            key,
+            { oops: true },
+          ],
+        ]))
+        useStore(store)
 
-      expect(load()).toBeNull()
-      expect(warn).toHaveBeenCalledExactlyOnceWith(`HAP-NodeJS WARNING: The entry '${key}' of the application's store holds no record HAP-NodeJS can use and `
-        + 'was ignored. What it stored is treated as missing. It is kept under a new name before anything is saved in its place.')
+        expect(load()).toBeNull()
+        expect(warn).toHaveBeenCalledExactlyOnceWith(`HAP-NodeJS WARNING: The entry '${key}' of the application's store holds no record HAP-NodeJS can use and `
+          + 'was ignored. What it stored is treated as missing. It is kept under a new name before anything is saved in its place.')
 
-      await save()
+        await save()
 
-      expect(store.setItem.mock.calls).toEqual([
-        [
-          expect.stringMatching(copyKey(key)),
-          { oops: true },
-        ],
-        [
-          key,
-          expect.anything(),
-        ],
-      ])
-    })
+        expect(store.setItem.mock.calls).toEqual([
+          [
+            expect.stringMatching(copyKey(key)),
+            { oops: true },
+          ],
+          [
+            key,
+            expect.anything(),
+          ],
+        ])
+      })
+    }
 
     it('should load the controller record from a given store, save it with its purge mark and remove it', async () => {
       const accessory = new Accessory('Controlled', uuid.generate('hap-storage-set-store-controller'))
@@ -458,42 +464,44 @@ describe('HAPStorage', () => {
       expect(store.removeItem).not.toHaveBeenCalled()
     })
 
-    it.each(USERNAME_KEYS)('should have unpublish settle only once a given store has saved the record %s, whose last save to it failed', async (key) => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const store = memoryStore()
-      useStore(store)
-      const accessory = new Accessory('Unpublished', uuid.generate('hap-storage-set-store-unpublish'))
-      accessory._accessoryInfo = AccessoryInfo.create(USERNAME)
-      const held = deferred()
-      store.setItem.mockRejectedValueOnce(new Error('The store is full.')).mockImplementationOnce(async (_, value) => {
-        await held.promise
-        store.values.set(key, value)
+    for (const key of USERNAME_KEYS) {
+      it(`should have unpublish settle only once a given store has saved the record ${key}, whose last save to it failed`, async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const store = memoryStore()
+        useStore(store)
+        const accessory = new Accessory('Unpublished', uuid.generate('hap-storage-set-store-unpublish'))
+        accessory._accessoryInfo = AccessoryInfo.create(USERNAME)
+        const held = deferred()
+        store.setItem.mockRejectedValueOnce(new Error('The store is full.')).mockImplementationOnce(async (_, value) => {
+          await held.promise
+          store.values.set(key, value)
+        })
+
+        await expect(HAPStorage.records().setItem(key, { a: 1 })).rejects.toThrow('The store is full.')
+        let unpublished = false
+        const unpublishing = accessory.unpublish().then(() => {
+          unpublished = true
+        })
+        await settle()
+
+        expect(unpublished).toBe(false)
+        expect(store.setItem.mock.calls).toEqual([
+          [
+            key,
+            { a: 1 },
+          ],
+          [
+            key,
+            { a: 1 },
+          ],
+        ])
+
+        held.resolve()
+        await unpublishing
+        expect(store.values.get(key)).toEqual({ a: 1 })
+        expect(warn).toHaveBeenCalledOnce()
       })
-
-      await expect(HAPStorage.records().setItem(key, { a: 1 })).rejects.toThrow('The store is full.')
-      let unpublished = false
-      const unpublishing = accessory.unpublish().then(() => {
-        unpublished = true
-      })
-      await settle()
-
-      expect(unpublished).toBe(false)
-      expect(store.setItem.mock.calls).toEqual([
-        [
-          key,
-          { a: 1 },
-        ],
-        [
-          key,
-          { a: 1 },
-        ],
-      ])
-
-      held.resolve()
-      await unpublishing
-      expect(store.values.get(key)).toEqual({ a: 1 })
-      expect(warn).toHaveBeenCalledOnce()
-    })
+    }
 
     it('should have destroy settle only once a given store has removed the records', async () => {
       const store = memoryStore()
@@ -521,7 +529,7 @@ describe('HAPStorage', () => {
       expect(store.values.has(AccessoryInfo.persistKey(USERNAME))).toBe(false)
     })
 
-    it.each([
+    for (const [described, unreadable] of [
       [
         'every key',
         (): boolean => true,
@@ -530,25 +538,27 @@ describe('HAPStorage', () => {
         'the recording provisioning record\'s key alone',
         (key: string): boolean => key === RecordingProvisioning.persistKey(USERNAME),
       ],
-    ])('should reject a publish over a given store whose getItem throws for %s with that error, and save or remove nothing', async (_, unreadable) => {
-      const store = memoryStore()
-      useStore(store)
-      store.getItem.mockImplementation((key) => {
-        if (unreadable(key)) {
-          throw new Error('The store cannot read.')
-        }
+    ] as [string, (key: string) => boolean][]) {
+      it(`should reject a publish over a given store whose getItem throws for ${described} with that error, and save or remove nothing`, async () => {
+        const store = memoryStore()
+        useStore(store)
+        store.getItem.mockImplementation((key) => {
+          if (unreadable(key)) {
+            throw new Error('The store cannot read.')
+          }
 
-        return store.values.get(key)
+          return store.values.get(key)
+        })
+        const accessory = new Accessory('Unread', uuid.generate('hap-storage-set-store-publish'))
+
+        await expect(accessory.publish(PUBLISH_INFO)).rejects.toThrow('The store cannot read.')
+        await settle()
+
+        expect(store.setItem).not.toHaveBeenCalled()
+        expect(store.removeItem).not.toHaveBeenCalled()
+        expect(accessory._accessoryInfo).toBeUndefined()
       })
-      const accessory = new Accessory('Unread', uuid.generate('hap-storage-set-store-publish'))
-
-      await expect(accessory.publish(PUBLISH_INFO)).rejects.toThrow('The store cannot read.')
-      await settle()
-
-      expect(store.setItem).not.toHaveBeenCalled()
-      expect(store.removeItem).not.toHaveBeenCalled()
-      expect(accessory._accessoryInfo).toBeUndefined()
-    })
+    }
 
     it('should ask a given store for nothing after a publish, at a camera\'s context, its removal from the bridge, an unpairing, the unpublish and '
       + 'the destroy', async () => {
@@ -619,7 +629,7 @@ describe('HAPStorage', () => {
     })
 
     // root may write to a directory whatever its mode, so for root the directory is writable and no warning is right
-    it.skipIf(process.getuid?.() === 0)('warns when the persist directory is not writable', () => {
+    it('warns when the persist directory is not writable', { skip: process.getuid?.() === 0 }, () => {
       fs.mkdirSync(unwritableDir, { recursive: true })
       fs.chmodSync(unwritableDir, 0o500) // read + execute, no write
 

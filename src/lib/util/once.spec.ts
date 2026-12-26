@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { once } from './once.js'
 

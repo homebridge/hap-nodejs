@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { DataStreamParser, DataStreamReader, DataStreamWriter, Float64, Int64 } from './DataStreamParser.js'
 
@@ -46,30 +47,34 @@ describe('DataStreamParser', () => {
       expect(DataStreamParser.decode(reader)).toBe(-2147483648)
     })
 
-    it.each([0, 1, 38, 39])('should encode %d in a single byte and decode it again', (value) => {
-      const writer = new DataStreamWriter()
-      writer.writeNumber(value)
-      const data = writer.getData()
+    for (const value of [0, 1, 38, 39]) {
+      it(`should encode ${value} in a single byte and decode it again`, () => {
+        const writer = new DataStreamWriter()
+        writer.writeNumber(value)
+        const data = writer.getData()
 
-      expect(data).toEqual(Buffer.from([0x08 + value]))
-      expect(DataStreamParser.decode(new DataStreamReader(data))).toBe(value)
-    })
+        expect(data).toEqual(Buffer.from([0x08 + value]))
+        expect(DataStreamParser.decode(new DataStreamReader(data))).toBe(value)
+      })
+    }
 
-    it.each([
+    for (const value of [
       4294967295,
       4294967296,
       -2147483649,
       -4294967297,
       Number.MAX_SAFE_INTEGER,
       Number.MIN_SAFE_INTEGER,
-    ])('should encode %d as Int64 and decode it again', (value) => {
-      const writer = new DataStreamWriter()
-      writer.writeNumber(value)
-      const data = writer.getData()
+    ]) {
+      it(`should encode ${value} as Int64 and decode it again`, () => {
+        const writer = new DataStreamWriter()
+        writer.writeNumber(value)
+        const data = writer.getData()
 
-      expect(data.length).toBe(9) // 1 tag byte + 8 data bytes
-      expect(DataStreamParser.decode(new DataStreamReader(data))).toBe(value)
-    })
+        expect(data.length).toBe(9) // 1 tag byte + 8 data bytes
+        expect(DataStreamParser.decode(new DataStreamReader(data))).toBe(value)
+      })
+    }
 
     it('should encode a negative number wrapped in Int64', () => {
       const writer = new DataStreamWriter()
@@ -136,14 +141,16 @@ describe('DataStreamParser', () => {
   })
 
   describe('short binary data', () => {
-    it.each([0, 3, 32])('should decode %d bytes of data with the length in the tag', (length) => {
-      const data = Buffer.alloc(length, 0xAB)
-      const writer = new DataStreamWriter()
-      DataStreamParser.encode({ packet: data }, writer)
+    for (const length of [0, 3, 32]) {
+      it(`should decode ${length} bytes of data with the length in the tag`, () => {
+        const data = Buffer.alloc(length, 0xAB)
+        const writer = new DataStreamWriter()
+        DataStreamParser.encode({ packet: data }, writer)
 
-      const decoded = DataStreamParser.decode(new DataStreamReader(writer.getData()))
-      expect(decoded).toEqual({ packet: data })
-    })
+        const decoded = DataStreamParser.decode(new DataStreamReader(writer.getData()))
+        expect(decoded).toEqual({ packet: data })
+      })
+    }
   })
 
   describe('dictionary keys', () => {
@@ -163,7 +170,7 @@ describe('DataStreamParser', () => {
       Buffer.from([0x09]), // 1
     ])
 
-    it.each([
+    for (const [how, data] of [
       [
         'with its length in the tag',
         Buffer.concat([
@@ -179,15 +186,17 @@ describe('DataStreamParser', () => {
           Buffer.from([0x03]),
         ]),
       ],
-    ])('should store the key __proto__ of a dictionary %s instead of replacing the prototype', (_name, data) => {
-      const decoded = DataStreamParser.decode(new DataStreamReader(data)) as Record<string, unknown>
+    ] as const) {
+      it(`should store the key __proto__ of a dictionary ${how} instead of replacing the prototype`, () => {
+        const decoded = DataStreamParser.decode(new DataStreamReader(data)) as Record<string, unknown>
 
-      expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype)
-      expect(decoded.request).toBeUndefined()
-      expect(Object.keys(decoded)).toEqual(['__proto__', 'x'])
-      expect(Object.getOwnPropertyDescriptor(decoded, '__proto__')?.value).toEqual({ request: 'hello' })
-      expect(decoded.x).toBe(1)
-    })
+        expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype)
+        expect(decoded.request).toBeUndefined()
+        expect(Object.keys(decoded)).toEqual(['__proto__', 'x'])
+        expect(Object.getOwnPropertyDescriptor(decoded, '__proto__')?.value).toEqual({ request: 'hello' })
+        expect(decoded.x).toBe(1)
+      })
+    }
 
     it('should write the key __proto__ back the way it was read', () => {
       const data = Buffer.concat([
@@ -213,7 +222,7 @@ describe('DataStreamParser', () => {
   })
 
   describe('terminator tag in the wrong place', () => {
-    it.each([
+    for (const [where, bytes] of [
       [
         'as the whole value',
         [0x03],
@@ -234,9 +243,11 @@ describe('DataStreamParser', () => {
         'as a value of a dictionary which ends with a terminator',
         [0xEF, 0x41, 0x78, 0x03, 0x03],
       ],
-    ])('should refuse a terminator %s', (_name, bytes) => {
-      expect(() => DataStreamParser.decode(new DataStreamReader(Buffer.from(bytes)))).toThrow('unexpected terminator tag')
-    })
+    ]) {
+      it(`should refuse a terminator ${where}`, () => {
+        expect(() => DataStreamParser.decode(new DataStreamReader(Buffer.from(bytes)))).toThrow('unexpected terminator tag')
+      })
+    }
 
     it('should still end an array and a dictionary without a length', () => {
       const data = Buffer.from([
@@ -269,7 +280,7 @@ describe('DataStreamParser', () => {
       ])
     }
 
-    it.each([
+    for (const [what, data] of [
       [
         'arrays with their length in the tag',
         Buffer.alloc(200_000, 0xD1),
@@ -282,19 +293,23 @@ describe('DataStreamParser', () => {
         'dictionaries',
         Buffer.concat(Array.from({ length: 50_000 }, () => Buffer.from([0xE1, 0x41, 0x78]))),
       ],
-    ])('should refuse a message made of deeply nested %s with a clear error', (_name, data) => {
-      expect(() => DataStreamParser.decode(new DataStreamReader(data))).toThrow('nested more than 32 levels deep')
-    })
+    ] as const) {
+      it(`should refuse a message made of deeply nested ${what} with a clear error`, () => {
+        expect(() => DataStreamParser.decode(new DataStreamReader(data))).toThrow('nested more than 32 levels deep')
+      })
+    }
 
-    it.each([0xD1, 0xDF])('should decode 32 arrays in each other but not 33 (tag %d)', (tag) => {
-      let expected: unknown[] = []
-      for (let i = 1; i < 32; i++) {
-        expected = [expected]
-      }
+    for (const tag of [0xD1, 0xDF]) {
+      it(`should decode 32 arrays in each other but not 33 (tag ${tag})`, () => {
+        let expected: unknown[] = []
+        for (let i = 1; i < 32; i++) {
+          expected = [expected]
+        }
 
-      expect(DataStreamParser.decode(new DataStreamReader(nested(32, tag)))).toEqual(expected)
-      expect(() => DataStreamParser.decode(new DataStreamReader(nested(33, tag)))).toThrow('nested more than 32 levels deep')
-    })
+        expect(DataStreamParser.decode(new DataStreamReader(nested(32, tag)))).toEqual(expected)
+        expect(() => DataStreamParser.decode(new DataStreamReader(nested(33, tag)))).toThrow('nested more than 32 levels deep')
+      })
+    }
   })
 
   describe('back-references', () => {

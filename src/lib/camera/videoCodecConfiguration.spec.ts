@@ -1,8 +1,9 @@
 import type { CameraRecordingOptions, CameraStreamingOptions, Resolution, VideoStreamingOptions } from './index.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { MockDelegate, mockRecordingOptions } from '../../test-utils/cameraFixtures.js'
 import { Characteristic } from '../Characteristic.js'
@@ -178,7 +179,7 @@ const EVERY_PROFILE = [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH]
 
 describe('video codec configuration', () => {
   describe('the stream list', () => {
-    it.each([
+    for (const [position, named, high] of [
       [1, 'Baseline and Main', false],
       [15, 'Baseline and Main', false],
       [16, 'Baseline and Main', false],
@@ -186,16 +187,18 @@ describe('video codec configuration', () => {
       [24, 'Baseline and Main', false],
       [14, 'Baseline, Main and High', true],
       [15, 'Baseline, Main and High', true],
-    ] as const)('puts 320x240 at 15 in the part a device reads of the issue\'s list with it at position %i over %s', (position, _, high) => {
-      const profiles = high
-        ? EVERY_PROFILE
-        : [H264Profile.BASELINE, H264Profile.MAIN]
-      const list = issueList(position)
+    ] as const) {
+      it(`puts 320x240 at 15 in the part a device reads of the issue's list with it at position ${position} over ${named}`, () => {
+        const profiles = high
+          ? EVERY_PROFILE
+          : [H264Profile.BASELINE, H264Profile.MAIN]
+        const list = issueList(position)
 
-      expect(list).toHaveLength(26)
-      expect(list[position - 1]).toEqual(WATCH)
-      expect(deviceRead(stream(streaming(list, profiles)).supportedVideoStreamConfiguration)).toContainEqual(WATCH)
-    })
+        expect(list).toHaveLength(26)
+        expect(list[position - 1]).toEqual(WATCH)
+        expect(deviceRead(stream(streaming(list, profiles)).supportedVideoStreamConfiguration)).toContainEqual(WATCH)
+      })
+    }
 
     it('sends a list whose Supported Video Stream Configuration is exactly 255 bytes as the encoder before the shared module did, in the plugin\'s order', () => {
       const list = issueList(26).slice(0, 15)
@@ -214,7 +217,7 @@ describe('video codec configuration', () => {
       expect(management.unreadVideoResolutions).toEqual([])
     })
 
-    it.each([
+    for (const [what, list, profiles] of [
       [
         'the issue\'s 26',
         issueList(24),
@@ -231,17 +234,19 @@ describe('video codec configuration', () => {
         atRates(REQUIRED_VIDEO_RESOLUTIONS, [30, 15]),
         [H264Profile.BASELINE, H264Profile.MAIN],
       ],
-    ])('holds every size of the table it offers, 320x240 at 15 and its own largest size in the part a device reads: %s', (_, list, profiles) => {
-      const read = deviceRead(stream(streaming(list, profiles)).supportedVideoStreamConfiguration)
-      const largest = list.reduce((held, resolution) => (resolution[0] * resolution[1] > held[0] * held[1])
-        ? resolution
-        : held)
-      const offered = REQUIRED_VIDEO_RESOLUTIONS.filter(([width, height]) => list.some(resolution => sizeOf(resolution) === `${width}x${height}`))
+    ] as [string, Resolution[], H264Profile[]][]) {
+      it(`holds every size of the table it offers, 320x240 at 15 and its own largest size in the part a device reads: ${what}`, () => {
+        const read = deviceRead(stream(streaming(list, profiles)).supportedVideoStreamConfiguration)
+        const largest = list.reduce((held, resolution) => (resolution[0] * resolution[1] > held[0] * held[1])
+          ? resolution
+          : held)
+        const offered = REQUIRED_VIDEO_RESOLUTIONS.filter(([width, height]) => list.some(resolution => sizeOf(resolution) === `${width}x${height}`))
 
-      expect(offered.filter(([width, height]) => !read.some(resolution => sizeOf(resolution) === `${width}x${height}`))).toEqual([])
-      expect(read).toContainEqual(WATCH)
-      expect(read.map(sizeOf)).toContain(sizeOf(largest))
-    })
+        expect(offered.filter(([width, height]) => !read.some(resolution => sizeOf(resolution) === `${width}x${height}`))).toEqual([])
+        expect(read).toContainEqual(WATCH)
+        expect(read.map(sizeOf)).toContain(sizeOf(largest))
+      })
+    }
 
     it('leads with the whole table and 320x240 at 15 inside the part a device reads, with every profile, every level and a CVO ID', () => {
       const list = [

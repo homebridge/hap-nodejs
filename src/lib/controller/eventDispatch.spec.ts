@@ -2,7 +2,9 @@ import type { CameraProblem } from '../camera/diagnostics/problems.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { CameraRecordingStart } from './CameraController.js'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import {
   bufferCamera,
@@ -11,6 +13,7 @@ import {
   NUMBERED_ACCESSORY_UUID,
   twoSensorCameraOptions,
 } from '../../test-utils/cameraFixtures.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
 import { settle } from '../../test-utils/settle.js'
 import { onCameraProblem } from '../camera/diagnostics/problems.js'
 import { Characteristic } from '../Characteristic.js'
@@ -117,7 +120,7 @@ describe('eventDispatch', () => {
     const problems: CameraProblem[] = []
     const subscription = onCameraProblem(NUMBERED_ACCESSORY_UUID, problem => problems.push(problem))
 
-    onTestFinished(() => {
+    afterRow(() => {
       subscription[Symbol.dispose]()
       camera.handleControllerRemoved()
     })

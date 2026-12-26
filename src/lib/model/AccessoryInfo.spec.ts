@@ -7,8 +7,9 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
+import { beforeEach, describe, it } from 'node:test'
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import { storeDirectory, storedText } from '../../test-utils/storeFixtures.js'
@@ -83,7 +84,7 @@ describe('AccessoryInfo', () => {
     // A username of its own for each row, which keeps every row's record apart from the others in the test file's store.
     const freshUsername = (): string => crypto.randomBytes(6).toString('hex').toUpperCase().match(/../g)!.join(':')
 
-    it.each([
+    for (const [fault, value] of [
       [
         'lacks its secret key',
         {
@@ -101,51 +102,50 @@ describe('AccessoryInfo', () => {
       ],
       ['is an array', []],
       ['is a string', 'x'],
-    ])('should warn once naming the file and read as absent a stored value that parses and %s, setting it aside before the new identity is saved', async (
-      _,
-      value,
-    ) => {
-      const username = freshUsername()
-      const key = AccessoryInfo.persistKey(username)
-      const store = HAPStorage.storage()
-      await store.setItem(key, value)
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      let warnings: string[]
-      let created: AccessoryInfo
+    ]) {
+      it(`should warn once naming the file and read as absent a stored value that parses and ${fault}, setting it aside before the new identity is saved`, async () => {
+        const username = freshUsername()
+        const key = AccessoryInfo.persistKey(username)
+        const store = HAPStorage.storage()
+        await store.setItem(key, value)
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        let warnings: string[]
+        let created: AccessoryInfo
 
-      try {
-        expect(AccessoryInfo.load(username)).toBeNull()
-        expect(warn).toHaveBeenCalledOnce()
+        try {
+          expect(AccessoryInfo.load(username)).toBeNull()
+          expect(warn).toHaveBeenCalledOnce()
 
-        // the second read finds the key read as missing, and the warning already printed stands for the file
-        expect(AccessoryInfo.load(username)).toBeNull()
-        expect(store.getItem(key)).toBeUndefined()
-        expect(warn).toHaveBeenCalledOnce()
+          // the second read finds the key read as missing, and the warning already printed stands for the file
+          expect(AccessoryInfo.load(username)).toBeNull()
+          expect(store.getItem(key)).toBeUndefined()
+          expect(warn).toHaveBeenCalledOnce()
 
-        created = AccessoryInfo.create(username)
-        created.save()
-        await store.idle()
-      } finally {
-        warnings = warn.mock.calls.map(([message]) => String(message))
-        warn.mockRestore()
-      }
+          created = AccessoryInfo.create(username)
+          created.save()
+          await store.idle()
+        } finally {
+          warnings = warn.mock.calls.map(([message]) => String(message))
+          warn.mockRestore()
+        }
 
-      const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
-      expect(asideNames).toHaveLength(1)
-      expect(storedText(asideNames[0])).toBe(JSON.stringify(value))
-      expect(JSON.parse(storedText(key)!)).toMatchObject({
-        signPk: hex(created.signPk),
-        signSk: hex(created.signSk),
+        const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
+        expect(asideNames).toHaveLength(1)
+        expect(storedText(asideNames[0])).toBe(JSON.stringify(value))
+        expect(JSON.parse(storedText(key)!)).toMatchObject({
+          signPk: hex(created.signPk),
+          signSk: hex(created.signSk),
+        })
+
+        // the warning at the load names the file and prints nothing it holds, and the set-aside names the copy it kept
+        expect(warnings).toEqual([
+          expect.stringContaining(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`),
+          expect.stringContaining(`which holds no record HAP-NodeJS can use, was kept as '${path.join(storeDirectory(), asideNames[0])}'.`),
+        ])
+        expect(warnings.join(' ')).not.toContain('valid JSON')
+        expect(warnings.join(' ')).not.toContain(hex(keys.publicKey).slice(2))
       })
-
-      // the warning at the load names the file and prints nothing it holds, and the set-aside names the copy it kept
-      expect(warnings).toEqual([
-        expect.stringContaining(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`),
-        expect.stringContaining(`which holds no record HAP-NodeJS can use, was kept as '${path.join(storeDirectory(), asideNames[0])}'.`),
-      ])
-      expect(warnings.join(' ')).not.toContain('valid JSON')
-      expect(warnings.join(' ')).not.toContain(hex(keys.publicKey).slice(2))
-    })
+    }
 
     describe('in the shape each release saved it', () => {
       const controllers = [
@@ -170,7 +170,7 @@ describe('AccessoryInfo', () => {
         configHash: 'd565436eb68211c1e8dbaf7556c74052d7babbab',
       }
 
-      it.each([
+      for (const [release, record] of [
         ['v0.0.7', v007],
         [
           'v0.5.0',
@@ -192,30 +192,32 @@ describe('AccessoryInfo', () => {
             lastFirmwareVersion: '2.3.1',
           },
         ],
-      ])('should load a record %s saved as paired, its pairings admins, with no warning and nothing set aside', async (_, record) => {
-        const username = freshUsername()
-        const key = AccessoryInfo.persistKey(username)
-        await HAPStorage.storage().setItem(key, record)
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        let info: AccessoryInfo | null
+      ]) {
+        it(`should load a record ${release} saved as paired, its pairings admins, with no warning and nothing set aside`, async () => {
+          const username = freshUsername()
+          const key = AccessoryInfo.persistKey(username)
+          await HAPStorage.storage().setItem(key, record)
+          const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+          let info: AccessoryInfo | null
 
-        try {
-          info = AccessoryInfo.load(username)
-          expect(warn).not.toHaveBeenCalled()
-        } finally {
-          warn.mockRestore()
-        }
+          try {
+            info = AccessoryInfo.load(username)
+            expect(warn).not.toHaveBeenCalled()
+          } finally {
+            warn.mockRestore()
+          }
 
-        expect(info).not.toBeNull()
-        expect(info!.paired()).toBe(true)
-        expect(info!.listPairings().map(({ permission, username }) => [username, permission]))
-          .toEqual(Object.keys(pairedClients).map(username => [username, PermissionTypes.ADMIN]))
-        expect(info!.pairedAdminClients).toBe(controllers.length)
-        expect(hex(info!.signSk)).toBe(hex(keys.secretKey))
-        expect(hex(info!.signPk)).toBe(hex(keys.publicKey))
-        expect(HAPStorage.storage().getItem(key)).toEqual(record)
-        expect(fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.`))).toEqual([])
-      })
+          expect(info).not.toBeNull()
+          expect(info!.paired()).toBe(true)
+          expect(info!.listPairings().map(({ permission, username }) => [username, permission]))
+            .toEqual(Object.keys(pairedClients).map(username => [username, PermissionTypes.ADMIN]))
+          expect(info!.pairedAdminClients).toBe(controllers.length)
+          expect(hex(info!.signSk)).toBe(hex(keys.secretKey))
+          expect(hex(info!.signPk)).toBe(hex(keys.publicKey))
+          expect(HAPStorage.storage().getItem(key)).toEqual(record)
+          expect(fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.`))).toEqual([])
+        })
+      }
     })
   })
 

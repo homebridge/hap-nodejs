@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { detachedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
 import { settle } from '../../../test-utils/settle.js'
@@ -127,7 +129,7 @@ describe('handleScope', () => {
     ])
   })
 
-  it.each([
+  for (const { cleanup, defer } of [
     {
       cleanup: 'that throws',
       // The cleanup throws in the release's own call.
@@ -146,29 +148,31 @@ describe('handleScope', () => {
         })
       },
     },
-  ])('raises one plugin-failure problem at the level error with the scope\'s fields and the value thrown for a cleanup $cleanup', async ({ defer }) => {
-    const { problems, reporter } = problemsOf()
-    const failure = new Error('The synthetic encoder would not stop.')
-    const scope = new HandleScope(FAILURE, reporter, { sensorUUID: 'synthetic-sensor', sessionIdentifier: 'synthetic-session', tierId: 2 })
+  ]) {
+    it(`raises one plugin-failure problem at the level error with the scope's fields and the value thrown for a cleanup ${cleanup}`, async () => {
+      const { problems, reporter } = problemsOf()
+      const failure = new Error('The synthetic encoder would not stop.')
+      const scope = new HandleScope(FAILURE, reporter, { sensorUUID: 'synthetic-sensor', sessionIdentifier: 'synthetic-session', tierId: 2 })
 
-    defer(scope, failure)
-    scope.release()
-    await settle()
+      defer(scope, failure)
+      scope.release()
+      await settle()
 
-    // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-    expect(problems).toEqual([
-      {
-        accessoryUUID: expect.any(String),
-        error: failure,
-        kind: 'plugin-failure',
-        level: 'error',
-        sensorUUID: 'synthetic-sensor',
-        sentence: expect.any(String),
-        sessionIdentifier: 'synthetic-session',
-        tierId: 2,
-      },
-    ])
-  })
+      // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
+      expect(problems).toEqual([
+        {
+          accessoryUUID: expect.any(String),
+          error: failure,
+          kind: 'plugin-failure',
+          level: 'error',
+          sensorUUID: 'synthetic-sensor',
+          sentence: expect.any(String),
+          sessionIdentifier: 'synthetic-session',
+          tierId: 2,
+        },
+      ])
+    })
+  }
 
   it('releases in a microtask of its own a registration made inside a cleanup and one made after the release, each after the line that follows it, and '
     + 'logs its throw under the scope\'s sentence', async () => {

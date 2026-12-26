@@ -6,8 +6,9 @@ import type { Tier, TierTable } from '../TierTable.js'
 import type { EngineStreamOptions } from './EngineSession.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
@@ -26,7 +27,7 @@ interface HandedPacket {
 
 // A plain stream of a medium over a cutter, its sender recording every packet it is handed, and the packets handed so far.
 async function plainStream(medium: StreamTierMedium, cutter: FrameCutter): Promise<{ handed: HandedPacket[], stream: EngineStream }> {
-  const actual = await vi.importActual<typeof werift>('werift')
+  const actual = await import('werift')
   const handed: HandedPacket[] = []
   const sender = {
     sendRtp: vi.fn(async (packet: werift.RtpPacket) => {
@@ -177,7 +178,7 @@ describe('engineSession', () => {
   })
 
   it('sends a stream\'s frame at its placed timestamp modulo 2^32, its sequence stepping by one', async () => {
-    const actual = await vi.importActual<typeof werift>('werift')
+    const actual = await import('werift')
     const sent: werift.RtpPacket[] = []
     const sender = {
       sendRtp: vi.fn(async (packet: werift.RtpPacket) => {

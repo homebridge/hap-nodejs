@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { SRPClient } from './SRPClient.js'
 import { R15, RECORDED_ANSWERS, RECORDED_INPUTS } from './srpVectors.js'

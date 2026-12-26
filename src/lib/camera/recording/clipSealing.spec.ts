@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { openSealedSegment, openSealedStart } from '../../../test-utils/sealedValues.js'
 import { contentKeyOf, keyAttributes, seal, sealStart } from './clipSealing.js'
@@ -97,7 +98,7 @@ describe('clipSealing', () => {
     expect(keyAttributes(contentKey)).toBe('METHOD=AES-256-GCM,URI="hksv3:abcdef4000.key"')
   })
 
-  it.each([
+  for (const [what, cameraKey, message] of [
     [
       'a key of 31 bytes',
       {
@@ -114,7 +115,9 @@ describe('clipSealing', () => {
       },
       'A Camera Key\'s number must fit in 48 bits.',
     ],
-  ])('refuses %s', (_name, cameraKey, message) => {
-    expect(() => contentKeyOf(cameraKey)).toThrow(new RangeError(message))
-  })
+  ] as const) {
+    it(`refuses ${what}`, () => {
+      expect(() => contentKeyOf(cameraKey)).toThrow(new RangeError(message))
+    })
+  }
 })

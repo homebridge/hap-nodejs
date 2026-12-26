@@ -1,7 +1,9 @@
 import type { WithUUID } from '../../types.js'
 import type { CharacteristicProps } from '../Characteristic.js'
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { Access, Characteristic, CharacteristicEventTypes, Formats, Perms } from '../Characteristic.js'
@@ -458,20 +460,22 @@ function sharedUUIDs(definitions: Map<string, string>): string[][] {
 
 describe('definitionsConformance', () => {
   describe('camera characteristics', () => {
-    it.each(CAMERA_CHARACTERISTICS)('$displayName', (row) => {
-      const characteristic = new row.type()
+    for (const row of CAMERA_CHARACTERISTICS) {
+      it(`${row.displayName}`, () => {
+        const characteristic = new row.type()
 
-      expect(row.type.UUID).toBe(row.UUID)
-      expect(characteristic.displayName).toBe(row.displayName)
-      expect(characteristic.props.format).toBe(row.format)
-      expect(new Set(characteristic.props.perms)).toEqual(new Set(row.perms))
-      expect(characteristic.props.adminOnlyAccess).toEqual(row.adminOnlyAccess)
-      expect(characteristic.props.transient).toBe(row.transient)
-      expect(characteristic.props.sensitive).toBe(row.sensitive)
-      expect(characteristic.props.minValue).toBe(row.minValue)
-      expect(characteristic.props.maxValue).toBe(row.maxValue)
-      expect(characteristic.props.minStep).toBe(row.minStep)
-    })
+        expect(row.type.UUID).toBe(row.UUID)
+        expect(characteristic.displayName).toBe(row.displayName)
+        expect(characteristic.props.format).toBe(row.format)
+        expect(new Set(characteristic.props.perms)).toEqual(new Set(row.perms))
+        expect(characteristic.props.adminOnlyAccess).toEqual(row.adminOnlyAccess)
+        expect(characteristic.props.transient).toBe(row.transient)
+        expect(characteristic.props.sensitive).toBe(row.sensitive)
+        expect(characteristic.props.minValue).toBe(row.minValue)
+        expect(characteristic.props.maxValue).toBe(row.maxValue)
+        expect(characteristic.props.minStep).toBe(row.minStep)
+      })
+    }
   })
 
   describe('characteristic flags', () => {
@@ -570,7 +574,7 @@ describe('definitionsConformance', () => {
     // A paired controller's write and the answer a set handler gives it reach that writer alone: neither becomes the value, a change event or the accessory
     // cache's entry, and a write no handler takes stores nothing. Where the class has a read, the writer's read answers its own answer and another connection's
     // read answers the default.
-    it.each([
+    for (const { reads, type } of [
       {
         reads: [],
         type: Characteristic.CryptoHash,
@@ -591,37 +595,41 @@ describe('definitionsConformance', () => {
         reads: [],
         type: Characteristic.SetupTransferTransport,
       },
-    ])('keeps a write to $type.name and its answer for the writer alone', async ({ reads, type }) => {
-      const characteristic = new type()
-      const writer = buildEmitterConnection()
-      const change = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHANGE, change)
+    ]) {
+      it(`keeps a write to ${type.name} and its answer for the writer alone`, async () => {
+        const characteristic = new type()
+        const writer = buildEmitterConnection()
+        const change = vi.fn()
+        characteristic.on(CharacteristicEventTypes.CHANGE, change)
 
-      await expect(characteristic.handleSetRequest('AQEC', writer)).resolves.toBeUndefined()
-      expect(characteristic.value).toBe('')
+        await expect(characteristic.handleSetRequest('AQEC', writer)).resolves.toBeUndefined()
+        expect(characteristic.value).toBe('')
 
-      characteristic.onSet(() => 'AQEB')
+        characteristic.onSet(() => 'AQEB')
 
-      await expect(characteristic.handleSetRequest('AQEC', writer)).resolves.toBe('AQEB')
-      expect(characteristic.value).toBe('')
-      expect(Characteristic.serialize(characteristic).value).toBeNull()
-      expect(change).not.toHaveBeenCalled()
-      expect(characteristic.props.perms.includes(Perms.PAIRED_READ)
-        ? [await characteristic.handleGetRequest(writer), await characteristic.handleGetRequest(buildEmitterConnection())]
-        : []).toEqual(reads)
-    })
+        await expect(characteristic.handleSetRequest('AQEC', writer)).resolves.toBe('AQEB')
+        expect(characteristic.value).toBe('')
+        expect(Characteristic.serialize(characteristic).value).toBeNull()
+        expect(change).not.toHaveBeenCalled()
+        expect(characteristic.props.perms.includes(Perms.PAIRED_READ)
+          ? [await characteristic.handleGetRequest(writer), await characteristic.handleGetRequest(buildEmitterConnection())]
+          : []).toEqual(reads)
+      })
+    }
   })
 
   describe('camera services', () => {
-    it.each(CAMERA_SERVICES)('$name', (row) => {
-      const service = new row.type()
+    for (const row of CAMERA_SERVICES) {
+      it(`${row.name}`, () => {
+        const service = new row.type()
 
-      expect(row.type.UUID).toBe(row.UUID)
-      expect(new Set(service.characteristics.map(characteristic => characteristic.UUID)))
-        .toEqual(new Set(row.required.map(title => CHARACTERISTIC_UUIDS[title])))
-      expect(new Set(service.optionalCharacteristics.map(characteristic => characteristic.UUID)))
-        .toEqual(new Set(row.optional.map(title => CHARACTERISTIC_UUIDS[title])))
-    })
+        expect(row.type.UUID).toBe(row.UUID)
+        expect(new Set(service.characteristics.map(characteristic => characteristic.UUID)))
+          .toEqual(new Set(row.required.map(title => CHARACTERISTIC_UUIDS[title])))
+        expect(new Set(service.optionalCharacteristics.map(characteristic => characteristic.UUID)))
+          .toEqual(new Set(row.optional.map(title => CHARACTERISTIC_UUIDS[title])))
+      })
+    }
   })
 
   describe('class namespaces', () => {

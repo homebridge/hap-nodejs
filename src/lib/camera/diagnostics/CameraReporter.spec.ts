@@ -3,10 +3,12 @@ import type { CameraProblemReport, DebugBody } from './CameraReporter.js'
 import type { CameraProblem } from './problems.js'
 
 import { channel, subscribe, unsubscribe } from 'node:diagnostics_channel'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { detachedReporter, namedReporter, problemsOf, reporterContext } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { settle } from '../../../test-utils/settle.js'
 import { DEBUG_NAMES, LINE_KIND } from '../../util/debug.js'
 import * as uuid from '../../util/uuid.js'
@@ -47,7 +49,7 @@ function heardOn<Message>(name: string): Message[] {
   }
 
   subscribe(name, hear)
-  onTestFinished(() => {
+  afterRow(() => {
     unsubscribe(name, hear)
   })
 

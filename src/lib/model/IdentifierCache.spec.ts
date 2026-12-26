@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { failWrites, storedText } from '../../test-utils/storeFixtures.js'
 import { HAPStorage } from './HAPStorage.js'

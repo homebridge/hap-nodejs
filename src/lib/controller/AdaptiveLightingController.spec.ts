@@ -1,11 +1,13 @@
 import type { BrightnessAdjustmentMultiplierRange } from './AdaptiveLightingController.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { withEmptyEntry } from '../../test-utils/tlvFixtures.js'
 import { Accessory, AccessoryEventTypes } from '../Accessory.js'
 import { ChangeReason, Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
@@ -203,18 +205,20 @@ describe('AdaptiveLightingController', () => {
     }
   })
 
-  it.each(['my-plugin', 42, true])('should turn off after a manual color write with the context %j', async (context) => {
-    const { lightbulb, controller } = createController()
-    await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
-    expect(controller.isAdaptiveLightingActive()).toBeTruthy()
+  for (const context of ['my-plugin', 42, true]) {
+    it(`should turn off after a manual color write with the context ${JSON.stringify(context)}`, async () => {
+      const { lightbulb, controller } = createController()
+      await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5)))
+      expect(controller.isAdaptiveLightingActive()).toBeTruthy()
 
-    // what characteristic.setValue(300, context) does
-    await expect(lightbulb.getCharacteristic(Characteristic.ColorTemperature).handleSetRequest(300, undefined, context))
-      .resolves
-      .toBeUndefined()
+      // what characteristic.setValue(300, context) does
+      await expect(lightbulb.getCharacteristic(Characteristic.ColorTemperature).handleSetRequest(300, undefined, context))
+        .resolves
+        .toBeUndefined()
 
-    expect(controller.isAdaptiveLightingActive()).toBeFalsy()
-  })
+      expect(controller.isAdaptiveLightingActive()).toBeFalsy()
+    })
+  }
 
   it('should keep adaptive lighting on in manual mode and tell no disable at a transition write cut short, answering it as an invalid value with no '
     + 'characteristic warning and one warning of the library\'s', async () => {
@@ -297,7 +301,7 @@ describe('AdaptiveLightingController', () => {
 
   // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
   // The refused schedule starts an hour after the one that runs, and its update interval takes four bytes, which leaves its base64 padded.
-  it.each<[string, (value: string) => string]>([
+  for (const [how, rewritten] of [
     [
       'without its padding',
       value => value.replace(/=+$/, ''),
@@ -310,36 +314,37 @@ describe('AdaptiveLightingController', () => {
       'behind a space',
       value => ` ${value}`,
     ],
-  ])('should answer a transition write in base64 %s as an invalid value, with the running schedule as it stood, no update told and '
-    + 'one warning', async (_, rewritten) => {
-    const { accessory, lightbulb, controller, transitionControl } = servedController()
-    const update = vi.fn()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const start = Date.now()
+  ] as [string, (value: string) => string][]) {
+    it(`should answer a transition write in base64 ${how} as an invalid value, with the running schedule as it stood, no update told and one warning`, async () => {
+      const { accessory, lightbulb, controller, transitionControl } = servedController()
+      const update = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const start = Date.now()
 
-    try {
-      expect(await hubWrite(accessory, transitionControl, buildUpdateTransition(lightbulb, start, curve(5)))).toBe(HAPStatus.SUCCESS)
-      controller.on(AdaptiveLightingControllerEvents.UPDATE, update)
-      expect(await hubWrite(accessory, transitionControl, rewritten(buildUpdateTransition(lightbulb, start + HOUR, curve(5), uintLE(60000, 4)))))
-        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect([
-        controller.getAdaptiveLightingStartTimeOfTransition(),
-        update.mock.calls,
-        warn.mock.calls,
-      ]).toEqual([
-        start,
-        [],
-        [
+      try {
+        expect(await hubWrite(accessory, transitionControl, buildUpdateTransition(lightbulb, start, curve(5)))).toBe(HAPStatus.SUCCESS)
+        controller.on(AdaptiveLightingControllerEvents.UPDATE, update)
+        expect(await hubWrite(accessory, transitionControl, rewritten(buildUpdateTransition(lightbulb, start + HOUR, curve(5), uintLE(60000, 4)))))
+          .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect([
+          controller.getAdaptiveLightingStartTimeOfTransition(),
+          update.mock.calls,
+          warn.mock.calls,
+        ]).toEqual([
+          start,
+          [],
           [
-            unreadableWriteSentence('Light', transitionControl.displayName),
+            [
+              unreadableWriteSentence('Light', transitionControl.displayName),
+            ],
           ],
-        ],
-      ])
-    } finally {
-      warn.mockRestore()
-      controller.disableAdaptiveLighting()
-    }
-  })
+        ])
+      } finally {
+        warn.mockRestore()
+        controller.disableAdaptiveLighting()
+      }
+    })
+  }
 
   it('should keep the listeners of the plugin when the controller is removed', () => {
     const { controller } = createController(AdaptiveLightingControllerMode.MANUAL)
@@ -418,9 +423,8 @@ describe('AdaptiveLightingController', () => {
     ])
   })
 
-  it.each([AdaptiveLightingControllerMode.AUTOMATIC, AdaptiveLightingControllerMode.MANUAL])(
-    'should refuse a curve of a single entry and keep the running transition in mode %d',
-    async (mode) => {
+  for (const mode of [AdaptiveLightingControllerMode.AUTOMATIC, AdaptiveLightingControllerMode.MANUAL]) {
+    it(`should refuse a curve of a single entry and keep the running transition in mode ${mode}`, async () => {
       const { lightbulb, controller } = createController(mode)
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
       try {
@@ -437,11 +441,11 @@ describe('AdaptiveLightingController', () => {
         warn.mockRestore()
         controller.disableAdaptiveLighting()
       }
-    },
-  )
+    })
+  }
 
   describe('the width of the interval values', () => {
-    it.each([
+    for (const { name, updateInterval, notify, expected } of [
       {
         name: 'an update interval of four bytes',
         updateInterval: uintLE(120000, 4),
@@ -469,23 +473,25 @@ describe('AdaptiveLightingController', () => {
         ]),
         expected: [60000, 600000],
       },
-    ])('should read $name by its real length', async ({ updateInterval, notify, expected }) => {
-      const { lightbulb, controller } = createController()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-      try {
-        await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5), updateInterval, notify))
+    ]) {
+      it(`should read ${titleValue(name)} by its real length`, async () => {
+        const { lightbulb, controller } = createController()
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        try {
+          await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, Date.now(), curve(5), updateInterval, notify))
 
-        expect(warn).not.toHaveBeenCalled()
-        expect(controller.isAdaptiveLightingActive()).toBeTruthy()
-        expect([
-          controller.getAdaptiveLightingUpdateInterval(),
-          controller.getAdaptiveLightingNotifyIntervalThreshold(),
-        ]).toEqual(expected)
-      } finally {
-        warn.mockRestore()
-        controller.disableAdaptiveLighting()
-      }
-    })
+          expect(warn).not.toHaveBeenCalled()
+          expect(controller.isAdaptiveLightingActive()).toBeTruthy()
+          expect([
+            controller.getAdaptiveLightingUpdateInterval(),
+            controller.getAdaptiveLightingNotifyIntervalThreshold(),
+          ]).toEqual(expected)
+        } finally {
+          warn.mockRestore()
+          controller.disableAdaptiveLighting()
+        }
+      })
+    }
 
     it('should read a schedule, and a read of it, whose integers of variable width are each written in three bytes', async () => {
       const { lightbulb, controller } = createController(AdaptiveLightingControllerMode.MANUAL)
@@ -524,7 +530,7 @@ describe('AdaptiveLightingController', () => {
   // A start time of four bytes holds the first weeks of 2001, which the clock is set to before each write. A multiplier that takes the bytes its reader
   // takes has each of them set, and one that takes more has a byte past them set.
   describe('the width of the multiplier range and the start time', () => {
-    it.each<[string, UpdateTransitionWriters, BrightnessAdjustmentMultiplierRange]>([
+    for (const [how, writers, multiplierRange] of [
       [
         'in fewer bytes than their readers take',
         {
@@ -558,21 +564,23 @@ describe('AdaptiveLightingController', () => {
         },
         { minBrightnessValue: 0x0201, maxBrightnessValue: 0x0301 },
       ],
-    ])('should read a multiplier range and a start time written %s, and answer a read of the schedule', async (_, writers, multiplierRange) => {
-      const { lightbulb, controller } = createController(AdaptiveLightingControllerMode.MANUAL)
-      const start = EPOCH_MILLIS_2001_01_01 + 0x04030201
+    ] as [string, UpdateTransitionWriters, BrightnessAdjustmentMultiplierRange][]) {
+      it(`should read a multiplier range and a start time written ${how}, and answer a read of the schedule`, async () => {
+        const { lightbulb, controller } = createController(AdaptiveLightingControllerMode.MANUAL)
+        const start = EPOCH_MILLIS_2001_01_01 + 0x04030201
 
-      fakeTime.setWall(start)
-      await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(5), undefined, undefined, writers))
+        fakeTime.setWall(start)
+        await writeTransitionControl(lightbulb, buildUpdateTransition(lightbulb, start, curve(5), undefined, undefined, writers))
 
-      expect(controller.getAdaptiveLightingBrightnessMultiplierRange()).toEqual(multiplierRange)
-      expect(controller.getAdaptiveLightingStartTimeOfTransition()).toBe(start)
+        expect(controller.getAdaptiveLightingBrightnessMultiplierRange()).toEqual(multiplierRange)
+        expect(controller.getAdaptiveLightingStartTimeOfTransition()).toBe(start)
 
-      const read = tlv.encode(0x01, tlv.encode(0x01, tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!)))
+        const read = tlv.encode(0x01, tlv.encode(0x01, tlv.writeVariableUIntLE(lightbulb.getCharacteristic(Characteristic.ColorTemperature).iid!)))
 
-      await expect(writeTransitionControl(lightbulb, read.toString('base64'))).resolves.toEqual(expect.stringMatching(/./))
-      controller.disableAdaptiveLighting()
-    })
+        await expect(writeTransitionControl(lightbulb, read.toString('base64'))).resolves.toEqual(expect.stringMatching(/./))
+        controller.disableAdaptiveLighting()
+      })
+    }
   })
 
   describe('a time before the first point of the curve', () => {

@@ -5,12 +5,11 @@ import type { AccessoryInformation } from '../lib/definitions/index.js'
 
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 
-import { onTestFinished } from 'vitest'
-
 import { CameraReporter } from '../lib/camera/diagnostics/CameraReporter.js'
 import { cameraProblemsChannel } from '../lib/camera/diagnostics/problems.js'
 import { Service } from '../lib/Service.js'
 import * as uuid from '../lib/util/uuid.js'
+import { afterRow } from './runner/afterRow.js'
 
 // The accessory a named reporter and a problems reporter stand for where a row names none.
 export const REPORTER_ACCESSORY_UUID = uuid.generate('reporter camera accessory')
@@ -61,7 +60,7 @@ export function problemsOf(accessoryUUID = REPORTER_ACCESSORY_UUID, name = 'Came
   }
 
   subscribe(channel, hear)
-  onTestFinished(() => {
+  afterRow(() => {
     unsubscribe(channel, hear)
   })
 

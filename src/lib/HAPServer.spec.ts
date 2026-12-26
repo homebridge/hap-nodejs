@@ -15,8 +15,9 @@ import type { HAPConnection, HAPEncryption } from './util/eventedhttp.js'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import net from 'node:net'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
 import { captureDebug } from '../test-utils/engineDebug.js'
@@ -587,7 +588,7 @@ describe('HAPServer', () => {
       expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
     }
 
-    it.each([
+    for (const [fault, body] of [
       [
         'no public key',
         tlv.encode(TLVValues.STATE, PairingStates.M1),
@@ -596,18 +597,20 @@ describe('HAPServer', () => {
         'a public key of 5 bytes',
         tlv.encode(TLVValues.STATE, PairingStates.M1, TLVValues.PUBLIC_KEY, Buffer.alloc(5, 1)),
       ],
-    ])('/pair-verify M1 with %s should be answered with a pairing error', async (_name, body) => {
-      server = new HAPServer(accessoryInfoPaired)
-      const [port] = await bindServer(server)
-      const client = await connectClient(port)
+    ] as [string, Buffer][]) {
+      it(`/pair-verify M1 with ${fault} should be answered with a pairing error`, async () => {
+        server = new HAPServer(accessoryInfoPaired)
+        const [port] = await bindServer(server)
+        const client = await connectClient(port)
 
-      const response = await client.writeHTTPRequest('POST', '/pair-verify', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+        const response = await client.writeHTTPRequest('POST', '/pair-verify', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
 
-      expect(response.statusCode).not.toBe(HAPHTTPCode.INTERNAL_SERVER_ERROR)
-      expectPairingError(response, PairingStates.M2)
-    })
+        expect(response.statusCode).not.toBe(HAPHTTPCode.INTERNAL_SERVER_ERROR)
+        expectPairingError(response, PairingStates.M2)
+      })
+    }
 
-    it.each([
+    for (const [fault, body] of [
       [
         'no public key',
         tlv.encode(TLVValues.STATE, PairingStates.M3, TLVValues.PASSWORD_PROOF, Buffer.alloc(64, 1)),
@@ -627,40 +630,44 @@ describe('HAPServer', () => {
           Buffer.alloc(64, 1),
         ),
       ],
-    ])('/pair-setup M3 with %s should be answered with a pairing error', async (_name, body) => {
-      server = new HAPServer(accessoryInfoUnpaired)
-      const [port] = await bindServer(server)
-      const client = await connectClient(port)
-      await new PairSetupClient(client).sendM1()
+    ] as [string, Buffer][]) {
+      it(`/pair-setup M3 with ${fault} should be answered with a pairing error`, async () => {
+        server = new HAPServer(accessoryInfoUnpaired)
+        const [port] = await bindServer(server)
+        const client = await connectClient(port)
+        await new PairSetupClient(client).sendM1()
 
-      const response = await client.writeHTTPRequest('POST', '/pair-setup', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+        const response = await client.writeHTTPRequest('POST', '/pair-setup', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
 
-      expectPairingError(response, PairingStates.M4)
-      // @ts-expect-error: private access
-      expect(server.unsuccessfulPairAttempts).toBe(0) // only a wrong pincode counts as an attempt
-    })
+        expectPairingError(response, PairingStates.M4)
+        // @ts-expect-error: private access
+        expect(server.unsuccessfulPairAttempts).toBe(0) // only a wrong pincode counts as an attempt
+      })
+    }
   })
 
   describe('prepare write pid', () => {
-    it.each([
+    for (const [pid, httpCode, status] of [
       [0, HAPHTTPCode.OK, HAPStatus.SUCCESS],
       [11122333, HAPHTTPCode.OK, HAPStatus.SUCCESS],
       ['11122333', HAPHTTPCode.BAD_REQUEST, HAPStatus.INVALID_VALUE_IN_REQUEST],
-    ])('PUT /prepare with pid %j should be answered with %d', async (pid, httpCode, status) => {
-      server = new HAPServer(accessoryInfoUnpaired)
-      server.allowInsecureRequest = true
-      const [port] = await bindServer(server)
-      const client = await connectClient(port)
+    ] as [number | string, HAPHTTPCode, HAPStatus][]) {
+      it(`PUT /prepare with pid ${JSON.stringify(pid)} should be answered with ${httpCode}`, async () => {
+        server = new HAPServer(accessoryInfoUnpaired)
+        server.allowInsecureRequest = true
+        const [port] = await bindServer(server)
+        const client = await connectClient(port)
 
-      const response = await client.writeHTTPRequest('PUT', '/prepare', Buffer.from(JSON.stringify({ ttl: 1000, pid })))
+        const response = await client.writeHTTPRequest('PUT', '/prepare', Buffer.from(JSON.stringify({ ttl: 1000, pid })))
 
-      expect(response.statusCode).toBe(httpCode)
-      expect(JSON.parse(response.body.toString())).toEqual({ status })
-    })
+        expect(response.statusCode).toBe(httpCode)
+        expect(JSON.parse(response.body.toString())).toEqual({ status })
+      })
+    }
   })
 
   describe('malformed JSON bodies', () => {
-    it.each([
+    for (const [method, route, body] of [
       ['PUT', '/prepare', '{'],
       ['PUT', '/prepare', 'null'],
       ['PUT', '/prepare', '[]'],
@@ -669,24 +676,26 @@ describe('HAPServer', () => {
       ['PUT', '/characteristics', '{"characteristics":'],
       ['PUT', '/characteristics', '{}'],
       ['PUT', '/characteristics', '{"characteristics":{}}'],
-    ] as const)('%s %s with body %s should be answered with an invalid value status', async (method, route, body) => {
-      // a pincode without the leading whitespace of the fixture, which can't be sent in a header
-      const info = AccessoryInfo.create(serverUsername)
-      info.displayName = 'Outlet'
-      info.category = 7
-      info.pincode = '031-45-154'
-      server = new HAPServer(info)
-      server.allowInsecureRequest = true
-      const [port] = await bindServer(server)
-      const client = await connectClient(port)
+    ] as const) {
+      it(`${method} ${route} with body ${body} should be answered with an invalid value status`, async () => {
+        // a pincode without the leading whitespace of the fixture, which can't be sent in a header
+        const info = AccessoryInfo.create(serverUsername)
+        info.displayName = 'Outlet'
+        info.category = 7
+        info.pincode = '031-45-154'
+        server = new HAPServer(info)
+        server.allowInsecureRequest = true
+        const [port] = await bindServer(server)
+        const client = await connectClient(port)
 
-      const response = await client.writeHTTPRequest(method, route, Buffer.from(body), {
-        headers: { authorization: info.pincode },
+        const response = await client.writeHTTPRequest(method, route, Buffer.from(body), {
+          headers: { authorization: info.pincode },
+        })
+
+        expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+        expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INVALID_VALUE_IN_REQUEST })
       })
-
-      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
-      expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INVALID_VALUE_IN_REQUEST })
-    })
+    }
   })
 
   describe('error argument in pairing debug logs', () => {
@@ -1077,7 +1086,7 @@ describe('HAPServer', () => {
         expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
       })
 
-      it.each([
+      for (const [field, malformed] of [
         [
           'METHOD',
           tlv.encode(TLVValues.METHOD, Buffer.alloc(0), TLVValues.STATE, PairingStates.M1),
@@ -1086,25 +1095,29 @@ describe('HAPServer', () => {
           'STATE',
           tlv.encode(TLVValues.METHOD, PairMethods.LIST_PAIRINGS, TLVValues.STATE, Buffer.alloc(0)),
         ],
-      ])('should reject an empty %s as it rejects a missing one', async (_field, malformed) => {
-        const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
-        expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
-        const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
-      })
+      ] as [string, Buffer][]) {
+        it(`should reject an empty ${field} as it rejects a missing one`, async () => {
+          const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+          expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
+          const objects = tlv.decode(httpResponse.body)
+          expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+          expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+        })
+      }
 
-      it.each([
+      for (const [fault, method, state] of [
         ['an unexpected STATE', PairMethods.LIST_PAIRINGS, PairingStates.M3],
         ['an unsupported METHOD', PairMethods.PAIR_VERIFY, PairingStates.M1],
-      ])('should reject %s instead of never answering', async (_, method, state) => {
-        const request = tlv.encode(TLVValues.METHOD, method, TLVValues.STATE, state)
-        const httpResponse = await client.writeHTTPRequest('POST', '/pairings', request, { contentType: HAPMimeTypes.PAIRING_TLV8 })
-        expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
-        const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
-      })
+      ] as [string, PairMethods, PairingStates][]) {
+        it(`should reject ${fault} instead of never answering`, async () => {
+          const request = tlv.encode(TLVValues.METHOD, method, TLVValues.STATE, state)
+          const httpResponse = await client.writeHTTPRequest('POST', '/pairings', request, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+          expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
+          const objects = tlv.decode(httpResponse.body)
+          expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+          expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+        })
+      }
 
       it('ADD_PAIRING should reject when IDENTIFIER is missing', async () => {
         const malformed = tlv.encode(
@@ -1132,7 +1145,7 @@ describe('HAPServer', () => {
         expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
       })
 
-      it.each([
+      for (const [fault, publicKey, permissions] of [
         [
           'an empty PERMISSIONS value',
           crypto.randomBytes(32),
@@ -1158,22 +1171,24 @@ describe('HAPServer', () => {
           crypto.randomBytes(31),
           Buffer.from([PermissionTypes.ADMIN]),
         ],
-      ])('ADD_PAIRING should reject %s', async (_title, publicKey, permissions) => {
-        const listener = vi.fn()
-        server.on(HAPServerEventTypes.ADD_PAIRING, listener)
-        const malformed = tlv.encode(
-          TLVValues.METHOD, PairMethods.ADD_PAIRING,
-          TLVValues.STATE, PairingStates.M1,
-          TLVValues.IDENTIFIER, thirdUsername,
-          TLVValues.PUBLIC_KEY, publicKey,
-          TLVValues.PERMISSIONS, permissions,
-        )
-        const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
-        const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
-        expect(listener).not.toHaveBeenCalled()
-      })
+      ] as [string, Buffer, Buffer][]) {
+        it(`ADD_PAIRING should reject ${fault}`, async () => {
+          const listener = vi.fn()
+          server.on(HAPServerEventTypes.ADD_PAIRING, listener)
+          const malformed = tlv.encode(
+            TLVValues.METHOD, PairMethods.ADD_PAIRING,
+            TLVValues.STATE, PairingStates.M1,
+            TLVValues.IDENTIFIER, thirdUsername,
+            TLVValues.PUBLIC_KEY, publicKey,
+            TLVValues.PERMISSIONS, permissions,
+          )
+          const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+          const objects = tlv.decode(httpResponse.body)
+          expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+          expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+          expect(listener).not.toHaveBeenCalled()
+        })
+      }
 
       it('REMOVE_PAIRING should reject when IDENTIFIER is missing', async () => {
         const malformed = tlv.encode(
@@ -1188,7 +1203,7 @@ describe('HAPServer', () => {
     })
 
     describe('GET /characteristics aid.iid format validation', () => {
-      it.each([
+      for (const [label, idValue] of [
         ['non-numeric aid', 'abc.5'],
         ['non-numeric iid', '1.xyz'],
         ['missing dot', '1'],
@@ -1197,12 +1212,14 @@ describe('HAPServer', () => {
         ['empty aid', '.5'],
         ['empty iid', '1.'],
         ['whitespace', '1. 5'],
-      ])('should reject id=%s (%s) with INVALID_VALUE_IN_REQUEST', async (_label, idValue) => {
-        const httpResponse = await client.writeHTTPRequest('GET', `/characteristics?id=${encodeURIComponent(idValue)}`)
-        expect(httpResponse.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
-        const body = JSON.parse(httpResponse.body.toString())
-        expect(body.status).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      })
+      ]) {
+        it(`should reject id=${label} (${idValue}) with INVALID_VALUE_IN_REQUEST`, async () => {
+          const httpResponse = await client.writeHTTPRequest('GET', `/characteristics?id=${encodeURIComponent(idValue)}`)
+          expect(httpResponse.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+          const body = JSON.parse(httpResponse.body.toString())
+          expect(body.status).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        })
+      }
 
       it('should reject when one entry in a comma-separated list is malformed', async () => {
         const httpResponse = await client.writeHTTPRequest('GET', '/characteristics?id=1.5,abc.def')
@@ -1491,10 +1508,12 @@ describe('HAPServer', () => {
       expect(hapConnection.timedWritePid).toBeUndefined()
     })
 
-    it.each([0, -1, 2 ** 32, '1000'])('rejects a prepare write request with the ttl %s', async (ttl) => {
-      // @ts-expect-error: a string ttl is the wrong type on purpose
-      await expect(client.sendPrepareWrite({ pid: 1337, ttl })).rejects.toThrow()
-    })
+    for (const ttl of [0, -1, 2 ** 32, '1000']) {
+      it(`rejects a prepare write request with the ttl ${ttl}`, async () => {
+        // @ts-expect-error: a string ttl is the wrong type on purpose
+        await expect(client.sendPrepareWrite({ pid: 1337, ttl })).rejects.toThrow()
+      })
+    }
 
     async function prepareTimedWrite(): Promise<HAPConnection> {
       await client.sendPrepareWrite({ pid: 1337, ttl: 60_000 })
@@ -1556,15 +1575,14 @@ describe('HAPServer', () => {
     })
   })
 
-  it.each([
+  for (const route of [
     'pairings',
     'accessories',
     'characteristics',
     'prepare',
     'resource',
-  ])(
-    'request to "/%s" should be rejected in unpaired and unverified state',
-    async (route: string) => {
+  ]) {
+    it(`request to "/${route}" should be rejected in unpaired and unverified state`, async () => {
       server = new HAPServer(accessoryInfoUnpaired)
       const [port] = await bindServer(server)
 
@@ -1573,18 +1591,17 @@ describe('HAPServer', () => {
       const response = await client.writeHTTPRequest('POST', `/${route}`)
       expect(response.statusCode).toBe(HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
       expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INSUFFICIENT_PRIVILEGES })
-    },
-  )
+    })
+  }
 
-  it.each([
+  for (const route of [
     'pairings',
     'accessories',
     'characteristics',
     'prepare',
     'resource',
-  ])(
-    'request to "/%s" should be rejected in paired and unverified state',
-    async (route: string) => {
+  ]) {
+    it(`request to "/${route}" should be rejected in paired and unverified state`, async () => {
       server = new HAPServer(accessoryInfoPaired)
       const [port] = await bindServer(server)
 
@@ -1593,8 +1610,8 @@ describe('HAPServer', () => {
       const response = await client.writeHTTPRequest('POST', `/${route}`)
       expect(response.statusCode).toBe(HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
       expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INSUFFICIENT_PRIVILEGES })
-    },
-  )
+    })
+  }
 
   it('non-existence resource', async () => {
     server = new HAPServer(accessoryInfoUnpaired)
@@ -1619,16 +1636,18 @@ describe('HAPServer', () => {
     await client.waitForClose()
   })
 
-  it.each(['//[', '//a:99999'])('answers the unparseable url %s with 400 instead of crashing', async (route) => {
-    server = new HAPServer(accessoryInfoUnpaired)
-    const [port] = await bindServer(server)
+  for (const route of ['//[', '//a:99999']) {
+    it(`answers the unparseable url ${route} with 400 instead of crashing`, async () => {
+      server = new HAPServer(accessoryInfoUnpaired)
+      const [port] = await bindServer(server)
 
-    const client = await connectClient(port)
+      const client = await connectClient(port)
 
-    const response = await client.writeHTTPRequest('GET', route)
-    expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
-    expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INVALID_VALUE_IN_REQUEST })
-  })
+      const response = await client.writeHTTPRequest('GET', route)
+      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+      expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INVALID_VALUE_IN_REQUEST })
+    })
+  }
 })
 
 describe('isKnownHAPStatusError', () => {

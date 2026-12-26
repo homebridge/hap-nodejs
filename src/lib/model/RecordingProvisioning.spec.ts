@@ -2,8 +2,9 @@ import type { RecordingProvisioningEntry } from './RecordingProvisioning.js'
 
 import { Buffer } from 'node:buffer'
 import { generateKeyPairSync } from 'node:crypto'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { failWrites, storedText } from '../../test-utils/storeFixtures.js'
 import { Accessory } from '../Accessory.js'

@@ -1,6 +1,8 @@
 import type { BoundedSettlement } from './settleWithin.js'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { fakeTimeoutSignals } from '../../../test-utils/settle.js'

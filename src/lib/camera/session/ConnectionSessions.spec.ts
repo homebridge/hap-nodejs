@@ -3,7 +3,9 @@ import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { DebugWriter } from '../diagnostics/CameraReporter.js'
 import type { SessionBinding, TableSession } from './ConnectionSessions.js'
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
@@ -194,35 +196,37 @@ describe('connectionSessions', () => {
   })
 
   // An unpaired opener is one a server in insecure mode lets through: alive, and never authenticated.
-  it.each([
+  for (const { kind, paired } of [
     { kind: 'a paired', paired: true },
     { kind: 'an unpaired', paired: false },
-  ])('serves $kind opener that is alive and answers it its session alone, and serves nobody and answers nobody once its opener is not alive or the '
-    + 'table is marked destroyed', ({ paired }) => {
-    const { sessions } = table()
-    const opener = buildEmitterConnection('IPv6', { paired })
-    const other = buildEmitterConnection()
-    const a = session('a', opener)
+  ]) {
+    it(`serves ${kind} opener that is alive and answers it its session alone, and serves nobody and answers nobody once its opener is not alive or the `
+      + 'table is marked destroyed', () => {
+      const { sessions } = table()
+      const opener = buildEmitterConnection('IPv6', { paired })
+      const other = buildEmitterConnection()
+      const a = session('a', opener)
 
-    sessions.add(a)
+      sessions.add(a)
 
-    expect(sessions.serves(opener)).toBe(true)
-    expect(sessions.liveSession('a', opener)).toBe(a)
-    expect(sessions.liveSession('a', other)).toBeUndefined()
-    expect(sessions.liveSession('b', opener)).toBeUndefined()
+      expect(sessions.serves(opener)).toBe(true)
+      expect(sessions.liveSession('a', opener)).toBe(a)
+      expect(sessions.liveSession('a', other)).toBeUndefined()
+      expect(sessions.liveSession('b', opener)).toBeUndefined()
 
-    const alive = vi.spyOn(opener, 'isAlive').mockReturnValue(false)
+      const alive = vi.spyOn(opener, 'isAlive').mockReturnValue(false)
 
-    expect(sessions.serves(opener)).toBe(false)
-    expect(sessions.liveSession('a', opener)).toBeUndefined()
+      expect(sessions.serves(opener)).toBe(false)
+      expect(sessions.liveSession('a', opener)).toBeUndefined()
 
-    alive.mockRestore()
-    sessions.markDestroyed()
+      alive.mockRestore()
+      sessions.markDestroyed()
 
-    expect(sessions.serves(opener)).toBe(false)
-    expect(sessions.liveSession('a', opener)).toBeUndefined()
-    expect(sessions.get('a')).toBe(a)
-  })
+      expect(sessions.serves(opener)).toBe(false)
+      expect(sessions.liveSession('a', opener)).toBeUndefined()
+      expect(sessions.get('a')).toBe(a)
+    })
+  }
 
   it('opens a disposal once, releasing its connection\'s answer then and nothing after, and leaves another connection\'s answer held', async () => {
     const { controlPoint, sessions } = table()

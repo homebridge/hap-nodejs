@@ -30,8 +30,9 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   bufferCamera,
@@ -50,6 +51,8 @@ import { captureDebug } from '../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { hubWrite, unreadableWriteSentence } from '../test-utils/hubWrite.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
+import { afterRow } from '../test-utils/runner/afterRow.js'
+import { waitFor } from '../test-utils/runner/waitFor.js'
 import { deferred, settle, until } from '../test-utils/settle.js'
 import { failedWriteWarning, failWrites, holdWrites, storeDirectory, storedText } from '../test-utils/storeFixtures.js'
 import {
@@ -390,7 +393,7 @@ describe('Accessory', () => {
             { aid: target.aid!, iid: characteristic.iid!, ev: true },
           ],
         }, done)
-        await vi.waitFor(() => expect(done).toHaveBeenCalled())
+        await waitFor(() => expect(done).toHaveBeenCalled())
       }
 
       const on = accessory.addService(Service.Switch, 'Switch').getCharacteristic(Characteristic.On)
@@ -529,54 +532,56 @@ describe('Accessory', () => {
       }
     })
 
-    it.each([
+    for (const [topology, bridged] of [
       ['alone', false],
       ['bridged', true],
-    ])('a changed value that states a camera\'s configuration increments the configuration number once, one made before the server runs and one made with '
-      + 'omitEventUpdate included, and an unchanged value and another type\'s changed value ask for no pass, the accessory %s', (_, bridged) => {
-      fakeTime.install()
+    ] as [string, boolean][]) {
+      it('a changed value that states a camera\'s configuration increments the configuration number once, one made before the server runs and one made with '
+        + `omitEventUpdate included, and an unchanged value and another type's changed value ask for no pass, the accessory ${topology}`, () => {
+        fakeTime.install()
 
-      try {
-        const camera = new Accessory('Camera', uuid.generate('configuration value'))
-        const host = bridged
-          ? new Bridge('TestBridge', uuid.generate('bridge of a configuration value'))
-          : camera
-        const passes = vi.spyOn(host, 'enqueueConfigurationUpdate')
-        const data = camera.addService(Service.CameraCapabilities, 'Capabilities').getCharacteristic(Characteristic.CameraCapabilitiesData)
-        const brightness = camera.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.Brightness)
-        // What a change asks for and what it leads to: the passes it asks for, and by how much the pass raises the number.
-        const outcomeOf = (change: () => void) => {
-          const configVersion = host._accessoryInfo!.getConfigVersion()
-          passes.mockClear()
-          change()
-          const asked = passes.mock.calls.length
-          fakeTime.advance(1000)
+        try {
+          const camera = new Accessory('Camera', uuid.generate('configuration value'))
+          const host = bridged
+            ? new Bridge('TestBridge', uuid.generate('bridge of a configuration value'))
+            : camera
+          const passes = vi.spyOn(host, 'enqueueConfigurationUpdate')
+          const data = camera.addService(Service.CameraCapabilities, 'Capabilities').getCharacteristic(Characteristic.CameraCapabilitiesData)
+          const brightness = camera.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.Brightness)
+          // What a change asks for and what it leads to: the passes it asks for, and by how much the pass raises the number.
+          const outcomeOf = (change: () => void) => {
+            const configVersion = host._accessoryInfo!.getConfigVersion()
+            passes.mockClear()
+            change()
+            const asked = passes.mock.calls.length
+            fakeTime.advance(1000)
 
-          return { asked, raised: host._accessoryInfo!.getConfigVersion() - configVersion }
+            return { asked, raised: host._accessoryInfo!.getConfigVersion() - configVersion }
+          }
+
+          data.updateValue('AQEB')
+
+          if (bridged) {
+            host.addBridgedAccessory(camera)
+          }
+
+          setUp(host)
+          fakeTime.advance(1000) // the update queued by adding the services changes nothing
+
+          // As while a publish waits for its server.
+          expect(outcomeOf(() => data.updateValue('AQEC'))).toEqual({ asked: 1, raised: 1 })
+
+          host._server = new HAPServer(host._accessoryInfo!)
+
+          expect(outcomeOf(() => data.updateValue('AQED'))).toEqual({ asked: 1, raised: 1 })
+          expect(outcomeOf(() => data.updateValue('AQEE', { omitEventUpdate: true }))).toEqual({ asked: 1, raised: 1 })
+          expect(outcomeOf(() => data.updateValue('AQEE'))).toEqual({ asked: 0, raised: 0 })
+          expect(outcomeOf(() => brightness.updateValue(40))).toEqual({ asked: 0, raised: 0 })
+        } finally {
+          fakeTime.uninstall()
         }
-
-        data.updateValue('AQEB')
-
-        if (bridged) {
-          host.addBridgedAccessory(camera)
-        }
-
-        setUp(host)
-        fakeTime.advance(1000) // the update queued by adding the services changes nothing
-
-        // As while a publish waits for its server.
-        expect(outcomeOf(() => data.updateValue('AQEC'))).toEqual({ asked: 1, raised: 1 })
-
-        host._server = new HAPServer(host._accessoryInfo!)
-
-        expect(outcomeOf(() => data.updateValue('AQED'))).toEqual({ asked: 1, raised: 1 })
-        expect(outcomeOf(() => data.updateValue('AQEE', { omitEventUpdate: true }))).toEqual({ asked: 1, raised: 1 })
-        expect(outcomeOf(() => data.updateValue('AQEE'))).toEqual({ asked: 0, raised: 0 })
-        expect(outcomeOf(() => brightness.updateValue(40))).toEqual({ asked: 0, raised: 0 })
-      } finally {
-        fakeTime.uninstall()
-      }
-    })
+      })
+    }
 
     it('a removed service draws a configuration change from the service that linked it alone and increments the configuration number once', () => {
       fakeTime.install()
@@ -1582,90 +1587,94 @@ describe('Accessory', () => {
       }
     })
 
-    it.each([
+    for (const [under, username] of [
       ['the same username', serverUsername],
       ['another username', 'AB:CD:EF:00:11:9D'],
-    ])('should publish again under %s after a publish that an unpublish stopped, its controller storage loaded once', async (_under, username) => {
-      // This row holds a publish that follows one an unpublish stopped. A publish that follows one that failed for another reason may meet more, which
-      // is not read here.
-      const publishInfo: PublishInfo = {
-        username: serverUsername,
-        pincode: '123-45-678',
-        category: Categories.SWITCH,
-        advertiser: MDNSAdvertiser.BONJOUR,
-      }
-      const read = vi.spyOn(HAPStorage.storage(), 'getItem')
+    ]) {
+      it(`should publish again under ${under} after a publish that an unpublish stopped, its controller storage loaded once`, async () => {
+        // This row holds a publish that follows one an unpublish stopped. A publish that follows one that failed for another reason may meet more, which
+        // is not read here.
+        const publishInfo: PublishInfo = {
+          username: serverUsername,
+          pincode: '123-45-678',
+          category: Categories.SWITCH,
+          advertiser: MDNSAdvertiser.BONJOUR,
+        }
+        const read = vi.spyOn(HAPStorage.storage(), 'getItem')
 
-      try {
-        const stopped = accessory.publish(publishInfo)
+        try {
+          const stopped = accessory.publish(publishInfo)
 
-        await accessory.unpublish()
-        await expect(stopped).resolves.toBeUndefined()
-        expect(accessory._server).toBeUndefined()
+          await accessory.unpublish()
+          await expect(stopped).resolves.toBeUndefined()
+          expect(accessory._server).toBeUndefined()
 
-        await accessory.publish({ ...publishInfo, username })
-        await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
+          await accessory.publish({ ...publishInfo, username })
+          await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
 
-        // The controller storage was read under the first publish's username, once, and under no other.
-        const loads = read.mock.calls.map(([key]) => key).filter(key => key.startsWith('ControllerStorage.'))
+          // The controller storage was read under the first publish's username, once, and under no other.
+          const loads = read.mock.calls.map(([key]) => key).filter(key => key.startsWith('ControllerStorage.'))
 
-        expect(accessory._server).toBeDefined()
-        expect(loads).toEqual([
-          ControllerStorage.persistKey(serverUsername),
-        ])
-      } finally {
-        read.mockRestore()
-      }
-    })
+          expect(accessory._server).toBeDefined()
+          expect(loads).toEqual([
+            ControllerStorage.persistKey(serverUsername),
+          ])
+        } finally {
+          read.mockRestore()
+        }
+      })
+    }
 
-    it.each([
+    for (const [fault, username, value] of [
       ['holds no cache', 'AB:CD:EF:00:11:9A', {}],
       [
         'holds a cache which is an array',
         'AB:CD:EF:00:11:9B',
         { cache: [] },
       ],
-    ])('should warn once naming the file of a stored identifier record that %s, read it as absent and publish with fresh ids, setting it aside '
-      + 'before the new cache is saved', async (_, username, value) => {
-      const key = IdentifierCache.persistKey(username)
-      const store = HAPStorage.storage()
-      await store.setItem(key, value)
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      let warnings: string[]
+    ] as [string, string, unknown][]) {
+      it(`should warn once naming the file of a stored identifier record that ${fault}, read it as absent and publish with fresh ids, setting it aside `
+        + 'before the new cache is saved', async () => {
+        const key = IdentifierCache.persistKey(username)
+        const store = HAPStorage.storage()
+        await store.setItem(key, value)
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        let warnings: string[]
 
-      try {
-        expect(IdentifierCache.load(username)).toBeNull()
-        expect(IdentifierCache.load(username)).toBeNull()
-        expect(warn).toHaveBeenCalledOnce()
+        try {
+          expect(IdentifierCache.load(username)).toBeNull()
+          expect(IdentifierCache.load(username)).toBeNull()
+          expect(warn).toHaveBeenCalledOnce()
 
-        await accessory.publish({
-          username,
-          pincode: '123-45-678',
-          category: Categories.SWITCH,
-          advertiser: MDNSAdvertiser.BONJOUR,
-        })
-        await store.idle()
-      } finally {
-        warnings = warn.mock.calls.map(([message]) => String(message)).filter(message => message.includes(key))
-        warn.mockRestore()
-      }
+          await accessory.publish({
+            username,
+            pincode: '123-45-678',
+            category: Categories.SWITCH,
+            advertiser: MDNSAdvertiser.BONJOUR,
+          })
+          await store.idle()
+        } finally {
+          warnings = warn.mock.calls.map(([message]) => String(message)).filter(message => message.includes(key))
+          warn.mockRestore()
+        }
 
-      const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
-      expect(asideNames).toHaveLength(1)
-      expect(storedText(asideNames[0])).toBe(JSON.stringify(value))
-      expect(warnings).toEqual([
-        expect.stringContaining(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`),
-        expect.stringContaining(`was kept as '${path.join(storeDirectory(), asideNames[0])}'.`),
-      ])
+        const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
+        expect(asideNames).toHaveLength(1)
+        expect(storedText(asideNames[0])).toBe(JSON.stringify(value))
+        expect(warnings).toEqual([
+          expect.stringContaining(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`),
+          expect.stringContaining(`was kept as '${path.join(storeDirectory(), asideNames[0])}'.`),
+        ])
 
-      // the publish handed out fresh ids, one after another from the first, and the file holds the cache it saved
-      const iids = accessory.services.flatMap(service => [
-        service.iid!,
-        ...service.characteristics.map(characteristic => characteristic.iid!),
-      ])
-      expect(iids.toSorted((a, b) => a - b)).toEqual(iids.map((_, index) => index + 1))
-      expect(JSON.parse(storedText(key)!)).toEqual({ cache: accessory._identifierCache!._cache })
-    })
+        // the publish handed out fresh ids, one after another from the first, and the file holds the cache it saved
+        const iids = accessory.services.flatMap(service => [
+          service.iid!,
+          ...service.characteristics.map(characteristic => characteristic.iid!),
+        ])
+        expect(iids.toSorted((a, b) => a - b)).toEqual(iids.map((_, index) => index + 1))
+        expect(JSON.parse(storedText(key)!)).toEqual({ cache: accessory._identifierCache!._cache })
+      })
+    }
 
     describe('the records it waits for', () => {
       // The persist key of each record the library stores under a username.
@@ -1941,7 +1950,7 @@ describe('Accessory', () => {
         }
       }
 
-      it.each<[string, () => void]>([
+      for (const [what, change] of [
         [
           'an added service',
           () => camera.addService(Service.MotionSensor, 'Motion'),
@@ -1950,23 +1959,25 @@ describe('Accessory', () => {
           'a changed value that states a camera\'s configuration',
           () => camera.getService(Service.CameraCapabilities)!.updateCharacteristic(Characteristic.CameraCapabilitiesData, 'AQEC'),
         ],
-      ])('should have raised the number once as the publish settles, the pass the change asked for announcing nothing: %s', async (_, change) => {
-        const { publishing, raised } = await secondPublish(camera)
+      ] as [string, () => void][]) {
+        it(`should have raised the number once as the publish settles, the pass the change asked for announcing nothing: ${what}`, async () => {
+          const { publishing, raised } = await secondPublish(camera)
 
-        change()
-        held.release()
-        await publishing
+          change()
+          held.release()
+          await publishing
 
-        expect(raised()).toBe(1)
+          expect(raised()).toBe(1)
 
-        const updateAdvertisement = vi.spyOn(camera._advertiser!, 'updateAdvertisement')
-        fakeTime.advance(1000)
+          const updateAdvertisement = vi.spyOn(camera._advertiser!, 'updateAdvertisement')
+          fakeTime.advance(1000)
 
-        expect(raised()).toBe(1)
-        expect(updateAdvertisement).not.toHaveBeenCalled()
-      })
+          expect(raised()).toBe(1)
+          expect(updateAdvertisement).not.toHaveBeenCalled()
+        })
+      }
 
-      it.each<[string, (bridge: Bridge, light: Accessory) => void]>([
+      for (const [what, change] of [
         [
           'a service added to a bridged accessory',
           (_, light) => light.addService(Service.MotionSensor, 'Motion'),
@@ -1983,29 +1994,31 @@ describe('Accessory', () => {
           'a removed bridged accessory',
           (bridge, light) => bridge.removeBridgedAccessory(light),
         ],
-      ])('should have raised a bridge\'s number once as its publish settles, where the pass the change asked for came due in the wait: %s', async (_, change) => {
-        const bridge = new Bridge('Bridge', uuid.generate('a bridge changed while it waits'))
-        const light = new Accessory('Light', uuid.generate('bridged before it waits'))
+      ] as [string, (bridge: Bridge, light: Accessory) => void][]) {
+        it(`should have raised a bridge's number once as its publish settles, where the pass the change asked for came due in the wait: ${what}`, async () => {
+          const bridge = new Bridge('Bridge', uuid.generate('a bridge changed while it waits'))
+          const light = new Accessory('Light', uuid.generate('bridged before it waits'))
 
-        light.addService(Service.Lightbulb, 'Light')
-        bridge.addBridgedAccessory(light)
+          light.addService(Service.Lightbulb, 'Light')
+          bridge.addBridgedAccessory(light)
 
-        const { publishing, raised } = await secondPublish(bridge)
+          const { publishing, raised } = await secondPublish(bridge)
 
-        change(bridge, light)
-        fakeTime.advance(1000)
+          change(bridge, light)
+          fakeTime.advance(1000)
 
-        expect(raised()).toBe(0)
+          expect(raised()).toBe(0)
 
-        held.release()
-        await publishing
+          held.release()
+          await publishing
 
-        expect(raised()).toBe(1)
+          expect(raised()).toBe(1)
 
-        fakeTime.advance(1000)
+          fakeTime.advance(1000)
 
-        expect(raised()).toBe(1)
-      })
+          expect(raised()).toBe(1)
+        })
+      }
 
       it('should raise the number once in all with a change made since the last run', async () => {
         const { publishing, raised } = await secondPublish(camera, {
@@ -2245,44 +2258,48 @@ describe('Accessory', () => {
         expect(updateAdvertisement).not.toHaveBeenCalled()
       })
 
-      it.each(['destroy', 'unpublish'] as const)('should run a configuration pass that comes due in the wait of %s over nothing, printing nothing', async (call) => {
-        fakeTime.install({
-          fake: ['setTimeout'],
+      for (const call of ['destroy', 'unpublish'] as const) {
+        it(`should run a configuration pass that comes due in the wait of ${call} over nothing, printing nothing`, async () => {
+          fakeTime.install({
+            fake: ['setTimeout'],
+          })
+
+          const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+          const record = target._accessoryInfo!
+          const configVersion = record.getConfigVersion()
+          const made = target[call]()
+          const added = target.addService(Service.MotionSensor, 'Motion')
+
+          fakeTime.advance(1000)
+
+          expect(updateAdvertisement).not.toHaveBeenCalled()
+          expect(error).not.toHaveBeenCalled()
+          expect(record.getConfigVersion()).toBe(configVersion)
+          // a pass that reads the configuration assigns an ID to what was added since the last one
+          expect(added.iid).toBeNull()
+
+          ending.resolve()
+          await made
         })
+      }
 
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-        const record = target._accessoryInfo!
-        const configVersion = record.getConfigVersion()
-        const made = target[call]()
-        const added = target.addService(Service.MotionSensor, 'Motion')
+      for (const call of ['destroy', 'unpublish'] as const) {
+        it(`should settle a call of ${call} made meanwhile before that end`, async () => {
+          const first = vi.fn()
+          const second = vi.fn()
+          const unpublishing = target.unpublish().then(first)
+          const made = target[call]().then(second)
+          await recordsSaved()
 
-        fakeTime.advance(1000)
+          expect(second).toHaveBeenCalledOnce()
+          expect(first).not.toHaveBeenCalled()
 
-        expect(updateAdvertisement).not.toHaveBeenCalled()
-        expect(error).not.toHaveBeenCalled()
-        expect(record.getConfigVersion()).toBe(configVersion)
-        // a pass that reads the configuration assigns an ID to what was added since the last one
-        expect(added.iid).toBeNull()
+          ending.resolve()
+          await Promise.all([made, unpublishing])
 
-        ending.resolve()
-        await made
-      })
-
-      it.each(['destroy', 'unpublish'] as const)('should settle a call of %s made meanwhile before that end', async (call) => {
-        const first = vi.fn()
-        const second = vi.fn()
-        const unpublishing = target.unpublish().then(first)
-        const made = target[call]().then(second)
-        await recordsSaved()
-
-        expect(second).toHaveBeenCalledOnce()
-        expect(first).not.toHaveBeenCalled()
-
-        ending.resolve()
-        await Promise.all([made, unpublishing])
-
-        expect(end).toHaveBeenCalledOnce()
-      })
+          expect(end).toHaveBeenCalledOnce()
+        })
+      }
 
       it('should resolve an unpublish made after one whose advertisement failed to end', async () => {
         const failure = new Error('The goodbye could not be sent.')
@@ -2294,42 +2311,44 @@ describe('Accessory', () => {
       })
     })
 
-    it.each(['destroy', 'unpublish'] as const)('should announce nothing and print no failure where a pass\'s own warning has a listener call %s', async (call) => {
-      // The clock is faked before the accessories are made, as each arms a pass of its own.
-      fakeTime.install({
-        fake: ['setTimeout'],
-      })
-      const bridge = new Bridge('Bridge', uuid.generate('taken off the network inside a pass'))
-      const light = new Accessory('Light', uuid.generate('warned of inside a pass'))
-      const on = light.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.On)
-      bridge.addBridgedAccessory(light)
-      await publish(bridge, username(54))
-      fakeTime.advance(1000)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const updateAdvertisement = vi.spyOn(bridge._advertiser!, 'updateAdvertisement')
-      const record = bridge._accessoryInfo!
-      const configVersion = record.getConfigVersion()
-      let made: Promise<void> | undefined
-
-      try {
-        light.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, () => {
-          made = bridge[call]()
+    for (const call of ['destroy', 'unpublish'] as const) {
+      it(`should announce nothing and print no failure where a pass's own warning has a listener call ${call}`, async () => {
+        // The clock is faked before the accessories are made, as each arms a pass of its own.
+        fakeTime.install({
+          fake: ['setTimeout'],
         })
-        ;(on.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
-        bridge.addService(Service.MotionSensor, 'Motion')
+        const bridge = new Bridge('Bridge', uuid.generate('taken off the network inside a pass'))
+        const light = new Accessory('Light', uuid.generate('warned of inside a pass'))
+        const on = light.addService(Service.Lightbulb, 'Light').getCharacteristic(Characteristic.On)
+        bridge.addBridgedAccessory(light)
+        await publish(bridge, username(54))
         fakeTime.advance(1000)
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const updateAdvertisement = vi.spyOn(bridge._advertiser!, 'updateAdvertisement')
+        const record = bridge._accessoryInfo!
+        const configVersion = record.getConfigVersion()
+        let made: Promise<void> | undefined
 
-        expect(made).toBeDefined()
-        expect(updateAdvertisement).not.toHaveBeenCalled()
-        expect(record.getConfigVersion()).toBe(configVersion)
-        expect(error.mock.calls.filter(([line]) => String(line).includes('was not announced'))).toEqual([])
+        try {
+          light.on(AccessoryEventTypes.CHARACTERISTIC_WARNING, () => {
+            made = bridge[call]()
+          })
+          ;(on.props as { perms: unknown }).perms = [null, Perms.NOTIFY]
+          bridge.addService(Service.MotionSensor, 'Motion')
+          fakeTime.advance(1000)
 
-        await made
-      } finally {
-        error.mockRestore()
-        fakeTime.uninstall()
-      }
-    })
+          expect(made).toBeDefined()
+          expect(updateAdvertisement).not.toHaveBeenCalled()
+          expect(record.getConfigVersion()).toBe(configVersion)
+          expect(error.mock.calls.filter(([line]) => String(line).includes('was not announced'))).toEqual([])
+
+          await made
+        } finally {
+          error.mockRestore()
+          fakeTime.uninstall()
+        }
+      })
+    }
 
     describe('event registrations of removed services and characteristics', () => {
       let bridge: Bridge
@@ -2710,48 +2729,49 @@ describe('Accessory', () => {
       })
     })
 
-    it.each`
-      advertiser                 | republish
-      ${MDNSAdvertiser.BONJOUR}  | ${false}
-      ${MDNSAdvertiser.CIAO}     | ${false}
-      ${MDNSAdvertiser.BONJOUR}  | ${true}
-      ${MDNSAdvertiser.CIAO}     | ${true}
-    `('clean Accessory publish and unpublish (advertiser: $advertiser; republish: $republish)', async ({ advertiser, republish }) => {
-      const switchService = new Service.Switch('My Example Switch')
-      accessory.addService(switchService)
+    for (const { advertiser, republish } of [
+      { advertiser: MDNSAdvertiser.BONJOUR, republish: false },
+      { advertiser: MDNSAdvertiser.CIAO, republish: false },
+      { advertiser: MDNSAdvertiser.BONJOUR, republish: true },
+      { advertiser: MDNSAdvertiser.CIAO, republish: true },
+    ]) {
+      it(`clean Accessory publish and unpublish (advertiser: ${advertiser}; republish: ${republish})`, async () => {
+        const switchService = new Service.Switch('My Example Switch')
+        accessory.addService(switchService)
 
-      const publishInfo: PublishInfo = {
-        username: serverUsername,
-        pincode: '000-00-000',
-        category: Categories.SWITCH,
-        advertiser,
-      }
+        const publishInfo: PublishInfo = {
+          username: serverUsername,
+          pincode: '000-00-000',
+          category: Categories.SWITCH,
+          advertiser,
+        }
 
-      await accessory.publish(publishInfo)
+        await accessory.publish(publishInfo)
 
-      expect(accessory.displayName.startsWith(TEST_DISPLAY_NAME)).toBe(true)
-      expect(accessory.displayName.length).toEqual(TEST_DISPLAY_NAME.length + 1 + 4) // added hash!
+        expect(accessory.displayName.startsWith(TEST_DISPLAY_NAME)).toBe(true)
+        expect(accessory.displayName.length).toEqual(TEST_DISPLAY_NAME.length + 1 + 4) // added hash!
 
-      await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
+        await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
 
-      const displayNameWithIdentifyingMaterial = accessory.displayName
+        const displayNameWithIdentifyingMaterial = accessory.displayName
 
-      await accessory.unpublish()
+        await accessory.unpublish()
 
-      if (!republish) {
-        return
-      }
-      // This second round tests, that the Accessory is reusable after unpublished was called
+        if (!republish) {
+          return
+        }
+        // This second round tests, that the Accessory is reusable after unpublished was called
 
-      await PromiseTimeout(200)
+        await PromiseTimeout(200)
 
-      await accessory.publish(publishInfo)
+        await accessory.publish(publishInfo)
 
-      // ensure unification isn't done twice!
-      expect(accessory.displayName).toEqual(displayNameWithIdentifyingMaterial)
+        // ensure unification isn't done twice!
+        expect(accessory.displayName).toEqual(displayNameWithIdentifyingMaterial)
 
-      await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
-    })
+        await awaitEventOnce(accessory, AccessoryEventTypes.ADVERTISED)
+      })
+    }
 
     it('leaves the advertiser of the publish info of the caller as it was given', async () => {
       const warn = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -3108,8 +3128,8 @@ describe('Accessory', () => {
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
       })
 
-      it.each([PermissionTypes.USER, PermissionTypes.ADMIN])(
-        'adding pairing: %p', async (type) => {
+      for (const type of [PermissionTypes.USER, PermissionTypes.ADMIN]) {
+        it('adding pairing: %p', async () => {
           accessory._accessoryInfo = accessoryInfoPaired
 
           // @ts-expect-error: private access
@@ -3130,14 +3150,15 @@ describe('Accessory', () => {
 
           expect(saveMock).toHaveBeenCalledTimes(1)
         })
+      }
 
-      it.each([
+      for (const type of [
         { previous: PermissionTypes.USER, update: PermissionTypes.ADMIN },
         { previous: PermissionTypes.ADMIN, update: PermissionTypes.USER },
         { previous: PermissionTypes.USER, update: PermissionTypes.USER },
         { previous: PermissionTypes.ADMIN, update: PermissionTypes.ADMIN },
-      ])(
-        'update pairing: %p', async (type) => {
+      ]) {
+        it('update pairing: %p', async () => {
           accessory._accessoryInfo = accessoryInfoPaired
           accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, type.previous)
           expect(accessoryInfoPaired.pairedAdminClients)
@@ -3163,6 +3184,7 @@ describe('Accessory', () => {
 
           expect(saveMock).toHaveBeenCalledTimes(1)
         })
+      }
 
       it('update permission with non-matching public key', async () => {
         accessory._accessoryInfo = accessoryInfoPaired
@@ -3215,8 +3237,8 @@ describe('Accessory', () => {
         expect(callback).toHaveBeenCalledWith(TLVErrorCode.AUTHENTICATION)
       })
 
-      it.each([PermissionTypes.ADMIN, PermissionTypes.USER])(
-        'remove pairing: %s', async (type) => {
+      for (const type of [PermissionTypes.ADMIN, PermissionTypes.USER]) {
+        it(`remove pairing: ${type}`, async () => {
           const count = type === PermissionTypes.ADMIN
             ? 2
             : 1
@@ -3237,6 +3259,7 @@ describe('Accessory', () => {
           expect(EventedHTTPServer.destroyExistingConnectionsAfterUnpair)
             .toHaveBeenCalledWith(connection, clientUsername1)
         })
+      }
 
       it('remove last ADMIN pairing', async () => {
         accessory._accessoryInfo = accessoryInfoPaired
@@ -3381,7 +3404,7 @@ describe('Accessory', () => {
         return () => goodbye.resolve()
       }
 
-      it.each([
+      for (const [message, call, answered, pairedEvents] of [
         [
           'pair-setup\'s M6',
           // @ts-expect-error: private access
@@ -3403,34 +3426,31 @@ describe('Accessory', () => {
           [0],
           0,
         ],
-      ])('should write %s only once the pairing record\'s held write is released, pair-setup emitting PAIRED once after it', async (
-        _,
-        call,
-        answered,
-        pairedEvents,
-      ) => {
-        const held = holdWrites(key)
-        const answer = vi.fn()
+      ] as [string, (answer: Mock) => void, unknown[], number][]) {
+        it(`should write ${message} only once the pairing record's held write is released, pair-setup emitting PAIRED once after it`, async () => {
+          const held = holdWrites(key)
+          const answer = vi.fn()
 
-        try {
-          call(answer)
-          await held.reached
-          await settle()
+          try {
+            call(answer)
+            await held.reached
+            await settle()
 
-          expect(answer).not.toHaveBeenCalled()
-          expect(paired).not.toHaveBeenCalled()
+            expect(answer).not.toHaveBeenCalled()
+            expect(paired).not.toHaveBeenCalled()
 
-          held.release()
-          await until(() => answer.mock.calls.length > 0)
-        } finally {
-          held.restore()
-        }
+            held.release()
+            await until(() => answer.mock.calls.length > 0)
+          } finally {
+            held.restore()
+          }
 
-        expect(answer.mock.calls).toEqual([answered])
-        expect(paired).toHaveBeenCalledTimes(pairedEvents)
-      })
+          expect(answer.mock.calls).toEqual([answered])
+          expect(paired).toHaveBeenCalledTimes(pairedEvents)
+        })
+      }
 
-      it.each([
+      for (const { change, call, pairing, refused } of [
         {
           change: 'pair-setup',
           pairing: undefined,
@@ -3461,9 +3481,8 @@ describe('Accessory', () => {
           call: (answer: Mock) => accessory.handleRemovePairing(connection, clientUsername0, answer),
           refused: [TLVErrorCode.UNKNOWN],
         },
-      ] as { call: (answer: Mock) => void, change: string, pairing?: PermissionTypes, refused: unknown[] }[])(
-        'should refuse $change whose save fails, memory, the store and the file reading as before it, with no event, advertisement, clear or reset',
-        async ({ call, pairing, refused }) => {
+      ] as { call: (answer: Mock) => void, change: string, pairing?: PermissionTypes, refused: unknown[] }[]) {
+        it(`should refuse ${change} whose save fails, memory, the store and the file reading as before it, with no event, advertisement, clear or reset`, async () => {
           const before = await stored(pairing)
           const pairingsBefore = pairingsOf(info)
           const store = HAPStorage.storage()
@@ -3492,8 +3511,8 @@ describe('Accessory', () => {
           expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
           expect(clear).not.toHaveBeenCalled()
           expect(reset).not.toHaveBeenCalled()
-        },
-      )
+        })
+      }
 
       it('should leave the connections a failed removal closed closed', async () => {
         await stored(PermissionTypes.USER)
@@ -3518,7 +3537,7 @@ describe('Accessory', () => {
         expect(info.isPaired(clientUsername1)).toBe(true)
       })
 
-      it.each([
+      for (const [outcome, settleWrite, refused] of [
         [
           'lands',
           (held: HeldWrites) => held.release(),
@@ -3529,42 +3548,44 @@ describe('Accessory', () => {
           (held: HeldWrites) => held.fail('EIO'),
           TLVErrorCode.UNKNOWN,
         ],
-      ])('should only answer the hub of a removal whose accessory a destroy took while its save was held and then %s', async (_, settleWrite, refused) => {
-        await stored(PermissionTypes.USER)
-        const held = holdWrites(key)
-        const save = vi.spyOn(info, 'save')
-        const emit = vi.spyOn(accessory, 'emit')
-        const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
-        const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
-        const unhandled = vi.fn()
-        const answer = vi.fn()
-        process.on('unhandledRejection', unhandled)
+      ] as [string, (held: HeldWrites) => void, TLVErrorCode | 0][]) {
+        it(`should only answer the hub of a removal whose accessory a destroy took while its save was held and then ${outcome}`, async () => {
+          await stored(PermissionTypes.USER)
+          const held = holdWrites(key)
+          const save = vi.spyOn(info, 'save')
+          const emit = vi.spyOn(accessory, 'emit')
+          const clear = vi.spyOn(RecordingProvisioning, 'clearProvisioning')
+          const reset = vi.spyOn(accessory, 'handleAccessoryUnpairedForControllers')
+          const unhandled = vi.fn()
+          const answer = vi.fn()
+          process.on('unhandledRejection', unhandled)
 
-        try {
-          // @ts-expect-error: private access
-          accessory.handleRemovePairing(connection, clientUsername0, answer)
-          await held.reached
-          const destroyed = accessory.destroy()
-          settleWrite(held)
-          await until(() => answer.mock.calls.length > 0)
-          await destroyed
-          await settle()
-        } finally {
-          process.off('unhandledRejection', unhandled)
-          held.restore()
-        }
+          try {
+            // @ts-expect-error: private access
+            accessory.handleRemovePairing(connection, clientUsername0, answer)
+            await held.reached
+            const destroyed = accessory.destroy()
+            settleWrite(held)
+            await until(() => answer.mock.calls.length > 0)
+            await destroyed
+            await settle()
+          } finally {
+            process.off('unhandledRejection', unhandled)
+            held.restore()
+          }
 
-        expect(answer.mock.calls).toEqual([
-          [refused],
-        ])
-        expect(save).toHaveBeenCalledOnce()
-        expect(info.listPairings()).toEqual([])
-        expect(emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED)).toEqual([])
-        expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
-        expect(clear).not.toHaveBeenCalled()
-        expect(reset).not.toHaveBeenCalled()
-        expect(unhandled).not.toHaveBeenCalled()
-      })
+          expect(answer.mock.calls).toEqual([
+            [refused],
+          ])
+          expect(save).toHaveBeenCalledOnce()
+          expect(info.listPairings()).toEqual([])
+          expect(emit.mock.calls.filter(([event]) => String(event) === AccessoryEventTypes.UNPAIRED)).toEqual([])
+          expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+          expect(clear).not.toHaveBeenCalled()
+          expect(reset).not.toHaveBeenCalled()
+          expect(unhandled).not.toHaveBeenCalled()
+        })
+      }
 
       it('should refuse two adds from two admins whose shared write is held and then fails, the pairings as they stood before both', async () => {
         const before = await stored(PermissionTypes.ADMIN)
@@ -3707,7 +3728,7 @@ describe('Accessory', () => {
         expect(paired).toHaveBeenCalledOnce()
       })
 
-      it.each<[string, (answer: Mock) => void]>([
+      for (const [what, change] of [
         [
           'the last pairing\'s removal',
           // @ts-expect-error: private access
@@ -3718,31 +3739,33 @@ describe('Accessory', () => {
           // @ts-expect-error: private access
           answer => accessory.handleInitialPairSetupFinished(thirdUsername, clientPublicKey1, answer),
         ],
-      ])('should update no advertiser and print nothing for %s whose save lands while an unpublish sends its goodbye', async (_, change) => {
-        const sendGoodbye = goodbyeHeld()
-        const held = holdWrites(key)
-        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-        const answer = vi.fn()
-        let unpublished: Promise<void> | undefined
+      ] as [string, (answer: Mock) => void][]) {
+        it(`should update no advertiser and print nothing for ${what} whose save lands while an unpublish sends its goodbye`, async () => {
+          const sendGoodbye = goodbyeHeld()
+          const held = holdWrites(key)
+          const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+          const answer = vi.fn()
+          let unpublished: Promise<void> | undefined
 
-        try {
-          change(answer)
-          await held.reached
-          unpublished = accessory.unpublish()
-          held.release()
-          await HAPStorage.storage().settled(key)
-          await settle()
+          try {
+            change(answer)
+            await held.reached
+            unpublished = accessory.unpublish()
+            held.release()
+            await HAPStorage.storage().settled(key)
+            await settle()
 
-          expect(answer).toHaveBeenCalledOnce()
-          expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
-          expect(error).not.toHaveBeenCalled()
-          expect(console.warn).not.toHaveBeenCalled()
-        } finally {
-          sendGoodbye()
-          held.restore()
-          await unpublished
-        }
-      })
+            expect(answer).toHaveBeenCalledOnce()
+            expect(advertiser.updateAdvertisement).not.toHaveBeenCalled()
+            expect(error).not.toHaveBeenCalled()
+            expect(console.warn).not.toHaveBeenCalled()
+          } finally {
+            sendGoodbye()
+            held.restore()
+            await unpublished
+          }
+        })
+      }
 
       it('should answer two admins each removing its own pairing at once over one held write, telling UNPAIRED, clearing the provisioning and resetting '
         + 'the controllers once', async () => {
@@ -3797,7 +3820,7 @@ describe('Accessory', () => {
         expect(answer.mock.invocationCallOrder[0]).toBeLessThan(advertiser.updateAdvertisement.mock.invocationCallOrder[0])
       })
 
-      it.each([
+      for (const [event, listen, pairing, call, answered, change] of [
         [
           AccessoryEventTypes.PAIRED,
           (listener: () => void) => accessory.on(AccessoryEventTypes.PAIRED, listener),
@@ -3816,30 +3839,25 @@ describe('Accessory', () => {
           [0],
           `the removal of the pairing of ${clientUsername0}`,
         ],
-      ])('should warn once of a listener of the %s event that throws, naming the accessory, the change and the failure, the hub answered first', async (
-        _,
-        listen,
-        pairing,
-        call,
-        answered,
-        change,
-      ) => {
-        await stored(pairing)
-        const warn = vi.mocked(console.warn)
-        const answer = vi.fn()
+      ] as [AccessoryEventTypes, (listener: () => void) => void, PermissionTypes | undefined, (answer: Mock) => void, unknown[], string][]) {
+        it(`should warn once of a listener of the ${event} event that throws, naming the accessory, the change and the failure, the hub answered first`, async () => {
+          await stored(pairing)
+          const warn = vi.mocked(console.warn)
+          const answer = vi.fn()
 
-        listen(() => {
-          throw new Error('The listener failed.')
+          listen(() => {
+            throw new Error('The listener failed.')
+          })
+          call(answer)
+          await HAPStorage.storage().settled(key)
+          await settle()
+
+          expect(answer.mock.calls).toEqual([answered])
+          expect(warn).toHaveBeenCalledOnce()
+          expect(String(warn.mock.calls[0][0])).toMatch(new RegExp(`^\\[${TEST_DISPLAY_NAME}\\] Answering ${change} threw an error: Error: The listener failed\\.`))
+          expect(answer.mock.invocationCallOrder[0]).toBeLessThan(warn.mock.invocationCallOrder[0])
         })
-        call(answer)
-        await HAPStorage.storage().settled(key)
-        await settle()
-
-        expect(answer.mock.calls).toEqual([answered])
-        expect(warn).toHaveBeenCalledOnce()
-        expect(String(warn.mock.calls[0][0])).toMatch(new RegExp(`^\\[${TEST_DISPLAY_NAME}\\] Answering ${change} threw an error: Error: The listener failed\\.`))
-        expect(answer.mock.invocationCallOrder[0]).toBeLessThan(warn.mock.invocationCallOrder[0])
-      })
+      }
     })
   })
 
@@ -4399,8 +4417,8 @@ describe('Accessory', () => {
         })
       })
 
-      it.each([true, false])(
-        'write-response characteristic with requesting r: %s', async (rValue) => {
+      for (const rValue of [true, false]) {
+        it(`write-response characteristic with requesting r: ${rValue}`, async () => {
           onCharacteristic.setProps({
             perms: [
               ...onCharacteristic.props.perms,
@@ -4429,6 +4447,7 @@ describe('Accessory', () => {
             value: rValue ? 1 : undefined,
           })
         })
+      }
 
       it('should return a write response of false', async () => {
         onCharacteristic.setProps({
@@ -5034,8 +5053,8 @@ describe('Accessory', () => {
         expect(handler).toHaveBeenCalledWith('xyz')
       })
 
-      it.each([false, true])(
-        'timed write with timed write being required: %s', async (timedWriteRequired) => {
+      for (const timedWriteRequired of [false, true]) {
+        it(`timed write with timed write being required: ${timedWriteRequired}`, async () => {
           if (timedWriteRequired) {
             onCharacteristic.setProps({
               perms: [
@@ -5104,6 +5123,7 @@ describe('Accessory', () => {
             status: HAPStatus.INVALID_VALUE_IN_REQUEST,
           })
         })
+      }
 
       it('empty write', async () => {
         await testRequestResponse({
@@ -5376,17 +5396,23 @@ describe('Accessory', () => {
         Accessory.TIMEOUT_AFTER_WARNING = timeout
       }
 
+      // The library's timers and each row's waits stand on one clock, which runs every timer that is due ahead of a row's checks however busy the machine is. The
+      // limit of a wait for the handler's event stands on that clock too and never comes, which is why each row states one of its own.
       beforeEach(() => {
+        fakeTime.install({
+          fake: ['setTimeout'],
+        })
         characteristicWarningHandler = vi.fn()
         // @ts-expect-error: private access
         accessory.sendCharacteristicWarning = characteristicWarningHandler
       })
 
       afterEach(() => {
+        fakeTime.uninstall()
         adjustTimeouts(originalWarning, originalTimeoutAfterWarning)
       })
 
-      it('slow read notification', async () => {
+      it('slow read notification', { timeout: 5000 }, async () => {
         adjustTimeouts(60, 10000)
 
         const getEvent: Promise<[CharacteristicGetCallback]> = awaitEventOnce(onCharacteristic, CharacteristicEventTypes.GET)
@@ -5402,10 +5428,10 @@ describe('Accessory', () => {
           includePerms: false,
         }, callback)
 
-        await PromiseTimeout(2)
+        await fakeTime.advanceAsync(2)
         expect(callback).not.toHaveBeenCalled()
 
-        await PromiseTimeout(70)
+        await fakeTime.advanceAsync(70)
         expect(characteristicWarningHandler)
           .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.SLOW_READ, expect.anything())
 
@@ -5424,7 +5450,7 @@ describe('Accessory', () => {
         })
       })
 
-      it('timeout read notification', async () => {
+      it('timeout read notification', { timeout: 5000 }, async () => {
         adjustTimeouts(10, 50)
 
         const getEvent: Promise<[CharacteristicGetCallback]> = awaitEventOnce(onCharacteristic, CharacteristicEventTypes.GET)
@@ -5440,10 +5466,10 @@ describe('Accessory', () => {
           includePerms: false,
         }, callback)
 
-        await PromiseTimeout(2)
+        await fakeTime.advanceAsync(2)
         expect(callback).not.toHaveBeenCalled()
 
-        await PromiseTimeout(70)
+        await fakeTime.advanceAsync(70)
         expect(characteristicWarningHandler)
           .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.SLOW_READ, expect.anything())
         expect(characteristicWarningHandler)
@@ -5464,7 +5490,7 @@ describe('Accessory', () => {
         })
       })
 
-      it('slow write notification', async () => {
+      it('slow write notification', { timeout: 5000 }, async () => {
         adjustTimeouts(60, 10000)
 
         const setEvent: Promise<[CharacteristicValue, CharacteristicSetCallback]> = awaitEventOnce(onCharacteristic, CharacteristicEventTypes.SET)
@@ -5476,10 +5502,10 @@ describe('Accessory', () => {
           ],
         }, callback)
 
-        await PromiseTimeout(2)
+        await fakeTime.advanceAsync(2)
         expect(callback).not.toHaveBeenCalled()
 
-        await PromiseTimeout(70)
+        await fakeTime.advanceAsync(70)
         expect(characteristicWarningHandler)
           .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.SLOW_WRITE, expect.anything())
 
@@ -5499,7 +5525,7 @@ describe('Accessory', () => {
         })
       })
 
-      it('timeout write notification', async () => {
+      it('timeout write notification', { timeout: 5000 }, async () => {
         adjustTimeouts(10, 50)
 
         const setEvent: Promise<[CharacteristicValue, CharacteristicSetCallback]> = awaitEventOnce(onCharacteristic, CharacteristicEventTypes.SET)
@@ -5511,10 +5537,10 @@ describe('Accessory', () => {
           ],
         }, callback)
 
-        await PromiseTimeout(2)
+        await fakeTime.advanceAsync(2)
         expect(callback).not.toHaveBeenCalled()
 
-        await PromiseTimeout(70)
+        await fakeTime.advanceAsync(70)
         expect(characteristicWarningHandler)
           .toHaveBeenCalledWith(onCharacteristic, CharacteristicWarningType.SLOW_WRITE, expect.anything())
         expect(characteristicWarningHandler)
@@ -5613,104 +5639,106 @@ describe('Accessory', () => {
     const adminUsername = 'CA:FE:00:00:00:07'
     const userUsername = 'CA:FE:00:00:00:08'
 
-    it.each(['alone', 'bridged'] as const)('answers the publishing point, the client certificate and Target Control List in /accessories to an admin pairing '
-      + 'alone, a user pairing\'s fetch answered empty without their read handlers inside five seconds of another fetch and past them, and refuses a user '
-      + 'pairing\'s read of them, the camera %s', async (topology) => {
-      // A bridged camera is served by its bridge, whose pairing record decides who reads and whose clock times the stored values.
-      const bridge = (topology === 'bridged')
-        ? new Bridge('Test Bridge', uuid.generate('HAP-NODEJS-TEST-PAIRED-BRIDGE'))
-        : undefined
-      const published = bridge ?? accessory
+    for (const topology of ['alone', 'bridged'] as const) {
+      it('answers the publishing point, the client certificate and Target Control List in /accessories to an admin pairing '
+        + 'alone, a user pairing\'s fetch answered empty without their read handlers inside five seconds of another fetch and past them, and refuses a user '
+        + `pairing's read of them, the camera ${topology}`, async () => {
+        // A bridged camera is served by its bridge, whose pairing record decides who reads and whose clock times the stored values.
+        const bridge = (topology === 'bridged')
+          ? new Bridge('Test Bridge', uuid.generate('HAP-NODEJS-TEST-PAIRED-BRIDGE'))
+          : undefined
+        const published = bridge ?? accessory
 
-      if (bridge) {
-        onTestFinished(async () => {
-          await bridge.unpublish()
-          await bridge.destroy()
+        if (bridge) {
+          afterRow(async () => {
+            await bridge.unpublish()
+            await bridge.destroy()
+          })
+        }
+
+        const day = 24 * 60 * 60 * 1000
+        const authority = new CertificateAuthority()
+        const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' })
+
+        // The record a hub's provisioning left the camera, which its read handlers answer the publishing point and the certificate from.
+        await RecordingProvisioning.save(serverUsername, accessory.UUID, {
+          cameraKey: {
+            key: Buffer.alloc(32, 0x5A),
+            keyNumber: 7n,
+          },
+          clipMark: 9n,
+          credential: {
+            ca: authority.certificate,
+            certificate: authority.issue(publicKey, new Date(Date.now() - day), new Date(Date.now() + 60 * day)),
+            privateKey,
+          },
+          publishingPoint: {
+            serverCACertificates: [
+              {
+                certificate: Buffer.from('3082a1', 'hex'),
+              },
+            ],
+            url: 'https://ingest.example/v1/token/',
+          },
+          sequenceMark: 5n,
         })
-      }
 
-      const day = 24 * 60 * 60 * 1000
-      const authority = new CertificateAuthority()
-      const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' })
+        // Target Control List is read by an admin alone and holds its value, which is why the stored values a fetch inside five seconds is served carry it.
+        const targetList = accessory.addService(Service.TargetControlManagement).getCharacteristic(Characteristic.TargetControlList)
 
-      // The record a hub's provisioning left the camera, which its read handlers answer the publishing point and the certificate from.
-      await RecordingProvisioning.save(serverUsername, accessory.UUID, {
-        cameraKey: {
-          key: Buffer.alloc(32, 0x5A),
-          keyNumber: 7n,
-        },
-        clipMark: 9n,
-        credential: {
-          ca: authority.certificate,
-          certificate: authority.issue(publicKey, new Date(Date.now() - day), new Date(Date.now() + 60 * day)),
-          privateKey,
-        },
-        publishingPoint: {
-          serverCACertificates: [
-            {
-              certificate: Buffer.from('3082a1', 'hex'),
-            },
-          ],
-          url: 'https://ingest.example/v1/token/',
-        },
-        sequenceMark: 5n,
+        targetList.updateValue('AQEB')
+
+        const [admin, user] = await pairedCameraClients(new CameraController(bufferCamera().options), [
+          { permission: PermissionTypes.ADMIN, username: adminUsername },
+          { permission: PermissionTypes.USER, username: userUsername },
+        ], bridge)
+        const point = accessory.getService(Service.CameraBufferManagement)!.getCharacteristic(Characteristic.CameraRecordingPublishingPoint)
+        const certificate = accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificate)
+        const handlerReads = [
+          vi.spyOn(point, 'handleGetRequest'),
+          vi.spyOn(certificate, 'handleGetRequest'),
+          vi.spyOn(targetList, 'handleGetRequest'),
+        ]
+        const ids = [point, certificate, targetList].map(({ iid }) => ({ aid: accessory.aid!, iid: iid! }))
+        const fetched = async (client: HAPHTTPClient): Promise<unknown[]> => {
+          const { accessories } = await client.sendAccessoriesRequest()
+          const characteristics = accessories.find(({ aid }) => aid === accessory.aid)!.services.flatMap(({ characteristics }) => characteristics)
+
+          return ids.map(({ iid }) => characteristics.find(characteristic => characteristic.iid === iid)!.value)
+        }
+
+        // The admin's fetch contacts the read handlers, and the user's fetch inside five seconds of it is served the stored values.
+        const adminFirst = await fetched(admin)
+        const userInside = await fetched(user)
+
+        // Five seconds on, as the accessory reads them, the user's fetch would contact the read handlers, and the admin's fetch inside five seconds of it is
+        // served the stored values, a transient characteristic's being its default and Target Control List's its value.
+        // @ts-expect-error: private access
+        published.lastAccessoriesRequest -= 5001
+
+        const userPast = await fetched(user)
+        const adminInside = await fetched(admin)
+
+        expect(adminFirst.every(value => (typeof value === 'string') && (value.length > 0))).toBe(true)
+        expect(adminFirst[2]).toBe('AQEB')
+        for (const values of [userInside, userPast]) {
+          expect(values).toEqual(['', '', ''])
+        }
+        expect(adminInside).toEqual(['', '', 'AQEB'])
+        expect(handlerReads.map(read => read.mock.calls.length)).toEqual([1, 1, 1])
+
+        const userRead = await user.sendCharacteristicRead(ids)
+        const adminRead = await admin.sendCharacteristicRead(ids)
+
+        expect(userRead.body.characteristics.map(({ status }) => status)).toEqual(ids.map(() => HAPStatus.INSUFFICIENT_PRIVILEGES))
+        // A read answers its characteristics in the order their reads settle, which is why each is looked for whatever its place.
+        expect(adminRead.body.characteristics).toHaveLength(ids.length)
+        expect(adminRead.body.characteristics).toEqual(expect.arrayContaining(ids.map(({ aid, iid }, index) => ({ aid, iid, value: adminFirst[index] }))))
+
+        admin.destroy()
+        user.destroy()
       })
-
-      // Target Control List is read by an admin alone and holds its value, which is why the stored values a fetch inside five seconds is served carry it.
-      const targetList = accessory.addService(Service.TargetControlManagement).getCharacteristic(Characteristic.TargetControlList)
-
-      targetList.updateValue('AQEB')
-
-      const [admin, user] = await pairedCameraClients(new CameraController(bufferCamera().options), [
-        { permission: PermissionTypes.ADMIN, username: adminUsername },
-        { permission: PermissionTypes.USER, username: userUsername },
-      ], bridge)
-      const point = accessory.getService(Service.CameraBufferManagement)!.getCharacteristic(Characteristic.CameraRecordingPublishingPoint)
-      const certificate = accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificate)
-      const handlerReads = [
-        vi.spyOn(point, 'handleGetRequest'),
-        vi.spyOn(certificate, 'handleGetRequest'),
-        vi.spyOn(targetList, 'handleGetRequest'),
-      ]
-      const ids = [point, certificate, targetList].map(({ iid }) => ({ aid: accessory.aid!, iid: iid! }))
-      const fetched = async (client: HAPHTTPClient): Promise<unknown[]> => {
-        const { accessories } = await client.sendAccessoriesRequest()
-        const characteristics = accessories.find(({ aid }) => aid === accessory.aid)!.services.flatMap(({ characteristics }) => characteristics)
-
-        return ids.map(({ iid }) => characteristics.find(characteristic => characteristic.iid === iid)!.value)
-      }
-
-      // The admin's fetch contacts the read handlers, and the user's fetch inside five seconds of it is served the stored values.
-      const adminFirst = await fetched(admin)
-      const userInside = await fetched(user)
-
-      // Five seconds on, as the accessory reads them, the user's fetch would contact the read handlers, and the admin's fetch inside five seconds of it is
-      // served the stored values, a transient characteristic's being its default and Target Control List's its value.
-      // @ts-expect-error: private access
-      published.lastAccessoriesRequest -= 5001
-
-      const userPast = await fetched(user)
-      const adminInside = await fetched(admin)
-
-      expect(adminFirst.every(value => (typeof value === 'string') && (value.length > 0))).toBe(true)
-      expect(adminFirst[2]).toBe('AQEB')
-      for (const values of [userInside, userPast]) {
-        expect(values).toEqual(['', '', ''])
-      }
-      expect(adminInside).toEqual(['', '', 'AQEB'])
-      expect(handlerReads.map(read => read.mock.calls.length)).toEqual([1, 1, 1])
-
-      const userRead = await user.sendCharacteristicRead(ids)
-      const adminRead = await admin.sendCharacteristicRead(ids)
-
-      expect(userRead.body.characteristics.map(({ status }) => status)).toEqual(ids.map(() => HAPStatus.INSUFFICIENT_PRIVILEGES))
-      // A read answers its characteristics in the order their reads settle, which is why each is looked for whatever its place.
-      expect(adminRead.body.characteristics).toHaveLength(ids.length)
-      expect(adminRead.body.characteristics).toEqual(expect.arrayContaining(ids.map(({ aid, iid }, index) => ({ aid, iid, value: adminFirst[index] }))))
-
-      admin.destroy()
-      user.destroy()
-    })
+    }
   })
 
   describe('a snapshot over a paired connection', () => {

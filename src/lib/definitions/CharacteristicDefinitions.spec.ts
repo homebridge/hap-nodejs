@@ -1,5 +1,7 @@
 // THIS FILE IS AUTO-GENERATED - DO NOT MODIFY
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect } from 'vitest'
 
 import { Characteristic } from '../Characteristic.js'
 

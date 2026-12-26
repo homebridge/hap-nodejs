@@ -6,7 +6,9 @@ import type { CameraGlobalOperatingMode, CameraOperatingMode, CameraRecordingMan
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { OperatingModeChange, OperatingModeField, OperatingModeState } from './OperatingModePolicy.js'
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { Access, Characteristic, CharacteristicEventTypes, Formats, Perms } from '../Characteristic.js'
 import { Service, ServiceEventTypes } from '../Service.js'
@@ -220,28 +222,30 @@ describe('operating-mode policy', () => {
     ])
   })
 
-  it.each([
+  for (const { projections, withGlobal } of [
     { projections: 'one projection', withGlobal: false },
     { projections: 'two projections', withGlobal: true },
-  ])('runs no subscriber, hook or delegate at a write that leaves the field as it stands, with $projections', async ({ withGlobal }) => {
-    const subscriber = vi.fn()
-    const { policy, operatingMode, changes, saves } = camera(withGlobal)
-    const characteristic = operatingMode.getCharacteristic(Characteristic.HomeKitCameraActive)
-    policy.subscribe('homeKitCameraActive', subscriber)
+  ]) {
+    it(`runs no subscriber, hook or delegate at a write that leaves the field as it stands, with ${projections}`, async () => {
+      const subscriber = vi.fn()
+      const { policy, operatingMode, changes, saves } = camera(withGlobal)
+      const characteristic = operatingMode.getCharacteristic(Characteristic.HomeKitCameraActive)
+      policy.subscribe('homeKitCameraActive', subscriber)
 
-    operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.ON)
-    await characteristic.handleSetRequest(Characteristic.HomeKitCameraActive.ON, HUB)
-    await characteristic.handleSetRequest(Characteristic.HomeKitCameraActive.OFF, HUB)
-    operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
+      operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.ON)
+      await characteristic.handleSetRequest(Characteristic.HomeKitCameraActive.ON, HUB)
+      await characteristic.handleSetRequest(Characteristic.HomeKitCameraActive.OFF, HUB)
+      operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, Characteristic.HomeKitCameraActive.OFF)
 
-    expect(subscriber.mock.calls).toEqual([
-      [false],
-    ])
-    expect(changes).toEqual([
-      { field: 'homeKitCameraActive', reason: 'write', value: false },
-    ])
-    expect(saves).toHaveBeenCalledOnce()
-  })
+      expect(subscriber.mock.calls).toEqual([
+        [false],
+      ])
+      expect(changes).toEqual([
+        { field: 'homeKitCameraActive', reason: 'write', value: false },
+      ])
+      expect(saves).toHaveBeenCalledOnce()
+    })
+  }
 
   it('moves the field at a hub\'s write of the value a direct assignment gave one of two projections, the stored value standing before it', async () => {
     const subscriber = vi.fn()
@@ -689,7 +693,7 @@ describe('operating-mode policy', () => {
     ])
   })
 
-  it.each<[string, Partial<OperatingModeState>, OperatingModeField[]]>([
+  for (const [what, saved, order] of [
     [
       'HomeKit Camera Active off',
       { homeKitCameraActive: false },
@@ -713,33 +717,35 @@ describe('operating-mode policy', () => {
         'manuallyDisabled',
       ],
     ],
-  ])('reads the whole restored state at every change of a restore of recording on with %s, the changes in the write order, each one saved, and tells '
-    + 'a recording allowed listener nothing', (_, saved, order) => {
-    const read: boolean[][] = []
-    const allowed = vi.fn()
-    const state: Partial<OperatingModeState> = {
-      ...PERSISTED_SLICE,
-      recordingActive: true,
-      ...saved,
-    }
-    // The global service carries Manually Disabled: a restore that defines it writes it rather than holding it, and each reading takes it.
-    const { policy, changes, saves } = camera(true, ({ global }) => {
-      global.addCharacteristic(Characteristic.ManuallyDisabled)
-    }, (_change, made) => {
-      read.push([
-        made.policy.streamingAllowed(),
-        made.policy.recordingAllowed(),
-      ])
+  ] as [string, Partial<OperatingModeState>, OperatingModeField[]][]) {
+    it(`reads the whole restored state at every change of a restore of recording on with ${what}, the changes in the write order, each one saved, and tells `
+      + 'a recording allowed listener nothing', () => {
+      const read: boolean[][] = []
+      const allowed = vi.fn()
+      const state: Partial<OperatingModeState> = {
+        ...PERSISTED_SLICE,
+        recordingActive: true,
+        ...saved,
+      }
+      // The global service carries Manually Disabled: a restore that defines it writes it rather than holding it, and each reading takes it.
+      const { policy, changes, saves } = camera(true, ({ global }) => {
+        global.addCharacteristic(Characteristic.ManuallyDisabled)
+      }, (_change, made) => {
+        read.push([
+          made.policy.streamingAllowed(),
+          made.policy.recordingAllowed(),
+        ])
+      })
+      policy.subscribeDerivation('recordingAllowed', allowed)
+
+      policy.restore(state)
+
+      expect(changes).toEqual(order.map(field => ({ field, value: state[field], reason: 'restore' })))
+      expect(read).toEqual(order.map(() => [false, false]))
+      expect(saves).toHaveBeenCalledTimes(order.length)
+      expect(allowed).not.toHaveBeenCalled()
     })
-    policy.subscribeDerivation('recordingAllowed', allowed)
-
-    policy.restore(state)
-
-    expect(changes).toEqual(order.map(field => ({ field, value: state[field], reason: 'restore' })))
-    expect(read).toEqual(order.map(() => [false, false]))
-    expect(saves).toHaveBeenCalledTimes(order.length)
-    expect(allowed).not.toHaveBeenCalled()
-  })
+  }
 
   it('stores every field a restore writes before it tells of any, each characteristic\'s own change event arriving in the write order, and tells a '
     + 'derivation the restore moves once, ahead of the first change', () => {
@@ -816,12 +822,7 @@ describe('operating-mode policy', () => {
     expect(saves).toHaveBeenCalledTimes(changes.length)
   })
 
-  it.each<{
-    name: string
-    run: (policy: OperatingModePolicy) => void
-    write: number
-    told: OperatingModeChange[]
-  }>([
+  for (const { name, run, write, told } of [
     {
       name: 'restore',
       run: policy => policy.restore({
@@ -848,20 +849,27 @@ describe('operating-mode policy', () => {
         { field: 'operatingModeIndicator', value: true, reason: 'reset' },
       ],
     },
-  ])('lets a field the hook writes through its characteristic at a $name\'s first change stand, told by that write alone and never again by the '
-    + '$name, each change saved', ({ run, write, told }) => {
-    const { policy, changes, saves } = camera(true, undefined, (_change, made) => {
-      if (made.changes.length === 1) {
-        made.operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, write)
-      }
+  ] as {
+    name: string
+    run: (policy: OperatingModePolicy) => void
+    write: number
+    told: OperatingModeChange[]
+  }[]) {
+    it(`lets a field the hook writes through its characteristic at a ${name}'s first change stand, told by that write alone and never again by the `
+      + `${name}, each change saved`, () => {
+      const { policy, changes, saves } = camera(true, undefined, (_change, made) => {
+        if (made.changes.length === 1) {
+          made.operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, write)
+        }
+      })
+
+      run(policy)
+
+      expect(changes).toEqual(told)
+      expect(policy.homeKitCameraActive).toBe(write === Characteristic.HomeKitCameraActive.ON)
+      expect(saves).toHaveBeenCalledTimes(told.length)
     })
-
-    run(policy)
-
-    expect(changes).toEqual(told)
-    expect(policy.homeKitCameraActive).toBe(write === Characteristic.HomeKitCameraActive.ON)
-    expect(saves).toHaveBeenCalledTimes(told.length)
-  })
+  }
 
   it('binds a field characteristic a plugin adds and drops one it removes', async () => {
     const { policy, operatingMode, global } = camera()

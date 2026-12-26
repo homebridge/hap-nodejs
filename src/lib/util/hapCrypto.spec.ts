@@ -1,7 +1,8 @@
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
+import { beforeEach, describe, it } from 'node:test'
 
-import { beforeEach, describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { HAPEncryption } from './eventedhttp.js'
 import * as hapCrypto from './hapCrypto.js'
@@ -71,7 +72,7 @@ describe('hapCrypto', () => {
 
   describe('HKDF with the values the futoin-hkdf package gave', () => {
     // computed with futoin-hkdf 1.5.3 before it was replaced by the hkdf of Node.js
-    it.each([
+    for (const [hash, salt, ikm, info, expected] of [
       [
         'sha512',
         'Pair-Verify-Encrypt-Salt',
@@ -93,12 +94,14 @@ describe('hapCrypto', () => {
         '',
         '3e9e116c61874b3d590acaf28c914b6a',
       ],
-    ])('should derive the same %s key for the salt "%s"', (hash, salt, ikm, info, expected) => {
-      const key = hapCrypto.HKDF(hash, Buffer.from(salt), Buffer.from(ikm), Buffer.from(info), expected.length / 2)
+    ]) {
+      it(`should derive the same ${hash} key for the salt "${salt}"`, () => {
+        const key = hapCrypto.HKDF(hash, Buffer.from(salt), Buffer.from(ikm), Buffer.from(info), expected.length / 2)
 
-      expect(key).toBeInstanceOf(Buffer)
-      expect(key.toString('hex')).toBe(expected)
-    })
+        expect(key).toBeInstanceOf(Buffer)
+        expect(key.toString('hex')).toBe(expected)
+      })
+    }
 
     it('should accept an empty salt and a size of 64 bytes', () => {
       const key = hapCrypto.HKDF('sha512', Buffer.alloc(0), Buffer.from('ikm'), Buffer.from('info'), 64)
@@ -241,7 +244,7 @@ describe('hapCrypto', () => {
     })
 
     // RFC 7748, section 5.2: its X25519 vectors, and the value after one iteration of its iterated test, whose scalar and u-coordinate are each the base point.
-    it.each([
+    for (const { name, output, scalar, u } of [
       {
         name: 'the first vector',
         scalar: 'a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4',
@@ -260,9 +263,11 @@ describe('hapCrypto', () => {
         u: '0900000000000000000000000000000000000000000000000000000000000000',
         output: '422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079',
       },
-    ])('should compute the output u-coordinate of $name of RFC 7748, section 5.2', ({ output, scalar, u }) => {
-      expect(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(fromHex(scalar), fromHex(u)))).toEqual(fromHex(output))
-    })
+    ]) {
+      it(`should compute the output u-coordinate of ${name} of RFC 7748, section 5.2`, () => {
+        expect(Buffer.from(hapCrypto.generateCurve25519SharedSecKey(fromHex(scalar), fromHex(u)))).toEqual(fromHex(output))
+      })
+    }
 
     it('should generate key pairs whose public key belongs to the secret key', () => {
       // RFC 7748, section 6.1, defines a public key as the secret key's product with the base point, 9 followed by zeros.
@@ -309,7 +314,7 @@ describe('hapCrypto', () => {
 
   describe('ed25519', () => {
     // Every vector of section 7.1 of RFC 8032.
-    it.each([
+    for (const { name, message, publicKey, seed, signature } of [
       {
         name: 'TEST 1',
         seed: '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
@@ -362,10 +367,12 @@ describe('hapCrypto', () => {
         message: 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f',
         signature: 'dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704',
       },
-    ])('should sign and verify $name of RFC 8032, section 7.1', ({ message, publicKey, seed, signature }) => {
-      expect(hapCrypto.ed25519Sign(fromHex(message), fromHex(seed + publicKey))).toEqual(fromHex(signature))
-      expect(hapCrypto.ed25519Verify(fromHex(message), fromHex(signature), fromHex(publicKey))).toBe(true)
-    })
+    ]) {
+      it(`should sign and verify ${name} of RFC 8032, section 7.1`, () => {
+        expect(hapCrypto.ed25519Sign(fromHex(message), fromHex(seed + publicKey))).toEqual(fromHex(signature))
+        expect(hapCrypto.ed25519Verify(fromHex(message), fromHex(signature), fromHex(publicKey))).toBe(true)
+      })
+    }
 
     it('should generate key pairs whose secret key ends in the public key, which verifies what it signs', () => {
       for (let i = 0; i < 10; i++) {

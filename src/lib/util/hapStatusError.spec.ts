@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { HAPStatus } from '../HAPServer.js'
 import { HapStatusError } from './hapStatusError.js'

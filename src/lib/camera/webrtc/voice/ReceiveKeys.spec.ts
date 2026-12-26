@@ -1,8 +1,9 @@
 import type { WebRTCReceiveKeysUpdate } from '../../WebRTCStreamManagement.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { RECEIVE_KEY_LIMIT, ReceiveKeys } from './ReceiveKeys.js'
 

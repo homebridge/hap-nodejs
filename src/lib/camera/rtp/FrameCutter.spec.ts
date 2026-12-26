@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { TIER_STREAM_PARAMETER_SETS } from '../../../test-utils/mp4Fixtures.js'
 import { nalUnit, RTP_VECTORS, tierFrameData, vectorFrameData } from '../../../test-utils/rtpVectors.js'

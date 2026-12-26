@@ -3,8 +3,9 @@ import type { SetupWrite } from '../../test-utils/dataStreamClient.js'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import net from 'node:net'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { DataStreamClient, FAKE_SERVER_PORT, FakeServer, setupAnswer, setupWrite, verifiedConnection } from '../../test-utils/dataStreamClient.js'
 import { hubWrite, unreadableWriteSentence } from '../../test-utils/hubWrite.js'
@@ -59,7 +60,7 @@ describe('DataStreamManagement', () => {
     expect(management.getService().getCharacteristic(Characteristic.SupportedDataStreamTransportConfiguration).value).toBe('AQMBAQA=')
   })
 
-  it.each<[string, Partial<SetupWrite>]>([
+  for (const [what, overrides] of [
     [
       'a transport other than the data stream',
       { transport: 1 },
@@ -74,15 +75,17 @@ describe('DataStreamManagement', () => {
       'a command other than start',
       { command: 1 },
     ],
-  ])('refuses a write of %s as an invalid value', async (_name, overrides) => {
-    const management = new DataStreamManagement()
-    const value = setupWrite({
-      salt: crypto.randomBytes(32),
-      ...overrides,
-    })
+  ] as [string, Partial<SetupWrite>][]) {
+    it(`refuses a write of ${what} as an invalid value`, async () => {
+      const management = new DataStreamManagement()
+      const value = setupWrite({
+        salt: crypto.randomBytes(32),
+        ...overrides,
+      })
 
-    await expect(setupCharacteristic(management).handleSetRequest(value, verifiedConnection())).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-  })
+      await expect(setupCharacteristic(management).handleSetRequest(value, verifiedConnection())).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    })
+  }
 
   it('refuses a write whose TLV is cut short as an invalid value, with no characteristic warning and no session prepared', async () => {
     const { accessory, management } = servedManagement()
@@ -105,7 +108,7 @@ describe('DataStreamManagement', () => {
   })
 
   // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
-  it.each<[string, (value: string) => string]>([
+  for (const [how, rewritten] of [
     [
       'without its padding',
       value => value.replace(/=+$/, ''),
@@ -118,25 +121,27 @@ describe('DataStreamManagement', () => {
       'behind a space',
       value => ` ${value}`,
     ],
-  ])('refuses a write in base64 %s as an invalid value, with one warning and no session prepared', async (_, rewritten) => {
-    const { accessory, management } = servedManagement()
-    const characteristic = setupCharacteristic(management)
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const value = setupWrite({
-      salt: crypto.randomBytes(32),
+  ] as [string, (value: string) => string][]) {
+    it(`refuses a write in base64 ${how} as an invalid value, with one warning and no session prepared`, async () => {
+      const { accessory, management } = servedManagement()
+      const characteristic = setupCharacteristic(management)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const value = setupWrite({
+        salt: crypto.randomBytes(32),
+      })
+
+      expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(warn.mock.calls).toEqual([
+        [
+          unreadableWriteSentence(accessory.displayName, characteristic.displayName),
+        ],
+      ])
+      // @ts-expect-error: private access
+      expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
+
+      management.destroy()
     })
-
-    expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-    expect(warn.mock.calls).toEqual([
-      [
-        unreadableWriteSentence(accessory.displayName, characteristic.displayName),
-      ],
-    ])
-    // @ts-expect-error: private access
-    expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
-
-    management.destroy()
-  })
+  }
 
   it('refuses a write that comes from no HAP connection as an invalid value', async () => {
     const management = new DataStreamManagement()
@@ -237,7 +242,7 @@ describe('DataStreamManagement', () => {
     management.destroy()
   })
 
-  it.each<[string, string, Buffer, number]>([
+  for (const [how, warned, write, warnings] of [
     [
       'without a session command',
       'one warning',
@@ -280,15 +285,17 @@ describe('DataStreamManagement', () => {
       tlv.encode(0x01, 0x01, 0x02, 0x00),
       0,
     ],
-  ])('should answer a hub\'s setup write %s as an invalid value, with %s and no session prepared', async (_title, _warned, write, warnings) => {
-    const { accessory, management } = servedManagement()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  ] as [string, string, Buffer, number][]) {
+    it(`should answer a hub's setup write ${how} as an invalid value, with ${warned} and no session prepared`, async () => {
+      const { accessory, management } = servedManagement()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-    expect(await hubWrite(accessory, setupCharacteristic(management), write.toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-    expect(warn).toHaveBeenCalledTimes(warnings)
-    // @ts-expect-error: private access
-    expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
+      expect(await hubWrite(accessory, setupCharacteristic(management), write.toString('base64'))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      expect(warn).toHaveBeenCalledTimes(warnings)
+      // @ts-expect-error: private access
+      expect(management.dataStreamServer.preparedSessions).toHaveLength(0)
 
-    management.destroy()
-  })
+      management.destroy()
+    })
+  }
 })

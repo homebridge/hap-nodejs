@@ -2,21 +2,17 @@ import type { MessageBus } from 'dbus-native'
 import type { Mock } from 'vitest'
 
 import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
 import dbus, { DBusError } from 'dbus-native'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { AvahiAdvertiser, BonjourHAPAdvertiser, CiaoAdvertiser, DBusInvokeError, PairingFeatureFlag, ResolvedAdvertiser, StatusFlag } from './Advertiser.js'
 import { AccessoryInfo } from './model/AccessoryInfo.js'
 
 /* The ciao rows here hold what the real library does, advertisers sharing one responder and a destroyed service reading destroyed, and none of them
- * advertises, which is why this file takes the real library over the mock every other suite gets. The suite's setup file imports the definitions, whose
- * graph evaluates the advertisers over the mock before this file's unmock is in place. The module registry is reset first, which is why this file's import
- * evaluates them over the real library. The reset also gives this file a store of its own with no temporary directory, which is why no row here saves a
- * record.
+ * advertises, which is why the table in src/test-utils/runner/replacements.ts leaves this file the real library and gives every other spec its fake.
  */
-vi.hoisted(() => vi.resetModules())
-vi.unmock('@homebridge/ciao')
 
 type InvokeHandler = (msg: any) => unknown
 

@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events'
+import { afterEach, describe, it } from 'node:test'
 import { inspect } from 'node:util'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { deferred, settle } from '../../test-utils/settle.js'
 import { callDelegate, callListeners, logDelegateRejection, renderThrown } from './promise-utils.js'
@@ -55,7 +56,7 @@ describe('callDelegate', () => {
     expect(error).toHaveBeenCalledExactlyOnceWith(`${FAILURE}: ${reason}`)
   })
 
-  it.each([
+  for (const { kind, value } of [
     {
       kind: 'object with no prototype',
       value: Object.create(null) as object,
@@ -84,14 +85,16 @@ describe('callDelegate', () => {
         },
       },
     },
-  ])('logs a thrown $kind under the failure sentence without throwing itself', ({ value }) => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  ]) {
+    it(`logs a thrown ${kind} under the failure sentence without throwing itself`, () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
 
-    expect(() => callDelegate(() => {
-      throw value
-    }, FAILURE)).not.toThrow()
-    expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(`^${FAILURE}:`))
-  })
+      expect(() => callDelegate(() => {
+        throw value
+      }, FAILURE)).not.toThrow()
+      expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(`^${FAILURE}:`))
+    })
+  }
 
   it('logs a constant text for a thrown value inspect cannot render, without throwing itself', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)

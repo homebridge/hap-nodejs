@@ -1,6 +1,8 @@
 import type { CharacteristicProps } from '../Characteristic.js'
 
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect } from 'vitest'
 
 import { Formats, Perms } from '../Characteristic.js'
 import { formatOutgoingCharacteristicValue } from './request-util.js'

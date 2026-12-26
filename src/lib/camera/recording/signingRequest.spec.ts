@@ -3,8 +3,9 @@ import type { KeyObject } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import { spawnSync } from 'node:child_process'
 import { createPublicKey, randomBytes, verify } from 'node:crypto'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { createSigningRequest, NONCE_LENGTH } from './signingRequest.js'
 
@@ -48,9 +49,11 @@ function opensslVerify(csr: Buffer): { output: string, status: number | null } {
 }
 
 describe('createSigningRequest', () => {
-  it.each([0, 31, 33])('refuses a nonce of %i bytes', async (length) => {
-    await expect(createSigningRequest(Buffer.alloc(length), SUBJECT)).rejects.toThrow(RangeError)
-  })
+  for (const length of [0, 31, 33]) {
+    it(`refuses a nonce of ${length} bytes`, async () => {
+      await expect(createSigningRequest(Buffer.alloc(length), SUBJECT)).rejects.toThrow(RangeError)
+    })
+  }
 
   it('refuses an empty subject', async () => {
     await expect(createSigningRequest(NONCE, '')).rejects.toThrow(RangeError)

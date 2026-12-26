@@ -4,8 +4,9 @@ import type { SplitSegment, SplitTrack } from './mp4TrackSplit.js'
 import type { SegmentRun } from './mp4Writer.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { streamTracksOf, TIER_STREAM_PARAMETER_SETS, tierStreamInitialization } from '../../../test-utils/mp4Fixtures.js'
 import { ntpSpan } from '../../util/ntp.js'
@@ -219,7 +220,7 @@ describe('mp4TrackSplit', () => {
     expect(sampleOctets(joined(segments[0]), 1)).toEqual(PICTURES.samples.map(({ data }) => data))
   })
 
-  it.each([
+  for (const [what, write, id, sentence] of [
     [
       'a fragment not laid out as the recorder writes one',
       // A box between the moof and the mdat, where the recorder writes none.
@@ -253,12 +254,14 @@ describe('mp4TrackSplit', () => {
       2,
       'A served fragment holds a run outside its mdat.',
     ],
-  ] as const)('refuses %s, asked for one track, with a RangeError of its sentence', (_name, write, id, sentence) => {
-    const { fragment, initialization, runs } = stamped({ audio: SOUNDS, video: PICTURES })
-    const tracks = splitInitialization(initialization)
-    const written = write(Buffer.from(fragment))
+  ] as const) {
+    it(`refuses ${what}, asked for one track, with a RangeError of its sentence`, () => {
+      const { fragment, initialization, runs } = stamped({ audio: SOUNDS, video: PICTURES })
+      const tracks = splitInitialization(initialization)
+      const written = write(Buffer.from(fragment))
 
-    expect(() => splitFragment(written, tracks, runs, id)).toThrow(RangeError)
-    expect(() => splitFragment(written, tracks, runs, id)).toThrow(new RangeError(sentence))
-  })
+      expect(() => splitFragment(written, tracks, runs, id)).toThrow(RangeError)
+      expect(() => splitFragment(written, tracks, runs, id)).toThrow(new RangeError(sentence))
+    })
+  }
 })

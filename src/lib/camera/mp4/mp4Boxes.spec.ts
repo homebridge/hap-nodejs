@@ -1,8 +1,9 @@
 import type { Mp4SampleOptions, Mp4TrackSamples } from './mp4Boxes.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import {
   audioSampleEntry,
@@ -87,7 +88,7 @@ describe('mp4Boxes', () => {
       expect(walkBoxes(Buffer.alloc(0))).toEqual({ boxes: [], complete: true })
     })
 
-    it.each([
+    for (const [where, packet] of [
       [
         'a size under its header\'s',
         Buffer.concat([
@@ -130,19 +131,21 @@ describe('mp4Boxes', () => {
           Buffer.from('000000016672656500', 'hex'),
         ]),
       ],
-    ])('ends the walk short at %s, keeping the boxes before it', (_name, packet) => {
-      expect(walkBoxes(packet)).toEqual({
-        boxes: [
-          {
-            end: 8,
-            payload: 8,
-            start: 0,
-            type: 'free',
-          },
-        ],
-        complete: false,
+    ] as const) {
+      it(`ends the walk short at ${where}, keeping the boxes before it`, () => {
+        expect(walkBoxes(packet)).toEqual({
+          boxes: [
+            {
+              end: 8,
+              payload: 8,
+              start: 0,
+              type: 'free',
+            },
+          ],
+          complete: false,
+        })
       })
-    })
+    }
 
     it('reads the one-byte end marker as no box', () => {
       expect(walkBoxes(Buffer.alloc(1))).toEqual({ boxes: [], complete: false })
@@ -195,7 +198,7 @@ describe('mp4Boxes', () => {
       expect(readVideoTrackBox(readTrackBoxes(stopped, only(stopped, 'moov')))).toBeUndefined()
     })
 
-    it.each([
+    for (const [what, packet] of [
       [
         'a track with no header',
         box('moov', box('trak', box('mdia'))),
@@ -208,9 +211,11 @@ describe('mp4Boxes', () => {
         'a malformed box inside the movie',
         box('moov', Buffer.from('0000004074726166', 'hex')),
       ],
-    ])('refuses %s', (_name, packet) => {
-      expect(() => readTrackBoxes(packet, only(packet, 'moov'))).toThrow(RangeError)
-    })
+    ] as const) {
+      it(`refuses ${what}`, () => {
+        expect(() => readTrackBoxes(packet, only(packet, 'moov'))).toThrow(RangeError)
+      })
+    }
 
     // A track header with its two times and no identifier, followed inside the track by its media box. A read past the header would land in that box.
     it('refuses a track header too short for its identifier', () => {
@@ -240,7 +245,7 @@ describe('mp4Boxes', () => {
       ])
     })
 
-    it.each([
+    for (const [what, packet] of [
       [
         'a run with no header',
         box('moof', box('traf')),
@@ -253,9 +258,11 @@ describe('mp4Boxes', () => {
         'a malformed box inside the run',
         box('moof', box('traf', Buffer.from('0000000474666864', 'hex'))),
       ],
-    ])('refuses %s', (_name, packet) => {
-      expect(() => readTrackFragments(packet, only(packet, 'moof'))).toThrow(RangeError)
-    })
+    ] as const) {
+      it(`refuses ${what}`, () => {
+        expect(() => readTrackFragments(packet, only(packet, 'moof'))).toThrow(RangeError)
+      })
+    }
 
     // A version 1 decode time of 32 bits, followed in the fragment by another run. A 64-bit read would take its low half from that run's header.
     it('refuses a version 1 decode time of 32 bits', () => {
@@ -301,7 +308,7 @@ describe('mp4Boxes', () => {
       })
     })
 
-    it.each([
+    for (const [how, packet] of [
       [
         'of version 2',
         fullBox('prft', 2, 24, uint32(1), uint64(0xEE9F800000000000n), uint64(1234n)),
@@ -318,9 +325,11 @@ describe('mp4Boxes', () => {
         'of version 1 holding a 32-bit media time',
         fullBox('prft', 1, 24, uint32(1), uint64(0xEE9F800000000000n), uint32(1234)),
       ],
-    ])('reads nothing from a prft box %s, and throws nothing', (_name, packet) => {
-      expect(readProducerReferenceTime(packet, only(packet, 'prft'))).toBeUndefined()
-    })
+    ] as const) {
+      it(`reads nothing from a prft box ${how}, and throws nothing`, () => {
+        expect(readProducerReferenceTime(packet, only(packet, 'prft'))).toBeUndefined()
+      })
+    }
   })
 
   describe('durations', () => {
@@ -392,7 +401,7 @@ describe('mp4Boxes', () => {
       expect(readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS).map(({ duration }) => duration)).toEqual([15000n, 6003n])
     })
 
-    it.each([
+    for (const [what, packet, message] of [
       [
         'a trun whose sample count runs past its box',
         box('moof', box('traf', fullBox('tfhd', 0, 0, Buffer.alloc(4)), fullBox('trun', 0, 0x100, Buffer.from('00000003', 'hex'), Buffer.alloc(8)))),
@@ -403,9 +412,11 @@ describe('mp4Boxes', () => {
         box('moof', box('traf', fullBox('tfhd', 0, 0x8, Buffer.alloc(4)), trun(1))),
         'An MP4 tfhd box is too short for its fields.',
       ],
-    ])('refuses %s', (_name, packet, message) => {
-      expect(() => readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS)).toThrow(new RangeError(message))
-    })
+    ] as const) {
+      it(`refuses ${what}`, () => {
+        expect(() => readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS)).toThrow(new RangeError(message))
+      })
+    }
 
     it('refuses a trex too short for its default duration', () => {
       const packet = box('moov', box('mvex', fullBox('trex', 0, 0, Buffer.alloc(8))))
@@ -456,15 +467,17 @@ describe('mp4Boxes', () => {
 
     // The records libx265 and VideoToolbox wrote for test patterns, each beside the label FFmpeg derives from the same bytes: the high tier, the Main 10
     // profile and a constraint byte written with a letter among them.
-    it.each([
+    for (const [head, codec] of [
       ['01216000000090000000000078', 'hvc1.1.6.H120.90'],
       ['0122200000009000000000007b', 'hvc1.2.4.H123.90'],
       ['01216000000090000000000099', 'hvc1.1.6.H153.90'],
       ['010160000000b0000000000078', 'hvc1.1.6.L120.b0'],
       ['010220000000b0000000000078', 'hvc1.2.4.L120.b0'],
-    ])('reads an hvcC opening %s as %s', (head, codec) => {
-      expect(entryOf(hvc1SampleEntry(1920, 1080, Buffer.from(head, 'hex')))?.codec).toBe(codec)
-    })
+    ]) {
+      it(`reads an hvcC opening ${head} as ${codec}`, () => {
+        expect(entryOf(hvc1SampleEntry(1920, 1080, Buffer.from(head, 'hex')))?.codec).toBe(codec)
+      })
+    }
 
     it('reads an mp4a entry\'s codec from its esds, an escaped audio object type among them', () => {
       expect(entryOf(mp4aSampleEntry(2), 'soun')).toStrictEqual({ codec: 'mp4a.40.2', type: 'mp4a' })
@@ -526,7 +539,7 @@ describe('mp4Boxes', () => {
       expect(readTrackBoxEntryBytes(packet, empty)).toBeUndefined()
     })
 
-    it.each([
+    for (const [what, sampleEntry, handler, message] of [
       [
         'a video entry too short for its fields',
         box('avc1', Buffer.alloc(40)),
@@ -557,9 +570,11 @@ describe('mp4Boxes', () => {
         'soun',
         'An MP4 dOps box is too short for its fields.',
       ],
-    ])('refuses %s', (_name, sampleEntry, handler, message) => {
-      expect(() => entryOf(sampleEntry, handler)).toThrow(new RangeError(message))
-    })
+    ] as const) {
+      it(`refuses ${what}`, () => {
+        expect(() => entryOf(sampleEntry, handler)).toThrow(new RangeError(message))
+      })
+    }
   })
 
   describe('parameter sets', () => {

@@ -5,12 +5,15 @@ import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
 import os from 'node:os'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
+import { waitFor } from '../../test-utils/runner/waitFor.js'
+import { detectLoopback } from '../../test-utils/shims/netUtils.js'
 import { HAPHTTPCode } from '../HAPServer.js'
 import { EventedHTTPServer, EventedHTTPServerEvent, HAPConnection, HAPConnectionEvent, HAPConnectionState } from './eventedhttp.js'
 import { awaitEventOnce, PromiseTimeout } from './promise-utils.js'
@@ -377,13 +380,13 @@ describe('eventedhttp', () => {
       const { socket, received } = await rawClient()
       try {
         socket.write('GET /a HTTP/1.1\r\nHost: test\r\n\r\n')
-        await vi.waitFor(() => expect(received()).toContain('Hello World'))
+        await waitFor(() => expect(received()).toContain('Hello World'))
 
         socket.write('\r\n') // the http parser skips an empty line: no request, so no response either
         await PromiseTimeout(50)
         connection!.sendEvent(1, 1, true, true)
 
-        await vi.waitFor(() => expect(received()).toContain('EVENT/1.0 200 OK'), { timeout: 3000 })
+        await waitFor(() => expect(received()).toContain('EVENT/1.0 200 OK'), { timeout: 3000 })
       } finally {
         socket.destroy()
       }
@@ -404,10 +407,10 @@ describe('eventedhttp', () => {
       const { socket, received } = await rawClient()
       try {
         socket.write('GET /a HTTP/1.1\r\nHost: test\r\n\r\nGET /b HTTP/1.1\r\nHost: test\r\n\r\n')
-        await vi.waitFor(() => expect(received()).toContain('first'))
+        await waitFor(() => expect(received()).toContain('first'))
         connection!.sendEvent(1, 1, true, true)
 
-        await vi.waitFor(() => expect(received()).toContain('EVENT/1.0 200 OK'), { timeout: 3000 })
+        await waitFor(() => expect(received()).toContain('EVENT/1.0 200 OK'), { timeout: 3000 })
         expect(received().indexOf('second')).toBeGreaterThan(-1)
         expect(received().indexOf('second')).toBeLessThan(received().indexOf('EVENT/1.0'))
       } finally {
@@ -428,7 +431,7 @@ describe('eventedhttp', () => {
       const { socket, received } = await rawClient()
       try {
         socket.write('GET /a HTTP/1.1\r\nHost: test\r\n\r\n')
-        await vi.waitFor(() => expect(received()).toContain('first'))
+        await waitFor(() => expect(received()).toContain('first'))
 
         // a busy plugin blocks the event loop for 600 ms right after the second request arrived
         // @ts-expect-error: private access
@@ -440,8 +443,8 @@ describe('eventedhttp', () => {
         })
         socket.write('GET /b HTTP/1.1\r\nHost: test\r\n\r\n')
 
-        await vi.waitFor(() => expect(received()).toContain('second'), { timeout: 3000 })
-        await vi.waitFor(() => expect(received()).toContain('EVENT/1.0'), { timeout: 3000 })
+        await waitFor(() => expect(received()).toContain('second'), { timeout: 3000 })
+        await waitFor(() => expect(received()).toContain('EVENT/1.0'), { timeout: 3000 })
         expect(received().indexOf('second')).toBeLessThan(received().indexOf('EVENT/1.0'))
       } finally {
         socket.destroy()
@@ -509,18 +512,10 @@ describe('eventedhttp', () => {
     })
 
     it('should listen on the IPv4 loopback address when no loopback interface was detected', async () => {
-      // the setup file already loaded this module graph, so a fresh copy is imported with net-utils mocked
-      vi.resetModules()
-      vi.doMock('./net-utils.js', async (importOriginal) => {
-        const original = await importOriginal<typeof import('./net-utils.js')>()
-        return {
-          ...original,
-          getOSLoopbackAddressIfAvailable: () => undefined,
-        }
-      })
+      // the server asks for the address at each connection it opens
+      detectLoopback(false)
 
-      const { EventedHTTPServer: FreshEventedHTTPServer } = await import('./eventedhttp.js')
-      const freshServer = new FreshEventedHTTPServer()
+      const freshServer = new EventedHTTPServer()
       try {
         freshServer.listen(0, '127.0.0.1')
         await awaitEventOnce(freshServer, EventedHTTPServerEvent.LISTENING)
@@ -539,8 +534,7 @@ describe('eventedhttp', () => {
       } finally {
         freshServer.stop()
         freshServer.destroy()
-        vi.doUnmock('./net-utils.js')
-        vi.resetModules()
+        detectLoopback(true)
       }
     })
   })
@@ -585,41 +579,45 @@ describe('EventedHTTPServer', () => {
 
 describe('HAPConnection', () => {
   describe('listener registration debugging', () => {
-    it.each(['off', 'removeListener'] as const)('%s() should report the listener count from before the removal', (method) => {
-      const connection = Object.create(HAPConnection.prototype) as HAPConnection
-      EventEmitter.call(connection)
-      const debugListenerRegistration = vi.spyOn(connection as any, 'debugListenerRegistration').mockImplementation(() => undefined)
+    for (const method of ['off', 'removeListener'] as const) {
+      it(`${method}() should report the listener count from before the removal`, () => {
+        const connection = Object.create(HAPConnection.prototype) as HAPConnection
+        EventEmitter.call(connection)
+        const debugListenerRegistration = vi.spyOn(connection as any, 'debugListenerRegistration').mockImplementation(() => undefined)
 
-      const listener = (): void => undefined
-      connection.on(HAPConnectionEvent.CLOSED, listener)
-      connection[method](HAPConnectionEvent.CLOSED, listener)
+        const listener = (): void => undefined
+        connection.on(HAPConnectionEvent.CLOSED, listener)
+        connection[method](HAPConnectionEvent.CLOSED, listener)
 
-      expect(debugListenerRegistration).toHaveBeenLastCalledWith(HAPConnectionEvent.CLOSED, false, 1)
-    })
+        expect(debugListenerRegistration).toHaveBeenLastCalledWith(HAPConnectionEvent.CLOSED, false, 1)
+      })
+    }
   })
 
   describe('listener registration debugging when the debug namespace is disabled', () => {
-    it.each([
+    for (const method of [
       'on',
       'addListener',
       'off',
       'removeListener',
-    ] as const)('%s() should not capture a stack trace', (method) => {
-      const connection = Object.create(HAPConnection.prototype) as HAPConnection
-      EventEmitter.call(connection)
+    ] as const) {
+      it(`${method}() should not capture a stack trace`, () => {
+        const connection = Object.create(HAPConnection.prototype) as HAPConnection
+        EventEmitter.call(connection)
 
-      // V8 calls this hook the first time the stack of an error is read
-      const prepareStackTrace = Error.prepareStackTrace
-      const prepare = vi.fn(() => '')
-      Error.prepareStackTrace = prepare
-      try {
-        connection[method](HAPConnectionEvent.CLOSED, () => undefined)
-      } finally {
-        Error.prepareStackTrace = prepareStackTrace
-      }
+        // V8 calls this hook the first time the stack of an error is read
+        const prepareStackTrace = Error.prepareStackTrace
+        const prepare = vi.fn(() => '')
+        Error.prepareStackTrace = prepare
+        try {
+          connection[method](HAPConnectionEvent.CLOSED, () => undefined)
+        } finally {
+          Error.prepareStackTrace = prepareStackTrace
+        }
 
-      expect(prepare).not.toHaveBeenCalled()
-    })
+        expect(prepare).not.toHaveBeenCalled()
+      })
+    }
   })
 
   describe('getLocalNetworkInterface', () => {
@@ -673,19 +671,21 @@ describe('HAPConnection', () => {
     expect([...registeredEvents]).toEqual(['12.9', '1.9'])
   })
 
-  it.each([
+  for (const { alive, authenticated, state } of [
     { alive: true, authenticated: false, state: 'CONNECTING' as const },
     { alive: true, authenticated: false, state: 'FULLY_SET_UP' as const },
     { alive: true, authenticated: true, state: 'AUTHENTICATED' as const },
     { alive: false, authenticated: false, state: 'TO_BE_TEARED_DOWN' as const },
     { alive: false, authenticated: false, state: 'CLOSING' as const },
     { alive: false, authenticated: false, state: 'CLOSED' as const },
-  ])('isAlive answers $alive and isAuthenticated $authenticated for a connection in the state $state', ({ alive, authenticated, state }) => {
-    const connection = { state: HAPConnectionState[state] } as unknown as HAPConnection
+  ]) {
+    it(`isAlive answers ${alive} and isAuthenticated ${authenticated} for a connection in the state ${state}`, () => {
+      const connection = { state: HAPConnectionState[state] } as unknown as HAPConnection
 
-    expect([
-      HAPConnection.prototype.isAlive.call(connection),
-      HAPConnection.prototype.isAuthenticated.call(connection),
-    ]).toEqual([alive, authenticated])
-  })
+      expect([
+        HAPConnection.prototype.isAlive.call(connection),
+        HAPConnection.prototype.isAuthenticated.call(connection),
+      ]).toEqual([alive, authenticated])
+    })
+  }
 })

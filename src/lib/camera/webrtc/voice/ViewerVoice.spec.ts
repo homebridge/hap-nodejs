@@ -3,41 +3,25 @@ import type { Mock } from 'vitest'
 
 import type { KeepingSink } from '../../../../test-utils/talkbackSink.js'
 import type { TalkbackSink, Talker } from '../../StreamingOptions.js'
-import type * as sframe from '../sframe.js'
 import type { SFrameStreamKeys } from '../sframe.js'
 import type { ViewerVoiceSetting, VoiceKind, VoicePlace } from './ViewerVoice.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 import { RtpHeader, RtpPacket } from 'werift'
 
 import { captureDebug, endDebugCapture } from '../../../../test-utils/engineDebug.js'
 import { detachedReporter } from '../../../../test-utils/reporterFixtures.js'
+import { titleValue } from '../../../../test-utils/runner/titleValue.js'
+import { sealing } from '../../../../test-utils/shims/sframe.js'
 import { keepingSink } from '../../../../test-utils/talkbackSink.js'
 import { DisposableStack } from '../../../util/disposableStack.js'
 import { SessionTalkback } from '../../session/SessionTalkback.js'
 import { deriveStreamKeys } from '../sframe.js'
 import { ReceiveKeys } from './ReceiveKeys.js'
 import { BETTER_VOICE, DEPENDABLE_VOICE, ViewerVoice } from './ViewerVoice.js'
-
-/* The suite's setup file imports the definitions, whose graph imports the sealing module through the camera controller: it stands evaluated before this
- * file's mock is in place. The module registry is reset first, which is why this file's imports evaluate the reader over the recorded derivation.
- */
-vi.hoisted(() => vi.resetModules())
-
-// The sealing module as it is, its derivation recorded, which lets a row read the SSRC each stream's keys were derived for and zeroing on their bytes.
-vi.mock('../sframe.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof sframe>()
-
-  return {
-    ...actual,
-    deriveStreamKeys: vi.fn(actual.deriveStreamKeys),
-  }
-})
-
-// The sealing module unrecorded, which seals what the rows' viewers send.
-const sealing = await vi.importActual<typeof sframe>('../sframe.js')
 
 const SESSION_IDENTIFIER = '5d2c1b0a-9f8e-4d7c-b6a5-948372615041'
 
@@ -781,22 +765,24 @@ describe('viewerVoice', () => {
       expect(gapsOf(packets()).every(gap => gap === 0)).toBe(true)
     })
 
-    it.each([
+    for (const { arrives, lateness, takes } of [
       { arrives: 'before the dependable packets it covers', lateness: -30, takes: 120 },
       { arrives: 'just after the dependable packets it covers', lateness: 0, takes: 120 },
       { arrives: 'after one later dependable packet', lateness: 20, takes: 160 },
       { arrives: 'after two later dependable packets', lateness: 40, takes: 160 },
-    ])('moves a start on the dependable stream to a better stream that keeps pace at its first packet at or past the mark, each moment written once, for a '
-      + 'better packet that arrives $arrives', ({ lateness, takes }) => {
-      const { packets, reader } = harness()
-      const dependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
-      const better = sender(BETTER_VOICE, BETTER_SSRC)
+    ]) {
+      it('moves a start on the dependable stream to a better stream that keeps pace at its first packet at or past the mark, each moment written once, for a '
+        + `better packet that arrives ${titleValue(arrives)}`, () => {
+        const { packets, reader } = harness()
+        const dependable = sender(DEPENDABLE_VOICE, DEPENDABLE_SSRC)
+        const better = sender(BETTER_VOICE, BETTER_SSRC)
 
-      play(reader, merged(every(dependable, 0, 400, true), every(better, 80, 400, true, lateness)))
+        play(reader, merged(every(dependable, 0, 400, true), every(better, 80, 400, true, lateness)))
 
-      expect(names(packets())).toEqual(namesOf(dependable, 0, takes - 20).concat(namesOf(better, takes, 400)))
-      expect(gapsOf(packets()).every(gap => gap === 0)).toBe(true)
-    })
+        expect(names(packets())).toEqual(namesOf(dependable, 0, takes - 20).concat(namesOf(better, takes, 400)))
+        expect(gapsOf(packets()).every(gap => gap === 0)).toBe(true)
+      })
+    }
 
     it('writes no moment twice for a better stream stamped off the dependable stream\'s packets, a dependable packet that would run past the mark left '
       + 'unwritten', () => {

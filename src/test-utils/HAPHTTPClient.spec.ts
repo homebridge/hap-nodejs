@@ -3,8 +3,9 @@ import type { AddressInfo, Server, Socket } from 'node:net'
 import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { fakeTime } from './clock/fakeTime.js'
 import { HAPHTTPClient } from './HAPHTTPClient.js'
@@ -163,29 +164,33 @@ describe('HAPHTTPClient', () => {
       fakeTime.uninstall()
     })
 
-    it.each(waits)('$name given no time still waits after a minute and settles once the server acts', async ({ wait, settle, answer }) => {
-      const outcome = outcomeOf(wait())
+    for (const { name, wait, settle, answer } of waits) {
+      it(`${name} given no time still waits after a minute and settles once the server acts`, async () => {
+        const outcome = outcomeOf(wait())
 
-      await fakeTime.advanceAsync(60000)
+        await fakeTime.advanceAsync(60000)
 
-      expect(outcome.read()).toBe('waiting')
+        expect(outcome.read()).toBe('waiting')
 
-      settle()
-      await outcome.settled
+        settle()
+        await outcome.settled
 
-      expect(outcome.read()).toEqual({ answer })
-    })
+        expect(outcome.read()).toEqual({ answer })
+      })
+    }
 
-    it.each(waits)('$name given a time waits until that time and fails at it', async ({ wait, sentence }) => {
-      const outcome = outcomeOf(wait(5000))
+    for (const { name, wait, sentence } of waits) {
+      it(`${name} given a time waits until that time and fails at it`, async () => {
+        const outcome = outcomeOf(wait(5000))
 
-      await fakeTime.advanceAsync(4999)
+        await fakeTime.advanceAsync(4999)
 
-      expect(outcome.read()).toBe('waiting')
+        expect(outcome.read()).toBe('waiting')
 
-      await fakeTime.advanceAsync(1)
+        await fakeTime.advanceAsync(1)
 
-      expect(outcome.read()).toEqual({ failure: sentence })
-    })
+        expect(outcome.read()).toEqual({ failure: sentence })
+      })
+    }
   })
 })

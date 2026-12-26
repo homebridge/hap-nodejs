@@ -7,8 +7,9 @@ import type { FrameConsumer, TierHolder } from '../TierTable.js'
 import type { BufferedSample, BufferPlace } from './CameraBuffer.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   buildEmitterConnection,
@@ -33,6 +34,7 @@ import {
   tierStreamInitialization,
 } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
+import { titleValue } from '../../../test-utils/runner/titleValue.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../../test-utils/settle.js'
 import * as uuid from '../../util/uuid.js'
 import { TierHold, TierTable } from '../TierTable.js'
@@ -637,54 +639,59 @@ describe('tierKeeper', () => {
       return rig(prebuffer)
     }
 
-    it.each(KEEPERS)('states keepRunning on a keeper of a prebuffer of $prebuffer raised for keepRunning, and a raise for the recording reason onto '
-      + 'that running hold starts nothing', async ({ prebuffer }) => {
-      const { delegate, keeper } = fakedKeeper(prebuffer)
+    for (const { prebuffer } of KEEPERS) {
+      it(`states keepRunning on a keeper of a prebuffer of ${prebuffer} raised for keepRunning, and a raise for the recording reason onto `
+        + 'that running hold starts nothing', async () => {
+        const { delegate, keeper } = fakedKeeper(prebuffer)
 
-      keeper.raise('keepRunning')
-      await settle()
-      keeper.raise('recording')
-      await settle()
+        keeper.raise('keepRunning')
+        await settle()
+        keeper.raise('recording')
+        await settle()
 
-      expect(reasons(delegate)).toEqual(['keepRunning'])
-    })
+        expect(reasons(delegate)).toEqual(['keepRunning'])
+      })
+    }
 
-    it.each(KEEPERS)('states $recording on a keeper of a prebuffer of $prebuffer raised for the recording reason alone', async ({ prebuffer, recording }) => {
-      const { delegate, keeper } = fakedKeeper(prebuffer)
+    for (const { prebuffer, recording } of KEEPERS) {
+      it(`states ${recording} on a keeper of a prebuffer of ${prebuffer} raised for the recording reason alone`, async () => {
+        const { delegate, keeper } = fakedKeeper(prebuffer)
 
-      keeper.raise('recording')
-      await settle()
+        keeper.raise('recording')
+        await settle()
 
-      expect(reasons(delegate)).toEqual([recording])
-    })
+        expect(reasons(delegate)).toEqual([recording])
+      })
+    }
 
-    it.each(KEEPERS)('states $recording on a keeper of a prebuffer of $prebuffer at its join after a failure while both reasons stand', async ({
-      prebuffer,
-      recording,
-    }) => {
-      const { delegate, keeper } = fakedKeeper(prebuffer)
+    for (const { prebuffer, recording } of KEEPERS) {
+      it(`states ${recording} on a keeper of a prebuffer of ${prebuffer} at its join after a failure while both reasons stand`, async () => {
+        const { delegate, keeper } = fakedKeeper(prebuffer)
 
-      keeper.raise('keepRunning')
-      keeper.raise('recording')
-      await settle()
-      streamOf(delegate).fail('The camera went away.')
-      await fakeTime.advanceAsync(1000)
+        keeper.raise('keepRunning')
+        keeper.raise('recording')
+        await settle()
+        streamOf(delegate).fail('The camera went away.')
+        await fakeTime.advanceAsync(1000)
 
-      expect(reasons(delegate)).toEqual(['keepRunning', recording])
-    })
+        expect(reasons(delegate)).toEqual(['keepRunning', recording])
+      })
+    }
 
-    it.each(KEEPERS)('states $recording on a keeper of a prebuffer of $prebuffer at the join of a raiseNow for the recording reason that clears an '
-      + 'armed ask while keepRunning stands', async ({ prebuffer, recording }) => {
-      const { delegate, keeper } = fakedKeeper(prebuffer)
+    for (const { prebuffer, recording } of KEEPERS) {
+      it(`states ${recording} on a keeper of a prebuffer of ${prebuffer} at the join of a raiseNow for the recording reason that clears an `
+        + 'armed ask while keepRunning stands', async () => {
+        const { delegate, keeper } = fakedKeeper(prebuffer)
 
-      keeper.raise('keepRunning')
-      await settle()
-      streamOf(delegate).fail('The camera went away.')
-      await fakeTime.advanceAsync(10)
-      keeper.raiseNow('recording')
+        keeper.raise('keepRunning')
+        await settle()
+        streamOf(delegate).fail('The camera went away.')
+        await fakeTime.advanceAsync(10)
+        keeper.raiseNow('recording')
 
-      expect(reasons(delegate)).toEqual(['keepRunning', recording])
-    })
+        expect(reasons(delegate)).toEqual(['keepRunning', recording])
+      })
+    }
   })
 
   describe('a release while the tier\'s start is pending', () => {
@@ -1921,60 +1928,62 @@ describe('tierKeeper', () => {
         ])
       })
 
-      it.each([
+      for (const { first } of [
         { first: 'the keeper' },
         { first: 'the tier table' },
-      ])('tells a held tier still silent 30 seconds after a reconnect told to $first first the same: the gap once, one stream-failed problem and one '
-        + 'tier-failed, the view ended and the tier asked for again', async ({ first }) => {
-        fakeClock()
+      ]) {
+        it(`tells a held tier still silent 30 seconds after a reconnect told to ${first} first the same: the gap once, one stream-failed problem and one `
+          + 'tier-failed, the view ended and the tier asked for again', async () => {
+          fakeClock()
 
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const { alerts, delegate, gap, keeper, table } = await running()
-        const viewer = scriptedHolder()
-        const view = table.joinFrames(table.videoTiers.get(1)!, 'video', viewer, keepingConsumer())
+          const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+          const { alerts, delegate, gap, keeper, table } = await running()
+          const viewer = scriptedHolder()
+          const view = table.joinFrames(table.videoTiers.get(1)!, 'video', viewer, keepingConsumer())
 
-        viewer.tierFailed.mockImplementation(() => queueMicrotask(() => view.release()))
+          viewer.tierFailed.mockImplementation(() => queueMicrotask(() => view.release()))
 
-        // The tier table told first makes its demand's clock the earlier of the two due at 30 seconds, which the camera controller never does.
-        if (first === 'the keeper') {
-          keeper.sourceRecovering()
-          table.sourceRecovering()
-        } else {
-          table.sourceRecovering()
-          keeper.sourceRecovering()
-        }
+          // The tier table told first makes its demand's clock the earlier of the two due at 30 seconds, which the camera controller never does.
+          if (first === 'the keeper') {
+            keeper.sourceRecovering()
+            table.sourceRecovering()
+          } else {
+            table.sourceRecovering()
+            keeper.sourceRecovering()
+          }
 
-        await fakeTime.advanceAsync(29999)
+          await fakeTime.advanceAsync(29999)
 
-        const waiting = [
-          kinds(alerts),
-          gap.mock.calls.length,
-          endsOf(delegate),
-        ]
+          const waiting = [
+            kinds(alerts),
+            gap.mock.calls.length,
+            endsOf(delegate),
+          ]
 
-        await fakeTime.advanceAsync(1001)
+          await fakeTime.advanceAsync(1001)
 
-        expect({
-          waiting,
-          alerts: kinds(alerts),
-          gaps: gap.mock.calls.length,
-          views: viewer.tierFailed.mock.calls.length,
-          ends: endsOf(delegate),
-          starts: delegate.tierDemandStarted.mock.calls.length,
-          warnings: warn.mock.calls.map(([line]) => line),
-        }).toEqual({
-          waiting: [[], 0, 0],
-          alerts: ['tier-failed'],
-          gaps: 1,
-          views: 1,
-          ends: 1,
-          starts: 2,
-          warnings: [
-            `HAP-NodeJS ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and HAP-NodeJS `
-            + 'asks for it again.',
-          ],
+          expect({
+            waiting,
+            alerts: kinds(alerts),
+            gaps: gap.mock.calls.length,
+            views: viewer.tierFailed.mock.calls.length,
+            ends: endsOf(delegate),
+            starts: delegate.tierDemandStarted.mock.calls.length,
+            warnings: warn.mock.calls.map(([line]) => line),
+          }).toEqual({
+            waiting: [[], 0, 0],
+            alerts: ['tier-failed'],
+            gaps: 1,
+            views: 1,
+            ends: 1,
+            starts: 2,
+            warnings: [
+              `HAP-NodeJS ended the stream of ${name(table.sensorUUID)} (no picture within 30 seconds of its source being stated reconnecting), and HAP-NodeJS `
+              + 'asks for it again.',
+            ],
+          })
         })
-      })
+      }
 
       it('raises one tier-failed and asks again for a tier lost while its source is recovering, and still tells its recording of the gap at 30 '
         + 'seconds', async () => {
@@ -2104,38 +2113,40 @@ describe('tierKeeper', () => {
         expect(calls).toEqual([1, 1, 2])
       })
 
-      it.each([
+      for (const { reason } of [
         { reason: 'recording' as const },
         { reason: 'keepRunning' as const },
-      ])('asks in its own turn on a keeper raised for $reason whose ask is armed after a refused start, and none at the old ask\'s moment, the next '
-        + 'start after a refusal of that one a second on and one tier-failed standing across the call', async ({ reason }) => {
-        fakeClock()
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      ]) {
+        it(`asks in its own turn on a keeper raised for ${reason} whose ask is armed after a refused start, and none at the old ask's moment, the next `
+          + 'start after a refusal of that one a second on and one tier-failed standing across the call', async () => {
+          fakeClock()
+          vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-        const { alerts, delegate, keeper } = rig()
-        const from = performance.now()
+          const { alerts, delegate, keeper } = rig()
+          const from = performance.now()
 
-        refusing(delegate)
-        keeper.raise(reason)
-        await fakeTime.advanceAsync(500)
-        keeper.raiseNow('recording')
+          refusing(delegate)
+          keeper.raise(reason)
+          await fakeTime.advanceAsync(500)
+          keeper.raiseNow('recording')
 
-        const inTurn = startsFrom(from)
+          const inTurn = startsFrom(from)
 
-        await fakeTime.advanceAsync(2500)
+          await fakeTime.advanceAsync(2500)
 
-        expect([
-          inTurn,
-          startsFrom(from),
-          kinds(alerts),
-        ]).toEqual([
-          [0, 500],
-          [0, 500, 1500],
-          ['tier-failed'],
-        ])
-      })
+          expect([
+            inTurn,
+            startsFrom(from),
+            kinds(alerts),
+          ]).toEqual([
+            [0, 500],
+            [0, 500, 1500],
+            ['tier-failed'],
+          ])
+        })
+      }
 
-      it.each([
+      for (const { hold, raised } of [
         {
           hold: 'a start pending',
           raised: async ({ delegate, keeper }: Rig): Promise<void> => {
@@ -2165,8 +2176,9 @@ describe('tierKeeper', () => {
             await fakeTime.advanceAsync(1000)
           },
         },
-      ])('leaves a hold that stands as it stands on a keeper with $hold, calling no tierDemandStarted, joining no second hold and setting the span',
-        async ({ raised }) => {
+      ]) {
+        it(`leaves a hold that stands as it stands on a keeper with ${titleValue(hold)}, calling no tierDemandStarted, joining no second hold and `
+          + 'setting the span', async () => {
           fakeClock()
           vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
@@ -2186,6 +2198,7 @@ describe('tierKeeper', () => {
             kept.buffer().span,
           ]).toEqual([0, 0, 2000])
         })
+      }
 
       // The open's own turn cannot show a second hold over the wait on a failed demand, which forms only once that demand leaves the tier: the row reads
       // on until the other holder's release ends it.

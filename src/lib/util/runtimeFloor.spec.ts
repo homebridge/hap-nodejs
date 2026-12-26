@@ -1,8 +1,12 @@
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
+
+// The sources, whose text the live row reads. The suite runs from its compiled folder, which holds none.
+const SRC = new URL('../../../src/', import.meta.url)
 
 // The Node major that ships DisposableStack, AsyncDisposableStack and SuppressedError as globals, the floor at which the internal stacks retire.
 const NODE_STACK_GLOBALS_MAJOR = 24
@@ -133,8 +137,8 @@ describe('runtimeFloor', () => {
         'asyncDisposableStack.ts',
         'asyncDisposableStack.spec.ts',
         'runtimeFloor.spec.ts',
-      ].map(name => fileURLToPath(new URL(name, import.meta.url))))
-      const files = (await readdir(fileURLToPath(new URL('../../', import.meta.url)), { recursive: true, withFileTypes: true }))
+      ].map(name => fileURLToPath(new URL(`lib/util/${name}`, SRC))))
+      const files = (await readdir(fileURLToPath(SRC), { recursive: true, withFileTypes: true }))
         .filter(entry => entry.isFile() && entry.name.endsWith('.ts'))
         .map(entry => join(entry.parentPath, entry.name))
         .filter(path => !excluded.has(path))

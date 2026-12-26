@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
@@ -51,11 +52,13 @@ describe('error-status', () => {
   })
 
   // No controller writes this characteristic, and a plugin may hand over a value it kept in a form of its own.
-  it.each(['AQMBAQg', 'AQMBAQg=\n', ' AQMBAQg='])('should read %j, a value that is not canonical base64', (value) => {
-    expect(decodeErrorStatus(value)).toEqual([
-      { code: ErrorStatusCode.JAMMED },
-    ])
-  })
+  for (const value of ['AQMBAQg', 'AQMBAQg=\n', ' AQMBAQg=']) {
+    it(`should read ${JSON.stringify(value)}, a value that is not canonical base64`, () => {
+      expect(decodeErrorStatus(value)).toEqual([
+        { code: ErrorStatusCode.JAMMED },
+      ])
+    })
+  }
 
   it('should refuse an entry without an error code', () => {
     expect(() => decodeErrorStatus(Buffer.from('010302014f', 'hex').toString('base64'))).toThrow('without an error code')

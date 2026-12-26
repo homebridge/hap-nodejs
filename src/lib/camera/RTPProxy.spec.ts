@@ -3,8 +3,9 @@ import type { Socket } from 'node:dgram'
 import { Buffer } from 'node:buffer'
 import dgram from 'node:dgram'
 import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import RTPProxy from './RTPProxy.js'
 
@@ -100,8 +101,8 @@ describe('RTPProxy', () => {
       expect(result).toBeInstanceOf(Error)
       expect((result as Error).message).toContain(bindError.message)
       expect(sockets).toHaveLength(2 * (65535 - 10000))
-      expect(Math.min(...sockets.map(socket => socket.port!))).toBe(10000)
-      expect(Math.max(...sockets.map(socket => socket.port!))).toBe(65535)
+      expect(sockets.reduce((lowest, socket) => Math.min(lowest, socket.port!), Infinity)).toBe(10000)
+      expect(sockets.reduce((highest, socket) => Math.max(highest, socket.port!), -Infinity)).toBe(65535)
       expect(sockets.every(socket => socket.close.mock.calls.length === 1)).toBe(true)
     })
 

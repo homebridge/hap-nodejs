@@ -8,10 +8,13 @@ import type {
 import type { HAPConnection } from './util/eventedhttp.js'
 
 import { Buffer } from 'node:buffer'
+import { beforeEach, describe, it } from 'node:test'
+import util from 'node:util'
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
+import { waitFor } from '../test-utils/runner/waitFor.js'
 import { CharacteristicWarningType } from './Accessory.js'
 import {
   Access,
@@ -56,7 +59,7 @@ describe('isValidPerms', () => {
     expect(isValidPerms([Perms.EVENTS])).toBe(true)
   })
 
-  it.each([
+  for (const { label, value } of [
     { label: 'an empty array', value: [] },
     { label: 'a bare string', value: 'pr' },
     { label: 'null', value: null },
@@ -75,9 +78,11 @@ describe('isValidPerms', () => {
         [Perms.PAIRED_READ],
       ],
     },
-  ])('rejects $label', ({ value }) => {
-    expect(isValidPerms(value)).toBe(false)
-  })
+  ]) {
+    it(`rejects ${label}`, () => {
+      expect(isValidPerms(value)).toBe(false)
+    })
+  }
 
   it('rejects a sparse array, whose holes would serialize to null', () => {
     const sparse: (Perms | undefined)[] = [Perms.PAIRED_READ, Perms.NOTIFY]
@@ -119,7 +124,7 @@ describe('Characteristic', () => {
       expect(characteristic.props).toEqual(NEW_PROPS)
     })
 
-    it.each([
+    for (const { perms } of [
       {
         perms: [undefined, Perms.NOTIFY],
       },
@@ -137,26 +142,29 @@ describe('Characteristic', () => {
       },
       { perms: [] },
       { perms: 'pr' },
-    ])('should warn about invalid permissions $perms and keep them', ({ perms }) => {
-      const characteristic = createCharacteristic(Formats.BOOL)
-      const warnings: { type: CharacteristicWarningType, message: string }[] = []
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (type, message) => {
-        warnings.push({ type, message })
-      })
+    ]) {
+      // The title states a text as it is and an array with its brackets and quotes, which a template alone would drop.
+      it(`should warn about invalid permissions ${util.format(perms)} and keep them`, () => {
+        const characteristic = createCharacteristic(Formats.BOOL)
+        const warnings: { type: CharacteristicWarningType, message: string }[] = []
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (type, message) => {
+          warnings.push({ type, message })
+        })
 
-      characteristic.setProps({
-        perms: perms as unknown as Perms[],
-      })
+        characteristic.setProps({
+          perms: perms as unknown as Perms[],
+        })
 
-      expect(warnings).toHaveLength(1)
-      expect(warnings[0].type).toEqual(CharacteristicWarningType.ERROR_MESSAGE)
-      expect(warnings[0].message).toMatch(/contains invalid permissions/)
-      // An array the plugin declared is what the model carries, which is what the serving boundary quarantines the accessory over. A non-array
-      // becomes an empty array instead, because everything downstream indexes and iterates this - see the test below.
-      expect(characteristic.props.perms).toEqual(Array.isArray(perms)
-        ? perms
-        : [])
-    })
+        expect(warnings).toHaveLength(1)
+        expect(warnings[0].type).toEqual(CharacteristicWarningType.ERROR_MESSAGE)
+        expect(warnings[0].message).toMatch(/contains invalid permissions/)
+        // An array the plugin declared is what the model carries, which is what the serving boundary quarantines the accessory over. A non-array
+        // becomes an empty array instead, because everything downstream indexes and iterates this - see the test below.
+        expect(characteristic.props.perms).toEqual(Array.isArray(perms)
+          ? perms
+          : [])
+      })
+    }
 
     it('substitutes an empty array for a non-array permissions value, so the array consumers stay safe', () => {
       const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -412,15 +420,15 @@ describe('Characteristic', () => {
       expect(mock).toHaveBeenCalledWith(expect.stringContaining('Property \'maxValue\' must be a finite number'), expect.anything())
     })
 
-    it.each([
+    for (const format of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'numeric values of format %p should be corrected on setProps call with min/max restrictions', (format) => {
+    ]) {
+      it('numeric values of format %p should be corrected on setProps call with min/max restrictions', () => {
         const characteristic = createCharacteristicWithProps({
           format,
           perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -503,6 +511,7 @@ describe('Characteristic', () => {
         expectChange()
         expect(characteristic.value).toBe(1)
       })
+    }
 
     it('string values should be corrected on setProps call with length restrictions', () => {
       const characteristic = createCharacteristicWithProps({
@@ -706,26 +715,28 @@ describe('Characteristic', () => {
       return warnings
     }
 
-    it.each([
+    for (const { perms, described } of [
       { perms: 'pr', described: '"pr"' },
       { perms: 'aa', described: '"aa"' },
       { perms: undefined, described: 'undefined' },
-    ])('reports $described assigned to the permissions once as a declaration, sets up the handler and leaves an empty array', ({ perms, described }) => {
-      const characteristic = createCharacteristic(Formats.BOOL)
-      const warnings = warningsOf(characteristic)
-      const handler = vi.fn(() => true)
-      ;(characteristic.props as { perms: unknown }).perms = perms
+    ]) {
+      it(`reports ${described} assigned to the permissions once as a declaration, sets up the handler and leaves an empty array`, () => {
+        const characteristic = createCharacteristic(Formats.BOOL)
+        const warnings = warningsOf(characteristic)
+        const handler = vi.fn(() => true)
+        ;(characteristic.props as { perms: unknown }).perms = perms
 
-      characteristic.setupAdditionalAuthorization(handler)
+        characteristic.setupAdditionalAuthorization(handler)
 
-      expect(warnings).toEqual([
-        [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${described}`, true],
-      ])
-      expect(characteristic.additionalAuthorizationHandler).toBe(handler)
-      expect(characteristic.props.perms).toEqual([])
-    })
+        expect(warnings).toEqual([
+          [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${described}`, true],
+        ])
+        expect(characteristic.additionalAuthorizationHandler).toBe(handler)
+        expect(characteristic.props.perms).toEqual([])
+      })
+    }
 
-    it.each([
+    for (const { label, declare, left } of [
       {
         label: 'the empty array setProps leaves',
         declare: (characteristic: Characteristic) => characteristic.setProps({ perms: 'pr' as unknown as Perms[] }),
@@ -751,21 +762,23 @@ describe('Characteristic', () => {
         }),
         left: [null, Perms.NOTIFY],
       },
-    ])('adds nothing to $label, reports it and sets up the handler', ({ declare, left }) => {
-      const characteristic = createCharacteristic(Formats.BOOL)
-      const warnings = warningsOf(characteristic)
-      const handler = vi.fn(() => true)
-      declare(characteristic)
-      warnings.length = 0
+    ]) {
+      it(`adds nothing to ${label}, reports it and sets up the handler`, () => {
+        const characteristic = createCharacteristic(Formats.BOOL)
+        const warnings = warningsOf(characteristic)
+        const handler = vi.fn(() => true)
+        declare(characteristic)
+        warnings.length = 0
 
-      characteristic.setupAdditionalAuthorization(handler)
+        characteristic.setupAdditionalAuthorization(handler)
 
-      expect(characteristic.additionalAuthorizationHandler).toBe(handler)
-      expect(characteristic.props.perms).toEqual(left)
-      expect(warnings).toEqual([
-        [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${JSON.stringify(left)}`, true],
-      ])
-    })
+        expect(characteristic.additionalAuthorizationHandler).toBe(handler)
+        expect(characteristic.props.perms).toEqual(left)
+        expect(warnings).toEqual([
+          [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${JSON.stringify(left)}`, true],
+        ])
+      })
+    }
 
     it('adds the permission once to valid permissions and reports nothing', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
@@ -866,60 +879,66 @@ describe('Characteristic', () => {
       ])
     })
 
-    it.each([0, -1, Number.NaN])('should come to an end when the props carry a minStep of %d', (minStep) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.FLOAT,
-        perms: [Perms.PAIRED_READ],
-        minValue: 0,
-        maxValue: 3,
-        minStep,
-      })
+    for (const minStep of [0, -1, Number.NaN]) {
+      it(`should come to an end when the props carry a minStep of ${minStep}`, () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.FLOAT,
+          perms: [Perms.PAIRED_READ],
+          minValue: 0,
+          maxValue: 3,
+          minStep,
+        })
 
-      const result: number[] = []
-      for (const value of characteristic.validValuesIterator()) {
-        result.push(value)
-        if (result.length > 10) {
-          break // it never ended before
+        const result: number[] = []
+        for (const value of characteristic.validValuesIterator()) {
+          result.push(value)
+          if (result.length > 10) {
+            break // it never ended before
+          }
         }
-      }
-      expect(result).toEqual([0, 1, 2, 3])
-    })
-
-    it.each([0, -1, Number.NaN, '2'])('should warn about and ignore a minStep of %j in setProps', (minStep) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.FLOAT,
-        perms: [Perms.PAIRED_READ],
-        minValue: 0,
-        maxValue: 3,
-        minStep: 0.5,
+        expect(result).toEqual([0, 1, 2, 3])
       })
-      const warning = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+    }
 
-      characteristic.setProps({ minStep: minStep as number })
+    for (const minStep of [0, -1, Number.NaN, '2']) {
+      it(`should warn about and ignore a minStep of ${JSON.stringify(minStep)} in setProps`, () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.FLOAT,
+          perms: [Perms.PAIRED_READ],
+          minValue: 0,
+          maxValue: 3,
+          minStep: 0.5,
+        })
+        const warning = vi.fn()
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
-      expect(characteristic.props.minStep).toBe(0.5)
-      expect(warning).toHaveBeenCalledTimes(1)
-      expect(warning.mock.calls[0][1]).toContain('`minStep` must be a number above 0')
-    })
+        characteristic.setProps({ minStep: minStep as number })
 
-    it.each([0.5, 1.5])('should warn about and not publish a minStep of %d for an integer format', (minStep) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.UINT8,
-        perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
-        minValue: 0,
-        maxValue: 100,
+        expect(characteristic.props.minStep).toBe(0.5)
+        expect(warning).toHaveBeenCalledTimes(1)
+        expect(warning.mock.calls[0][1]).toContain('`minStep` must be a number above 0')
       })
-      const warning = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+    }
 
-      characteristic.setProps({ minStep })
+    for (const minStep of [0.5, 1.5]) {
+      it(`should warn about and not publish a minStep of ${minStep} for an integer format`, () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.UINT8,
+          perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+          minValue: 0,
+          maxValue: 100,
+        })
+        const warning = vi.fn()
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
-      // a published step of 0.5 lets the Home app write 21.5, which the integer format refuses
-      expect(characteristic.props.minStep).toBeUndefined()
-      expect(warning).toHaveBeenCalledTimes(1)
-      expect(warning.mock.calls[0][1]).toContain('must be a whole number')
-    })
+        characteristic.setProps({ minStep })
+
+        // a published step of 0.5 lets the Home app write 21.5, which the integer format refuses
+        expect(characteristic.props.minStep).toBeUndefined()
+        expect(warning).toHaveBeenCalledTimes(1)
+        expect(warning.mock.calls[0][1]).toContain('must be a whole number')
+      })
+    }
 
     it ('should iterate over validValues array definition', () => {
       const validValues = [1, 3, 4, 5, 8]
@@ -1108,15 +1127,15 @@ describe('Characteristic', () => {
       expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(4)
     })
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'boolean types sent for %p types should be transformed from false to 0', async (intType) => {
+    ]) {
+      it('boolean types sent for %p types should be transformed from false to 0', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1133,16 +1152,17 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'boolean types sent for %p types should be transformed from true to 1', async (intType) => {
+    ]) {
+      it('boolean types sent for %p types should be transformed from true to 1', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1159,16 +1179,17 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'rejects string values sent for %p types sent from client', async (intType) => {
+    ]) {
+      it('rejects string values sent for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1193,16 +1214,17 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure maxValue is not exceeded for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure maxValue is not exceeded for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1240,16 +1262,17 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure NaN is rejected for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure NaN is rejected for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1274,16 +1297,17 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure non-finite values are rejected for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure non-finite values are rejected for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1305,16 +1329,17 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure value is rejected if outside valid values for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure value is rejected if outside valid values for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 10,
@@ -1348,16 +1373,17 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(2)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure value is rejected if outside valid value ranges for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure value is rejected if outside valid value ranges for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1000,
@@ -1396,9 +1422,10 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
       })
+    }
 
-    it.each([Formats.STRING, Formats.TLV8, Formats.DATA])(
-      'rejects non-string values for the %p format type from the client', async (stringType) => {
+    for (const stringType of [Formats.STRING, Formats.TLV8, Formats.DATA]) {
+      it('rejects non-string values for the %p format type from the client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: stringType,
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1433,6 +1460,7 @@ describe('Characteristic', () => {
         // ensure validator was actually called
         expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
       })
+    }
 
     it('should accept Formats.FLOAT with precision provided by client', async () => {
       const characteristic = createCharacteristicWithProps({
@@ -1595,20 +1623,22 @@ describe('Characteristic', () => {
   })
 
   describe('a string characteristic which is given no string', () => {
-    it.each([undefined, {}, true])('should stay empty, and not hold the text of %j, when it had no value', (value) => {
-      const characteristic = new Characteristic('Text', uuid.generate('text without a value'), {
-        format: Formats.STRING,
-        perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+    for (const value of [undefined, {}, true]) {
+      it(`should stay empty, and not hold the text of ${JSON.stringify(value)}, when it had no value`, () => {
+        const characteristic = new Characteristic('Text', uuid.generate('text without a value'), {
+          format: Formats.STRING,
+          perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+        })
+        characteristic.value = null
+        const warning = vi.fn()
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+        characteristic.updateValue(value as unknown as string)
+
+        expect(characteristic.value).toBe('')
+        expect(warning).toHaveBeenCalledTimes(1)
       })
-      characteristic.value = null
-      const warning = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
-
-      characteristic.updateValue(value as unknown as string)
-
-      expect(characteristic.value).toBe('')
-      expect(warning).toHaveBeenCalledTimes(1)
-    })
+    }
 
     it('should keep its value when it had one', () => {
       const characteristic = createCharacteristic(Formats.STRING)
@@ -1621,23 +1651,25 @@ describe('Characteristic', () => {
   })
 
   describe('client writes of a number which is not whole', () => {
-    it.each([
+    for (const format of [
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
       Formats.INT,
-    ])('should be refused for the format %s', async (format) => {
-      const characteristic = createCharacteristic(format)
-      const handler = vi.fn()
-      characteristic.onSet(handler)
+    ]) {
+      it(`should be refused for the format ${format}`, async () => {
+        const characteristic = createCharacteristic(format)
+        const handler = vi.fn()
+        characteristic.onSet(handler)
 
-      await expect(characteristic.handleSetRequest(1.5, {} as HAPConnection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(handler).not.toHaveBeenCalled()
+        await expect(characteristic.handleSetRequest(1.5, {} as HAPConnection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        expect(handler).not.toHaveBeenCalled()
 
-      await characteristic.handleSetRequest(2, {} as HAPConnection)
-      expect(handler).toHaveBeenCalledTimes(1)
-    })
+        await characteristic.handleSetRequest(2, {} as HAPConnection)
+        expect(handler).toHaveBeenCalledTimes(1)
+      })
+    }
 
     it('should be accepted for the format float', async () => {
       const characteristic = createCharacteristic(Formats.FLOAT)
@@ -1649,7 +1681,7 @@ describe('Characteristic', () => {
   })
 
   describe('#validateUserInput()', () => {
-    it.each([
+    for (const [minValue, maxValue, minStep] of [
       [0, 0.3, 0.1],
       [0, 0.6, 0.1],
       [0, 0.7, 0.1],
@@ -1658,22 +1690,24 @@ describe('Characteristic', () => {
       [10, 38, 0.1],
       [0.5, 2.3, 0.3],
       [0, 100, 1],
-    ])('should accept the maximum of a float characteristic with min %d, max %d and step %d', (minValue, maxValue, minStep) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.FLOAT,
-        perms: [Perms.PAIRED_READ, Perms.NOTIFY],
-        minValue,
-        maxValue,
-        minStep,
+    ]) {
+      it(`should accept the maximum of a float characteristic with min ${minValue}, max ${maxValue} and step ${minStep}`, () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.FLOAT,
+          perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+          minValue,
+          maxValue,
+          minStep,
+        })
+        const warning = vi.fn()
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+        characteristic.updateValue(maxValue)
+
+        expect(characteristic.value).toBe(maxValue)
+        expect(warning).not.toHaveBeenCalled()
       })
-      const warning = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
-
-      characteristic.updateValue(maxValue)
-
-      expect(characteristic.value).toBe(maxValue)
-      expect(warning).not.toHaveBeenCalled()
-    })
+    }
 
     it('should still cut a float maximum down to the last whole step below it', () => {
       const characteristic = createCharacteristicWithProps({
@@ -1814,15 +1848,15 @@ describe('Characteristic', () => {
       expect(mock).toHaveBeenCalledTimes(1)
     })
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'should validate %p inputs', (intType) => {
+    ]) {
+      it('should validate %p inputs', () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1887,18 +1921,18 @@ describe('Characteristic', () => {
         characteristic.setValue(false)
         expect(characteristic.value).toEqual(0)
         expect(mock).toHaveBeenCalledTimes(0)
-      },
-    )
+      })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'should validate %p inputs when value is undefined', (intType) => {
+    ]) {
+      it('should validate %p inputs when value is undefined', () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1920,17 +1954,17 @@ describe('Characteristic', () => {
         characteristic.setValue(undefined as unknown as boolean)
         expect(characteristic.value).toEqual(50)
         expect(mock).toHaveBeenCalledTimes(1)
-      },
-    )
+      })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'should round when a float is provided for %p inputs', (intType) => {
+    ]) {
+      it('should round when a float is provided for %p inputs', () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1943,8 +1977,8 @@ describe('Characteristic', () => {
 
         characteristic.setValue(0.1)
         expect(characteristic.value).toEqual(0)
-      },
-    )
+      })
+    }
 
     it('should adjust maxValue based on minStep', () => {
       const characteristic = createCharacteristicWithProps({
@@ -2708,19 +2742,21 @@ describe('Characteristic', () => {
       expect(characteristic.statusCode).toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
     })
 
-    it.each([0, 4])('should pass a write response of %d to the setValue callback', async (response) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.UINT8,
-        perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+    for (const response of [0, 4]) {
+      it(`should pass a write response of ${response} to the setValue callback`, async () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.UINT8,
+          perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+        })
+        characteristic.onSet(() => response)
+
+        const callback = vi.fn()
+        characteristic.setValue(5, callback)
+        await waitFor(() => expect(callback).toHaveBeenCalled())
+
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null, response)
       })
-      characteristic.onSet(() => response)
-
-      const callback = vi.fn()
-      characteristic.setValue(5, callback)
-      await vi.waitFor(() => expect(callback).toHaveBeenCalled())
-
-      expect(callback).toHaveBeenCalledExactlyOnceWith(null, response)
-    })
+    }
 
     it('should handle SET event errors gracefully when using onSet handler', async () => {
       const characteristic = createCharacteristic(Formats.STRING)
@@ -3412,7 +3448,7 @@ describe('transient characteristics', () => {
   })
 
   // An unpaired writer is one a server in insecure mode lets through: alive until its close, and never authenticated.
-  it.each([
+  for (const { writer, before, held } of [
     {
       before: (): void => undefined,
       held: ['AQEB', '', 1],
@@ -3425,29 +3461,31 @@ describe('transient characteristics', () => {
       held: ['', '', 0],
       writer: 'that closed before its write',
     },
-  ])('holds a write\'s answer for an unpaired writer $writer as for a paired one, for its read alone and until its close', async ({ before, held }) => {
-    const characteristic = createTransientCharacteristic()
-    const unpaired = buildEmitterConnection('IPv6', { paired: false })
-    const other = buildEmitterConnection()
-    characteristic.onSet(() => 'AQEB')
+  ]) {
+    it(`holds a write's answer for an unpaired writer ${writer} as for a paired one, for its read alone and until its close`, async () => {
+      const characteristic = createTransientCharacteristic()
+      const unpaired = buildEmitterConnection('IPv6', { paired: false })
+      const other = buildEmitterConnection()
+      characteristic.onSet(() => 'AQEB')
 
-    before(unpaired)
-    await expect(characteristic.handleSetRequest('AQEC', unpaired)).resolves.toBe('AQEB')
+      before(unpaired)
+      await expect(characteristic.handleSetRequest('AQEC', unpaired)).resolves.toBe('AQEB')
 
-    const kept = [
-      await characteristic.handleGetRequest(unpaired),
-      await characteristic.handleGetRequest(other),
-      unpaired.listenerCount(HAPConnectionEvent.CLOSED),
-    ]
+      const kept = [
+        await characteristic.handleGetRequest(unpaired),
+        await characteristic.handleGetRequest(other),
+        unpaired.listenerCount(HAPConnectionEvent.CLOSED),
+      ]
 
-    unpaired.emit(HAPConnectionEvent.CLOSED)
+      unpaired.emit(HAPConnectionEvent.CLOSED)
 
-    expect([
-      kept,
-      await characteristic.handleGetRequest(unpaired),
-      unpaired.listenerCount(HAPConnectionEvent.CLOSED),
-    ]).toEqual([held, '', 0])
-  })
+      expect([
+        kept,
+        await characteristic.handleGetRequest(unpaired),
+        unpaired.listenerCount(HAPConnectionEvent.CLOSED),
+      ]).toEqual([held, '', 0])
+    })
+  }
 
   it('serves a held answer ahead of an onGet handler, which the writer\'s read does not call and another connection\'s read does', async () => {
     const characteristic = createTransientCharacteristic()
@@ -3511,7 +3549,7 @@ describe('transient characteristics', () => {
     await expect(characteristic.handleGetRequest(second)).resolves.toBe('')
   })
 
-  it.each([
+  for (const [change, boundary] of [
     [
       'taken off',
       (characteristic: Characteristic): void => {
@@ -3524,20 +3562,22 @@ describe('transient characteristics', () => {
         characteristic.onSet(() => 'AQED').releaseTransientAnswers()
       },
     ],
-  ] as const)('holds no answer for a write whose handler was %s while it ran, and still answers the write', async (_name, boundary) => {
-    const characteristic = createTransientCharacteristic()
-    const limit = connection.getMaxListeners()
-    characteristic.onSet(() => {
-      boundary(characteristic)
+  ] as const) {
+    it(`holds no answer for a write whose handler was ${change} while it ran, and still answers the write`, async () => {
+      const characteristic = createTransientCharacteristic()
+      const limit = connection.getMaxListeners()
+      characteristic.onSet(() => {
+        boundary(characteristic)
 
-      return 'AQEB'
+        return 'AQEB'
+      })
+
+      await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
+      await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+      expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+      expect(connection.getMaxListeners()).toBe(limit)
     })
-
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
-    expect(connection.getMaxListeners()).toBe(limit)
-  })
+  }
 
   it('holds no answer without the Write Response permission for a write whose handler was taken off while it ran', async () => {
     const characteristic = createCharacteristicWithProps({

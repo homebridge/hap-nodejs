@@ -7,8 +7,9 @@ import type { MotionZonesManagementState } from './MotionZonesManagement.js'
 
 import { Buffer } from 'node:buffer'
 import { getEventListeners } from 'node:events'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   buildEmitterConnection,
@@ -24,6 +25,7 @@ import {
 } from '../../test-utils/cameraFixtures.js'
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { detachedReporter } from '../../test-utils/reporterFixtures.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
 import { Characteristic, Formats, Perms } from '../Characteristic.js'
 import { CameraController } from '../controller/index.js'
@@ -319,31 +321,33 @@ describe('motionZonesManagement', () => {
       },
     ]
 
-    it.each(refusals)('refuses $name with one warning, no delegate call and no save, a read answering the zones in force', async ({ value, decoderError }) => {
-      // The decoder throws the row's class for a value it cannot decode and nothing for one a rule refuses.
-      let thrown: unknown
+    for (const { name, value, decoderError } of refusals) {
+      it(`refuses ${name} with one warning, no delegate call and no save, a read answering the zones in force`, async () => {
+        // The decoder throws the row's class for a value it cannot decode and nothing for one a rule refuses.
+        let thrown: unknown
 
-      try {
-        decodeCameraZones(value)
-      } catch (error) {
-        thrown = error
-      }
+        try {
+          decodeCameraZones(value)
+        } catch (error) {
+          thrown = error
+        }
 
-      expect((thrown as Error | undefined)?.constructor).toBe(decoderError)
+        expect((thrown as Error | undefined)?.constructor).toBe(decoderError)
 
-      const { management, motionZones, saves, zones } = harness()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const { management, motionZones, saves, zones } = harness()
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-      await expect(zones.handleSetRequest(value, buildEmitterConnection())).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await expect(zones.handleSetRequest(value, buildEmitterConnection())).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
 
-      expect(warn).toHaveBeenCalledTimes(1)
-      expect(warn.mock.calls[0][0]).toContain(FIRST)
-      expect(motionZones).not.toHaveBeenCalled()
-      expect(zones.value).toBe(DEFAULT_ZONES)
-      expect(management.serialize()).toEqual(DEFAULT_STATE)
-      expect(saves).not.toHaveBeenCalled()
-      expect(await zones.handleGetRequest()).toBe(DEFAULT_ZONES)
-    })
+        expect(warn).toHaveBeenCalledTimes(1)
+        expect(warn.mock.calls[0][0]).toContain(FIRST)
+        expect(motionZones).not.toHaveBeenCalled()
+        expect(zones.value).toBe(DEFAULT_ZONES)
+        expect(management.serialize()).toEqual(DEFAULT_STATE)
+        expect(saves).not.toHaveBeenCalled()
+        expect(await zones.handleGetRequest()).toBe(DEFAULT_ZONES)
+      })
+    }
 
     const accepted: { name: string, value: string }[] = [
       {
@@ -364,22 +368,24 @@ describe('motionZonesManagement', () => {
       },
     ]
 
-    it.each(accepted)('accepts $name, telling the delegate once, then setting the value and saving once', async ({ value }) => {
-      const { management, motionZones, saves, zones } = harness()
+    for (const { name, value } of accepted) {
+      it(`accepts ${titleValue(name)}, telling the delegate once, then setting the value and saving once`, async () => {
+        const { management, motionZones, saves, zones } = harness()
 
-      await zones.handleSetRequest(value, buildEmitterConnection())
+        await zones.handleSetRequest(value, buildEmitterConnection())
 
-      expect(motionZones.mock.calls).toEqual([
-        [
-          { active: true, zoneData: decodeCameraZones(value).zoneData },
-          'write',
-          expect.any(AbortSignal),
-        ],
-      ])
-      expect(zones.value).toBe(value)
-      expect(management.serialize()).toEqual({ active: true, zones: value })
-      expect(saves).toHaveBeenCalledTimes(1)
-    })
+        expect(motionZones.mock.calls).toEqual([
+          [
+            { active: true, zoneData: decodeCameraZones(value).zoneData },
+            'write',
+            expect.any(AbortSignal),
+          ],
+        ])
+        expect(zones.value).toBe(value)
+        expect(management.serialize()).toEqual({ active: true, zones: value })
+        expect(saves).toHaveBeenCalledTimes(1)
+      })
+    }
 
     it('tells the delegate the zones in force and active off at a write of active 0, then sets it and saves once', async () => {
       const { management, motionZones, saves, active, zones } = harness()
@@ -772,16 +778,18 @@ describe('motionZonesManagement', () => {
     // The depths run from a reset that lands while the write still waits on the call, through the turns its wait takes to resume, to one that lands after it.
     const resetDepths = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
-    it.each(resetDepths)('keeps the defaults at a factory reset hung at depth %i on a zones write\'s delegate call, which hears the reset last', async (depth) => {
-      const { management, motionZones, zones } = await writeWithResetAfterSettling(depth)
+    for (const depth of resetDepths) {
+      it(`keeps the defaults at a factory reset hung at depth ${depth} on a zones write's delegate call, which hears the reset last`, async () => {
+        const { management, motionZones, zones } = await writeWithResetAfterSettling(depth)
 
-      expect(management.serialize()).toEqual(DEFAULT_STATE)
-      expect(await zones.handleGetRequest()).toBe(DEFAULT_ZONES)
-      expect(motionZones.mock.calls.map(([, reason]) => reason)).toEqual([
-        'write',
-        'reset',
-      ])
-    })
+        expect(management.serialize()).toEqual(DEFAULT_STATE)
+        expect(await zones.handleGetRequest()).toBe(DEFAULT_ZONES)
+        expect(motionZones.mock.calls.map(([, reason]) => reason)).toEqual([
+          'write',
+          'reset',
+        ])
+      })
+    }
 
     it('fails a zones write whose delegate call settled when a factory reset ran before the write\'s turn resumed, saving the reset alone', async () => {
       const { answer, management, saves } = await writeWithResetAfterSettling(3)
@@ -985,50 +993,52 @@ describe('motionZonesManagement', () => {
       expect(generationListeners(built.management)).toBe(0)
     })
 
-    it.each([
+    for (const { end } of [
       { end: 'a factory reset' },
       { end: 'a destroy' },
-    ])('aborts a write\'s signal at $end the sensor\'s function sets off inside its own call, before it returns, the write failing and its rejection '
-      + 'writing no line', async ({ end }) => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const built = harness()
-      const call = deferred()
-      // What the write's signal reads as the reset's own call of the function is made, and as the reset or the destroy returns inside the write's call.
-      const read: { atResetCall?: boolean, atReturn?: boolean } = {}
+    ]) {
+      it(`aborts a write's signal at ${end} the sensor's function sets off inside its own call, before it returns, the write failing and its rejection `
+        + 'writing no line', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const built = harness()
+        const call = deferred()
+        // What the write's signal reads as the reset's own call of the function is made, and as the reset or the destroy returns inside the write's call.
+        const read: { atResetCall?: boolean, atReturn?: boolean } = {}
 
-      built.motionZones.mockImplementationOnce(async (_zones, _reason, signal) => {
-        if (end === 'a factory reset') {
-          built.motionZones.mockImplementationOnce(async () => {
-            read.atResetCall = signal.aborted
-          })
-          built.management.handleFactoryReset()
-        } else {
-          built.management.destroy()
-        }
+        built.motionZones.mockImplementationOnce(async (_zones, _reason, signal) => {
+          if (end === 'a factory reset') {
+            built.motionZones.mockImplementationOnce(async () => {
+              read.atResetCall = signal.aborted
+            })
+            built.management.handleFactoryReset()
+          } else {
+            built.management.destroy()
+          }
 
-        read.atReturn = signal.aborted
+          read.atReturn = signal.aborted
 
-        return call.promise
+          return call.promise
+        })
+
+        const write = answerOf(built.zones.handleSetRequest(TRIANGLE, buildEmitterConnection()))
+        await settle()
+        call.reject(new Error('The detector was stopped.'))
+        await settle()
+
+        expect({
+          answer: write.answer,
+          errors: error.mock.calls,
+          read,
+        }).toEqual({
+          answer: HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+          errors: [],
+          read: (end === 'a factory reset')
+            ? { atResetCall: true, atReturn: true }
+            : { atReturn: true },
+        })
+        expect(unhandled).toEqual([])
       })
-
-      const write = answerOf(built.zones.handleSetRequest(TRIANGLE, buildEmitterConnection()))
-      await settle()
-      call.reject(new Error('The detector was stopped.'))
-      await settle()
-
-      expect({
-        answer: write.answer,
-        errors: error.mock.calls,
-        read,
-      }).toEqual({
-        answer: HAPStatus.SERVICE_COMMUNICATION_FAILURE,
-        errors: [],
-        read: (end === 'a factory reset')
-          ? { atResetCall: true, atReturn: true }
-          : { atReturn: true },
-      })
-      expect(unhandled).toEqual([])
-    })
+    }
   })
 
   describe('camera controller', () => {

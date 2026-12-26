@@ -1,25 +1,15 @@
-import type * as nodeCrypto from 'node:crypto'
+import crypto, { randomInt } from 'node:crypto'
+import { syncBuiltinESMExports } from 'node:module'
+import { describe, it } from 'node:test'
 
-import { randomInt } from 'node:crypto'
-
-import { describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { firstSequence, marksPacket, nextSequence, SEQUENCE_RANGE, wireTimestamp } from './packetRules.js'
 
-/* The suite's setup file imports the camera controller, whose graph evaluates these rules over node:crypto before this file's mock is in place. The module
- * registry is reset first, which is why this file's import evaluates them over the mock.
- */
-vi.hoisted(() => vi.resetModules())
-
-// node:crypto as it is, its integer draw recorded, which lets a row read what the draw was asked and answered.
-vi.mock('node:crypto', async (importOriginal) => {
-  const actual = await importOriginal<typeof nodeCrypto>()
-
-  return {
-    ...actual,
-    randomInt: vi.fn(actual.randomInt),
-  }
-})
+// node:crypto as it is, its integer draw recorded, which lets a row read what the draw was asked and answered. The sync makes the spy visible to the named
+// imports, the rules' own among them.
+vi.spyOn(crypto, 'randomInt')
+syncBuiltinESMExports()
 
 describe('packetRules', () => {
   it('draws a stream\'s first sequence number from the 16-bit range, answering the draw itself', () => {

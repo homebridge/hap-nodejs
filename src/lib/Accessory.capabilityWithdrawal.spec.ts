@@ -4,8 +4,9 @@ import type { HAPConnection } from './util/eventedhttp.js'
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   buildEmitterConnection,
@@ -16,6 +17,7 @@ import {
   numbersOf,
 } from '../test-utils/cameraFixtures.js'
 import { fakeTime } from '../test-utils/clock/fakeTime.js'
+import { afterRow } from '../test-utils/runner/afterRow.js'
 import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from './Accessory.js'
 import { Bridge } from './Bridge.js'
 import { Characteristic, Perms } from './Characteristic.js'
@@ -114,7 +116,7 @@ function restarts(topology: Topology, count = 1, start: Start = 'restored'): Rig
   const bridgeUUID = uuid.generate(crypto.randomUUID())
   let last: Run | undefined
 
-  onTestFinished(async () => {
+  afterRow(async () => {
     fakeTime.uninstall()
     await last?.host.destroy()
 
@@ -271,45 +273,49 @@ function slowRead(accessory: Accessory, delay: number): void {
 
 describe('Accessory\'s removal of the Camera Capabilities service a camera returned to the legacy form keeps', () => {
   describe('the wait', () => {
-    it.each(TOPOLOGIES)('keeps the service of a camera %s restored into the legacy form, listing no video sensors at the specification version, through '
-      + 'any wait with no read', async (topology) => {
-      const { accessory, host } = await returned(topology)
+    for (const topology of TOPOLOGIES) {
+      it(`keeps the service of a camera ${topology} restored into the legacy form, listing no video sensors at the specification version, through `
+        + 'any wait with no read', async () => {
+        const { accessory, host } = await returned(topology)
 
-      await fakeTime.advanceAsync(HOUR)
+        await fakeTime.advanceAsync(HOUR)
 
-      expect(keptOf(accessory)).toEqual([true, true])
-      expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
-      expect(accessory.getService(Service.CameraCapabilities)!.getCharacteristic(Characteristic.Version).value).toBe('17.99')
-      expect(waiting(host)).toBe(false)
-    })
+        expect(keptOf(accessory)).toEqual([true, true])
+        expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
+        expect(accessory.getService(Service.CameraCapabilities)!.getCharacteristic(Characteristic.Version).value).toBe('17.99')
+        expect(waiting(host)).toBe(false)
+      })
+    }
 
-    it.each(TOPOLOGIES)('removes the service of a camera %s ten seconds after the second of two answered reads, from the accessory and its saved map, the '
-      + 'configuration number rising once at the return and once at the removal', async (topology) => {
-      const run = restarts(topology)
-      const first = await run(modern())
-      const before = first.host._accessoryInfo!.getConfigVersion()
-      const { accessories: [accessory], host } = await run(legacy())
-      const number = host._accessoryInfo!.getConfigVersion()
-      const others = Object.fromEntries(Object.entries(numbersOf(accessory)).filter(([id]) => !id.startsWith(Service.CameraCapabilities.UUID)))
+    for (const topology of TOPOLOGIES) {
+      it(`removes the service of a camera ${topology} ten seconds after the second of two answered reads, from the accessory and its saved map, the `
+        + 'configuration number rising once at the return and once at the removal', async () => {
+        const run = restarts(topology)
+        const first = await run(modern())
+        const before = first.host._accessoryInfo!.getConfigVersion()
+        const { accessories: [accessory], host } = await run(legacy())
+        const number = host._accessoryInfo!.getConfigVersion()
+        const others = Object.fromEntries(Object.entries(numbersOf(accessory)).filter(([id]) => !id.startsWith(Service.CameraCapabilities.UUID)))
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1000)
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1000)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1000)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1000)
 
-      expect(keptOf(accessory)).toEqual([true, true])
+        expect(keptOf(accessory)).toEqual([true, true])
 
-      await fakeTime.advanceAsync(1000)
+        await fakeTime.advanceAsync(1000)
 
-      expect(keptOf(accessory)).toEqual([false, false])
-      expect(numbersOf(accessory)).toEqual(others)
-      expect(waiting(host)).toBe(false)
-      expect(heldOf(host)).toBe(0)
+        expect(keptOf(accessory)).toEqual([false, false])
+        expect(numbersOf(accessory)).toEqual(others)
+        expect(waiting(host)).toBe(false)
+        expect(heldOf(host)).toBe(0)
 
-      await fakeTime.advanceAsync(PASS_WAIT)
+        await fakeTime.advanceAsync(PASS_WAIT)
 
-      expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
-    })
+        expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
+      })
+    }
 
     it('removes the service of every returned camera on a bridge in one configuration pass', async () => {
       const run = restarts('bridged', 2)
@@ -382,17 +388,19 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(keptOf(accessory)).toEqual([false, false])
     })
 
-    it.each(TOPOLOGIES)('starts no wait at a read of a camera %s on a connection that never paired, which insecure mode lets through', async (topology) => {
-      const { accessory, host } = await returned(topology)
+    for (const topology of TOPOLOGIES) {
+      it(`starts no wait at a read of a camera ${topology} on a connection that never paired, which insecure mode lets through`, async () => {
+        const { accessory, host } = await returned(topology)
 
-      await read(host, buildEmitterConnection('IPv6', { paired: false }))
+        await read(host, buildEmitterConnection('IPv6', { paired: false }))
 
-      expect(waiting(host)).toBe(false)
+        expect(waiting(host)).toBe(false)
 
-      await fakeTime.advanceAsync(HOUR)
+        await fakeTime.advanceAsync(HOUR)
 
-      expect(keptOf(accessory)).toEqual([true, true])
-    })
+        expect(keptOf(accessory)).toEqual([true, true])
+      })
+    }
 
     it('starts no wait at a read whose connection closes before the answer', async () => {
       const { accessory, host } = await returned('alone')
@@ -481,7 +489,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       ])
     })
 
-    it.each([
+    for (const [what, topology, act] of [
       [
         'an unpublish of its host',
         'alone',
@@ -517,43 +525,47 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         'bridged',
         async ({ accessories: [accessory] }: Run) => accessory.destroy(),
       ],
-    ] as const)('throws nothing and removes nothing at %s during the wait, the camera %s', async (_, topology, act) => {
-      const { accessory, camera, host } = await returned(topology)
-      const failures = vi.spyOn(console, 'error')
+    ] as const) {
+      it(`throws nothing and removes nothing at ${what} during the wait, the camera ${topology}`, async () => {
+        const { accessory, camera, host } = await returned(topology)
+        const failures = vi.spyOn(console, 'error')
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
-      await act({
-        accessories: [accessory],
-        host,
-      }, camera)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
+        await act({
+          accessories: [accessory],
+          host,
+        }, camera)
 
-      const numbers = numbersOf(accessory)
+        const numbers = numbersOf(accessory)
 
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      expect(numbersOf(accessory)).toEqual(numbers)
-      expect(failures).not.toHaveBeenCalled()
-    })
+        expect(numbersOf(accessory)).toEqual(numbers)
+        expect(failures).not.toHaveBeenCalled()
+      })
+    }
 
-    it.each(TOPOLOGIES)('keeps the service of a camera %s replaced with the block before the wait ends, listing its video sensors again', async (topology) => {
-      const run = restarts(topology)
-      const { accessories: [saved] } = await run(modern())
-      const advertised = capabilitiesOf(saved)
-      const camera = legacy()
-      const { accessories: [accessory], host } = await run(camera)
-      const kept = accessory.getService(Service.CameraCapabilities)
+    for (const topology of TOPOLOGIES) {
+      it(`keeps the service of a camera ${topology} replaced with the block before the wait ends, listing its video sensors again`, async () => {
+        const run = restarts(topology)
+        const { accessories: [saved] } = await run(modern())
+        const advertised = capabilitiesOf(saved)
+        const camera = legacy()
+        const { accessories: [accessory], host } = await run(camera)
+        const kept = accessory.getService(Service.CameraCapabilities)
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
-      accessory.replaceController(camera, modern())
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT / 2)
+        accessory.replaceController(camera, modern())
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-      expect(accessory.getService(Service.CameraCapabilities)).toBe(kept)
-      expect(keptOf(accessory)).toEqual([true, true])
-      expect(capabilitiesOf(accessory)).toBe(advertised)
-      expect(advertised).not.toBe(NO_SENSORS)
-    })
+        expect(accessory.getService(Service.CameraCapabilities)).toBe(kept)
+        expect(keptOf(accessory)).toEqual([true, true])
+        expect(capabilitiesOf(accessory)).toBe(advertised)
+        expect(advertised).not.toBe(NO_SENSORS)
+      })
+    }
 
     // A cached camera its plugin has not configured yet, which ran with the block before, a camera with the block, and a legacy camera never run with it.
     const cached = async (run: Rig): Promise<Run> => {
@@ -564,7 +576,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
     const withBlock = async (run: Rig): Promise<Run> => run(modern())
     const neverModern = async (run: Rig): Promise<Run> => run(legacy())
 
-    it.each([
+    for (const [what, topology, standing, holds] of [
       [
         'a cached camera not yet configured',
         'alone',
@@ -601,113 +613,123 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         neverModern,
         false,
       ],
-    ] as const)('starts no wait for %s %s, every service standing', async (_, topology, standing, holds) => {
-      const { accessories: [accessory], host } = await standing(restarts(topology))
-      const numbers = numbersOf(accessory)
+    ] as const) {
+      it(`starts no wait for ${what} ${topology}, every service standing`, async () => {
+        const { accessories: [accessory], host } = await standing(restarts(topology))
+        const numbers = numbersOf(accessory)
 
-      await read(host)
+        await read(host)
 
-      expect(waiting(host)).toBe(false)
+        expect(waiting(host)).toBe(false)
 
-      await fakeTime.advanceAsync(HOUR)
+        await fakeTime.advanceAsync(HOUR)
 
-      expect(numbersOf(accessory)).toEqual(numbers)
-      expect(keptOf(accessory)).toEqual([holds, holds])
-    })
+        expect(numbersOf(accessory)).toEqual(numbers)
+        expect(keptOf(accessory)).toEqual([holds, holds])
+      })
+    }
   })
 
   describe('after the removal', () => {
-    it.each(TOPOLOGIES)('leaves the Doorbell the primary service of a doorbell %s', async (topology) => {
-      const run = restarts(topology)
+    for (const topology of TOPOLOGIES) {
+      it(`leaves the Doorbell the primary service of a doorbell ${topology}`, async () => {
+        const run = restarts(topology)
 
-      await run(made(new DoorbellController(capabilitiesCameraOptions({
-        streaming: idleStreaming(),
-        videoSensors: [FIRST_VIDEO_SENSOR],
-      }))))
+        await run(made(new DoorbellController(capabilitiesCameraOptions({
+          streaming: idleStreaming(),
+          videoSensors: [FIRST_VIDEO_SENSOR],
+        }))))
 
-      const { accessories: [accessory], host } = await run(made(new DoorbellController(createCameraControllerOptions())))
+        const { accessories: [accessory], host } = await run(made(new DoorbellController(createCameraControllerOptions())))
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-      expect(keptOf(accessory)).toEqual([false, false])
-      expect(Accessory.serialize(accessory).services.filter(service => service.primaryService).map(service => service.UUID)).toEqual([Service.Doorbell.UUID])
-    })
+        expect(keptOf(accessory)).toEqual([false, false])
+        expect(Accessory.serialize(accessory).services.filter(service => service.primaryService).map(service => service.UUID)).toEqual([Service.Doorbell.UUID])
+      })
+    }
 
-    it.each(TOPOLOGIES)('changes nothing at a later restore of a camera %s without the block, and builds a new Camera Capabilities service above every '
-      + 'instance ID held at a restore with it', async (topology) => {
-      const { accessory, host, run } = await returned(topology)
-      const kept = accessory.getService(Service.CameraCapabilities)!.iid!
+    for (const topology of TOPOLOGIES) {
+      it(`changes nothing at a later restore of a camera ${topology} without the block, and builds a new Camera Capabilities service above every `
+        + 'instance ID held at a restore with it', async () => {
+        const { accessory, host, run } = await returned(topology)
+        const kept = accessory.getService(Service.CameraCapabilities)!.iid!
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      const held = numbersOf(accessory)
-      const number = host._accessoryInfo!.getConfigVersion()
-      const again = await run(legacy())
+        const held = numbersOf(accessory)
+        const number = host._accessoryInfo!.getConfigVersion()
+        const again = await run(legacy())
 
-      expect(numbersOf(again.accessories[0])).toEqual(held)
-      expect(keptOf(again.accessories[0])).toEqual([false, false])
-      expect(again.host._accessoryInfo!.getConfigVersion()).toBe(number)
+        expect(numbersOf(again.accessories[0])).toEqual(held)
+        expect(keptOf(again.accessories[0])).toEqual([false, false])
+        expect(again.host._accessoryInfo!.getConfigVersion()).toBe(number)
 
-      const back = await run(modern())
+        const back = await run(modern())
 
-      expect(back.accessories[0].getService(Service.CameraCapabilities)!.iid).toBeGreaterThan(Math.max(...Object.values(held), kept))
-    })
+        expect(back.accessories[0].getService(Service.CameraCapabilities)!.iid).toBeGreaterThan(Math.max(...Object.values(held), kept))
+      })
+    }
   })
 
   describe('a camera built anew at each start', () => {
-    it.each(TOPOLOGIES)('gives a camera %s built anew without the block the service its last run served, listing no video sensors at the specification '
-      + 'version on the definition\'s characteristics alone, at the instance IDs that run\'s had and under its key in the camera\'s map, which leads with '
-      + 'it, and removes it ten seconds after an answered read', async (topology) => {
-      const run = restarts(topology, 1, 'anew')
-      const { accessories: [served] } = await run(modern())
-      const { accessories: [accessory], host } = await run(legacy())
-      const service = accessory.getService(Service.CameraCapabilities)
+    for (const topology of TOPOLOGIES) {
+      it(`gives a camera ${topology} built anew without the block the service its last run served, listing no video sensors at the specification `
+        + 'version on the definition\'s characteristics alone, at the instance IDs that run\'s had and under its key in the camera\'s map, which leads with '
+        + 'it, and removes it ten seconds after an answered read', async () => {
+        const run = restarts(topology, 1, 'anew')
+        const { accessories: [served] } = await run(modern())
+        const { accessories: [accessory], host } = await run(legacy())
+        const service = accessory.getService(Service.CameraCapabilities)
 
-      expect(service).toBeInstanceOf(Service.CameraCapabilities)
-      expect(keptOf(accessory)).toEqual([true, true])
-      expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
-      expect(service!.getCharacteristic(Characteristic.Version).value).toBe('17.99')
-      expect(service!.characteristics.map(characteristic => characteristic.UUID))
-        .toEqual(new Service.CameraCapabilities('', '').characteristics.map(characteristic => characteristic.UUID))
-      expect(capabilityNumbersOf(served)).toMatchObject(capabilityNumbersOf(accessory))
-      expect(Object.keys(mapOf(accessory))[0]).toBe(CAMERA_CAPABILITIES)
-      expect(mapOf(accessory)[CAMERA_CAPABILITIES]).toBe(service)
+        expect(service).toBeInstanceOf(Service.CameraCapabilities)
+        expect(keptOf(accessory)).toEqual([true, true])
+        expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
+        expect(service!.getCharacteristic(Characteristic.Version).value).toBe('17.99')
+        expect(service!.characteristics.map(characteristic => characteristic.UUID))
+          .toEqual(new Service.CameraCapabilities('', '').characteristics.map(characteristic => characteristic.UUID))
+        expect(capabilityNumbersOf(served)).toMatchObject(capabilityNumbersOf(accessory))
+        expect(Object.keys(mapOf(accessory))[0]).toBe(CAMERA_CAPABILITIES)
+        expect(mapOf(accessory)[CAMERA_CAPABILITIES]).toBe(service)
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT - 1)
 
-      expect(keptOf(accessory)).toEqual([true, true])
+        expect(keptOf(accessory)).toEqual([true, true])
 
-      await fakeTime.advanceAsync(1)
+        await fakeTime.advanceAsync(1)
 
-      expect(keptOf(accessory)).toEqual([false, false])
-    })
+        expect(keptOf(accessory)).toEqual([false, false])
+      })
+    }
 
-    it.each(TOPOLOGIES)('gives a camera %s built anew the service again at a restart before the removal, at the same instance IDs, and none at the start '
-      + 'after the removal', async (topology) => {
-      const run = restarts(topology, 1, 'anew')
+    for (const topology of TOPOLOGIES) {
+      it(`gives a camera ${topology} built anew the service again at a restart before the removal, at the same instance IDs, and none at the start `
+        + 'after the removal', async () => {
+        const run = restarts(topology, 1, 'anew')
 
-      await run(modern())
+        await run(modern())
 
-      const { accessories: [given] } = await run(legacy())
-      const numbers = capabilityNumbersOf(given)
-      const again = await run(legacy())
+        const { accessories: [given] } = await run(legacy())
+        const numbers = capabilityNumbersOf(given)
+        const again = await run(legacy())
 
-      expect(keptOf(again.accessories[0])).toEqual([true, true])
-      expect(capabilityNumbersOf(again.accessories[0])).toEqual(numbers)
+        expect(keptOf(again.accessories[0])).toEqual([true, true])
+        expect(capabilityNumbersOf(again.accessories[0])).toEqual(numbers)
 
-      await read(again.host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+        await read(again.host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      const after = await run(legacy())
+        const after = await run(legacy())
 
-      expect(keptOf(after.accessories[0])).toEqual([false, false])
-    })
+        expect(keptOf(after.accessories[0])).toEqual([false, false])
+      })
+    }
 
-    it.each(TOPOLOGIES)('raises the configuration number of a camera %s built anew once at the start that gives it the service and once at the removal',
-      async (topology) => {
+    for (const topology of TOPOLOGIES) {
+      it(`raises the configuration number of a camera ${topology} built anew once at the start that gives it the service and once at the removal`, async () => {
         const run = restarts(topology, 1, 'anew')
         const first = await run(modern())
         const before = first.host._accessoryInfo!.getConfigVersion()
@@ -719,36 +741,41 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         expect([number - before, host._accessoryInfo!.getConfigVersion() - number]).toEqual([1, 1])
       })
+    }
 
-    it.each(TOPOLOGIES)('raises the configuration number of a camera %s built anew at the removal alone after a restart before it', async (topology) => {
-      const run = restarts(topology, 1, 'anew')
-      const first = await run(modern())
-      const before = first.host._accessoryInfo!.getConfigVersion()
-      const given = await run(legacy())
-      const number = given.host._accessoryInfo!.getConfigVersion()
-      const { host } = await run(legacy())
-      const restarted = host._accessoryInfo!.getConfigVersion()
+    for (const topology of TOPOLOGIES) {
+      it(`raises the configuration number of a camera ${topology} built anew at the removal alone after a restart before it`, async () => {
+        const run = restarts(topology, 1, 'anew')
+        const first = await run(modern())
+        const before = first.host._accessoryInfo!.getConfigVersion()
+        const given = await run(legacy())
+        const number = given.host._accessoryInfo!.getConfigVersion()
+        const { host } = await run(legacy())
+        const restarted = host._accessoryInfo!.getConfigVersion()
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT + PASS_WAIT)
 
-      expect([number - before, restarted - number, host._accessoryInfo!.getConfigVersion() - restarted]).toEqual([1, 0, 1])
-    })
+        expect([number - before, restarted - number, host._accessoryInfo!.getConfigVersion() - restarted]).toEqual([1, 0, 1])
+      })
+    }
 
-    it.each(TOPOLOGIES)('adds nothing at an unpublish and a publish of a camera %s that still keeps the service', async (topology) => {
-      const { accessory, host, run } = await builtAnew(topology)
-      const given = accessory.getService(Service.CameraCapabilities)
+    for (const topology of TOPOLOGIES) {
+      it(`adds nothing at an unpublish and a publish of a camera ${topology} that still keeps the service`, async () => {
+        const { accessory, host, run } = await builtAnew(topology)
+        const given = accessory.getService(Service.CameraCapabilities)
 
-      await host.unpublish()
-      await run.publish(host)
+        await host.unpublish()
+        await run.publish(host)
 
-      expect(given).toBeInstanceOf(Service.CameraCapabilities)
-      expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID)).toEqual([given])
-      expect(keptOf(accessory)).toEqual([true, true])
-    })
+        expect(given).toBeInstanceOf(Service.CameraCapabilities)
+        expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID)).toEqual([given])
+        expect(keptOf(accessory)).toEqual([true, true])
+      })
+    }
 
-    it.each(TOPOLOGIES)('adds nothing at an unpublish and a publish of a camera %s whose service the removal took, its configuration pass run',
-      async (topology) => {
+    for (const topology of TOPOLOGIES) {
+      it(`adds nothing at an unpublish and a publish of a camera ${topology} whose service the removal took, its configuration pass run`, async () => {
         const { accessory, host, run } = await builtAnew(topology)
 
         await read(host)
@@ -758,52 +785,57 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         expect(keptOf(accessory)).toEqual([false, false])
       })
+    }
 
-    it.each(TOPOLOGIES)('adds the service again and removes it again at an unpublish and a publish of a camera %s whose service the removal took '
-      + 'before its configuration pass ran', async (topology) => {
-      const { accessory, host, run } = await builtAnew(topology)
+    for (const topology of TOPOLOGIES) {
+      it(`adds the service again and removes it again at an unpublish and a publish of a camera ${topology} whose service the removal took `
+        + 'before its configuration pass ran', async () => {
+        const { accessory, host, run } = await builtAnew(topology)
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-      expect(keptOf(accessory)).toEqual([false, false])
+        expect(keptOf(accessory)).toEqual([false, false])
 
-      await host.unpublish()
-      await run.publish(host)
+        await host.unpublish()
+        await run.publish(host)
 
-      expect(keptOf(accessory)).toEqual([true, true])
-      expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
+        expect(keptOf(accessory)).toEqual([true, true])
+        expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-      expect(keptOf(accessory)).toEqual([false, false])
-    })
+        expect(keptOf(accessory)).toEqual([false, false])
+      })
+    }
 
-    it.each(TOPOLOGIES)('adds the service once over a publish an unpublish cancels and the publish after it, the camera %s', async (topology) => {
-      const run = restarts(topology, 1, 'anew')
+    for (const topology of TOPOLOGIES) {
+      it(`adds the service once over a publish an unpublish cancels and the publish after it, the camera ${topology}`, async () => {
+        const run = restarts(topology, 1, 'anew')
 
-      await run(modern())
+        await run(modern())
 
-      const { accessories: [accessory], host } = await run.build(legacy())
-      const publishing = run.publish(host)
+        const { accessories: [accessory], host } = await run.build(legacy())
+        const publishing = run.publish(host)
 
-      await host.unpublish()
-      await publishing
+        await host.unpublish()
+        await publishing
 
-      const given = accessory.getService(Service.CameraCapabilities)
+        const given = accessory.getService(Service.CameraCapabilities)
 
-      await run.publish(host)
+        await run.publish(host)
 
-      expect(given).toBeInstanceOf(Service.CameraCapabilities)
-      expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID)).toEqual([given])
-      expect(keptOf(accessory)).toEqual([true, true])
+        expect(given).toBeInstanceOf(Service.CameraCapabilities)
+        expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID)).toEqual([given])
+        expect(keptOf(accessory)).toEqual([true, true])
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-      expect(keptOf(accessory)).toEqual([false, false])
-    })
+        expect(keptOf(accessory)).toEqual([false, false])
+      })
+    }
 
     // A legacy start after a run with the block, changed as the row says between its build and its publish.
     const changed = (change: (run: Run) => void) => async (rig: Rig): Promise<Run> => {
@@ -829,7 +861,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
     const purgeOff = changed(({ host }) => host.disableUnusedIDPurge())
     const ownService = changed(({ accessories: [accessory] }) => accessory.addService(Service.CameraCapabilities, 'Own'))
 
-    it.each([
+    for (const [what, topology, start, kept] of [
       [
         'a camera with the block',
         'alone',
@@ -890,16 +922,18 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         changed(fill),
         [false, false],
       ],
-    ] as const)('gives nothing to %s, the camera %s, and its publish throws nothing', async (_, topology, start, kept) => {
-      const { accessories: [accessory] } = await start(restarts(topology, 1, 'anew'))
+    ] as const) {
+      it(`gives nothing to ${what}, the camera ${topology}, and its publish throws nothing`, async () => {
+        const { accessories: [accessory] } = await start(restarts(topology, 1, 'anew'))
 
-      expect(keptOf(accessory)).toEqual(kept)
-      expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID).length).toBeLessThanOrEqual(1)
-      expect(capabilitiesOf(accessory)).not.toBe(NO_SENSORS)
-    })
+        expect(keptOf(accessory)).toEqual(kept)
+        expect(accessory.services.filter(service => service.UUID === Service.CameraCapabilities.UUID).length).toBeLessThanOrEqual(1)
+        expect(capabilitiesOf(accessory)).not.toBe(NO_SENSORS)
+      })
+    }
 
-    it.each(TOPOLOGIES)('gives the service to a camera %s built anew whose last run served a Camera Capabilities service of the plugin\'s own',
-      async (topology) => {
+    for (const topology of TOPOLOGIES) {
+      it(`gives the service to a camera ${topology} built anew whose last run served a Camera Capabilities service of the plugin's own`, async () => {
         const run = restarts(topology, 1, 'anew')
         const built = await run.build(legacy())
 
@@ -911,19 +945,22 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         expect(keptOf(accessory)).toEqual([true, true])
         expect(capabilitiesOf(accessory)).toBe(NO_SENSORS)
       })
+    }
 
-    it.each(TOPOLOGIES)('gives nothing to a camera %s configured after its accessory published', async (topology) => {
-      const run = restarts(topology, 1, 'anew')
+    for (const topology of TOPOLOGIES) {
+      it(`gives nothing to a camera ${topology} configured after its accessory published`, async () => {
+        const run = restarts(topology, 1, 'anew')
 
-      await run(modern())
+        await run(modern())
 
-      const { accessories: [accessory] } = await run(undefined)
+        const { accessories: [accessory] } = await run(undefined)
 
-      accessory.configureController(legacy())
-      await fakeTime.advanceAsync(PASS_WAIT)
+        accessory.configureController(legacy())
+        await fakeTime.advanceAsync(PASS_WAIT)
 
-      expect(keptOf(accessory)).toEqual([false, false])
-    })
+        expect(keptOf(accessory)).toEqual([false, false])
+      })
+    }
 
     it('gives nothing to a camera whose accessory is bridged after its bridge published', async () => {
       const run = restarts('bridged', 2, 'anew')
@@ -941,8 +978,8 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(keptOf(accessory)).toEqual([false, false])
     })
 
-    it.each(TOPOLOGIES)('keeps the service of a camera %s built anew through any wait with no read, a read on a connection that never paired among it',
-      async (topology) => {
+    for (const topology of TOPOLOGIES) {
+      it(`keeps the service of a camera ${topology} built anew through any wait with no read, a read on a connection that never paired among it`, async () => {
         const { accessory, host } = await builtAnew(topology)
 
         await read(host, buildEmitterConnection('IPv6', { paired: false }))
@@ -951,6 +988,7 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
         expect(waiting(host)).toBe(false)
         expect(keptOf(accessory)).toEqual([true, true])
       })
+    }
 
     it('gives the service to a quarantined bridged camera built anew, which keeps it through the wait another camera\'s statement starts', async () => {
       const run = restarts('bridged', 2, 'anew')
@@ -1003,8 +1041,8 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
       expect(keptOf(accessory)).toEqual([false, false])
     })
 
-    it.each(TOPOLOGIES)('lets a camera with the block that replaces a camera %s built anew adopt the service while it stands, listing its video sensors',
-      async (topology) => {
+    for (const topology of TOPOLOGIES) {
+      it(`lets a camera with the block that replaces a camera ${topology} built anew adopt the service while it stands, listing its video sensors`, async () => {
         const { accessory, camera, host } = await builtAnew(topology)
         const given = accessory.getService(Service.CameraCapabilities)
 
@@ -1020,26 +1058,29 @@ describe('Accessory\'s removal of the Camera Capabilities service a camera retur
 
         expect(accessory.getService(Service.CameraCapabilities)).toBe(given)
       })
+    }
 
-    it.each(TOPOLOGIES)('gives the service to a doorbell %s built anew, and leaves the Doorbell its primary service', async (topology) => {
-      const run = restarts(topology, 1, 'anew')
+    for (const topology of TOPOLOGIES) {
+      it(`gives the service to a doorbell ${topology} built anew, and leaves the Doorbell its primary service`, async () => {
+        const run = restarts(topology, 1, 'anew')
 
-      await run(made(new DoorbellController(capabilitiesCameraOptions({
-        streaming: idleStreaming(),
-        videoSensors: [FIRST_VIDEO_SENSOR],
-      }))))
+        await run(made(new DoorbellController(capabilitiesCameraOptions({
+          streaming: idleStreaming(),
+          videoSensors: [FIRST_VIDEO_SENSOR],
+        }))))
 
-      const { accessories: [accessory], host } = await run(made(new DoorbellController(createCameraControllerOptions())))
-      const primary = (): string[] => Accessory.serialize(accessory).services.filter(service => service.primaryService).map(service => service.UUID)
+        const { accessories: [accessory], host } = await run(made(new DoorbellController(createCameraControllerOptions())))
+        const primary = (): string[] => Accessory.serialize(accessory).services.filter(service => service.primaryService).map(service => service.UUID)
 
-      expect(keptOf(accessory)).toEqual([true, true])
-      expect(primary()).toEqual([Service.Doorbell.UUID])
+        expect(keptOf(accessory)).toEqual([true, true])
+        expect(primary()).toEqual([Service.Doorbell.UUID])
 
-      await read(host)
-      await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
+        await read(host)
+        await fakeTime.advanceAsync(WITHDRAWAL_WAIT)
 
-      expect(keptOf(accessory)).toEqual([false, false])
-      expect(primary()).toEqual([Service.Doorbell.UUID])
-    })
+        expect(keptOf(accessory)).toEqual([false, false])
+        expect(primary()).toEqual([Service.Doorbell.UUID])
+      })
+    }
   })
 })

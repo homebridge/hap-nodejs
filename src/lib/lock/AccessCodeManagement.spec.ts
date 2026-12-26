@@ -2,9 +2,10 @@ import type { AccessCodeAddResult, AccessCodeManagementDelegate, StoredAccessCod
 
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 import { inspect } from 'node:util'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
@@ -387,7 +388,7 @@ describe('AccessCodeManagement', () => {
     })
 
     // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
-    it.each<[string, (value: string) => string]>([
+    for (const [how, rewritten] of [
       [
         'without its padding',
         value => value.replace(/=+$/, ''),
@@ -400,25 +401,27 @@ describe('AccessCodeManagement', () => {
         'behind a space',
         value => ` ${value}`,
       ],
-    ])('should answer "invalid request" for an add in base64 %s, storing nothing, asking a delegate nothing and logging nothing', async (_, rewritten) => {
-      const management = seeded()
-      const cloud = cloudLock()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const value = rewritten(Buffer.from(hex(ADD_5678), 'hex').toString('base64'))
+    ] as [string, (value: string) => string][]) {
+      it(`should answer "invalid request" for an add in base64 ${how}, storing nothing, asking a delegate nothing and logging nothing`, async () => {
+        const management = seeded()
+        const cloud = cloudLock()
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const value = rewritten(Buffer.from(hex(ADD_5678), 'hex').toString('base64'))
 
-      try {
-        expect(await writeText(management, value)).toBe(hex('010100 0306 030100 040108'))
-        expect(await writeText(cloud.management, value)).toBe(hex('010100 0306 030100 040108'))
-        expect([
-          management.hasAccessCode('5678'),
-          cloud.management.hasAccessCode('5678'),
-          cloud.calls,
-          warn.mock.calls,
-        ]).toEqual([false, false, [], []])
-      } finally {
-        warn.mockRestore()
-      }
-    })
+        try {
+          expect(await writeText(management, value)).toBe(hex('010100 0306 030100 040108'))
+          expect(await writeText(cloud.management, value)).toBe(hex('010100 0306 030100 040108'))
+          expect([
+            management.hasAccessCode('5678'),
+            cloud.management.hasAccessCode('5678'),
+            cloud.calls,
+            warn.mock.calls,
+          ]).toEqual([false, false, [], []])
+        } finally {
+          warn.mockRestore()
+        }
+      })
+    }
 
     it('should hand an answer to the controller which wrote, and keep it from other controllers and the cache', async () => {
       const controlPoint = seeded().getService().getCharacteristic(Characteristic.AccessCodeControlPoint)
@@ -1109,7 +1112,7 @@ describe('AccessCodeManagement', () => {
       warn.mockRestore()
     })
 
-    it.each([
+    for (const { label, maximumAccessCodes, code, cause } of [
       {
         label: 'whose code another identifier holds',
         maximumAccessCodes: 16,
@@ -1122,23 +1125,25 @@ describe('AccessCodeManagement', () => {
         code: '1111',
         cause: 'the codes held are at the lock\'s maximum',
       },
-    ])('should skip with a warning a late add $label', async ({ maximumAccessCodes, code, cause }) => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const late = deferred<{ identifier: number }>()
-      const management = limitedLock(maximumAccessCodes, async () => late.promise)
-      const reported = [
-        { identifier: 7, accessCode: '1234' },
-        { identifier: 30, accessCode: code },
-      ]
+    ]) {
+      it(`should skip with a warning a late add ${label}`, async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const late = deferred<{ identifier: number }>()
+        const management = limitedLock(maximumAccessCodes, async () => late.promise)
+        const reported = [
+          { identifier: 7, accessCode: '1234' },
+          { identifier: 30, accessCode: code },
+        ]
 
-      await cutChange(management, ADD_5678)
-      management.setAccessCodes(reported)
-      late.resolve({ identifier: 20 })
-      await fakeTime.advanceAsync(0)
-      expect(warn.mock.calls.at(-1)?.[0]).toBe(skippedWarning('an add with the identifier 20', cause))
-      expect(management.getAccessCodes()).toEqual(reported)
-      warn.mockRestore()
-    })
+        await cutChange(management, ADD_5678)
+        management.setAccessCodes(reported)
+        late.resolve({ identifier: 20 })
+        await fakeTime.advanceAsync(0)
+        expect(warn.mock.calls.at(-1)?.[0]).toBe(skippedWarning('an add with the identifier 20', cause))
+        expect(management.getAccessCodes()).toEqual(reported)
+        warn.mockRestore()
+      })
+    }
 
     it('should record as a change a late remove whose identifier the lock reported removed before it arrived', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1937,20 +1942,22 @@ describe('AccessCodeManagement', () => {
       warn.mockRestore()
     })
 
-    it.each([
+    for (const { request, call } of [
       { request: READ_7, call: 'the prepareRequest of a read' },
       { request: UPDATE_7, call: 'the prepareRequest of an update' },
       { request: REMOVE_7, call: 'the prepareRequest of a remove' },
-    ])('should name its write in the warning of a cut prepareRequest: $call', async ({ request, call }) => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const { management } = cloudLock({
-        prepareRequest: async () => deferred().promise,
-      })
+    ]) {
+      it(`should name its write in the warning of a cut prepareRequest: ${call}`, async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const { management } = cloudLock({
+          prepareRequest: async () => deferred().promise,
+        })
 
-      await cutChange(management, request)
-      expect(warn).toHaveBeenCalledExactlyOnceWith(cutWarning(call))
-      warn.mockRestore()
-    })
+        await cutChange(management, request)
+        expect(warn).toHaveBeenCalledExactlyOnceWith(cutWarning(call))
+        warn.mockRestore()
+      })
+    }
   })
 
   describe('setAccessCodes', () => {

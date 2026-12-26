@@ -1,8 +1,9 @@
 import type { CameraZonePolygon, CameraZonesPayload } from './zones.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { CameraZoneApplicationMethod, decodeCameraZones, encodeCameraZones } from './zones.js'
 

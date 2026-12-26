@@ -1,9 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { generatorSpans } from './generator-spans.js'
+
+// The sources of the class files the generator rewrites. The suite runs from its compiled folder, which holds none.
+const LIB = path.resolve(import.meta.dirname, '../../../src/lib')
 
 const START = '  // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-'
 const STOP = '  // =-=-=-=-=-=-=-=-=-=-=-=-=-=-='
@@ -28,27 +32,29 @@ function classFile(before: string[], opener: string[]): string[] {
 }
 
 describe('generatorSpans', () => {
-  it.each(['Characteristic', 'Service'])('maps the %s class file as it stands to its definitions import and its static properties', (className) => {
-    const lines = fs.readFileSync(path.resolve(import.meta.dirname, `../${className}.ts`), 'utf8').split('\n')
-    const { imports, properties } = generatorSpans(lines)
-    const members = lines.slice(imports.start + 1, imports.end).map(line => line.trim().slice(0, -1))
-    // The generator imports each class a static property names under its own name, and a deprecated name's property imports nothing of its own.
-    const classes = lines.slice(properties.start + 1, properties.end).flatMap((line) => {
-      const [, key, type] = /^ {2}public static (\w+): typeof (\w+)$/.exec(line) ?? []
+  for (const className of ['Characteristic', 'Service']) {
+    it(`maps the ${className} class file as it stands to its definitions import and its static properties`, () => {
+      const lines = fs.readFileSync(path.join(LIB, `${className}.ts`), 'utf8').split('\n')
+      const { imports, properties } = generatorSpans(lines)
+      const members = lines.slice(imports.start + 1, imports.end).map(line => line.trim().slice(0, -1))
+      // The generator imports each class a static property names under its own name, and a deprecated name's property imports nothing of its own.
+      const classes = lines.slice(properties.start + 1, properties.end).flatMap((line) => {
+        const [, key, type] = /^ {2}public static (\w+): typeof (\w+)$/.exec(line) ?? []
 
-      return key !== undefined && key === type
-        ? [key]
-        : []
+        return key !== undefined && key === type
+          ? [key]
+          : []
+      })
+
+      expect(lines[imports.start]).toBe('import type {')
+      expect(lines[imports.end]).toBe('} from \'./definitions/index.js\'')
+      expect(lines[properties.start]).toBe(START)
+      expect(lines[properties.end]).toBe(STOP)
+      expect(imports.end).toBeLessThan(properties.start)
+      expect(members.length).toBeGreaterThan(0)
+      expect(members.toSorted()).toEqual(classes.toSorted())
     })
-
-    expect(lines[imports.start]).toBe('import type {')
-    expect(lines[imports.end]).toBe('} from \'./definitions/index.js\'')
-    expect(lines[properties.start]).toBe(START)
-    expect(lines[properties.end]).toBe(STOP)
-    expect(imports.end).toBeLessThan(properties.start)
-    expect(members.length).toBeGreaterThan(0)
-    expect(members.toSorted()).toEqual(classes.toSorted())
-  })
+  }
 
   it('throws for a definitions import whose opener shares its first member\'s line, after another module\'s whole import block', () => {
     const lines = classFile([

@@ -1,9 +1,7 @@
-/* The fixtures the WebRTC engine's suites share: the synthetic sensor and its stream tiers, the loader a spec's mock of the engine's werift loader answers,
- * the packet rules a spec's mock of them answers, a video frame of one synthetic picture unit and the SSRC each section of an offer names. A mock's
- * factory is hoisted above every import, which is why it takes what it shares from here by a dynamic import of its own.
+/* The fixtures the WebRTC engine's suites share: the synthetic sensor and its stream tiers, the loader the stand-in for the engine's werift loader answers, the
+ * packet rules the stand-in for them answers, a video frame of one synthetic picture unit and the SSRC each section of an offer names.
  */
 import type { Mock } from 'vitest'
-import type * as werift from 'werift'
 import type { RTCPeerConnection, RTCPeerConnectionConfig } from 'werift'
 
 import type { SupportedVideoStreamTiersPayload } from '../lib/camera/capabilities/streamTiers.js'
@@ -14,6 +12,7 @@ import type { Werift } from '../lib/camera/webrtc/werift.js'
 import { Buffer } from 'node:buffer'
 
 import { vi } from 'vitest'
+import * as werift from 'werift'
 
 import {
   CameraVideoQuality,
@@ -220,14 +219,12 @@ export interface LoopbackConnections {
   readonly peers: RTCPeerConnection[]
 }
 
-/* The engine's werift loader as a spec's mock of it answers: werift's own exports with a connection class that binds the loopback interface alone. No
- * row opens a socket on another address or prints one in a failed assertion, and no production code carries a test option. The far end of a loopback row
- * is made from the same exports.
+/* The engine's werift loader as its stand-in answers: werift's own exports with a connection class that binds each of its transports to the loopback interface,
+ * which keeps the machine's other addresses out of every candidate and every failed assertion. No production code carries a test option. The far end of a loopback
+ * row is made from the same exports.
  */
-export async function loopbackLoader(connections: LoopbackConnections): Promise<{ loadWerift: Mock<() => Promise<Werift>> }> {
-  const actual = await vi.importActual<typeof werift>('werift')
-
-  class LoopbackPeerConnection extends actual.RTCPeerConnection {
+export function loopbackLoader(connections: LoopbackConnections): { loadWerift: Mock<() => Promise<Werift>> } {
+  class LoopbackPeerConnection extends werift.RTCPeerConnection {
     constructor(config?: Partial<RTCPeerConnectionConfig>) {
       super({
         ...config,
@@ -241,11 +238,11 @@ export async function loopbackLoader(connections: LoopbackConnections): Promise<
 
   const exports: Werift = {
     RTCPeerConnection: LoopbackPeerConnection,
-    RTCRtpCodecParameters: actual.RTCRtpCodecParameters,
-    RtpHeader: actual.RtpHeader,
-    RtpPacket: actual.RtpPacket,
-    useSdesMid: actual.useSdesMid,
-    useSdesRTPStreamId: actual.useSdesRTPStreamId,
+    RTCRtpCodecParameters: werift.RTCRtpCodecParameters,
+    RtpHeader: werift.RtpHeader,
+    RtpPacket: werift.RtpPacket,
+    useSdesMid: werift.useSdesMid,
+    useSdesRTPStreamId: werift.useSdesRTPStreamId,
   }
 
   return {
@@ -253,7 +250,7 @@ export async function loopbackLoader(connections: LoopbackConnections): Promise<
   }
 }
 
-// The packet rules as a spec's mock of them answers: the rules as they are, the first sequence number's draw recorded, which lets a row set the number every
+// The packet rules as their stand-in answers them: the rules as they are, the first sequence number's draw recorded, which lets a row set the number every
 // stream's packets start from.
 export function recordedDraw(actual: typeof packetRules): typeof packetRules {
   return {

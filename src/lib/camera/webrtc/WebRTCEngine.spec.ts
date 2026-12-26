@@ -3,16 +3,13 @@ import type * as werift from 'werift'
 import type { RTCDtlsTransport, RTCPeerConnection } from 'werift'
 
 import type { KeepingSink } from '../../../test-utils/talkbackSink.js'
-import type { LoopbackConnections } from '../../../test-utils/webRTCEngineFixtures.js'
 import type { ControllerAccessoryContext } from '../../controller/Controller.js'
 import type { AsyncDisposableStack } from '../../util/asyncDisposableStack.js'
 import type { DebugEvent } from '../../util/debug.js'
 import type { CameraProblem } from '../diagnostics/problems.js'
-import type * as packetRules from '../rtp/packetRules.js'
 import type { CameraTierUse, CameraVideoSensor, CameraVideoTier, MultiTierStreamingDelegate, SensorStreamTiers, Talker, TierStream } from '../StreamingOptions.js'
 import type { TierHolder } from '../TierTable.js'
 import type { WebRTCOffer, WebRTCOfferRequest } from '../WebRTCStreamManagement.js'
-import type * as sframe from './sframe.js'
 import type { SFrameStreamKeys } from './sframe.js'
 import type { WebRTCEngineOptions } from './WebRTCEngine.js'
 
@@ -20,9 +17,10 @@ import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { getEventListeners } from 'node:events'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 import { format } from 'node:util'
 
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 import { RtcpPacketConverter, RtpHeader, RtpPacket } from 'werift'
 
 import { advanceAsync, keepStreaming, recordedAlone, streamsOf } from '../../../test-utils/cameraFixtures.js'
@@ -32,8 +30,12 @@ import { captureDebug, captureDebugEvents } from '../../../test-utils/engineDebu
 import { pictureSample, soundSample, tierStreamFragment, tierStreamInitialization, withParameterSets, writeTierFrame } from '../../../test-utils/mp4Fixtures.js'
 import { openingStamp } from '../../../test-utils/openingStamp.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
+import { titleValue } from '../../../test-utils/runner/titleValue.js'
 import { deferred, fakeTimeoutSignals, settle, until } from '../../../test-utils/settle.js'
 import { openSFrameReference } from '../../../test-utils/sframeVectors.js'
+import { sealing } from '../../../test-utils/shims/sframe.js'
+import { connections } from '../../../test-utils/shims/weriftLoader.js'
 import { keepingSink } from '../../../test-utils/talkbackSink.js'
 import { LATER_BEST_TIERS, picture, SENSOR_UUID, ssrcsOf, STREAM_TIERS } from '../../../test-utils/webRTCEngineFixtures.js'
 import { HAPConnectionEvent } from '../../util/eventedhttp.js'
@@ -57,41 +59,8 @@ import { BETTER_VOICE, DEPENDABLE_VOICE, Viewer, ViewerVoice, VoiceStream } from
 import { WebRTCEngine } from './WebRTCEngine.js'
 import { loadWerift } from './werift.js'
 
-/* The suite's setup file imports the definitions, whose graph imports the engine's module through the camera controller, though nothing builds an engine
- * there. The engine and its loader stand evaluated before this file's mocks are in place. The module registry is reset first, which is why this file's imports
- * evaluate the engine over the mocked loader, the recorded sealing and the recorded draw.
- */
-vi.hoisted(() => vi.resetModules())
-
-// Every connection the mocked loader's class makes, in the order made, and the configuration each was handed.
-const connections = vi.hoisted((): LoopbackConnections => ({ configs: [], peers: [] }))
+// Every connection made through the stand-in for werift's loader, in the order made, and the configuration each was handed.
 const { configs, peers } = connections
-
-// The engine reaches werift through its one loader, mocked here to bind the loopback interface alone.
-vi.mock('./werift.js', async () => {
-  const { loopbackLoader } = await import('../../../test-utils/webRTCEngineFixtures.js')
-
-  return loopbackLoader(connections)
-})
-
-// The sealing module as it is, its derivation recorded, which lets a row read the SSRC each stream was keyed by and zeroing on the bytes of every derived key.
-vi.mock('./sframe.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof sframe>()
-
-  return {
-    ...actual,
-    deriveStreamKeys: vi.fn(actual.deriveStreamKeys),
-  }
-})
-
-vi.mock('../rtp/packetRules.js', async (importOriginal) => {
-  const { recordedDraw } = await import('../../../test-utils/webRTCEngineFixtures.js')
-
-  return recordedDraw(await importOriginal<typeof packetRules>())
-})
-
-// The sealing module unrecorded, which seals what the rows' viewer sends.
-const sealing = await vi.importActual<typeof sframe>('./sframe.js')
 
 const OFFER_TIMEOUT = 5 * 1000
 
@@ -101,9 +70,9 @@ const CALLER_ACCESSORY_UUID = 'a1b2c3d4-0000-4000-8000-0000000000ca'
 // The username a controller's connection names as it completes Pair Verify, made up.
 const CONTROLLER_USERNAME = '5e1f2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b'
 
-/* A reporter of the caller's camera and every problem published on that camera's channel while the row runs, in the order published. The suite's module
- * reset leaves the definitions unloaded in this file. The reporter's context carries its accessory's UUID alone, as the caller's reporter of the rows
- * below does, which is all a published problem reads of it, and a subscription on the bare channel keeps each problem as it is published.
+/* A reporter of the caller's camera and every problem published on that camera's channel while the row runs, in the order published. The reporter's context
+ * carries its accessory's UUID alone, as the caller's reporter of the rows below does, which is all a published problem reads of it, and a subscription on the
+ * bare channel keeps each problem as it is published.
  */
 function heardProblems(): { problems: CameraProblem[], reporter: CameraReporter } {
   const problems: CameraProblem[] = []
@@ -113,7 +82,7 @@ function heardProblems(): { problems: CameraProblem[], reporter: CameraReporter 
   }
 
   subscribe(name, hear)
-  onTestFinished(() => {
+  afterRow(() => {
     unsubscribe(name, hear)
   })
 
@@ -1048,60 +1017,62 @@ describe('webRTCEngine', () => {
       }
     })
 
-    it.each([
+    for (const { step } of [
       { step: 'the werift load' },
       { step: 'werift\'s offer' },
       { step: 'the gather' },
-    ])('fails an offer whose session ends during $step, leaving no connection open and registering nothing on the ended session', async ({ step }) => {
-      const exports = await loadWerift()
-      const prototype = exports.RTCPeerConnection.prototype
-      const held = deferred<typeof exports>()
-      const reached = vi.fn()
-      const { end, engine, request } = signaling()
-      const offerRequest = request()
+    ]) {
+      it(`fails an offer whose session ends during ${step}, leaving no connection open and registering nothing on the ended session`, async () => {
+        const exports = await loadWerift()
+        const prototype = exports.RTCPeerConnection.prototype
+        const held = deferred<typeof exports>()
+        const reached = vi.fn()
+        const { end, engine, request } = signaling()
+        const offerRequest = request()
 
-      switch (step) {
-        case 'the werift load':
-          vi.mocked(loadWerift).mockImplementationOnce(async () => {
-            reached()
+        switch (step) {
+          case 'the werift load':
+            vi.mocked(loadWerift).mockImplementationOnce(async () => {
+              reached()
 
-            return held.promise
-          })
-          break
+              return held.promise
+            })
+            break
 
-        case 'werift\'s offer':
-          vi.spyOn(prototype, 'createOffer').mockImplementationOnce(async () => {
-            reached()
+          case 'werift\'s offer':
+            vi.spyOn(prototype, 'createOffer').mockImplementationOnce(async () => {
+              reached()
 
-            return new Promise(() => undefined)
-          })
-          break
+              return new Promise(() => undefined)
+            })
+            break
 
-        default:
-          vi.spyOn(prototype, 'setLocalDescription').mockImplementationOnce(async () => {
-            reached()
+          default:
+            vi.spyOn(prototype, 'setLocalDescription').mockImplementationOnce(async () => {
+              reached()
 
-            return new Promise(() => undefined)
-          })
-      }
+              return new Promise(() => undefined)
+            })
+        }
 
-      const offer = engine.createOffer(offerRequest)
+        const offer = engine.createOffer(offerRequest)
 
-      void offer.catch(() => undefined)
+        void offer.catch(() => undefined)
 
-      await until(() => reached.mock.calls.length > 0)
+        await until(() => reached.mock.calls.length > 0)
 
-      const derived = vi.mocked(deriveStreamKeys).mock.calls.length
+        const derived = vi.mocked(deriveStreamKeys).mock.calls.length
 
-      await end(offerRequest)
-      held.resolve(exports)
-      await expect(offer).rejects.toThrow(`WebRTC session ${offerRequest.sessionIdentifier} ended during ${step}, and its offer fails.`)
-      await settle()
+        await end(offerRequest)
+        held.resolve(exports)
+        await expect(offer).rejects.toThrow(`WebRTC session ${offerRequest.sessionIdentifier} ended during ${step}, and its offer fails.`)
+        await settle()
 
-      expect(peers.map(peer => peer.connectionState).filter(state => state !== 'closed')).toEqual([])
-      expect(vi.mocked(deriveStreamKeys).mock.calls).toHaveLength(derived)
-      expect(derivedKeys().every(({ secret }) => zeroed(secret))).toBe(true)
-    })
+        expect(peers.map(peer => peer.connectionState).filter(state => state !== 'closed')).toEqual([])
+        expect(vi.mocked(deriveStreamKeys).mock.calls).toHaveLength(derived)
+        expect(derivedKeys().every(({ secret }) => zeroed(secret))).toBe(true)
+      })
+    }
 
     it('fails an offer that awaits a failed werift load, as a failed offer', async () => {
       const failure = new Error('The werift install is broken.')
@@ -1210,7 +1181,7 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it.each([
+    for (const { failure, script, warning } of [
       {
         failure: 'its connection fails',
         script: (peer: RTCPeerConnection) => peer.connectionStateChange.execute('failed'),
@@ -1233,20 +1204,22 @@ describe('webRTCEngine', () => {
         // werift turns the connection failed inside the transport's own pass: the connection's route is the one that ends the session.
         warning: 'lost its connection. The session ends.',
       },
-    ])('ends a session once through the signaling class with one warning when $failure, closing its connection and zeroing its key', async ({ script, warning }) => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const { ends, engine, offer, offerRequest, peer } = await offered()
-      const { sessionIdentifier } = offerRequest
+    ]) {
+      it(`ends a session once through the signaling class with one warning when ${failure}, closing its connection and zeroing its key`, async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const { ends, engine, offer, offerRequest, peer } = await offered()
+        const { sessionIdentifier } = offerRequest
 
-      await answered(engine, offerRequest)
-      script(peer)
-      await settle()
+        await answered(engine, offerRequest)
+        script(peer)
+        await settle()
 
-      expect(ends).toHaveBeenCalledExactlyOnceWith(SENSOR_UUID, sessionIdentifier)
-      expect(warn).toHaveBeenCalledExactlyOnceWith(`WebRTC session ${sessionIdentifier} ${warning}`)
-      expect(peer.connectionState).toBe('closed')
-      expect(zeroed(offer.sframeConfiguration?.key ?? Buffer.alloc(1, 1))).toBe(true)
-    })
+        expect(ends).toHaveBeenCalledExactlyOnceWith(SENSOR_UUID, sessionIdentifier)
+        expect(warn).toHaveBeenCalledExactlyOnceWith(`WebRTC session ${sessionIdentifier} ${warning}`)
+        expect(peer.connectionState).toBe('closed')
+        expect(zeroed(offer.sframeConfiguration?.key ?? Buffer.alloc(1, 1))).toBe(true)
+      })
+    }
 
     it('ends nothing again at the engine\'s own teardown, whose close sets the DTLS transport closed', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1428,7 +1401,7 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it.each([
+    for (const { site, failing } of [
       {
         // The route that ends a session whose connection fails, with the view's own problem.
         failing: false,
@@ -1440,51 +1413,53 @@ describe('webRTCEngine', () => {
         failing: true,
         site: 'a subscriber\'s work that throws',
       },
-    ])('raises each problem of its kind and level naming the sensor and the session for $site', async ({ failing }) => {
-      const { problems, reporter } = heardProblems()
-      const thrown = new Error('The signaling class failed.')
-      const { end, ends, engine, offerRequest, peer } = await offered({ reporter })
-      const { sessionIdentifier } = offerRequest
+    ]) {
+      it(`raises each problem of its kind and level naming the sensor and the session for ${site}`, async () => {
+        const { problems, reporter } = heardProblems()
+        const thrown = new Error('The signaling class failed.')
+        const { end, ends, engine, offerRequest, peer } = await offered({ reporter })
+        const { sessionIdentifier } = offerRequest
 
-      await answered(engine, offerRequest)
+        await answered(engine, offerRequest)
 
-      if (failing) {
-        ends.mockImplementationOnce(() => {
-          throw thrown
-        })
-      }
+        if (failing) {
+          ends.mockImplementationOnce(() => {
+            throw thrown
+          })
+        }
 
-      peer.connectionStateChange.execute('failed')
-      await settle()
+        peer.connectionStateChange.execute('failed')
+        await settle()
 
-      // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-      const viewFailed = {
-        accessoryUUID: CALLER_ACCESSORY_UUID,
-        kind: 'view-failed',
-        level: 'warning',
-        sensorUUID: SENSOR_UUID,
-        sentence: expect.any(String),
-        sessionIdentifier,
-      }
-      const engineFailed = {
-        accessoryUUID: CALLER_ACCESSORY_UUID,
-        error: thrown,
-        kind: 'library-failure',
-        level: 'error',
-        sensorUUID: SENSOR_UUID,
-        sentence: expect.any(String),
-        sessionIdentifier,
-      }
+        // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
+        const viewFailed = {
+          accessoryUUID: CALLER_ACCESSORY_UUID,
+          kind: 'view-failed',
+          level: 'warning',
+          sensorUUID: SENSOR_UUID,
+          sentence: expect.any(String),
+          sessionIdentifier,
+        }
+        const engineFailed = {
+          accessoryUUID: CALLER_ACCESSORY_UUID,
+          error: thrown,
+          kind: 'library-failure',
+          level: 'error',
+          sensorUUID: SENSOR_UUID,
+          sentence: expect.any(String),
+          sessionIdentifier,
+        }
 
-      expect(problems).toEqual([
-        viewFailed,
-        ...(failing
-          ? [engineFailed]
-          : []),
-      ])
+        expect(problems).toEqual([
+          viewFailed,
+          ...(failing
+            ? [engineFailed]
+            : []),
+        ])
 
-      await end(offerRequest)
-    })
+        await end(offerRequest)
+      })
+    }
 
     it('hands each connection it builds the fixed options, host candidates of both families among them, before the loopback class binds it', async () => {
       const { end, offerRequest } = await offered()
@@ -2003,7 +1978,7 @@ describe('webRTCEngine', () => {
       // Every stream of the session draws the range's last sequence number, and the second packet of each stream wraps.
       const draw = vi.mocked(firstSequence).mockReturnValue(SEQUENCE_RANGE - 1)
 
-      onTestFinished(() => {
+      afterRow(() => {
         draw.mockReset()
       })
 
@@ -2507,7 +2482,7 @@ describe('webRTCEngine', () => {
       await end(offerRequest)
     })
 
-    it.each([
+    for (const { tiers, refused } of [
       {
         refused: [3],
         tiers: 'one tier',
@@ -2516,38 +2491,40 @@ describe('webRTCEngine', () => {
         refused: [1, 2, 3],
         tiers: 'every tier',
       },
-    ])('keeps a view open where $tiers refuses its start, with no problem of the engine\'s own, and asks a second later for each tier refused', async ({ refused }) => {
-      const { problems, reporter } = heardProblems()
-      const { delegate, end, ends, offerRequest, peer } = await sending({ reporter })
+    ]) {
+      it(`keeps a view open where ${tiers} refuses its start, with no problem of the engine's own, and asks a second later for each tier refused`, async () => {
+        const { problems, reporter } = heardProblems()
+        const { delegate, end, ends, offerRequest, peer } = await sending({ reporter })
 
-      fakeTime.install({
-        fake: ['setTimeout', 'performance'],
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
+        })
+        fakeTimeoutSignals()
+
+        const starts = startsTimed(delegate, tierId => refused.includes(tierId))
+
+        peer.connectionStateChange.execute('connected')
+        await fakeTime.advanceAsync(1000)
+
+        expect([
+          ends.mock.calls.length,
+          problems.filter(({ kind }) => kind === 'view-failed'),
+          starts,
+        ]).toEqual([
+          0,
+          [],
+          new Map([1, 2, 3].map(tierId => [
+            tierId,
+            refused.includes(tierId)
+              ? [0, 1000]
+              : [0],
+          ])),
+        ])
+
+        fakeTime.uninstall()
+        await end(offerRequest)
       })
-      fakeTimeoutSignals()
-
-      const starts = startsTimed(delegate, tierId => refused.includes(tierId))
-
-      peer.connectionStateChange.execute('connected')
-      await fakeTime.advanceAsync(1000)
-
-      expect([
-        ends.mock.calls.length,
-        problems.filter(({ kind }) => kind === 'view-failed'),
-        starts,
-      ]).toEqual([
-        0,
-        [],
-        new Map([1, 2, 3].map(tierId => [
-          tierId,
-          refused.includes(tierId)
-            ? [0, 1000]
-            : [0],
-        ])),
-      ])
-
-      fakeTime.uninstall()
-      await end(offerRequest)
-    })
+    }
 
     it('keeps a view open past the bound of a join\'s pending start under the table\'s one warning, and asks for the tier again a second after the cut',
       async () => {
@@ -3319,7 +3296,7 @@ describe('webRTCEngine', () => {
       const refusing = deferred()
 
       process.on('unhandledRejection', unhandled)
-      onTestFinished(() => {
+      afterRow(() => {
         process.off('unhandledRejection', unhandled)
       })
       steps.apply.mockImplementationOnce(async () => applying.promise).mockImplementationOnce(async () => refusing.promise)
@@ -3599,75 +3576,77 @@ describe('webRTCEngine', () => {
   })
 
   describe('teardown', () => {
-    it.each([
+    for (const { state } of [
       { state: 'an offer pending' },
       { state: 'offered' },
       { state: 'answered' },
       { state: 'connected' },
       { state: 'streaming' },
-    ])('settles its teardown $state within its bound, leaving no connection, signal listener, join or subscriber', async ({ state }) => {
-      const prototype = await weriftPrototype()
-      const { delegate, end, engine, request, table } = signaling()
-      const offerRequest = request()
-      let made: Mock<() => void>[] = []
-      let offering: Promise<unknown> = Promise.resolve()
+    ]) {
+      it(`settles its teardown ${state} within its bound, leaving no connection, signal listener, join or subscriber`, async () => {
+        const prototype = await weriftPrototype()
+        const { delegate, end, engine, request, table } = signaling()
+        const offerRequest = request()
+        let made: Mock<() => void>[] = []
+        let offering: Promise<unknown> = Promise.resolve()
 
-      if (state === 'an offer pending') {
-        const gather = vi.spyOn(prototype, 'setLocalDescription').mockImplementationOnce(async () => new Promise(() => undefined))
+        if (state === 'an offer pending') {
+          const gather = vi.spyOn(prototype, 'setLocalDescription').mockImplementationOnce(async () => new Promise(() => undefined))
 
-        offering = engine.createOffer(offerRequest).catch(() => undefined)
-        await until(() => gather.mock.calls.length > 0)
-      } else {
-        await engine.createOffer(offerRequest)
-        made = subscriptions(peers[0])
-      }
+          offering = engine.createOffer(offerRequest).catch(() => undefined)
+          await until(() => gather.mock.calls.length > 0)
+        } else {
+          await engine.createOffer(offerRequest)
+          made = subscriptions(peers[0])
+        }
 
-      if (['answered', 'connected', 'streaming'].includes(state)) {
-        await answered(engine, offerRequest)
-      }
+        if (['answered', 'connected', 'streaming'].includes(state)) {
+          await answered(engine, offerRequest)
+        }
 
-      if (state === 'connected') {
-        delegate.tierDemandStarted.mockImplementation(async () => new Promise(() => undefined))
-      }
+        if (state === 'connected') {
+          delegate.tierDemandStarted.mockImplementation(async () => new Promise(() => undefined))
+        }
 
-      if (['connected', 'streaming'].includes(state)) {
-        peers[0].connectionStateChange.execute('connected')
-        await settle()
-      }
+        if (['connected', 'streaming'].includes(state)) {
+          peers[0].connectionStateChange.execute('connected')
+          await settle()
+        }
 
-      fakeTime.install({
-        fake: ['setTimeout', 'performance'],
-      })
-      fakeTimeoutSignals()
-
-      if (state === 'streaming') {
-        writeTierFrame(streamOf(delegate, 1), 'video', {
-          data: picture(100, 1),
-          time: 0,
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
         })
-        await fakeTime.advanceAsync(0)
-      }
+        fakeTimeoutSignals()
 
-      let settled = false
-      const teardown = end(offerRequest).then(() => {
-        settled = true
+        if (state === 'streaming') {
+          writeTierFrame(streamOf(delegate, 1), 'video', {
+            data: picture(100, 1),
+            time: 0,
+          })
+          await fakeTime.advanceAsync(0)
+        }
+
+        let settled = false
+        const teardown = end(offerRequest).then(() => {
+          settled = true
+        })
+
+        await fakeTime.advanceAsync(CALL_TIMEOUT)
+        await teardown
+        await offering
+
+        expect(settled).toBe(true)
+        expect(peers.map(peer => peer.connectionState)).toEqual(['closed'])
+        expect(getEventListeners(offerRequest.signal, 'abort')).toHaveLength(0)
+        expect([
+          ...table.videoTiers.values(),
+        ].map(({ demand }) => demand?.statistics().consumers ?? 0)).toEqual([0, 0, 0])
+        expect(made.length > 0).toBe(!['an offer pending', 'offered'].includes(state))
+        expect(made.filter(unSubscribe => unSubscribe.mock.calls.length === 0)).toHaveLength(0)
+
+        fakeTime.uninstall()
       })
-
-      await fakeTime.advanceAsync(CALL_TIMEOUT)
-      await teardown
-      await offering
-
-      expect(settled).toBe(true)
-      expect(peers.map(peer => peer.connectionState)).toEqual(['closed'])
-      expect(getEventListeners(offerRequest.signal, 'abort')).toHaveLength(0)
-      expect([
-        ...table.videoTiers.values(),
-      ].map(({ demand }) => demand?.statistics().consumers ?? 0)).toEqual([0, 0, 0])
-      expect(made.length > 0).toBe(!['an offer pending', 'offered'].includes(state))
-      expect(made.filter(unSubscribe => unSubscribe.mock.calls.length === 0)).toHaveLength(0)
-
-      fakeTime.uninstall()
-    })
+    }
 
     it('releases every join before its connection closes at the End of a view one of whose streams was lost, its tier\'s ask armed, and asks for '
       + 'nothing after', async () => {
@@ -3713,7 +3692,7 @@ describe('webRTCEngine', () => {
       fakeTime.uninstall()
     })
 
-    it.each([
+    for (const { path, ending, paired } of [
       {
         ending: ({ end, offerRequest }: Awaited<ReturnType<typeof sending>>) => void end(offerRequest),
         paired: true,
@@ -3734,49 +3713,51 @@ describe('webRTCEngine', () => {
         paired: false,
         path: 'its plain viewer\'s close of its DTLS transport',
       },
-    ])('asks for no tier in the minute after a view ends at $path with a tier\'s ask armed, holding no tier', async ({ ending, paired }) => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const session = await sending({ paired })
-      const { delegate, peer, table } = session
+    ]) {
+      it(`asks for no tier in the minute after a view ends at ${titleValue(path)} with a tier's ask armed, holding no tier`, async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const session = await sending({ paired })
+        const { delegate, peer, table } = session
 
-      accepted(peer)
-      fakeTime.install({
-        fake: ['setTimeout', 'performance'],
+        accepted(peer)
+        fakeTime.install({
+          fake: ['setTimeout', 'performance'],
+        })
+        fakeTimeoutSignals()
+
+        const starts = startsTimed(delegate, tierId => tierId === 2)
+
+        peer.connectionStateChange.execute('connected')
+        await fakeTime.advanceAsync(0)
+
+        const armed = table.videoTiers.get(2)!.asks.armed
+
+        ending(session)
+        await fakeTime.advanceAsync(60000)
+
+        expect([
+          armed,
+          starts,
+          [
+            ...table.videoTiers.values(),
+          ].map(({ asks, demand }) => [asks.armed, demand?.statistics().consumers ?? 0]),
+        ]).toEqual([
+          true,
+          new Map([1, 2, 3].map(tierId => [
+            tierId,
+            [0],
+          ])),
+          [
+            [false, 0],
+            [false, 0],
+            [false, 0],
+          ],
+        ])
+
+        fakeTime.uninstall()
       })
-      fakeTimeoutSignals()
-
-      const starts = startsTimed(delegate, tierId => tierId === 2)
-
-      peer.connectionStateChange.execute('connected')
-      await fakeTime.advanceAsync(0)
-
-      const armed = table.videoTiers.get(2)!.asks.armed
-
-      ending(session)
-      await fakeTime.advanceAsync(60000)
-
-      expect([
-        armed,
-        starts,
-        [
-          ...table.videoTiers.values(),
-        ].map(({ asks, demand }) => [asks.armed, demand?.statistics().consumers ?? 0]),
-      ]).toEqual([
-        true,
-        new Map([1, 2, 3].map(tierId => [
-          tierId,
-          [0],
-        ])),
-        [
-          [false, 0],
-          [false, 0],
-          [false, 0],
-        ],
-      ])
-
-      fakeTime.uninstall()
-    })
+    }
 
     it('tells no loss and asks for no tier in the minute after a sealed view of several tiers ends as the camera goes out of service, every tier\'s start '
       + 'pending and withdrawn in the turn the view\'s end begins', async () => {
@@ -4174,50 +4155,52 @@ describe('webRTCEngine', () => {
       expect(talkbacks.map(({ release }) => release.mock.calls.length)).toEqual([1, 1, 1])
     })
 
-    it.each([
+    for (const { route } of [
       { route: 'the signaling class' },
       { route: 'a failed connection' },
       { route: 'the second viewer\'s talkbackStarted' },
-    ])('ends each viewer\'s sink once when $route ends the session', async ({ route }) => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    ]) {
+      it(`ends each viewer's sink once when ${route} ends the session`, async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-      const { delegate, end, engine, offerRequest, peer, talkback } = await sending()
-      // The transport is read before the session ends, since the connection's close leaves its list empty.
-      const [transport] = peer.dtlsTransports
-      const inside = route === 'the second viewer\'s talkbackStarted'
-      // The second viewer's sink, answered by its talkbackStarted call.
-      const second = keepingSink()
+        const { delegate, end, engine, offerRequest, peer, talkback } = await sending()
+        // The transport is read before the session ends, since the connection's close leaves its list empty.
+        const [transport] = peer.dtlsTransports
+        const inside = route === 'the second viewer\'s talkbackStarted'
+        // The second viewer's sink, answered by its talkbackStarted call.
+        const second = keepingSink()
 
-      await writeVoiceKey(engine, offerRequest.sessionIdentifier)
-      await writeVoiceKey(engine, offerRequest.sessionIdentifier, SECOND_VIEWER)
-      transport.onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 0n))
-      delegate.talkbackStarted?.mockImplementationOnce((talker) => {
-        if (inside) {
-          void end(offerRequest)
+        await writeVoiceKey(engine, offerRequest.sessionIdentifier)
+        await writeVoiceKey(engine, offerRequest.sessionIdentifier, SECOND_VIEWER)
+        transport.onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 0n))
+        delegate.talkbackStarted?.mockImplementationOnce((talker) => {
+          if (inside) {
+            void end(offerRequest)
+          }
+
+          return second.start(talker)
+        })
+        transport.onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 0n, SECOND_VIEWER))
+
+        if (route === 'a failed connection') {
+          peer.connectionStateChange.execute('failed')
+        } else {
+          await end(offerRequest)
         }
 
-        return second.start(talker)
-      })
-      transport.onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 0n, SECOND_VIEWER))
-
-      if (route === 'a failed connection') {
-        peer.connectionStateChange.execute('failed')
-      } else {
+        await settle()
         await end(offerRequest)
-      }
+        transport.onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 1n))
+        transport.onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 1n, SECOND_VIEWER))
 
-      await settle()
-      await end(offerRequest)
-      transport.onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 1n))
-      transport.onRtp.execute(voicePacket(DEPENDABLE_VOICE.payloadType, 1n, SECOND_VIEWER))
-
-      expect(delegate.talkbackStarted).toHaveBeenCalledTimes(2)
-      expect([talkback, second].map(({ release }) => release.mock.calls.length)).toEqual([1, 1])
-      expect(talkback.packets).toHaveLength(1)
-      expect(second.packets).toHaveLength(inside
-        ? 0
-        : 1)
-    })
+        expect(delegate.talkbackStarted).toHaveBeenCalledTimes(2)
+        expect([talkback, second].map(({ release }) => release.mock.calls.length)).toEqual([1, 1])
+        expect(talkback.packets).toHaveLength(1)
+        expect(second.packets).toHaveLength(inside
+          ? 0
+          : 1)
+      })
+    }
 
     it('hands its reader the dependable setting, which reads no packet of the better payload type', async () => {
       const { end, engine, offerRequest, peer, talkback } = await sending({ voice: 'dependable' })
@@ -4705,48 +4688,50 @@ describe('webRTCEngine', () => {
       await muted.end(muted.offerRequest)
     })
 
-    it.each([
+    for (const { route } of [
       { route: 'the signaling class' },
       { route: 'a failed connection' },
       { route: 'the plain view\'s closed transport' },
       { route: 'an end begun inside talkbackStarted' },
-    ])('releases a plain view\'s talker once when $route ends the session, writing nothing after and asking no second time', async ({ route }) => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    ]) {
+      it(`releases a plain view's talker once when ${route} ends the session, writing nothing after and asking no second time`, async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-      const events = captureDebugEvents()
-      const { delegate, end, offerRequest, peer, talkback } = await sending({ paired: false })
-      // The transport is read before the session ends, since the connection's close leaves its list empty.
-      const [transport] = peer.dtlsTransports
-      const inside = route === 'an end begun inside talkbackStarted'
+        const events = captureDebugEvents()
+        const { delegate, end, offerRequest, peer, talkback } = await sending({ paired: false })
+        // The transport is read before the session ends, since the connection's close leaves its list empty.
+        const [transport] = peer.dtlsTransports
+        const inside = route === 'an end begun inside talkbackStarted'
 
-      delegate.talkbackStarted?.mockImplementationOnce((talker) => {
-        if (inside) {
-          void end(offerRequest)
+        delegate.talkbackStarted?.mockImplementationOnce((talker) => {
+          if (inside) {
+            void end(offerRequest)
+          }
+
+          return talkback.start(talker)
+        })
+        transport.onRtp.execute(plainPacket(VOICE_OPUS, 0))
+
+        if (route === 'a failed connection') {
+          peer.connectionStateChange.execute('failed')
+        } else if (route === 'the plain view\'s closed transport') {
+          scriptTransport(transport, 'closed')
+        } else {
+          await end(offerRequest)
         }
 
-        return talkback.start(talker)
-      })
-      transport.onRtp.execute(plainPacket(VOICE_OPUS, 0))
-
-      if (route === 'a failed connection') {
-        peer.connectionStateChange.execute('failed')
-      } else if (route === 'the plain view\'s closed transport') {
-        scriptTransport(transport, 'closed')
-      } else {
+        await settle()
         await end(offerRequest)
-      }
+        transport.onRtp.execute(plainPacket(VOICE_OPUS, 1))
 
-      await settle()
-      await end(offerRequest)
-      transport.onRtp.execute(plainPacket(VOICE_OPUS, 1))
-
-      expect(delegate.talkbackStarted).toHaveBeenCalledOnce()
-      expect(talkback.release).toHaveBeenCalledOnce()
-      expect(talkback.packets).toHaveLength(inside
-        ? 0
-        : 1)
-      expect(events.filter(({ kind }) => kind === 'plain-voice-summary')).toHaveLength(1)
-    })
+        expect(delegate.talkbackStarted).toHaveBeenCalledOnce()
+        expect(talkback.release).toHaveBeenCalledOnce()
+        expect(talkback.packets).toHaveLength(inside
+          ? 0
+          : 1)
+        expect(events.filter(({ kind }) => kind === 'plain-voice-summary')).toHaveLength(1)
+      })
+    }
 
     it('starts a talker of its own for each of two plain views of one engine, each written its own packets, and reaches talkbackStarted through a call of '
       + 'its own for a plain and a sealed view of one sensor', async () => {
@@ -4873,7 +4858,7 @@ describe('webRTCEngine', () => {
 
   // How a view ends at its own DTLS transport's close or failure, its own transport's or one an applied Reoffer added.
   describe('a plain view\'s end', () => {
-    it.each([
+    for (const { transport, outcome, paired, reoffered, state, talkback, warning } of [
       {
         outcome: 'raising no problem',
         paired: false,
@@ -4928,55 +4913,57 @@ describe('webRTCEngine', () => {
         transport: 'a sealed view\'s Reoffer-added transport',
         warning: 'had its DTLS transport failed. The session ends.',
       },
-    ])('ends a session once through the signaling class when $transport reads $state, $outcome', async ({ paired, reoffered, state, talkback, warning }) => {
-      const { problems, reporter } = heardProblems()
-      const events = captureDebugEvents()
-      const { ends, engine, offerRequest, peer } = await sending({ paired, reporter, talkback })
-      const { sessionIdentifier } = offerRequest
-      // Another engine's offered session, whose transport stands for the one a Reoffer adds.
-      const other = await offered()
-      const [own] = peer.dtlsTransports
-      const added = other.peer.dtlsTransports[0]
+    ]) {
+      it(`ends a session once through the signaling class when ${transport} reads ${state}, ${outcome}`, async () => {
+        const { problems, reporter } = heardProblems()
+        const events = captureDebugEvents()
+        const { ends, engine, offerRequest, peer } = await sending({ paired, reporter, talkback })
+        const { sessionIdentifier } = offerRequest
+        // Another engine's offered session, whose transport stands for the one a Reoffer adds.
+        const other = await offered()
+        const [own] = peer.dtlsTransports
+        const added = other.peer.dtlsTransports[0]
 
-      if (reoffered) {
-        const steps = await reofferSteps(peer)
+        if (reoffered) {
+          const steps = await reofferSteps(peer)
 
-        steps.local.mockImplementationOnce(async () => {
-          const listed = [...peer.dtlsTransports, added]
+          steps.local.mockImplementationOnce(async () => {
+            const listed = [...peer.dtlsTransports, added]
 
-          Object.defineProperty(peer, 'dtlsTransports', {
-            configurable: true,
-            get: () => listed,
+            Object.defineProperty(peer, 'dtlsTransports', {
+              configurable: true,
+              get: () => listed,
+            })
           })
-        })
-        await engine.reoffer(sessionIdentifier, {
-          sdpOffer: REOFFER_SDP,
-          options: { sframeEnabled: false },
-        })
-        scriptTransport(added, state)
-      } else {
-        accepted(peer)
-        peer.connectionStateChange.execute('connected')
-        scriptTransport(own, state)
+          await engine.reoffer(sessionIdentifier, {
+            sdpOffer: REOFFER_SDP,
+            options: { sframeEnabled: false },
+          })
+          scriptTransport(added, state)
+        } else {
+          accepted(peer)
+          peer.connectionStateChange.execute('connected')
+          scriptTransport(own, state)
 
-        if (state === 'failed') {
-          peer.connectionStateChange.execute('failed')
+          if (state === 'failed') {
+            peer.connectionStateChange.execute('failed')
+          }
         }
-      }
 
-      await settle()
+        await settle()
 
-      expect(ends).toHaveBeenCalledExactlyOnceWith(SENSOR_UUID, sessionIdentifier)
-      expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual((warning === undefined)
-        ? []
-        : [
-            ['view-failed', `WebRTC session ${sessionIdentifier} ${warning}`],
-          ])
-      expect(events.filter(({ kind }) => kind === 'viewer-closed').map(({ sentence }) => sentence)).toEqual((warning === undefined)
-        ? [`WebRTC session ${sessionIdentifier} ends, its viewer having closed its DTLS transport.`]
-        : [])
+        expect(ends).toHaveBeenCalledExactlyOnceWith(SENSOR_UUID, sessionIdentifier)
+        expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual((warning === undefined)
+          ? []
+          : [
+              ['view-failed', `WebRTC session ${sessionIdentifier} ${warning}`],
+            ])
+        expect(events.filter(({ kind }) => kind === 'viewer-closed').map(({ sentence }) => sentence)).toEqual((warning === undefined)
+          ? [`WebRTC session ${sessionIdentifier} ends, its viewer having closed its DTLS transport.`]
+          : [])
 
-      await other.end(other.offerRequest)
-    })
+        await other.end(other.offerRequest)
+      })
+    }
   })
 })

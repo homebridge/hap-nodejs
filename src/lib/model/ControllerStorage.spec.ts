@@ -1,8 +1,12 @@
 import type { ControllerIdentifier, ControllerServiceMap, SerializableController, StateChangeDelegate } from '../controller/index.js'
 
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { storedText } from '../../test-utils/storeFixtures.js'
 import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
 import { Bridge } from '../Bridge.js'
@@ -485,7 +489,7 @@ describe('ControllerStorage', () => {
           })),
         },
       })
-      onTestFinished(async () => {
+      afterRow(async () => {
         await accessory.destroy()
       })
 
@@ -497,7 +501,7 @@ describe('ControllerStorage', () => {
       })
     }
 
-    it.each([
+    for (const { what, removed, remover, username } of [
       {
         removed: 'b',
         remover: 'b',
@@ -510,35 +514,37 @@ describe('ControllerStorage', () => {
         username: 'AA:BB:CC:00:01:02',
         what: 'a controller restored before the restoring one',
       },
-    ])('restores every controller after $what removed inside a restore, and marks nothing for purge', async ({ removed, remover, username }) => {
-      const accessory = new Accessory('Test', uuid.generate(`controller-storage-removed-inside-${remover}`))
-      const controllers = new Map<string, HookedController>()
+    ]) {
+      it(`restores every controller after ${titleValue(what)} removed inside a restore, and marks nothing for purge`, async () => {
+        const accessory = new Accessory('Test', uuid.generate(`controller-storage-removed-inside-${remover}`))
+        const controllers = new Map<string, HookedController>()
 
-      for (const id of ['a', 'b', 'c', 'd']) {
-        controllers.set(id, new HookedController(id, () => {
-          if (id === remover) {
-            accessory.removeController(controllers.get(removed)!)
-          }
-        }))
-        accessory.configureController(controllers.get(id)!)
-      }
+        for (const id of ['a', 'b', 'c', 'd']) {
+          controllers.set(id, new HookedController(id, () => {
+            if (id === remover) {
+              accessory.removeController(controllers.get(removed)!)
+            }
+          }))
+          accessory.configureController(controllers.get(id)!)
+        }
 
-      await published(accessory, username, ['a', 'b', 'c', 'd'])
+        await published(accessory, username, ['a', 'b', 'c', 'd'])
 
-      // The removed controller reads the state its removal's reset left, and every other the state its restore took.
-      expect(['a', 'b', 'c', 'd'].map(id => controllers.get(id)!.state.first)).toEqual(['a', 'b', 'c', 'd'].map(id => (id === removed)
-        ? undefined
-        : id))
-      // @ts-expect-error: private access
-      expect(accessory.controllerStorage.trackedControllers).toEqual([])
-      // @ts-expect-error: private access
-      expect(accessory.controllerStorage.controllerData).toEqual(Object.fromEntries(['a', 'b', 'c', 'd'].filter(id => id !== removed).map(id => [
-        id,
-        {
-          data: { first: id },
-        },
-      ])))
-    })
+        // The removed controller reads the state its removal's reset left, and every other the state its restore took.
+        expect(['a', 'b', 'c', 'd'].map(id => controllers.get(id)!.state.first)).toEqual(['a', 'b', 'c', 'd'].map(id => (id === removed)
+          ? undefined
+          : id))
+        // @ts-expect-error: private access
+        expect(accessory.controllerStorage.trackedControllers).toEqual([])
+        // @ts-expect-error: private access
+        expect(accessory.controllerStorage.controllerData).toEqual(Object.fromEntries(['a', 'b', 'c', 'd'].filter(id => id !== removed).map(id => [
+          id,
+          {
+            data: { first: id },
+          },
+        ])))
+      })
+    }
 
     it('restores at once a controller configured inside another\'s restore and counts it among the restored, its data unmarked', async () => {
       const accessory = new Accessory('Test', uuid.generate('controller-storage-configured-inside'))

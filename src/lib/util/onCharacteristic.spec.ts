@@ -1,6 +1,8 @@
 import type { CharacteristicChange, CharacteristicGetCallback, CharacteristicSetCallback } from '../Characteristic.js'
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, it } from 'node:test'
+
+import { expect, vi } from 'vitest'
 
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { onCharacteristic } from './onCharacteristic.js'

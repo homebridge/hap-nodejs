@@ -1,7 +1,8 @@
 import { Buffer } from 'node:buffer'
 import { createHash, randomBytes } from 'node:crypto'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
@@ -348,7 +349,7 @@ describe('NFCAccessManagement', () => {
     })
 
     // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
-    it.each<[string, (value: string) => string]>([
+    for (const [how, rewritten] of [
       [
         'without its padding',
         value => value.replace(/=+$/, ''),
@@ -361,23 +362,25 @@ describe('NFCAccessManagement', () => {
         'behind a space',
         value => ` ${value}`,
       ],
-    ])('should answer a reader key add in base64 %s with nothing, storing nothing, telling nothing and logging nothing', async (_, rewritten) => {
-      const management = new NFCAccessManagement()
-      const listener = vi.fn()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      management.on(NFCAccessManagementEvent.STATE_UPDATED, listener)
+    ] as [string, (value: string) => string][]) {
+      it(`should answer a reader key add in base64 ${how} with nothing, storing nothing, telling nothing and logging nothing`, async () => {
+        const management = new NFCAccessManagement()
+        const listener = vi.fn()
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        management.on(NFCAccessManagementEvent.STATE_UPDATED, listener)
 
-      try {
-        expect(await write(management, rewritten(addReaderKey()))).toBe('')
-        fakeTime.runAll()
-        expect([
-          management.getState().readerKey,
-          listener.mock.calls,
-          warn.mock.calls,
-        ]).toEqual([undefined, [], []])
-      } finally {
-        warn.mockRestore()
-      }
-    })
+        try {
+          expect(await write(management, rewritten(addReaderKey()))).toBe('')
+          fakeTime.runAll()
+          expect([
+            management.getState().readerKey,
+            listener.mock.calls,
+            warn.mock.calls,
+          ]).toEqual([undefined, [], []])
+        } finally {
+          warn.mockRestore()
+        }
+      })
+    }
   })
 })

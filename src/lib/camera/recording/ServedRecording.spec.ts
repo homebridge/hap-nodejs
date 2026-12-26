@@ -6,8 +6,9 @@ import type { ServedFragment, ServedRecording } from './ServedRecording.js'
 
 import { Buffer } from 'node:buffer'
 import { getEventListeners } from 'node:events'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { captureDebugEvents } from '../../../test-utils/engineDebug.js'
@@ -1510,33 +1511,35 @@ describe('servedRecording', () => {
       })
     }
 
-    it.each([2, 3, 4])('gives the recordings of each of %i sensors the offset of its place times a millisecond over the number recorded, which the first '
-      + 'stamp adds to its whole millisecond, and reads a time a whole number of milliseconds on from a stamp, 64 nanoseconds before it or 700 after, as '
-      + 'that stamp\'s sensor', (count) => {
-      const sensors = sensorsOf(count)
-      const feed = new ServedRecordings({
-        reporter: detachedReporter(),
-        sensors,
-      })
-      const recordings = recordingsOf(feed, sensors, 1)
-      const offsets = sensors.map((_, index) => (BigInt(index) << 32n) / (1000n * BigInt(count)))
+    for (const count of [2, 3, 4]) {
+      it(`gives the recordings of each of ${count} sensors the offset of its place times a millisecond over the number recorded, which the first `
+        + 'stamp adds to its whole millisecond, and reads a time a whole number of milliseconds on from a stamp, 64 nanoseconds before it or 700 after, as '
+        + 'that stamp\'s sensor', () => {
+        const sensors = sensorsOf(count)
+        const feed = new ServedRecordings({
+          reporter: detachedReporter(),
+          sensors,
+        })
+        const recordings = recordingsOf(feed, sensors, 1)
+        const offsets = sensors.map((_, index) => (BigInt(index) << 32n) / (1000n * BigInt(count)))
 
-      expect(recordings.map(({ offset }) => offset)).toEqual(offsets)
-      expect(recordings.map(recording => recording.fragment(0)!.place)).toEqual(offsets.map(offset => ntpTime(WALL_CLOCK) + offset))
+        expect(recordings.map(({ offset }) => offset)).toEqual(offsets)
+        expect(recordings.map(recording => recording.fragment(0)!.place)).toEqual(offsets.map(offset => ntpTime(WALL_CLOCK) + offset))
 
-      for (const [index, recording] of recordings.entries()) {
-        const stamp = recording.fragment(0)!.place
+        for (const [index, recording] of recordings.entries()) {
+          const stamp = recording.fragment(0)!.place
 
-        for (const step of [0, 4669, 298669]) {
-          for (const stray of [
-            -nanoseconds(64),
-            nanoseconds(700),
-          ]) {
-            expect(feed.sensorAt(BigInt.asUintN(64, stamp + milliseconds(step) + stray))).toBe(sensors[index])
+          for (const step of [0, 4669, 298669]) {
+            for (const stray of [
+              -nanoseconds(64),
+              nanoseconds(700),
+            ]) {
+              expect(feed.sensorAt(BigInt.asUintN(64, stamp + milliseconds(step) + stray))).toBe(sensors[index])
+            }
           }
         }
-      }
-    })
+      })
+    }
 
     it('finds a verdict\'s and a Start\'s fragment among the recordings of the sensor its time names, on two streams that cut on the same instants every '
       + '4666.667 milliseconds, each hub time standing on whole milliseconds from its recording\'s first stamp, 64 nanoseconds before it, as the hubs\' do', () => {

@@ -1,8 +1,10 @@
 import type { TrackFixture } from '../../../test-utils/mp4Fixtures.js'
 
 import { Buffer } from 'node:buffer'
+import { performance } from 'node:perf_hooks'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import {
   box,
@@ -26,6 +28,9 @@ const NO_VIDEO_TRACK = 'The recording yielded an initialization segment with no 
 const UNREADABLE = 'The recording yielded a packet whose boxes cannot be read.'
 const UNTIMEABLE = 'The recording yielded a media fragment with no decode time for its video track.'
 
+// The longest one call of the writer may take, in milliseconds.
+const CALL_LIMIT = 2000
+
 // A writer that has read an initialization segment of the tracks given.
 function initialized(...tracks: TrackFixture[]): ProducerReferenceTimeWriter {
   const writer = new ProducerReferenceTimeWriter()
@@ -33,6 +38,21 @@ function initialized(...tracks: TrackFixture[]): ProducerReferenceTimeWriter {
   writer.write(initializationSegment(...tracks), WALL_CLOCK)
 
   return writer
+}
+
+/* Answers what a call of the writer answered, and fails the row where the call ran past its limit. The limit is held here because Node's runner applies a row's own
+ * only while the row awaits, and a row that calls the writer awaits nothing. The packet is built before the call, whose time is then the writer's alone.
+ */
+function withinLimit<T>(call: () => T): T {
+  const start = performance.now()
+  const answer = call()
+  const taken = performance.now() - start
+
+  if (taken > CALL_LIMIT) {
+    throw new Error(`The writer's call took ${Math.round(taken)} ms, and its limit is ${CALL_LIMIT} ms.`)
+  }
+
+  return answer
 }
 
 // The fields of the box written at an offset of a packet.
@@ -208,7 +228,7 @@ describe('producerReferenceTimeWriter', () => {
   })
 
   describe('the clock', () => {
-    it.each([
+    for (const [how, wallClock, track, decodeTimes, boxes] of [
       [
         'at whole seconds',
         '2026-11-12T00:00:00.000Z',
@@ -244,15 +264,17 @@ describe('producerReferenceTimeWriter', () => {
         [1n, 3001n],
         ['00000020707266740100001800000001ee9f800000c49ba50000000000000001', '00000020707266740100001800000001ee9f8000094d242e0000000000000bb9'],
       ],
-    ] as const)('writes the clock %s', (_name, wallClock, track, decodeTimes, boxes) => {
-      const writer = initialized(track)
-      const start = Date.parse(wallClock)
+    ] as const) {
+      it(`writes the clock ${how}`, () => {
+        const writer = initialized(track)
+        const start = Date.parse(wallClock)
 
-      // Every later fragment is written at a later wall clock, which the box never reads.
-      const written = decodeTimes.map((decodeTime, index) => writer.write(mediaFragment({ decodeTime, trackId: track.id }), start + index * 7000))
+        // Every later fragment is written at a later wall clock, which the box never reads.
+        const written = decodeTimes.map((decodeTime, index) => writer.write(mediaFragment({ decodeTime, trackId: track.id }), start + index * 7000))
 
-      expect(written.map(packet => packet.subarray(0, 32).toString('hex'))).toEqual(boxes)
-    })
+        expect(written.map(packet => packet.subarray(0, 32).toString('hex'))).toEqual(boxes)
+      })
+    }
   })
 
   describe('readings', () => {
@@ -344,12 +366,13 @@ describe('producerReferenceTimeWriter', () => {
           timescale: 16000,
         })),
       ]
-      const { initialization } = new ProducerReferenceTimeWriter().writePacket(initializationSegment(...tracks), WALL_CLOCK)
+      const segment = initializationSegment(...tracks)
+      const { initialization } = withinLimit(() => new ProducerReferenceTimeWriter().writePacket(segment, WALL_CLOCK))
 
       expect(initialization?.sampleEntries.size).toBe(6001)
       expect(Array.from(initialization!.sampleEntries.keys())).toEqual(tracks.map(({ id }) => id))
       expect(initialization?.sampleEntries.get(6001)).toEqual({ codec: 'mp4a.40.2', type: 'mp4a' })
-    }, 2000)
+    })
 
     it('keys an identifier an mp4a track and a later Opus track share with the mp4a track\'s entry', () => {
       const tracks: TrackFixture[] = [

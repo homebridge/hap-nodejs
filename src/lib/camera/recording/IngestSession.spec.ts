@@ -9,12 +9,14 @@ import { getEventListeners } from 'node:events'
 import http2 from 'node:http2'
 import net from 'node:net'
 import process from 'node:process'
+import { describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { INGEST_CERTIFICATES, MockIngestServer } from '../../../test-utils/MockIngestServer.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
+import { waitFor } from '../../../test-utils/runner/waitFor.js'
 import { CMAFError } from '../capabilities/cameraBuffer.js'
 import { IngestError, IngestSession } from './IngestSession.js'
 
@@ -160,7 +162,7 @@ describe('ingestSession', () => {
       await session.put('clip/first.m4s', SEGMENT_TYPE, BODY)
       await session.put('clip/second.m4s', SEGMENT_TYPE, BODY)
 
-      await vi.waitFor(() => expect(mock.requests).toHaveLength(2))
+      await waitFor(() => expect(mock.requests).toHaveLength(2))
       expect(mock.requests.map(request => request.path)).toEqual(['/point/clip/first.m4s', '/point/clip/second.m4s'])
     })
 
@@ -290,7 +292,7 @@ describe('ingestSession', () => {
   })
 
   describe('answers', () => {
-    it.each([
+    for (const [status, cmafError] of [
       [400, CMAFError.HTTP_BAD_REQUEST],
       [401, CMAFError.HTTP_INVALID_TOKEN],
       [403, CMAFError.HTTP_BLOCKED],
@@ -303,20 +305,22 @@ describe('ingestSession', () => {
       [503, CMAFError.HTTP_SERVICE_UNAVAILABLE],
       [504, CMAFError.HTTP_SERVICE_UNAVAILABLE],
       [599, CMAFError.HTTP_INTERNAL_SERVER_ERROR],
-    ])('maps an answer of %i to CMAF error %i', async (status, cmafError) => {
-      await using mock = await MockIngestServer.start({
-        answer: () => ({ status }),
+    ]) {
+      it(`maps an answer of ${status} to CMAF error ${cmafError}`, async () => {
+        await using mock = await MockIngestServer.start({
+          answer: () => ({ status }),
+        })
+        await using session = await IngestSession.open(sessionOptions(mock.url))
+
+        await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
+
+        const error = await rejectionOf(session.finish())
+
+        expect(error).toBeInstanceOf(IngestError)
+        expect((error as IngestError).cmafError).toBe(cmafError)
+        expect((error as IngestError).status).toBe(status)
       })
-      await using session = await IngestSession.open(sessionOptions(mock.url))
-
-      await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
-
-      const error = await rejectionOf(session.finish())
-
-      expect(error).toBeInstanceOf(IngestError)
-      expect((error as IngestError).cmafError).toBe(cmafError)
-      expect((error as IngestError).status).toBe(status)
-    })
+    }
 
     it('never follows a redirect', async () => {
       await using elsewhere = await MockIngestServer.start()
@@ -370,7 +374,7 @@ describe('ingestSession', () => {
       await using session = await IngestSession.open(sessionOptions(mock.url))
 
       await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
-      await vi.waitFor(() => expect(mock.requests).toHaveLength(1))
+      await waitFor(() => expect(mock.requests).toHaveLength(1))
       mock.goaway()
 
       const error = await rejectionOf(session.finish())
@@ -388,7 +392,7 @@ describe('ingestSession', () => {
       mock.goaway()
 
       // The mock keeps its side of a session the client closed, and the client's held failure is what says the GOAWAY arrived.
-      await vi.waitFor(() => {
+      await waitFor(() => {
         // @ts-expect-error: private access
         expect(session.failure).toBeDefined()
       })
@@ -408,9 +412,9 @@ describe('ingestSession', () => {
 
       const object = await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
 
-      await vi.waitFor(() => expect(mock.requests).toHaveLength(1))
+      await waitFor(() => expect(mock.requests).toHaveLength(1))
       mock.goaway()
-      await vi.waitFor(() => {
+      await waitFor(() => {
         // @ts-expect-error: private access
         expect(session.failure).toBeDefined()
       })
@@ -453,17 +457,19 @@ describe('ingestSession', () => {
       expect(mock.requests.map(request => request.path)).toEqual(['/point/clip/first.m4s'])
     })
 
-    it.each([201, 208])('answers an object the publishing point answered %i with that status', async (status) => {
-      await using mock = await MockIngestServer.start({
-        answer: () => ({ status }),
+    for (const status of [201, 208]) {
+      it(`answers an object the publishing point answered ${status} with that status`, async () => {
+        await using mock = await MockIngestServer.start({
+          answer: () => ({ status }),
+        })
+        await using session = await IngestSession.open(sessionOptions(mock.url))
+
+        const object = await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
+
+        await expect(object.answer).resolves.toBe(status)
+        await session.finish()
       })
-      await using session = await IngestSession.open(sessionOptions(mock.url))
-
-      const object = await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
-
-      await expect(object.answer).resolves.toBe(status)
-      await session.finish()
-    })
+    }
 
     it('answers none for an object held when the session fails and for the object that failed it, rejecting nothing unhandled', async () => {
       const unhandled: unknown[] = []
@@ -495,7 +501,7 @@ describe('ingestSession', () => {
         const disposed = await IngestSession.open(sessionOptions(held.url))
 
         await disposed.put(PLAYLIST, PLAYLIST_TYPE, BODY)
-        await vi.waitFor(() => expect(held.requests).toHaveLength(1))
+        await waitFor(() => expect(held.requests).toHaveLength(1))
         await disposed[Symbol.asyncDispose]()
         await delay(50)
       } finally {
@@ -687,9 +693,11 @@ describe('ingestSession', () => {
   })
 
   describe('refusals and disposal', () => {
-    it.each(Object.entries(REFUSED_OPTIONS))('refuses %s', async (_name, overrides) => {
-      await expect(IngestSession.open(sessionOptions('https://localhost/point/', overrides))).rejects.toThrow(TypeError)
-    })
+    for (const [what, overrides] of Object.entries(REFUSED_OPTIONS)) {
+      it(`refuses ${what}`, async () => {
+        await expect(IngestSession.open(sessionOptions('https://localhost/point/', overrides))).rejects.toThrow(TypeError)
+      })
+    }
 
     it('refuses an object path that leaves the publishing point, and any object once finishing', async () => {
       await using mock = await MockIngestServer.start()
@@ -711,9 +719,9 @@ describe('ingestSession', () => {
 
       await session.put(PLAYLIST, PLAYLIST_TYPE, BODY)
       await session.finish()
-      await vi.waitFor(() => expect(mock.openSessions).toBe(1))
+      await waitFor(() => expect(mock.openSessions).toBe(1))
       await session[Symbol.asyncDispose]()
-      await vi.waitFor(() => expect(mock.openSessions).toBe(0))
+      await waitFor(() => expect(mock.openSessions).toBe(0))
       await expect(session[Symbol.asyncDispose]()).resolves.toBeUndefined()
     })
 

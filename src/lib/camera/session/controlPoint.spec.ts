@@ -2,8 +2,9 @@ import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { DebugWriter } from '../diagnostics/CameraReporter.js'
 
 import { Buffer } from 'node:buffer'
+import { beforeEach, describe, it } from 'node:test'
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { hubWrite, unreadableWriteSentence } from '../../../test-utils/hubWrite.js'

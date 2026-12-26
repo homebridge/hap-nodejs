@@ -26,8 +26,9 @@ import type {
 
 import { Buffer } from 'node:buffer'
 import { getEventListeners } from 'node:events'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import * as hap from '../../index.js'
 import {
@@ -48,7 +49,9 @@ import {
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
 import { detachedReporter, problemsOf } from '../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
+import { decoder } from '../../test-utils/shims/webrtcCodec.js'
 import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
 import { Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
 import { CameraController, CameraControllerEvents, DoorbellController } from '../controller/index.js'
@@ -82,7 +85,6 @@ import {
   WebRTCStreamingCommand,
   WebRTCStreamingStatus,
 } from './capabilities/webrtc.js'
-import * as webrtc from './capabilities/webrtc.js'
 import { ConnectionSessions } from './session/ConnectionSessions.js'
 import { StreamingEnabledSwitch } from './session/StreamingEnabledSwitch.js'
 import { TierTable } from './TierTable.js'
@@ -361,20 +363,22 @@ describe('webRTCStreamManagement', () => {
       expect((error as TypeError).message).toBe('The WebRTC stream management takes a sensor UUID, but "not-a-uuid" is not one.')
     })
 
-    it.each([
+    for (const { count, tiers } of [
       { count: 0, tiers: [] },
       {
         count: 2,
         tiers: [AUDIO_TIERS.tiers[0], AUDIO_TIERS.tiers[0]],
       },
-    ])('refuses $count audio stream tiers with a type error naming the rule', ({ count, tiers }) => {
-      const error = constructionError({
-        audioStreamTiers: { ...AUDIO_TIERS, tiers },
-      })
+    ]) {
+      it(`refuses ${count} audio stream tiers with a type error naming the rule`, () => {
+        const error = constructionError({
+          audioStreamTiers: { ...AUDIO_TIERS, tiers },
+        })
 
-      expect(error).toBeInstanceOf(TypeError)
-      expect((error as TypeError).message).toBe(`The WebRTC stream management takes exactly one audio stream tier, but ${count} were supplied.`)
-    })
+        expect(error).toBeInstanceOf(TypeError)
+        expect((error as TypeError).message).toBe(`The WebRTC stream management takes exactly one audio stream tier, but ${count} were supplied.`)
+      })
+    }
 
     it('refuses stream tiers their characteristic cannot encode with a type error carrying the encoder\'s error', () => {
       const error = constructionError({
@@ -952,8 +956,8 @@ describe('webRTCStreamManagement', () => {
 
     it('hands the engine the very receive keys it decoded and holds none of them, zeroing none at the session\'s end and leaving the engine\'s keys '
       + 'untouched', async () => {
-      // The decoder is spied before the harness, because the class takes it when it wires its control points. The row reads the keys it decoded.
-      const decode = vi.spyOn(webrtc, 'decodeWebRTCUpdateSessionRequest')
+      // The class decodes each Update Session write through this decoder, and the row reads the keys it decoded.
+      const decode = vi.spyOn(decoder, 'decodeWebRTCUpdateSessionRequest')
       const { engine, management, service } = harness()
       const connection = buildEmitterConnection()
       const offerKey = {
@@ -1004,9 +1008,8 @@ describe('webRTCStreamManagement', () => {
     })
 
     it('zeroes the decoded receive keys of an update session answered busy or unknown at once, without calling the delegate', async () => {
-      // No engine call carries these keys, which is why the row reads them from the decoder, spied before the harness because the class takes the decoder when it
-      // wires its control points.
-      const decode = vi.spyOn(webrtc, 'decodeWebRTCUpdateSessionRequest')
+      // No engine call carries these keys, which is why the row reads them from the decoder the class decodes each Update Session write through.
+      const decode = vi.spyOn(decoder, 'decodeWebRTCUpdateSessionRequest')
       const { engine, service } = harness()
       const connection = buildEmitterConnection()
       const offered = sessionOf(await solicit(service, connection))
@@ -1028,8 +1031,8 @@ describe('webRTCStreamManagement', () => {
     })
 
     it('answers unknown session identifier to every command another connection writes naming a session, reaching no delegate method for it', async () => {
-      // The decoder is spied before the harness, because the class takes it when it wires its control points. The row reads the keys it decoded.
-      const decode = vi.spyOn(webrtc, 'decodeWebRTCUpdateSessionRequest')
+      // The class decodes each Update Session write through this decoder, and the row reads the keys it decoded.
+      const decode = vi.spyOn(decoder, 'decodeWebRTCUpdateSessionRequest')
       const { engine, service } = harness()
       const opener = buildEmitterConnection()
       const other = buildEmitterConnection()
@@ -1086,8 +1089,8 @@ describe('webRTCStreamManagement', () => {
 
     it('takes a plain view\'s every command on a paired connection, and answers a paired view\'s from an unpaired connection with unknown session '
       + 'identifier, reaching no engine method', async () => {
-      // The decoder is spied before the harness, because the class takes it when it wires its control points. The row reads the keys it decoded.
-      const decode = vi.spyOn(webrtc, 'decodeWebRTCUpdateSessionRequest')
+      // The class decodes each Update Session write through this decoder, and the row reads the keys it decoded.
+      const decode = vi.spyOn(decoder, 'decodeWebRTCUpdateSessionRequest')
       const { engine, service } = harness()
       const unpaired = buildEmitterConnection('IPv6', { paired: false })
       const paired = buildEmitterConnection()
@@ -1681,24 +1684,25 @@ describe('webRTCStreamManagement', () => {
       ],
     ]
 
-    it.each(PENDING_CALLS)('logs no failure of %s for a call the library cut by ending its session at a destroy, the engine rejecting it as the session '
-      + 'ends', async (call, pending) => {
-      const driven = harness()
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const { command } = await pending(driven, buildEmitterConnection())
+    for (const [call, pending] of PENDING_CALLS) {
+      it(`logs no failure of ${call} for a call the library cut by ending its session at a destroy, the engine rejecting it as the session ends`, async () => {
+        const driven = harness()
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        const { command } = await pending(driven, buildEmitterConnection())
 
-      await settle()
+        await settle()
 
-      expect(driven.engine[call]).toHaveBeenCalledOnce()
+        expect(driven.engine[call]).toHaveBeenCalledOnce()
 
-      await driven.management.destroy()
-      await command
-      await settle()
+        await driven.management.destroy()
+        await command
+        await settle()
 
-      expect(error.mock.calls.filter(([line]) => String(line).startsWith('The WebRTC engine failed to'))).toEqual([])
-      expect(driven.engine.endSession).toHaveBeenCalledOnce()
-      expect(unhandled).toEqual([])
-    })
+        expect(error.mock.calls.filter(([line]) => String(line).startsWith('The WebRTC engine failed to'))).toEqual([])
+        expect(driven.engine.endSession).toHaveBeenCalledOnce()
+        expect(unhandled).toEqual([])
+      })
+    }
 
     it('logs a rejected teardown once and still ends the session', async () => {
       const { engine, service } = harness()
@@ -1969,7 +1973,7 @@ describe('webRTCStreamManagement', () => {
       ])
     })
 
-    it.each([
+    for (const { site, kind, raise } of [
       {
         kind: 'view-failed',
         // An offered session whose answer never arrives, ended at the offer's expiry.
@@ -1997,22 +2001,24 @@ describe('webRTCStreamManagement', () => {
         },
         site: 'an engine call cut at its bound',
       },
-    ])('raises one problem of its kind at the level warning naming the sensor and the session for $site', async ({ kind, raise }) => {
-      const { problems, reporter } = problemsOf()
-      const sessionIdentifier = await raise(harness({ reporter }))
+    ]) {
+      it(`raises one problem of its kind at the level warning naming the sensor and the session for ${site}`, async () => {
+        const { problems, reporter } = problemsOf()
+        const sessionIdentifier = await raise(harness({ reporter }))
 
-      // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-      expect(problems).toEqual([
-        {
-          accessoryUUID: expect.any(String),
-          kind,
-          level: 'warning',
-          sensorUUID: SENSOR_UUID.toLowerCase(),
-          sentence: expect.any(String),
-          sessionIdentifier,
-        },
-      ])
-    })
+        // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
+        expect(problems).toEqual([
+          {
+            accessoryUUID: expect.any(String),
+            kind,
+            level: 'warning',
+            sensorUUID: SENSOR_UUID.toLowerCase(),
+            sentence: expect.any(String),
+            sessionIdentifier,
+          },
+        ])
+      })
+    }
   })
 
   describe('camera controller wiring', () => {
@@ -3459,7 +3465,7 @@ describe('webRTCStreamManagement', () => {
         const log: unknown[] = []
 
         accessory.configureController(camera)
-        onTestFinished(async () => {
+        afterRow(async () => {
           await accessory.destroy()
         })
         await accessory.publish({

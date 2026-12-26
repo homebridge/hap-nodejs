@@ -13,8 +13,9 @@ import type {
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   bufferCamera,
@@ -32,6 +33,7 @@ import {
 } from '../test-utils/cameraFixtures.js'
 import { CertificateAuthority } from '../test-utils/certificateAuthority.js'
 import { fakeTime } from '../test-utils/clock/fakeTime.js'
+import { afterRow } from '../test-utils/runner/afterRow.js'
 import { deferred, settle } from '../test-utils/settle.js'
 import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from './Accessory.js'
 import { Bridge } from './Bridge.js'
@@ -92,7 +94,7 @@ function username(): string {
 
 // Publishes an accessory through the advertiser the suite mocks, and destroys it as the row ends.
 async function publish(target: Accessory, name: string): Promise<void> {
-  onTestFinished(async () => {
+  afterRow(async () => {
     await target.destroy()
   })
 
@@ -300,35 +302,39 @@ describe('Accessory.replaceController', () => {
       }
     }
 
-    it.each([
+    for (const [form, topology] of [
       ['legacy', 'alone'],
       ['legacy', 'bridged'],
       ['modern', 'alone'],
       ['modern', 'bridged'],
-    ] as const)('keeps the pairing, every service and its instance ID and the settings of a %s camera %s', async (form, topology) => {
-      const { accessory, host, numbers, pairings, replacement } = await replaced(form, topology, async () => undefined)
+    ] as const) {
+      it(`keeps the pairing, every service and its instance ID and the settings of a ${form} camera ${topology}`, async () => {
+        const { accessory, host, numbers, pairings, replacement } = await replaced(form, topology, async () => undefined)
 
-      expect(standingOf(accessory)).toBe(replacement)
-      expect(numbersOf(accessory)).toEqual(numbers)
-      expect(Object.keys(host._accessoryInfo!.pairedClients)).toEqual(pairings)
-      expect([replacement.serialize()!.operatingMode?.homeKitCameraActive, homeKitCameraActiveOf(accessory).value]).toEqual([
-        false,
-        Characteristic.HomeKitCameraActive.OFF,
-      ])
-    })
-
-    it.each(['alone', 'bridged'] as const)('keeps the zones, the mutes and the upload credential of a modern camera %s', async (topology) => {
-      const { accessory, name, replacement } = await replaced('modern', topology, async (target, camera) => {
-        await target.getService(Service.CameraMotionZones)!.getCharacteristic(Characteristic.CameraZones).handleSetRequest(DRAWN, buildEmitterConnection())
-        camera.setMicrophoneMuted(true)
+        expect(standingOf(accessory)).toBe(replacement)
+        expect(numbersOf(accessory)).toEqual(numbers)
+        expect(Object.keys(host._accessoryInfo!.pairedClients)).toEqual(pairings)
+        expect([replacement.serialize()!.operatingMode?.homeKitCameraActive, homeKitCameraActiveOf(accessory).value]).toEqual([
+          false,
+          Characteristic.HomeKitCameraActive.OFF,
+        ])
       })
-      const state = replacement.serialize()!
+    }
 
-      expect([state.microphoneMuted, accessory.getService(Service.Microphone)!.getCharacteristic(Characteristic.Mute).value]).toEqual([true, true])
-      expect(accessory.getService(Service.CameraMotionZones)!.getCharacteristic(Characteristic.CameraZones).value).toBe(DRAWN)
-      expect(Object.values(state.motionZonesManagements!).map(({ zones }) => zones)).toContain(DRAWN)
-      expect(RecordingProvisioning.load(name, accessory.UUID)?.cameraKey?.keyNumber).toBe(7n)
-    })
+    for (const topology of ['alone', 'bridged'] as const) {
+      it(`keeps the zones, the mutes and the upload credential of a modern camera ${topology}`, async () => {
+        const { accessory, name, replacement } = await replaced('modern', topology, async (target, camera) => {
+          await target.getService(Service.CameraMotionZones)!.getCharacteristic(Characteristic.CameraZones).handleSetRequest(DRAWN, buildEmitterConnection())
+          camera.setMicrophoneMuted(true)
+        })
+        const state = replacement.serialize()!
+
+        expect([state.microphoneMuted, accessory.getService(Service.Microphone)!.getCharacteristic(Characteristic.Mute).value]).toEqual([true, true])
+        expect(accessory.getService(Service.CameraMotionZones)!.getCharacteristic(Characteristic.CameraZones).value).toBe(DRAWN)
+        expect(Object.values(state.motionZonesManagements!).map(({ zones }) => zones)).toContain(DRAWN)
+        expect(RecordingProvisioning.load(name, accessory.UUID)?.cameraKey?.keyNumber).toBe(7n)
+      })
+    }
 
     it('restores the stored state at the publish of a camera replaced before its accessory\'s first publish', async () => {
       const name = username()
@@ -386,61 +392,65 @@ describe('Accessory.replaceController', () => {
       expect(standingOf(accessory)).toBe(again)
     })
 
-    it.each(['alone', 'bridged'] as const)('keeps the Camera Capabilities service of a modern camera %s replaced by a legacy camera at its instance ID, '
-      + 'listing no video sensors, and drops every other service of the block', async (topology) => {
-      const { accessory, host } = hosted(topology)
-      const first = modern()
+    for (const topology of ['alone', 'bridged'] as const) {
+      it(`keeps the Camera Capabilities service of a modern camera ${topology} replaced by a legacy camera at its instance ID, `
+        + 'listing no video sensors, and drops every other service of the block', async () => {
+        const { accessory, host } = hosted(topology)
+        const first = modern()
 
-      accessory.configureController(first.camera)
-      await publish(host, username())
+        accessory.configureController(first.camera)
+        await publish(host, username())
 
-      const advertised = accessory.getService(Service.CameraCapabilities)!
-      const number = advertised.iid
-      const replacement = legacy()
+        const advertised = accessory.getService(Service.CameraCapabilities)!
+        const number = advertised.iid
+        const replacement = legacy()
 
-      expect(capabilityKeysOf(accessory).length).toBeGreaterThan(1)
+        expect(capabilityKeysOf(accessory).length).toBeGreaterThan(1)
 
-      accessory.replaceController(first.camera, replacement)
-      await settle()
+        accessory.replaceController(first.camera, replacement)
+        await settle()
 
-      const kept = accessory.getService(Service.CameraCapabilities)
+        const kept = accessory.getService(Service.CameraCapabilities)
 
-      expect(standingOf(accessory)).toBe(replacement)
-      expect(capabilityKeysOf(accessory)).toEqual(['cameraCapabilities:cameraCapabilities'])
-      expect(kept).toBe(advertised)
-      expect(kept?.iid).toBe(number)
-      expect(Buffer.from(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value as string, 'base64').toString('hex')).toBe('0101010200')
-      expect(accessory.getService(Service.CameraGlobalOperatingMode)).toBeUndefined()
-    })
+        expect(standingOf(accessory)).toBe(replacement)
+        expect(capabilityKeysOf(accessory)).toEqual(['cameraCapabilities:cameraCapabilities'])
+        expect(kept).toBe(advertised)
+        expect(kept?.iid).toBe(number)
+        expect(Buffer.from(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value as string, 'base64').toString('hex')).toBe('0101010200')
+        expect(accessory.getService(Service.CameraGlobalOperatingMode)).toBeUndefined()
+      })
+    }
 
-    it.each(['alone', 'bridged'] as const)('adopts the kept Camera Capabilities service at its instance ID for a modern camera %s replacing a legacy camera '
-      + 'that replaced a modern one, listing its video sensors again', async (topology) => {
-      const { accessory, host } = hosted(topology)
-      const first = modern()
+    for (const topology of ['alone', 'bridged'] as const) {
+      it(`adopts the kept Camera Capabilities service at its instance ID for a modern camera ${topology} replacing a legacy camera `
+        + 'that replaced a modern one, listing its video sensors again', async () => {
+        const { accessory, host } = hosted(topology)
+        const first = modern()
 
-      accessory.configureController(first.camera)
-      await publish(host, username())
+        accessory.configureController(first.camera)
+        await publish(host, username())
 
-      const advertised = accessory.getService(Service.CameraCapabilities)!
-      const number = advertised.iid
-      const value = advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value
-      const returned = legacy()
-      const back = modern()
+        const advertised = accessory.getService(Service.CameraCapabilities)!
+        const number = advertised.iid
+        const value = advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value
+        const returned = legacy()
+        const back = modern()
 
-      accessory.replaceController(first.camera, returned)
-      await settle()
+        accessory.replaceController(first.camera, returned)
+        await settle()
 
-      expect(attempt(() => accessory.replaceController(returned, back.camera))).toBeUndefined()
-      await settle()
+        expect(attempt(() => accessory.replaceController(returned, back.camera))).toBeUndefined()
+        await settle()
 
-      const adopted = accessory.getService(Service.CameraCapabilities)
+        const adopted = accessory.getService(Service.CameraCapabilities)
 
-      expect(standingOf(accessory)).toBe(back.camera)
-      expect(capabilityKeysOf(accessory).length).toBeGreaterThan(1)
-      expect(adopted).toBe(advertised)
-      expect(adopted?.iid).toBe(number)
-      expect(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value).toBe(value)
-    })
+        expect(standingOf(accessory)).toBe(back.camera)
+        expect(capabilityKeysOf(accessory).length).toBeGreaterThan(1)
+        expect(adopted).toBe(advertised)
+        expect(adopted?.iid).toBe(number)
+        expect(advertised.getCharacteristic(Characteristic.CameraCapabilitiesData).value).toBe(value)
+      })
+    }
   })
 
   describe('what a replacement ends', () => {
@@ -509,7 +519,7 @@ describe('Accessory.replaceController', () => {
   })
 
   describe('the configuration number', () => {
-    it.each([
+    for (const [what, change, raised] of [
       ['the same options', {}, 0],
       [
         'a changed tier',
@@ -530,32 +540,34 @@ describe('Accessory.replaceController', () => {
         },
         0,
       ],
-    ] as const)('moves as a restart would at %s, once at the next configuration pass, alone and through a bridge', async (_, change, raised) => {
-      // A faked clock runs each pass the accessory debounces, which is why every accessory of the row is built under it.
-      fakeTime.install({
-        fake: ['setTimeout'],
-      })
+    ] as const) {
+      it(`moves as a restart would at ${what}, once at the next configuration pass, alone and through a bridge`, async () => {
+        // A faked clock runs each pass the accessory debounces, which is why every accessory of the row is built under it.
+        fakeTime.install({
+          fake: ['setTimeout'],
+        })
 
-      try {
-        for (const topology of ['alone', 'bridged'] as const) {
-          const { accessory, host } = hosted(topology)
-          const first = modern({ occupancy: false })
+        try {
+          for (const topology of ['alone', 'bridged'] as const) {
+            const { accessory, host } = hosted(topology)
+            const first = modern({ occupancy: false })
 
-          accessory.configureController(first.camera)
-          await publish(host, username())
-          await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
+            accessory.configureController(first.camera)
+            await publish(host, username())
+            await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
 
-          const number = host._accessoryInfo!.getConfigVersion()
+            const number = host._accessoryInfo!.getConfigVersion()
 
-          accessory.replaceController(first.camera, modern({ occupancy: false, ...change }).camera)
-          await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
+            accessory.replaceController(first.camera, modern({ occupancy: false, ...change }).camera)
+            await fakeTime.advanceAsync(CONFIGURATION_PASS_WAIT)
 
-          expect(host._accessoryInfo!.getConfigVersion() - number).toBe(raised)
+            expect(host._accessoryInfo!.getConfigVersion() - number).toBe(raised)
+          }
+        } finally {
+          fakeTime.uninstall()
         }
-      } finally {
-        fakeTime.uninstall()
-      }
-    })
+      })
+    }
 
     // A camera with neither recording nor zones nor a sensor beside motion raises no configuration change of its own as its replacement configures, which
     // is why its pass comes from the replacement's own request.
@@ -588,32 +600,34 @@ describe('Accessory.replaceController', () => {
       }
     })
 
-    it.each([
+    for (const [state, active] of [
       ['on', Characteristic.HomeKitCameraActive.ON],
       ['off', Characteristic.HomeKitCameraActive.OFF],
-    ] as const)('tells a subscriber to every characteristic of a provisioned camera switched %s replaced with the same options of Buffer Event Sequence '
-      + 'Number alone', async (_, active) => {
-      const name = username()
-      const { accessory } = hosted('alone')
-      const first = modern()
+    ] as const) {
+      it(`tells a subscriber to every characteristic of a provisioned camera switched ${state} replaced with the same options of Buffer Event Sequence `
+        + 'Number alone', async () => {
+        const name = username()
+        const { accessory } = hosted('alone')
+        const first = modern()
 
-      await provisioned(name, accessory)
-      accessory.configureController(first.camera)
-      await publish(accessory, name)
-      await homeKitCameraActiveOf(accessory).handleSetRequest(active, buildEmitterConnection())
-      await settle()
+        await provisioned(name, accessory)
+        accessory.configureController(first.camera)
+        await publish(accessory, name)
+        await homeKitCameraActiveOf(accessory).handleSetRequest(active, buildEmitterConnection())
+        await settle()
 
-      const status = accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificateStatus)
+        const status = accessory.getService(Service.CameraClientCertificateManagement)!.getCharacteristic(Characteristic.CameraClientCertificateStatus)
 
-      expect(decodeCameraClientCertificateStatus(status.value as string)).toEqual({ needsUpdate: false })
+        expect(decodeCameraClientCertificateStatus(status.value as string)).toEqual({ needsUpdate: false })
 
-      const moves = movesOf(accessory)
+        const moves = movesOf(accessory)
 
-      accessory.replaceController(first.camera, modern().camera)
-      await settle()
+        accessory.replaceController(first.camera, modern().camera)
+        await settle()
 
-      expect(new Set(moves)).toEqual(new Set(['Buffer Event Sequence Number']))
-    })
+        expect(new Set(moves)).toEqual(new Set(['Buffer Event Sequence Number']))
+      })
+    }
   })
 
   it('keeps a legacy camera recording through changed recording options, its selected configuration kept where the options match and dropped where not', async () => {
@@ -698,7 +712,7 @@ describe('Accessory.replaceController', () => {
       expect(standingOf(accessory)).toBe(camera)
     })
 
-    it.each([
+    for (const [what, type, own, standing, change] of [
       [
         'a motion sensor of the plugin\'s own beside a replacement that builds one',
         'MotionSensor',
@@ -719,29 +733,31 @@ describe('Accessory.replaceController', () => {
         },
         {},
       ],
-    ] as const)('refuses %s before the running camera leaves, which keeps streaming and keeps its listeners', async (_, type, own, standing, change) => {
-      const { accessory } = hosted('alone')
-      // The running camera records nothing, and gives no motion sensor where the row's replacement adds one.
-      const first = modern({ ...standing, keepRunning: true, recording: false })
-      const heard = vi.fn<(change: OperatingModeChange) => void>()
+    ] as const) {
+      it(`refuses ${what} before the running camera leaves, which keeps streaming and keeps its listeners`, async () => {
+        const { accessory } = hosted('alone')
+        // The running camera records nothing, and gives no motion sensor where the row's replacement adds one.
+        const first = modern({ ...standing, keepRunning: true, recording: false })
+        const heard = vi.fn<(change: OperatingModeChange) => void>()
 
-      first.camera.on('operating-mode-change', heard)
-      accessory.configureController(first.camera)
-      accessory.addService(own())
-      await publish(accessory, username())
+        first.camera.on('operating-mode-change', heard)
+        accessory.configureController(first.camera)
+        accessory.addService(own())
+        await publish(accessory, username())
 
-      expect(attempt(() => accessory.replaceController(first.camera, modern(change).camera))).toBe(`[${accessory.displayName}] replaceController cannot `
-        + `replace the camera: the replacement builds its own ${type} service, and the accessory holds another the running camera does not. Remove that service `
-        + 'from the accessory first or, where the replacement\'s options take one, hand it to the replacement.')
-      expect(standingOf(accessory)).toBe(first.camera)
-      expect(streamsOf(first.delegate, 2).map(stream => first.delegate.disposals.get(stream)?.mock.calls.length)).toEqual([0])
+        expect(attempt(() => accessory.replaceController(first.camera, modern(change).camera))).toBe(`[${accessory.displayName}] replaceController cannot `
+          + `replace the camera: the replacement builds its own ${type} service, and the accessory holds another the running camera does not. Remove that service `
+          + 'from the accessory first or, where the replacement\'s options take one, hand it to the replacement.')
+        expect(standingOf(accessory)).toBe(first.camera)
+        expect(streamsOf(first.delegate, 2).map(stream => first.delegate.disposals.get(stream)?.mock.calls.length)).toEqual([0])
 
-      const active = accessory.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(Characteristic.HomeKitCameraActive)
+        const active = accessory.getService(Service.CameraGlobalOperatingMode)!.getCharacteristic(Characteristic.HomeKitCameraActive)
 
-      await active.handleSetRequest(Characteristic.HomeKitCameraActive.OFF, buildEmitterConnection())
+        await active.handleSetRequest(Characteristic.HomeKitCameraActive.OFF, buildEmitterConnection())
 
-      expect(heard).toHaveBeenCalled()
-    })
+        expect(heard).toHaveBeenCalled()
+      })
+    }
 
     it('refuses nothing for a motion sensor of the plugin\'s own with a subtype beside the camera\'s, which the replacement adopts', async () => {
       const { accessory } = hosted('alone')
@@ -757,7 +773,7 @@ describe('Accessory.replaceController', () => {
       expect(accessory.services.filter(service => service.UUID === Service.MotionSensor.UUID).map(({ subtype }) => subtype)).toEqual(['', 'person'])
     })
 
-    it.each([
+    for (const [what, build] of [
       [
         'a legacy camera',
         (): CameraController => legacy(),
@@ -782,13 +798,15 @@ describe('Accessory.replaceController', () => {
         'a doorbell with the block',
         (): CameraController => made(new DoorbellController(bufferCamera().options)),
       ],
-    ])('answers for %s exactly the types its construct builds with an empty subtype', (_, build) => {
-      const camera = build()
-      const types = camera.serviceTypesWithoutSubtype().map(({ UUID }) => UUID)
-      const built = Object.values(savedMapOf(build())).filter(service => service?.subtype === '').map(service => service!.UUID)
+    ] as [string, () => CameraController][]) {
+      it(`answers for ${what} exactly the types its construct builds with an empty subtype`, () => {
+        const camera = build()
+        const types = camera.serviceTypesWithoutSubtype().map(({ UUID }) => UUID)
+        const built = Object.values(savedMapOf(build())).filter(service => service?.subtype === '').map(service => service!.UUID)
 
-      expect(types.toSorted()).toEqual(built.toSorted())
-    })
+        expect(types.toSorted()).toEqual(built.toSorted())
+      })
+    }
   })
 
   describe('the moments it is refused in', () => {
@@ -1044,43 +1062,45 @@ describe('Accessory.replaceController', () => {
       return counts
     }
 
-    it.each(['legacy', 'modern'] as const)('leaves no camera registered and none active at the limit of 100 services, keeping the stored state, and refuses no '
-      + 'later configure, each service the two %s cameras share holding as many listeners after it as before the replacement', async (form) => {
-      const { accessory } = hosted('alone')
-      const build = (occupancy: boolean): CameraController => (form === 'legacy')
-        ? legacy({
-            sensors: { motion: true, occupancy },
-          })
-        : modern({ occupancy }).camera
-      const first = build(false)
+    for (const form of ['legacy', 'modern'] as const) {
+      it('leaves no camera registered and none active at the limit of 100 services, keeping the stored state, and refuses no '
+        + `later configure, each service the two ${form} cameras share holding as many listeners after it as before the replacement`, async () => {
+        const { accessory } = hosted('alone')
+        const build = (occupancy: boolean): CameraController => (form === 'legacy')
+          ? legacy({
+              sensors: { motion: true, occupancy },
+            })
+          : modern({ occupancy }).camera
+        const first = build(false)
 
-      accessory.configureController(first)
-      await publish(accessory, username())
+        accessory.configureController(first)
+        await publish(accessory, username())
 
-      // @ts-expect-error: private access
-      const { camera: { serviceMap } }: Record<ControllerIdentifier, { serviceMap: ControllerServiceMap }> = accessory.controllers
-      const shared = Object.values(serviceMap).filter(service => service !== undefined)
-      const before = listenersOf(shared)
+        // @ts-expect-error: private access
+        const { camera: { serviceMap } }: Record<ControllerIdentifier, { serviceMap: ControllerServiceMap }> = accessory.controllers
+        const shared = Object.values(serviceMap).filter(service => service !== undefined)
+        const before = listenersOf(shared)
 
-      while (accessory.services.length < 100) {
-        accessory.addService(new Service.Switch('Switch', `switch ${accessory.services.length}`))
-      }
+        while (accessory.services.length < 100) {
+          accessory.addService(new Service.Switch('Switch', `switch ${accessory.services.length}`))
+        }
 
-      expect(attempt(() => accessory.replaceController(first, build(true)))).toBe('Cannot add more than 100 services to a single accessory!')
-      expect(standingOf(accessory)).toBeUndefined()
-      // @ts-expect-error: private access
-      expect(accessory.activeCameraController).toBeUndefined()
-      // @ts-expect-error: private access
-      expect(accessory.controllerStorage.controllerData.camera).toBeDefined()
+        expect(attempt(() => accessory.replaceController(first, build(true)))).toBe('Cannot add more than 100 services to a single accessory!')
+        expect(standingOf(accessory)).toBeUndefined()
+        // @ts-expect-error: private access
+        expect(accessory.activeCameraController).toBeUndefined()
+        // @ts-expect-error: private access
+        expect(accessory.controllerStorage.controllerData.camera).toBeDefined()
 
-      accessory.removeService(accessory.services.at(-1)!)
+        accessory.removeService(accessory.services.at(-1)!)
 
-      const corrected = build(true)
+        const corrected = build(true)
 
-      expect(attempt(() => accessory.configureController(corrected))).toBeUndefined()
-      expect(standingOf(accessory)).toBe(corrected)
-      expect(listenersOf(shared)).toEqual(before)
-    })
+        expect(attempt(() => accessory.configureController(corrected))).toBeUndefined()
+        expect(standingOf(accessory)).toBe(corrected)
+        expect(listenersOf(shared)).toEqual(before)
+      })
+    }
   })
 
   it('leaves the last of two replacements in one turn standing as the active camera', async () => {

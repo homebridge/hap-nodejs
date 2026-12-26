@@ -7,13 +7,15 @@ import type { TierLoss } from './TierStandingJoin.js'
 import type { Tier, TierHolder } from './TierTable.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { disposableFor, disposedOf, FIRST_VIDEO_SENSOR, pendingStart, scriptedTierDelegate, streamsOf, tierSetOf } from '../../test-utils/cameraFixtures.js'
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { pictureSample, TIER_STREAM_PARAMETER_SETS, tierPicture, tierStreamFragment, tierStreamInitialization } from '../../test-utils/mp4Fixtures.js'
 import { detachedReporter } from '../../test-utils/reporterFixtures.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
 import { TierBuffer } from './buffer/CameraBuffer.js'
 import { TierStandingJoin } from './TierStandingJoin.js'
@@ -184,7 +186,7 @@ describe('tierStandingJoin', () => {
       ])
     })
 
-    it.each([
+    for (const { taken, next, picture } of [
       {
         next: 8000,
         picture: tierPicture({ keyframe: true }),
@@ -195,21 +197,23 @@ describe('tierStandingJoin', () => {
         picture: pictureSample(Buffer.alloc(3, 0xA5), true),
         taken: 'no keyframe the format check refuses',
       },
-    ])('starts the wait over at $taken', async ({ next, picture }) => {
-      const rig = rigged()
-      const starts = startsScripted(rig.delegate, 'refuse', 'refuse', 'refuse', 'run', 'pend')
+    ]) {
+      it(`starts the wait over at ${taken}`, async () => {
+        const rig = rigged()
+        const starts = startsScripted(rig.delegate, 'refuse', 'refuse', 'refuse', 'run', 'pend')
 
-      member(rig, 'view').standing.start()
-      await fakeTime.advanceAsync(7000)
+        member(rig, 'view').standing.start()
+        await fakeTime.advanceAsync(7000)
 
-      const stream = streamsOf(rig.delegate).at(-1)!
+        const stream = streamsOf(rig.delegate).at(-1)!
 
-      feed(stream, picture)
-      stream.fail('The encoder stopped.')
-      await fakeTime.advanceAsync(9000)
+        feed(stream, picture)
+        stream.fail('The encoder stopped.')
+        await fakeTime.advanceAsync(9000)
 
-      expect(starts).toEqual([0, 1000, 3000, 7000, next])
-    })
+        expect(starts).toEqual([0, 1000, 3000, 7000, next])
+      })
+    }
 
     it('starts the wait over at a keyframe written inside a start that then fails inside it', async () => {
       const rig = rigged()
@@ -407,7 +411,7 @@ describe('tierStandingJoin', () => {
       ])
     })
 
-    it.each([
+    for (const { stood, free, next } of [
       {
         free: 29999,
         next: 30000,
@@ -418,20 +422,22 @@ describe('tierStandingJoin', () => {
         next: 1000,
         stood: 'the longest wait and starts its wait over',
       },
-    ])('asks for a tier that stood with no member $stood', async ({ free, next }) => {
-      const rig = rigged()
-      const starts = startsScripted(rig.delegate, 'refuse')
-      const first = member(rig, 'view')
+    ]) {
+      it(`asks for a tier that stood with no member ${titleValue(stood)}`, async () => {
+        const rig = rigged()
+        const starts = startsScripted(rig.delegate, 'refuse')
+        const first = member(rig, 'view')
 
-      first.standing.start()
-      await fakeTime.advanceAsync(31000)
-      first.standing[Symbol.dispose]()
-      await fakeTime.advanceAsync(free)
-      member(rig, 'view').standing.start()
-      await fakeTime.advanceAsync(next)
+        first.standing.start()
+        await fakeTime.advanceAsync(31000)
+        first.standing[Symbol.dispose]()
+        await fakeTime.advanceAsync(free)
+        member(rig, 'view').standing.start()
+        await fakeTime.advanceAsync(next)
 
-      expect(starts.slice(6)).toEqual([31000 + free, 31000 + free + next])
-    })
+        expect(starts.slice(6)).toEqual([31000 + free, 31000 + free + next])
+      })
+    }
 
     it('keeps the wait for a member that enters beside another, however long before the tier stood with no member', async () => {
       const rig = rigged()
@@ -751,7 +757,7 @@ describe('tierStandingJoin', () => {
       ])
     })
 
-    it.each([
+    for (const { end, ends } of [
       {
         end: 'its signal',
         ends: (controller: AbortController): void => controller.abort(),
@@ -760,25 +766,27 @@ describe('tierStandingJoin', () => {
         end: 'its disposal',
         ends: (_controller: AbortController, standing: TierStandingJoin): void => standing[Symbol.dispose](),
       },
-    ])('joins nothing at the end of a failed demand it waited out once its owner\'s end began through $end', async ({ ends }) => {
-      const rig = rigged()
-      const other = rig.table.hold(rig.tier, {
-        tierFailed: vi.fn<() => void>(),
-      }, 'keepRunning')
+    ]) {
+      it(`joins nothing at the end of a failed demand it waited out once its owner's end began through ${end}`, async () => {
+        const rig = rigged()
+        const other = rig.table.hold(rig.tier, {
+          tierFailed: vi.fn<() => void>(),
+        }, 'keepRunning')
 
-      await fakeTime.advanceAsync(0)
-      streamsOf(rig.delegate)[0].fail('The encoder stopped.')
+        await fakeTime.advanceAsync(0)
+        streamsOf(rig.delegate)[0].fail('The encoder stopped.')
 
-      const controller = new AbortController()
-      const view = member(rig, 'view', controller.signal)
+        const controller = new AbortController()
+        const view = member(rig, 'view', controller.signal)
 
-      view.standing.start()
-      ends(controller, view.standing)
-      other.release()
-      await fakeTime.advanceAsync(5000)
+        view.standing.start()
+        ends(controller, view.standing)
+        other.release()
+        await fakeTime.advanceAsync(5000)
 
-      expect([view.join.mock.calls.length, streamsOf(rig.delegate).length, view.leave.mock.calls.length]).toEqual([1, 1, 1])
-    })
+        expect([view.join.mock.calls.length, streamsOf(rig.delegate).length, view.leave.mock.calls.length]).toEqual([1, 1, 1])
+      })
+    }
 
     it('handles a stream failed inside its own start once the join returns, after the plugin\'s code that followed the failure, its hold released then '
       + 'and its ask armed', () => {

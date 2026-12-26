@@ -8,8 +8,9 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import {
@@ -253,7 +254,7 @@ describe('DataStreamServer', () => {
   })
 
   describe('malformed frames', () => {
-    it.each([
+    for (const [what, payload] of [
       [
         'an empty payload',
         Buffer.alloc(0),
@@ -270,14 +271,16 @@ describe('DataStreamServer', () => {
         'a header which is not a dictionary',
         Buffer.from([0x01, 0x04, 0xE0]),
       ],
-    ])('should drop a first frame with %s and close the connection', (_, payload) => {
-      const session = setupSession()
+    ] as const) {
+      it(`should drop a first frame with ${what} and close the connection`, () => {
+        const session = setupSession()
 
-      expect(() => session.socket.emit('data', encryptedFrame(session, payload))).not.toThrow()
-      expect(session.socket.end).toHaveBeenCalled()
-    })
+        expect(() => session.socket.emit('data', encryptedFrame(session, payload))).not.toThrow()
+        expect(session.socket.end).toHaveBeenCalled()
+      })
+    }
 
-    it.each([
+    for (const [what, payload] of [
       [
         'an empty payload',
         Buffer.alloc(0),
@@ -290,12 +293,14 @@ describe('DataStreamServer', () => {
         'a header which is not a dictionary',
         Buffer.from([0x01, 0x04, 0xE0]),
       ],
-    ])('should drop a later frame with %s', (_, payload) => {
-      const session = identifiedSession()
+    ] as const) {
+      it(`should drop a later frame with ${what}`, () => {
+        const session = identifiedSession()
 
-      expect(() => session.socket.emit('data', encryptedFrame(session, payload))).not.toThrow()
-      expect(session.socket.end).not.toHaveBeenCalled()
-    })
+        expect(() => session.socket.emit('data', encryptedFrame(session, payload))).not.toThrow()
+        expect(session.socket.end).not.toHaveBeenCalled()
+      })
+    }
   })
 
   describe('frames which arrive in chunks', () => {
@@ -344,18 +349,20 @@ describe('DataStreamServer', () => {
       }
     })
 
-    it.each([1, 2, 3, 5, 7, 16])('should decode the same messages when the data arrives in chunks of %d bytes', (size) => {
-      const expected = expectedEvents()
-      const { session, stream, events } = sessionWithStream()
+    for (const size of [1, 2, 3, 5, 7, 16]) {
+      it(`should decode the same messages when the data arrives in chunks of ${size} bytes`, () => {
+        const expected = expectedEvents()
+        const { session, stream, events } = sessionWithStream()
 
-      for (let offset = 0; offset < stream.length; offset += size) {
-        session.socket.emit('data', stream.subarray(offset, offset + size))
-      }
+        for (let offset = 0; offset < stream.length; offset += size) {
+          session.socket.emit('data', stream.subarray(offset, offset + size))
+        }
 
-      expect(events).toEqual(expected)
-      expect(session.socket.write).toHaveBeenCalledTimes(1) // the hello response
-      expect(session.socket.end).not.toHaveBeenCalled()
-    })
+        expect(events).toEqual(expected)
+        expect(session.socket.write).toHaveBeenCalledTimes(1) // the hello response
+        expect(session.socket.end).not.toHaveBeenCalled()
+      })
+    }
 
     it('should hold the bytes of a frame which arrives in tiny chunks without an object for every chunk', () => {
       const session = setupSession()
@@ -452,7 +459,7 @@ describe('DataStreamServer', () => {
       fakeTime.uninstall()
     })
 
-    it.each([
+    for (const [asked, waiting] of [
       [
         'with its signal aborted on a ready connection',
         (): [TestSession, AbortSignal] => [
@@ -470,28 +477,30 @@ describe('DataStreamServer', () => {
           return [session, new AbortController().signal]
         },
       ],
-    ] as const)('settles within a turn when asked %s, leaving the socket\'s drain and close listeners as they stood', async (_asked, waiting) => {
-      const [{ connection, socket }, signal] = waiting()
-      const listeners = (): number[] => [
-        socket.listenerCount('drain'),
-        socket.listenerCount('close'),
-      ]
-      const counts = listeners()
-      let settled = false
+    ] as const) {
+      it(`settles within a turn when asked ${asked}, leaving the socket's drain and close listeners as they stood`, async () => {
+        const [{ connection, socket }, signal] = waiting()
+        const listeners = (): number[] => [
+          socket.listenerCount('drain'),
+          socket.listenerCount('close'),
+        ]
+        const counts = listeners()
+        let settled = false
 
-      void connection.drained(signal).then(() => {
-        settled = true
+        void connection.drained(signal).then(() => {
+          settled = true
+        })
+        await settle()
+
+        expect([
+          settled,
+          listeners(),
+        ]).toEqual([
+          true,
+          counts,
+        ])
       })
-      await settle()
-
-      expect([
-        settled,
-        listeners(),
-      ]).toEqual([
-        true,
-        counts,
-      ])
-    })
+    }
   })
 
   describe('hello', () => {
@@ -621,7 +630,7 @@ describe('DataStreamServer', () => {
       expect(tcpServers).toHaveLength(1)
     })
 
-    it.each([
+    for (const [when, destroy] of [
       [
         'after its TCP server listened and closed',
         (server: DataStreamServer): void => {
@@ -637,18 +646,20 @@ describe('DataStreamServer', () => {
           server.destroy()
         },
       ],
-    ])('should answer a prepare on a server destroyed %s with an error, holding no prepared session, timer or TCP server', (_, destroy) => {
-      const server = new DataStreamServer()
-      destroy(server)
-      const created = tcpServers.length
-      const callback = vi.fn<PrepareSessionCallback>()
+    ] as const) {
+      it(`should answer a prepare on a server destroyed ${when} with an error, holding no prepared session, timer or TCP server`, () => {
+        const server = new DataStreamServer()
+        destroy(server)
+        const created = tcpServers.length
+        const callback = vi.fn<PrepareSessionCallback>()
 
-      expect(() => server.prepareSession(verifiedConnection(), crypto.randomBytes(32), callback)).not.toThrow()
-      expect(callback).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
-      expect(server.preparedSessions).toHaveLength(0)
-      expect(fakeTime.pending).toBe(0)
-      expect(tcpServers).toHaveLength(created)
-    })
+        expect(() => server.prepareSession(verifiedConnection(), crypto.randomBytes(32), callback)).not.toThrow()
+        expect(callback).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
+        expect(server.preparedSessions).toHaveLength(0)
+        expect(fakeTime.pending).toBe(0)
+        expect(tcpServers).toHaveLength(created)
+      })
+    }
 
     it('should serve a new prepared session on a new TCP server once it closed after its last connection closed', () => {
       const server = new DataStreamServer()
@@ -900,7 +911,7 @@ describe('DataStreamServer', () => {
       expect(callback).toHaveBeenCalledTimes(1)
     })
 
-    it.each([
+    for (const [what, drop] of [
       [
         'its timeout',
         (server: DataStreamServer, hapConnection: HAPConnection): void => {
@@ -938,18 +949,20 @@ describe('DataStreamServer', () => {
           prepare(server, hapConnection)
         },
       ],
-    ])('should return the HAP connection\'s close listeners and listener allowance to their values before the prepare when %s drops the session', (_, drop) => {
-      const server = new DataStreamServer()
-      const hapConnection = verifiedConnection()
-      const listeners = hapConnection.listenerCount(HAPConnectionEvent.CLOSED)
-      const maxListeners = hapConnection.getMaxListeners()
+    ] as const) {
+      it(`should return the HAP connection's close listeners and listener allowance to their values before the prepare when ${what} drops the session`, () => {
+        const server = new DataStreamServer()
+        const hapConnection = verifiedConnection()
+        const listeners = hapConnection.listenerCount(HAPConnectionEvent.CLOSED)
+        const maxListeners = hapConnection.getMaxListeners()
 
-      drop(server, hapConnection)
+        drop(server, hapConnection)
 
-      expect(server.preparedSessions).toHaveLength(0)
-      expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners)
-      expect(hapConnection.getMaxListeners()).toBe(maxListeners)
-    })
+        expect(server.preparedSessions).toHaveLength(0)
+        expect(hapConnection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(listeners)
+        expect(hapConnection.getMaxListeners()).toBe(maxListeners)
+      })
+    }
 
     it('should list a connection and call every later listener when a connection-opened listener throws, logging the failure once', () => {
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1162,7 +1175,7 @@ describe('DataStreamServer', () => {
       return { session, eventHandler, requestHandler }
     }
 
-    it.each([
+    for (const [kind, body] of [
       ['null', null],
       ['a number', 5],
       ['a string', 'text'],
@@ -1174,32 +1187,34 @@ describe('DataStreamServer', () => {
         'data',
         Buffer.from([1]),
       ],
-    ])('should drop a message whose body is %s and not a dictionary', (_, body) => {
-      const { session, eventHandler, requestHandler } = sessionWithHandlers()
+    ]) {
+      it(`should drop a message whose body is ${kind} and not a dictionary`, () => {
+        const { session, eventHandler, requestHandler } = sessionWithHandlers()
 
-      expect(() => {
-        session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', event: 'topic' }, body)))
-        session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'topic', id: 2 }, body)))
-      }).not.toThrow()
+        expect(() => {
+          session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', event: 'topic' }, body)))
+          session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'topic', id: 2 }, body)))
+        }).not.toThrow()
 
-      expect(eventHandler).not.toHaveBeenCalled()
-      expect(requestHandler).not.toHaveBeenCalled()
-      // the hello response and the request's answer: the request still carries an id, so it is answered with a payload error, and the event is not
-      expect(session.socket.write).toHaveBeenCalledTimes(2)
-      expect(sentFrame(session, 1).header).toEqual({
-        protocol: 'test',
-        response: 'topic',
-        id: 2,
-        status: HDSStatus.PAYLOAD_ERROR,
+        expect(eventHandler).not.toHaveBeenCalled()
+        expect(requestHandler).not.toHaveBeenCalled()
+        // the hello response and the request's answer: the request still carries an id, so it is answered with a payload error, and the event is not
+        expect(session.socket.write).toHaveBeenCalledTimes(2)
+        expect(sentFrame(session, 1).header).toEqual({
+          protocol: 'test',
+          response: 'topic',
+          id: 2,
+          status: HDSStatus.PAYLOAD_ERROR,
+        })
+        expect(session.socket.end).not.toHaveBeenCalled()
+
+        // the connection still works
+        session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', event: 'topic' }, { value: 1 })))
+        session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'topic', id: 3 }, { value: 2 })))
+        expect(eventHandler).toHaveBeenCalledExactlyOnceWith({ value: 1 })
+        expect(requestHandler).toHaveBeenCalledExactlyOnceWith(3, { value: 2 })
       })
-      expect(session.socket.end).not.toHaveBeenCalled()
-
-      // the connection still works
-      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', event: 'topic' }, { value: 1 })))
-      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol: 'test', request: 'topic', id: 3 }, { value: 2 })))
-      expect(eventHandler).toHaveBeenCalledExactlyOnceWith({ value: 1 })
-      expect(requestHandler).toHaveBeenCalledExactlyOnceWith(3, { value: 2 })
-    })
+    }
 
     it('should answer a request whose body does not decode with a payload error, and drop an event whose body does not decode', () => {
       const { session, eventHandler, requestHandler } = sessionWithHandlers()
@@ -1233,7 +1248,7 @@ describe('DataStreamServer', () => {
       expect(session.socket.write).not.toHaveBeenCalled()
     })
 
-    it.each([
+    for (const [what, header, answers] of [
       [
         'a protocol which is not a string',
         { protocol: 5, event: 'topic' },
@@ -1267,20 +1282,22 @@ describe('DataStreamServer', () => {
         { protocol: 'test', request: 'topic' },
         [],
       ],
-    ])('should drop a message with %s', (_, header, answers) => {
-      const { session, eventHandler, requestHandler } = sessionWithHandlers()
-      const globalHandler = vi.fn()
-      session.connection.on('handle-message-globally', globalHandler)
+    ] as const) {
+      it(`should drop a message with ${what}`, () => {
+        const { session, eventHandler, requestHandler } = sessionWithHandlers()
+        const globalHandler = vi.fn()
+        session.connection.on('handle-message-globally', globalHandler)
 
-      expect(() => session.socket.emit('data', encryptedFrame(session, messagePayload(header)))).not.toThrow()
+        expect(() => session.socket.emit('data', encryptedFrame(session, messagePayload(header)))).not.toThrow()
 
-      expect(eventHandler).not.toHaveBeenCalled()
-      expect(requestHandler).not.toHaveBeenCalled()
-      expect(globalHandler).not.toHaveBeenCalled()
-      expect(session.socket.end).not.toHaveBeenCalled()
-      // every write after the hello response is an answer to the dropped message
-      expect(session.socket.write.mock.calls.slice(1).map((_call, index) => sentFrame(session, index + 1).header)).toEqual(answers)
-    })
+        expect(eventHandler).not.toHaveBeenCalled()
+        expect(requestHandler).not.toHaveBeenCalled()
+        expect(globalHandler).not.toHaveBeenCalled()
+        expect(session.socket.end).not.toHaveBeenCalled()
+        // every write after the hello response is an answer to the dropped message
+        expect(session.socket.write.mock.calls.slice(1).map((_call, index) => sentFrame(session, index + 1).header)).toEqual(answers)
+      })
+    }
 
     it('should keep waiting when a response has a status which is not a number', () => {
       const { session } = sessionWithHandlers()
@@ -1308,40 +1325,44 @@ describe('DataStreamServer', () => {
   })
 
   describe('unhandled requests', () => {
-    it.each([
+    for (const [where, protocol] of [
       ['an unknown protocol', 'unknownProtocol'],
       ['a known protocol', 'control'],
-    ])('should answer a request with an unknown topic on %s', (_, protocol) => {
-      const session = identifiedSession()
+    ]) {
+      it(`should answer a request with an unknown topic on ${where}`, () => {
+        const session = identifiedSession()
 
-      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, request: 'unknownTopic', id: 7 })))
+        session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, request: 'unknownTopic', id: 7 })))
 
-      expect(session.socket.write).toHaveBeenCalledTimes(2) // hello response + our answer
-      expect(sentFrame(session, 1).header).toEqual({
-        protocol,
-        response: 'unknownTopic',
-        id: 7,
-        status: HDSStatus.MISSING_PROTOCOL,
+        expect(session.socket.write).toHaveBeenCalledTimes(2) // hello response + our answer
+        expect(sentFrame(session, 1).header).toEqual({
+          protocol,
+          response: 'unknownTopic',
+          id: 7,
+          status: HDSStatus.MISSING_PROTOCOL,
+        })
       })
-    })
+    }
 
-    it.each([
+    for (const [protocol, topic] of [
       ['control', 'toString'],
       ['control', 'constructor'],
       ['toString', 'hello'],
       ['__proto__', 'hello'],
-    ])('should answer the request %s/%s, named like an inherited property, as unhandled', (protocol, topic) => {
-      const session = identifiedSession()
+    ]) {
+      it(`should answer the request ${protocol}/${topic}, named like an inherited property, as unhandled`, () => {
+        const session = identifiedSession()
 
-      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, request: topic, id: 7 })))
+        session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, request: topic, id: 7 })))
 
-      expect(session.socket.write).toHaveBeenCalledTimes(2) // hello response + our answer
-      expect(sentFrame(session, 1).header).toMatchObject({
-        response: topic,
-        id: 7,
-        status: HDSStatus.MISSING_PROTOCOL,
+        expect(session.socket.write).toHaveBeenCalledTimes(2) // hello response + our answer
+        expect(sentFrame(session, 1).header).toMatchObject({
+          response: topic,
+          id: 7,
+          status: HDSStatus.MISSING_PROTOCOL,
+        })
       })
-    })
+    }
 
     it('should call a global request handler of the protocol toString for a request of that protocol, writing nothing beyond the hello\'s answer', () => {
       const session = identifiedSession()
@@ -1716,27 +1737,29 @@ describe('DataStreamServer', () => {
       expect(second.eventHandler.tick).not.toHaveBeenCalled()
     })
 
-    it.each(['toString', '__proto__'])('should register a protocol handler for the protocol %s, send it the protocol\'s events and remove it', (protocol) => {
-      const session = identifiedSession()
-      const handler = {
-        eventHandler: {
-          tick: vi.fn(),
-        },
-      }
-      const globalTick = vi.fn()
+    for (const protocol of ['toString', '__proto__']) {
+      it(`should register a protocol handler for the protocol ${protocol}, send it the protocol's events and remove it`, () => {
+        const session = identifiedSession()
+        const handler = {
+          eventHandler: {
+            tick: vi.fn(),
+          },
+        }
+        const globalTick = vi.fn()
 
-      session.server.onEventMessage(protocol, 'tick', globalTick)
+        session.server.onEventMessage(protocol, 'tick', globalTick)
 
-      expect(session.connection.addProtocolHandler(protocol, handler)).toBe(true)
-      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, event: 'tick' }, { value: 1 })))
-      expect(handler.eventHandler.tick).toHaveBeenCalledExactlyOnceWith({ value: 1 })
-      expect(globalTick).not.toHaveBeenCalled()
+        expect(session.connection.addProtocolHandler(protocol, handler)).toBe(true)
+        session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, event: 'tick' }, { value: 1 })))
+        expect(handler.eventHandler.tick).toHaveBeenCalledExactlyOnceWith({ value: 1 })
+        expect(globalTick).not.toHaveBeenCalled()
 
-      session.connection.removeProtocolHandler(protocol, handler)
-      session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, event: 'tick' }, { value: 2 })))
-      expect(handler.eventHandler.tick).toHaveBeenCalledTimes(1)
-      expect(globalTick).toHaveBeenCalledExactlyOnceWith(session.connection, { value: 2 })
-    })
+        session.connection.removeProtocolHandler(protocol, handler)
+        session.socket.emit('data', encryptedFrame(session, messagePayload({ protocol, event: 'tick' }, { value: 2 })))
+        expect(handler.eventHandler.tick).toHaveBeenCalledTimes(1)
+        expect(globalTick).toHaveBeenCalledExactlyOnceWith(session.connection, { value: 2 })
+      })
+    }
 
     it('should send a protocol\'s messages to its connection handler alone, refusing a request it cannot take, and to the global handlers once removed', async () => {
       const management = new DataStreamManagement()

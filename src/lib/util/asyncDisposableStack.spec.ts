@@ -1,7 +1,9 @@
+import { describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { AsyncDisposableStack } from './asyncDisposableStack.js'
 
 // A factory of fresh stacks. The differential oracle drives one scenario through two factories, one over the local stack and one over the platform global,
@@ -552,8 +554,8 @@ describe('asyncDisposableStack', () => {
   })
 
   // The oracle needs the platform class to differ against, which this machine's Node ships; the runtime floor this module serves lacks it.
-  describe.skipIf(typeof globalThis.AsyncDisposableStack !== 'function')('differential oracle against the platform global', () => {
-    it.each([
+  describe('differential oracle against the platform global', { skip: typeof globalThis.AsyncDisposableStack !== 'function' }, () => {
+    for (const { name, run } of [
       { name: 'happy last-in-first-out disposal', run: scenarioHappyLifo },
       { name: 'move then dispose both stacks', run: scenarioMoveThenDisposeBoth },
       { name: 'single failure rethrow', run: scenarioSingleThrow },
@@ -565,8 +567,10 @@ describe('asyncDisposableStack', () => {
       { name: 'defer after dispose', run: scenarioPostDisposeDefer },
       { name: 'registration during an in-flight disposal', run: scenarioRegisterDuringDisposal },
       { name: 'a concurrent second disposal', run: scenarioConcurrentDisposal },
-    ] as { name: string, run: (makeStack: StackFactory) => Promise<unknown> }[])('$name', async ({ run }) => {
-      expect(await run(() => new AsyncDisposableStack())).toStrictEqual(await run(() => new globalThis.AsyncDisposableStack()))
-    })
+    ] as { name: string, run: (makeStack: StackFactory) => Promise<unknown> }[]) {
+      it(`${titleValue(name)}`, async () => {
+        expect(await run(() => new AsyncDisposableStack())).toStrictEqual(await run(() => new globalThis.AsyncDisposableStack()))
+      })
+    }
   })
 })

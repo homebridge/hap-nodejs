@@ -4,8 +4,9 @@ import type { ErrorHandler, FrameHandler, SiriAudioStreamProducer } from './Remo
 
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
@@ -92,7 +93,7 @@ describe('RemoteController', () => {
     })
 
     // Each integer that takes more bytes than the list writes it in has a byte past them set.
-    it.each([
+    for (const { name, identifier, category, buttonType, expected } of [
       {
         name: 'in fewer bytes than the list takes',
         identifier: '010203',
@@ -114,34 +115,36 @@ describe('RemoteController', () => {
         buttonType: '01000100',
         expected: { targetIdentifier: 0x04030201, targetCategory: 0x18, buttonType: 0x01 },
       },
-    ])('should keep a target whose integers are written $name, answer a later add and restore it', async ({ identifier, category, buttonType, expected }) => {
-      const controller = createController()
-      const restored = createController()
-      const later = 0x7F000000
+    ]) {
+      it(`should keep a target whose integers are written ${name}, answer a later add and restore it`, async () => {
+        const controller = createController()
+        const restored = createController()
+        const later = 0x7F000000
 
-      await writeTargetControl(controller, Operation.ADD, tlv.encode(
-        0x01, Buffer.from(identifier, 'hex'),
-        0x02, 'Living Room',
-        0x03, Buffer.from(category, 'hex'),
-        0x04, tlv.encode(0x01, 101, 0x02, Buffer.from(buttonType, 'hex')),
-      ))
+        await writeTargetControl(controller, Operation.ADD, tlv.encode(
+          0x01, Buffer.from(identifier, 'hex'),
+          0x02, 'Living Room',
+          0x03, Buffer.from(category, 'hex'),
+          0x04, tlv.encode(0x01, 101, 0x02, Buffer.from(buttonType, 'hex')),
+        ))
 
-      const response = await writeTargetControl(controller, Operation.ADD, targetTLV(later, 'Bedroom', [
-        buttonTLV(101, 1),
-      ]))
+        const response = await writeTargetControl(controller, Operation.ADD, targetTLV(later, 'Bedroom', [
+          buttonTLV(101, 1),
+        ]))
 
-      restored.deserialize(JSON.parse(JSON.stringify(controller.serialize())))
+        restored.deserialize(JSON.parse(JSON.stringify(controller.serialize())))
 
-      expect(decodeTargetIdentifiers(response)).toEqual([expected.targetIdentifier, later])
-      expect(await writeTargetControl(restored, Operation.LIST)).toBe(response)
-      expect(restored.serialize()?.targetConfigurations[expected.targetIdentifier]).toMatchObject({
-        targetIdentifier: expected.targetIdentifier,
-        targetCategory: expected.targetCategory,
-        buttonConfiguration: {
-          101: { buttonType: expected.buttonType },
-        },
+        expect(decodeTargetIdentifiers(response)).toEqual([expected.targetIdentifier, later])
+        expect(await writeTargetControl(restored, Operation.LIST)).toBe(response)
+        expect(restored.serialize()?.targetConfigurations[expected.targetIdentifier]).toMatchObject({
+          targetIdentifier: expected.targetIdentifier,
+          targetCategory: expected.targetCategory,
+          buttonConfiguration: {
+            101: { buttonType: expected.buttonType },
+          },
+        })
       })
-    })
+    }
 
     it('should refuse a new target without a name and keep working afterwards', async () => {
       const controller = createController()
@@ -297,7 +300,7 @@ describe('RemoteController', () => {
     })
 
     // Node's decoder reads each value below as the write it was made from, which leaves the canonical check alone to refuse it.
-    describe.each<[string, (value: string) => string]>([
+    for (const [how, rewritten] of [
       [
         'without its padding',
         value => value.replace(/=+$/, ''),
@@ -310,62 +313,64 @@ describe('RemoteController', () => {
         'behind a space',
         value => ` ${value}`,
       ],
-    ])('in base64 %s', (_, rewritten) => {
-      it('answers a target control add as an invalid value, with no target kept and one warning', async () => {
-        const { accessory, controller } = servedRemote()
-        // @ts-expect-error: private access
-        const characteristic = controller.targetControlManagementService!.getCharacteristic(Characteristic.TargetControlList)
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const value = tlv.encode(0x01, Operation.ADD, 0x02, targetTLV(1, 'Living Room', [
-          buttonTLV(101, 1),
-        ])).toString('base64')
-
-        expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect([
-          controller.isConfigured(1),
-          controller.serialize(),
-          warn.mock.calls,
-        ]).toEqual([
-          false,
-          undefined,
-          [
-            [
-              unreadableWriteSentence('Remote', characteristic.displayName),
-            ],
-          ],
-        ])
-      })
-
-      it('answers a selected audio configuration write as an invalid value, with the selection as it stood and one warning', async () => {
-        const { accessory, controller } = servedRemote()
-        // @ts-expect-error: private access
-        const characteristic = controller.audioStreamManagementService!.getCharacteristic(Characteristic.SelectedAudioStreamConfiguration)
-        // @ts-expect-error: private access
-        const before: string = controller.selectedAudioConfigurationString
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        // A selection of two channels, where the remote holds one of one channel.
-        const value = tlv.encode(0x01, tlv.encode(0x01, 0x03, 0x02, tlv.encode(0x01, 2, 0x02, 0x00, 0x03, 0x01, 0x04, 20))).toString('base64')
-
-        expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-        expect([
+    ] as [string, (value: string) => string][]) {
+      describe(`in base64 ${how}`, () => {
+        it('answers a target control add as an invalid value, with no target kept and one warning', async () => {
+          const { accessory, controller } = servedRemote()
           // @ts-expect-error: private access
-          controller.selectedAudioConfigurationString,
-          // @ts-expect-error: private access
-          controller.selectedAudioConfiguration.parameters.channels,
-          characteristic.value,
-          warn.mock.calls,
-        ]).toEqual([
-          before,
-          1,
-          before,
-          [
+          const characteristic = controller.targetControlManagementService!.getCharacteristic(Characteristic.TargetControlList)
+          const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+          const value = tlv.encode(0x01, Operation.ADD, 0x02, targetTLV(1, 'Living Room', [
+            buttonTLV(101, 1),
+          ])).toString('base64')
+
+          expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+          expect([
+            controller.isConfigured(1),
+            controller.serialize(),
+            warn.mock.calls,
+          ]).toEqual([
+            false,
+            undefined,
             [
-              unreadableWriteSentence('Remote', characteristic.displayName),
+              [
+                unreadableWriteSentence('Remote', characteristic.displayName),
+              ],
             ],
-          ],
-        ])
+          ])
+        })
+
+        it('answers a selected audio configuration write as an invalid value, with the selection as it stood and one warning', async () => {
+          const { accessory, controller } = servedRemote()
+          // @ts-expect-error: private access
+          const characteristic = controller.audioStreamManagementService!.getCharacteristic(Characteristic.SelectedAudioStreamConfiguration)
+          // @ts-expect-error: private access
+          const before: string = controller.selectedAudioConfigurationString
+          const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+          // A selection of two channels, where the remote holds one of one channel.
+          const value = tlv.encode(0x01, tlv.encode(0x01, 0x03, 0x02, tlv.encode(0x01, 2, 0x02, 0x00, 0x03, 0x01, 0x04, 20))).toString('base64')
+
+          expect(await hubWrite(accessory, characteristic, rewritten(value))).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+          expect([
+            // @ts-expect-error: private access
+            controller.selectedAudioConfigurationString,
+            // @ts-expect-error: private access
+            controller.selectedAudioConfiguration.parameters.channels,
+            characteristic.value,
+            warn.mock.calls,
+          ]).toEqual([
+            before,
+            1,
+            before,
+            [
+              [
+                unreadableWriteSentence('Remote', characteristic.displayName),
+              ],
+            ],
+          ])
+        })
       })
-    })
+    }
 
     it('answers a target control add whose button carries an empty Button ID as an invalid value, with the new target not configured, the first kept, a '
       + 'later list answered, no characteristic warning and one warning', async () => {
@@ -720,7 +725,7 @@ describe('RemoteController', () => {
       }
     })
 
-    it.each([
+    for (const { name, remove } of [
       {
         name: 'the controller is removed',
         remove: (controller: RemoteController) => controller.handleControllerRemoved(),
@@ -729,20 +734,22 @@ describe('RemoteController', () => {
         name: 'a factory reset runs',
         remove: (controller: RemoteController) => controller.handleFactoryReset(),
       },
-    ])('should be cancelled when $name', async ({ remove }) => {
-      fakeTime.install()
-      try {
-        const { controller } = await pushMenuFor(5000)
-        const release = vi.spyOn(controller, 'releaseButton')
+    ]) {
+      it(`should be cancelled when ${name}`, async () => {
+        fakeTime.install()
+        try {
+          const { controller } = await pushMenuFor(5000)
+          const release = vi.spyOn(controller, 'releaseButton')
 
-        remove(controller)
-        fakeTime.advance(5000)
+          remove(controller)
+          fakeTime.advance(5000)
 
-        expect(release).not.toHaveBeenCalled()
-      } finally {
-        fakeTime.uninstall()
-      }
-    })
+          expect(release).not.toHaveBeenCalled()
+        } finally {
+          fakeTime.uninstall()
+        }
+      })
+    }
   })
 
   describe('an active target which is not configured', () => {

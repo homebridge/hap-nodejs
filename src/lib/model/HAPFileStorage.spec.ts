@@ -8,14 +8,18 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import { deferred, settle } from '../../test-utils/settle.js'
 import { failWrites, holdFileSteps, holdWrites, storedText, watchFileCalls } from '../../test-utils/storeFixtures.js'
 import { HAPFileStorage } from './HAPFileStorage.js'
+
+// A value's own type where it is the one expected, and never otherwise, which no value satisfies: neither a type that takes the expected one nor `any` passes.
+type Exactly<Actual, Expected> = (<Value>() => Value extends Actual ? 1 : 2) extends (<Value>() => Value extends Expected ? 1 : 2) ? Actual : never
 
 function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'hap-nodejs-storage-test-'))
@@ -171,10 +175,14 @@ describe('HAPFileStorage', () => {
       // node-persist typed it as any, so a plugin which names the type of the variable must keep building
       const untyped: { a: number } = storage.getItem('key.json')
       expect(untyped.a).toBe(1)
-      expectTypeOf(storage.getItem<{ a: number }>('key.json')).toEqualTypeOf<{ a: number } | undefined>()
+
+      const typed = storage.getItem<{ a: number }>('key.json')
+      typed satisfies Exactly<typeof typed, { a: number } | undefined>
+      // @ts-expect-error: the value is of that type and of no other.
+      typed satisfies Exactly<typeof typed, { a: number }>
     })
 
-    it.skipIf(process.getuid?.() === 0)('should say how to fix a file which this user can not read', () => {
+    it('should say how to fix a file which this user can not read', { skip: process.getuid?.() === 0 }, () => {
       const file = path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json')
       fs.writeFileSync(file, '{}', { mode: 0o000 }) // like a file saved by root with sudo, readable by its owner only
       try {
@@ -379,7 +387,7 @@ describe('HAPFileStorage', () => {
     })
 
     // Windows has no owner, group and other permission bits for a file
-    it.skipIf(process.platform === 'win32')('should keep a file private to its owner, as AccessoryInfo holds the pairing keys', () => {
+    it('should keep a file private to its owner, as AccessoryInfo holds the pairing keys', { skip: process.platform === 'win32' }, () => {
       // the usual umask, which leaves a new file readable by everyone (0644)
       const previous = process.umask(0o022)
       try {
@@ -446,18 +454,20 @@ describe('HAPFileStorage', () => {
       expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
     })
 
-    it.each([
+    for (const [described, key] of [
       ['a key naming a subdirectory', 'nested/key.json'],
       ['a key containing a backslash', 'nested\\key.json'],
       ['a key starting with a dot', '.hidden'],
       ['the parent directory', '..'],
       ['the storage directory itself', '.'],
       ['an empty key', ''],
-    ])('should reject %s instead of writing where it could never be read back', (_, key) => {
-      // initSync skips both subdirectories and dotfiles, so such a value would silently come back undefined after a restart
-      expect(() => storage.setItemSync(key, { a: 1 })).toThrow(/plain filename/)
-      expect(fs.readdirSync(dir)).toEqual([])
-    })
+    ]) {
+      it(`should reject ${described} instead of writing where it could never be read back`, () => {
+        // initSync skips both subdirectories and dotfiles, so such a value would silently come back undefined after a restart
+        expect(() => storage.setItemSync(key, { a: 1 })).toThrow(/plain filename/)
+        expect(fs.readdirSync(dir)).toEqual([])
+      })
+    }
 
     it('should reject a key escaping the storage directory rather than writing outside it', () => {
       const inner = new HAPFileStorage()
@@ -478,7 +488,7 @@ describe('HAPFileStorage', () => {
       expect(fs.readdirSync(dir)).toEqual(['occupied'])
     })
 
-    it.skipIf(process.platform === 'win32')('should keep a temporary file an earlier process left out of the target, which takes the owner-only mode', () => {
+    it('should keep a temporary file an earlier process left out of the target, which takes the owner-only mode', { skip: process.platform === 'win32' }, () => {
       // as a crashed process would leave one, readable by all, under the name each form of the store has given a temporary file
       const leftovers = [`.key.json.${process.pid}.tmp`, `.key.json.${process.pid + 1}.1.tmp`].map(name => path.join(dir, name))
       const previous = process.umask(0o022)
@@ -987,20 +997,22 @@ describe('HAPFileStorage', () => {
       await expect(storage.removeItem('key.json')).resolves.toBeUndefined()
     })
 
-    it.each([
+    for (const [described, key] of [
       ['a key naming a subdirectory', 'nested/key.json'],
       ['a key containing a backslash', 'nested\\key.json'],
       ['a key starting with a dot', '.hidden'],
       ['the parent directory', '..'],
       ['the storage directory itself', '.'],
       ['an empty key', ''],
-    ])('should refuse %s at the call of each, before any write', async (_, key) => {
-      expect(() => storage.setItem(key, { a: 1 })).toThrow(/plain filename/)
-      expect(() => storage.removeItem(key)).toThrow(/plain filename/)
+    ]) {
+      it(`should refuse ${described} at the call of each, before any write`, async () => {
+        expect(() => storage.setItem(key, { a: 1 })).toThrow(/plain filename/)
+        expect(() => storage.removeItem(key)).toThrow(/plain filename/)
 
-      await storage.idle()
-      expect(fs.readdirSync(dir)).toEqual([])
-    })
+        await storage.idle()
+        expect(fs.readdirSync(dir)).toEqual([])
+      })
+    }
 
     // Each value with no JSON form, with the type its refusal names.
     const formless: [string, string, unknown][] = [
@@ -1019,26 +1031,28 @@ describe('HAPFileStorage', () => {
       ],
     ]
 
-    it.each(formless)('should refuse %s at the call of setItem and setItemSync with a TypeError that names the key and the type and holds no text of the '
-      + 'value, keeping memory and the disk as they were', async (_, type, value) => {
-      storage.setItemSync('key.json', { a: 1 })
+    for (const [described, type, value] of formless) {
+      it(`should refuse ${described} at the call of setItem and setItemSync with a TypeError that names the key and the type and holds no text of the `
+        + 'value, keeping memory and the disk as they were', async () => {
+        storage.setItemSync('key.json', { a: 1 })
 
-      const saves = [
-        () => storage.setItem('key.json', value),
-        () => storage.setItemSync('key.json', value),
-      ]
+        const saves = [
+          () => storage.setItem('key.json', value),
+          () => storage.setItemSync('key.json', value),
+        ]
 
-      for (const save of saves) {
-        expect(save).toThrow(TypeError)
-        expect(save).toThrow(`cannot save a value of type ${type} under "key.json"`)
-        expect(save).not.toThrow('the-text-of-the-function')
-      }
+        for (const save of saves) {
+          expect(save).toThrow(TypeError)
+          expect(save).toThrow(`cannot save a value of type ${type} under "key.json"`)
+          expect(save).not.toThrow('the-text-of-the-function')
+        }
 
-      await storage.idle()
+        await storage.idle()
 
-      expect(storage.getItem('key.json')).toEqual({ a: 1 })
-      expect(storedText('key.json', dir)).toBe('{"a":1}')
-    })
+        expect(storage.getItem('key.json')).toEqual({ a: 1 })
+        expect(storedText('key.json', dir)).toBe('{"a":1}')
+      })
+    }
   })
 
   describe('the background writer', () => {
@@ -1427,57 +1441,59 @@ describe('HAPFileStorage', () => {
       await Promise.all(Array.from({ length: 8 }, () => promisify(crypto.pbkdf2)('busy', 'salt', 200000, 64, 'sha512')))
     }
 
-    it.each(released)('should leave the file on the state %s writes when it is called while the write is held between its steps', async (_, call, state) => {
-      const held = holdWrites('key.json')
+    for (const [method, call, state] of released) {
+      it(`should leave the file on the state ${method} writes when it is called while the write is held between its steps`, async () => {
+        const held = holdWrites('key.json')
 
-      try {
+        try {
+          const earlier = storage.setItem('key.json', { a: 1 })
+          await held.reached
+          call(storage)
+          held.release()
+
+          await expect(earlier).resolves.toBeUndefined()
+          expect(await outcome()).toEqual([state, [], 0])
+        } finally {
+          held.restore()
+        }
+      })
+    }
+
+    for (const [method, call, state] of released) {
+      it(`should leave the file on the state ${method} writes when it is called with the write's rename issued behind busy file threads`, async () => {
+        const held = holdWrites('key.json')
+
+        try {
+          const earlier = storage.setItem('key.json', { a: 1 })
+          await held.reached
+
+          // the file threads are kept busy, which leaves the issued rename waiting behind them
+          const busy = keepFileThreadsBusy()
+          held.release()
+          await held.issued
+          call(storage)
+          await busy
+
+          await expect(earlier).resolves.toBeUndefined()
+          expect(await outcome()).toEqual([state, [], 0])
+        } finally {
+          held.restore()
+        }
+      })
+    }
+
+    for (const [method, call, state] of released) {
+      it(`should leave the file on the state ${method} writes when it is called in the turn of a save of the same record`, async () => {
         const earlier = storage.setItem('key.json', { a: 1 })
-        await held.reached
         call(storage)
-        held.release()
 
+        // the released method took the record's waiting state as its own, which leaves nothing of the record to the writer
+        // @ts-expect-error: private access
+        expect(storage.queued.has('key.json')).toBe(false)
         await expect(earlier).resolves.toBeUndefined()
         expect(await outcome()).toEqual([state, [], 0])
-      } finally {
-        held.restore()
-      }
-    })
-
-    it.each(released)('should leave the file on the state %s writes when it is called with the write\'s rename issued behind busy file threads', async (
-      _,
-      call,
-      state,
-    ) => {
-      const held = holdWrites('key.json')
-
-      try {
-        const earlier = storage.setItem('key.json', { a: 1 })
-        await held.reached
-
-        // the file threads are kept busy, which leaves the issued rename waiting behind them
-        const busy = keepFileThreadsBusy()
-        held.release()
-        await held.issued
-        call(storage)
-        await busy
-
-        await expect(earlier).resolves.toBeUndefined()
-        expect(await outcome()).toEqual([state, [], 0])
-      } finally {
-        held.restore()
-      }
-    })
-
-    it.each(released)('should leave the file on the state %s writes when it is called in the turn of a save of the same record', async (_, call, state) => {
-      const earlier = storage.setItem('key.json', { a: 1 })
-      call(storage)
-
-      // the released method took the record's waiting state as its own, which leaves nothing of the record to the writer
-      // @ts-expect-error: private access
-      expect(storage.queued.has('key.json')).toBe(false)
-      await expect(earlier).resolves.toBeUndefined()
-      expect(await outcome()).toEqual([state, [], 0])
-    })
+      })
+    }
 
     it('should hand a save it took in that save\'s turn back to the writer where setItemSync fails, which settles it with memory\'s state on disk', async () => {
       let settled = false
@@ -1502,26 +1518,28 @@ describe('HAPFileStorage', () => {
       expect(storedText('key.json', dir)).toBe('{"a":1}')
     })
 
-    it.each(released)('should leave the file on the state %s writes when it is called while another record\'s write holds the writer', async (_, call, state) => {
-      const held = holdWrites('other.json')
+    for (const [method, call, state] of released) {
+      it(`should leave the file on the state ${method} writes when it is called while another record's write holds the writer`, async () => {
+        const held = holdWrites('other.json')
 
-      try {
-        const other = storage.setItem('other.json', 1)
-        await held.reached
-        const earlier = storage.setItem('key.json', { a: 1 })
-        call(storage)
+        try {
+          const other = storage.setItem('other.json', 1)
+          await held.reached
+          const earlier = storage.setItem('key.json', { a: 1 })
+          call(storage)
 
-        // the earlier save settles once the released method's own write returns, with the other record's write still held
-        await expect(earlier).resolves.toBeUndefined()
-        held.release()
+          // the earlier save settles once the released method's own write returns, with the other record's write still held
+          await expect(earlier).resolves.toBeUndefined()
+          held.release()
 
-        await expect(other).resolves.toBeUndefined()
-        expect(await outcome()).toEqual([state, [], 0])
-        expect(storedText('other.json', dir)).toBe('1')
-      } finally {
-        held.restore()
-      }
-    })
+          await expect(other).resolves.toBeUndefined()
+          expect(await outcome()).toEqual([state, [], 0])
+          expect(storedText('other.json', dir)).toBe('1')
+        } finally {
+          held.restore()
+        }
+      })
+    }
 
     // The rounds of a race on the real file threads, a fresh store in each: with the threads idle, and kept busy by key derivations that a step handed to
     // them waits behind.
@@ -1543,43 +1561,47 @@ describe('HAPFileStorage', () => {
       await settle()
     }
 
-    it.each(rounds)('should leave the file the next start reads on the value setItemSync writes when it is called once a background removal of its record '
-      + 'is issued, with the file threads %s, in round %i', async (threads) => {
-      const held = holdFileSteps('key.json')
+    for (const [threads, round] of rounds) {
+      it('should leave the file the next start reads on the value setItemSync writes when it is called once a background removal of its record '
+        + `is issued, with the file threads ${threads}, in round ${round}`, async () => {
+        const held = holdFileSteps('key.json')
 
-      try {
-        storage.setItemSync('key.json', { a: 1 })
-        void storage.removeItem('key.json')
-        await callOnceIssued(held, threads)
-        await storage.idle()
+        try {
+          storage.setItemSync('key.json', { a: 1 })
+          void storage.removeItem('key.json')
+          await callOnceIssued(held, threads)
+          await storage.idle()
 
-        const next = new HAPFileStorage()
-        next.initSync({ dir })
+          const next = new HAPFileStorage()
+          next.initSync({ dir })
 
-        expect(storedText('key.json', dir)).toBe('{"a":2}')
-        expect(next.getItem('key.json')).toEqual({ a: 2 })
-      } finally {
-        held.restore()
-      }
-    })
+          expect(storedText('key.json', dir)).toBe('{"a":2}')
+          expect(next.getItem('key.json')).toEqual({ a: 2 })
+        } finally {
+          held.restore()
+        }
+      })
+    }
 
-    it.each(rounds)('should leave the file on the value setItemSync writes when it is called once a background set-aside of its record is issued, with '
-      + 'the file threads %s, in round %i', async (threads) => {
-      // the record's file does not parse, which a start reads as a file to set aside at the record's next write
-      fs.writeFileSync(path.join(dir, 'key.json'), '{"a"')
-      storage.initSync({ dir })
-      const held = holdFileSteps('key.json')
+    for (const [threads, round] of rounds) {
+      it('should leave the file on the value setItemSync writes when it is called once a background set-aside of its record is issued, with '
+        + `the file threads ${threads}, in round ${round}`, async () => {
+        // the record's file does not parse, which a start reads as a file to set aside at the record's next write
+        fs.writeFileSync(path.join(dir, 'key.json'), '{"a"')
+        storage.initSync({ dir })
+        const held = holdFileSteps('key.json')
 
-      try {
-        void storage.setItem('key.json', { a: 1 })
-        await callOnceIssued(held, threads)
-        await storage.idle()
+        try {
+          void storage.setItem('key.json', { a: 1 })
+          await callOnceIssued(held, threads)
+          await storage.idle()
 
-        expect(storedText('key.json', dir)).toBe('{"a":2}')
-      } finally {
-        held.restore()
-      }
-    })
+          expect(storedText('key.json', dir)).toBe('{"a":2}')
+        } finally {
+          held.restore()
+        }
+      })
+    }
 
     it('should settle idle and a pending settlement asked over setItemSync while a background removal of its record is held only once the file holds '
       + 'memory\'s state', async () => {
@@ -1799,7 +1821,7 @@ describe('HAPFileStorage', () => {
   })
 
   describe('the exit', () => {
-    // The repository's root, where the child process resolves the source and tsx.
+    // The repository's root, where the child process resolves the compiled suite.
     const ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 
     /* The child's script: a store over the directory the row names, and the case the row names run in it before the child ends. A synthetic failure is
@@ -1807,7 +1829,7 @@ describe('HAPFileStorage', () => {
      */
     const SCRIPT = [
       'import fs from \'node:fs\'',
-      'import { HAPFileStorage } from \'./src/lib/model/HAPFileStorage.ts\'',
+      'import { HAPFileStorage } from \'./dist-spec/lib/model/HAPFileStorage.js\'',
       'const failure = () => Object.assign(new Error(\'EIO: a synthetic failure\'), { code: \'EIO\' })',
       'const store = new HAPFileStorage()',
       'store.initSync({ dir: process.env.STORE_DIR })',
@@ -1844,11 +1866,9 @@ describe('HAPFileStorage', () => {
       '}',
     ].join('\n')
 
-    // Runs the case in a child process of the Node line the suite runs on, its environment built from nothing but the path, tsx's cache turned off.
+    // Runs the case in a child process of the Node line the suite runs on, its environment built from nothing but the path and the case.
     async function run(name: string): Promise<{ stderr: string, stdout: string }> {
       return await promisify(execFile)(process.execPath, [
-        '--import',
-        'tsx',
         '--input-type=module',
         '-e',
         SCRIPT,
@@ -1858,7 +1878,6 @@ describe('HAPFileStorage', () => {
           PATH: process.env.PATH,
           STORE_CASE: name,
           STORE_DIR: dir,
-          TSX_DISABLE_CACHE: '1',
         },
       })
     }
@@ -1871,41 +1890,43 @@ describe('HAPFileStorage', () => {
       return next.getItem(key)
     }
 
-    it.each([
+    for (const [moment, name] of [
       ['in the save\'s own turn', 'now'],
       ['a turn after the save', 'later'],
       ['as the child ends with nothing left to run', 'end'],
-    ])('should leave the record pending at an exit %s on disk', async (_, name) => {
-      await run(name)
+    ]) {
+      it(`should leave the record pending at an exit ${moment} on disk`, { timeout: 30000 }, async () => {
+        await run(name)
 
-      expect(nextStart('key.json')).toEqual({ a: 1 })
-    }, 30000)
+        expect(nextStart('key.json')).toEqual({ a: 1 })
+      })
+    }
 
-    it('should write at the exit a record whose background write failed before it, which the next start reads', async () => {
+    it('should write at the exit a record whose background write failed before it, which the next start reads', { timeout: 30000 }, async () => {
       const { stderr } = await run('failed')
 
       expect(stderr).toContain('EIO')
       expect(nextStart('key.json')).toEqual({ a: 1 })
-    }, 30000)
+    })
 
-    it('should leave no file for a removal pending at an exit in its own turn', async () => {
+    it('should leave no file for a removal pending at an exit in its own turn', { timeout: 30000 }, async () => {
       fs.writeFileSync(path.join(dir, 'key.json'), '{"a":0}')
 
       await run('remove')
 
       expect(fs.existsSync(path.join(dir, 'key.json'))).toBe(false)
-    }, 30000)
+    })
 
-    it('should remove at the next process\'s first write of the record the temporary file an earlier one left', async () => {
+    it('should remove at the next process\'s first write of the record the temporary file an earlier one left', { timeout: 30000 }, async () => {
       fs.writeFileSync(path.join(dir, '.key.json.99999.3.tmp'), '')
 
       await run('end')
 
       expect(temporaryFiles(dir)).toEqual([])
       expect(nextStart('key.json')).toEqual({ a: 1 })
-    }, 30000)
+    })
 
-    it('should warn of a record whose exit write fails and still write the next', async () => {
+    it('should warn of a record whose exit write fails and still write the next', { timeout: 30000 }, async () => {
       const { stderr } = await run('exit-fails')
 
       expect(stderr).toContain(path.join(dir, 'first.json'))
@@ -1913,9 +1934,9 @@ describe('HAPFileStorage', () => {
       expect(nextStart('first.json')).toBeUndefined()
       expect(nextStart('second.json')).toBe(2)
       expect(temporaryFiles(dir)).toEqual([])
-    }, 30000)
+    })
 
-    it('should write nothing at an exit where nothing waits', async () => {
+    it('should write nothing at an exit where nothing waits', { timeout: 30000 }, async () => {
       fs.writeFileSync(path.join(dir, 'key.json'), '{"a":1}')
       const before = fs.statSync(path.join(dir, 'key.json')).mtimeMs
 
@@ -1924,11 +1945,11 @@ describe('HAPFileStorage', () => {
       expect(stderr).toBe('')
       expect(fs.readdirSync(dir)).toEqual(['key.json'])
       expect(fs.statSync(path.join(dir, 'key.json')).mtimeMs).toBe(before)
-    }, 30000)
+    })
   })
 
   describe('unsupported node-persist methods', () => {
-    it.each([
+    for (const name of [
       'init',
       'key',
       'keys',
@@ -1942,11 +1963,13 @@ describe('HAPFileStorage', () => {
       'persist',
       'persistSync',
       'stopInterval',
-    ])('should fail loudly when calling %s()', (name) => {
-      storage.initSync({ dir })
-      const method = (storage as unknown as Record<string, (...args: unknown[]) => unknown>)[name]
-      expect(typeof method).toEqual('function')
-      expect(() => method()).toThrow(new RegExp(`${name}.*${IMPLEMENTED}`))
-    })
+    ]) {
+      it(`should fail loudly when calling ${name}()`, () => {
+        storage.initSync({ dir })
+        const method = (storage as unknown as Record<string, (...args: unknown[]) => unknown>)[name]
+        expect(typeof method).toEqual('function')
+        expect(() => method()).toThrow(new RegExp(`${name}.*${IMPLEMENTED}`))
+      })
+    }
   })
 })

@@ -7,8 +7,9 @@ import type { HAPConnection } from '../util/eventedhttp.js'
 import type { OperatingModeState } from './OperatingModePolicy.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   capabilitiesCameraOptions,

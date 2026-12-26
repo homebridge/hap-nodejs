@@ -7,8 +7,9 @@ import type { CameraProblem } from './diagnostics/problems.js'
 import type { OperatingModeChange } from './OperatingModePolicy.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 
 import {
   createCameraControllerOptions,
@@ -21,6 +22,8 @@ import {
   twoSensorCameraOptions,
 } from '../../test-utils/cameraFixtures.js'
 import { detachedReporter, problemsOf } from '../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { settle } from '../../test-utils/settle.js'
 import { Accessory } from '../Accessory.js'
 import { Access, Characteristic, CharacteristicEventTypes } from '../Characteristic.js'
@@ -292,7 +295,7 @@ describe('motion attribution', () => {
     expect(warn.mock.calls[0][0]).toContain('7')
   })
 
-  it.each([
+  for (const { refusal, named } of [
     {
       named: [UNKNOWN],
       refusal: 'an unknown sensor',
@@ -305,22 +308,24 @@ describe('motion attribution', () => {
       named: [7] as unknown as readonly string[],
       refusal: 'an entry that is no string',
     },
-  ])('raises one value-refused problem at the level warning, carrying no field but its accessory, for a report naming $refusal', ({ named }) => {
-    const { problems, reporter } = problemsOf()
-    const { attribution } = attributed(new Service.MotionSensor('', ''), reporter)
+  ]) {
+    it(`raises one value-refused problem at the level warning, carrying no field but its accessory, for a report naming ${refusal}`, () => {
+      const { problems, reporter } = problemsOf()
+      const { attribution } = attributed(new Service.MotionSensor('', ''), reporter)
 
-    attribution.report(true, named)
+      attribution.report(true, named)
 
-    // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-    expect(problems).toEqual([
-      {
-        accessoryUUID: expect.any(String),
-        kind: 'value-refused',
-        level: 'warning',
-        sentence: expect.any(String),
-      },
-    ])
-  })
+      // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
+      expect(problems).toEqual([
+        {
+          accessoryUUID: expect.any(String),
+          kind: 'value-refused',
+          level: 'warning',
+          sentence: expect.any(String),
+        },
+      ])
+    })
+  }
 
   describe('camera controller wiring', () => {
     // The username of an accessory a row pairs and numbers, and the pairings a write arrives under. Each row numbers over an identifier cache of its own.
@@ -558,7 +563,7 @@ describe('motion attribution', () => {
 
       const subscription = onCameraProblem(NUMBERED_ACCESSORY_UUID, problem => problems.push(problem))
 
-      onTestFinished(() => {
+      afterRow(() => {
         subscription[Symbol.dispose]()
       })
       camera.updateMotionDetected(true, [FIRST])
@@ -747,22 +752,24 @@ describe('motion attribution', () => {
       expect(listed(sensor)).toEqual([SECOND])
     })
 
-    it.each(WRITERS)('stores motion written by $writer while motion enabled reads on, the service forwarding one change to it', async ({ write }) => {
-      const camera = cameraOf()
-      configured(camera)
-      const sensor = camera.motionService!
-      const forwarded = motionForwarded(sensor)
+    for (const { writer, write } of WRITERS) {
+      it(`stores motion written by ${titleValue(writer)} while motion enabled reads on, the service forwarding one change to it`, async () => {
+        const camera = cameraOf()
+        configured(camera)
+        const sensor = camera.motionService!
+        const forwarded = motionForwarded(sensor)
 
-      await write(sensor)
+        await write(sensor)
 
-      expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
-      expect(forwarded).toEqual([
-        {
-          newValue: true,
-          oldValue: false,
-        },
-      ])
-    })
+        expect(sensor.getCharacteristic(Characteristic.MotionDetected).value).toBe(true)
+        expect(forwarded).toEqual([
+          {
+            newValue: true,
+            oldValue: false,
+          },
+        ])
+      })
+    }
 
     it('stores motion written on its motion detected after a removal, whatever motion enabled is written to after it', () => {
       const camera = cameraOf()
@@ -864,36 +871,35 @@ describe('motion attribution', () => {
         expect(listed(sensor)).toEqual([])
       })
 
-      it.each(WRITERS)('stores no motion for motion written by $writer, which the clip path does not hear and a read answers as none', async ({
-        read,
-        write,
-      }) => {
-        const camera = cameraOf()
-        configured(camera)
-        const sensor = camera.motionService!
+      for (const { writer, read, write } of WRITERS) {
+        it(`stores no motion for motion written by ${titleValue(writer)}, which the clip path does not hear and a read answers as none`, async () => {
+          const camera = cameraOf()
+          configured(camera)
+          const sensor = camera.motionService!
 
-        await sensor.getCharacteristic(Characteristic.MotionEnabled).handleSetRequest(false, HUB)
+          await sensor.getCharacteristic(Characteristic.MotionEnabled).handleSetRequest(false, HUB)
 
-        const clip = vi.spyOn(CMAFRecordingManagement.prototype, 'motionChanged')
-        const forwarded = motionForwarded(sensor)
-        const motionDetected = sensor.getCharacteristic(Characteristic.MotionDetected)
+          const clip = vi.spyOn(CMAFRecordingManagement.prototype, 'motionChanged')
+          const forwarded = motionForwarded(sensor)
+          const motionDetected = sensor.getCharacteristic(Characteristic.MotionDetected)
 
-        await write(sensor)
+          await write(sensor)
 
-        expect(motionDetected.value).toBe(false)
-        // A write forwards one change of no motion to no motion, and a read handler's answer forwards none.
-        expect(forwarded).toEqual(read
-          ? []
-          : [
-              {
-                newValue: false,
-                oldValue: false,
-              },
-            ])
-        expect(listed(sensor)).toEqual([])
-        expect(clip).not.toHaveBeenCalled()
-        expect(await motionDetected.handleGetRequest(HUB)).toBe(false)
-      })
+          expect(motionDetected.value).toBe(false)
+          // A write forwards one change of no motion to no motion, and a read handler's answer forwards none.
+          expect(forwarded).toEqual(read
+            ? []
+            : [
+                {
+                  newValue: false,
+                  oldValue: false,
+                },
+              ])
+          expect(listed(sensor)).toEqual([])
+          expect(clip).not.toHaveBeenCalled()
+          expect(await motionDetected.handleGetRequest(HUB)).toBe(false)
+        })
+      }
 
       it('answers no motion to a hub\'s read of motion assigned directly to motion detected\'s value, with no read handler', async () => {
         const camera = cameraOf()

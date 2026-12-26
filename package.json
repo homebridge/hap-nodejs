@@ -56,16 +56,15 @@
     "clean": "node -e \"for(const p of ['dist','dist-spec','coverage'])require('node:fs').rmSync(p,{force:true,recursive:true})\"",
     "lint": "eslint .",
     "build": "node -e \"require('node:fs').rmSync('dist',{force:true,recursive:true})\" && tsc",
-    "generate-definitions": "tsx src/lib/definitions/generate-definitions.ts",
+    "generate-definitions": "npm run typecheck && node dist-spec/lib/definitions/generate-definitions.js",
     "postgenerate-definitions": "eslint src/lib/definitions src/lib/Characteristic.ts src/lib/Service.ts",
     "prepublishOnly": "npm run build",
     "postpublish": "npm run clean",
-    "test": "node --enable-source-maps --test \"dist-spec/test-utils/clock/*.spec.js\" && vitest run",
-    "test-coverage": "npm run test -- --coverage",
+    "test": "npm run typecheck && node --enable-source-maps --import ./dist-spec/test-utils/runner/hooks.js --import ./dist-spec/test-utils/runner/setup.js --test --test-reporter=spec --test-timeout=300000 \"dist-spec/**/*.spec.js\"",
+    "test-coverage": "npm run typecheck && node -e \"require('node:fs').mkdirSync('coverage',{recursive:true})\" && node --enable-source-maps --import ./dist-spec/test-utils/runner/hooks.js --import ./dist-spec/test-utils/runner/setup.js --test --experimental-test-coverage --test-coverage-include=\"dist-spec/**\" --test-coverage-include=\"src/**\" --test-coverage-exclude=\"src/**/*.spec.ts\" --test-coverage-exclude=\"src/accessories/**\" --test-coverage-exclude=\"src/lib/definitions/generate-definitions.ts\" --test-coverage-exclude=\"src/lib/definitions/generator-configuration.ts\" --test-coverage-exclude=\"src/lib/definitions/generator-spans.ts\" --test-coverage-exclude=\"src/test-utils/**\" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info --test-timeout=300000 \"dist-spec/**/*.spec.js\"",
     "docs": "typedoc",
     "lint-docs": "typedoc --emit none",
     "typecheck": "node -e \"require('node:fs').rmSync('dist-spec',{force:true,recursive:true})\" && tsc -p tsconfig.spec.json",
-    "pretest": "npm run typecheck",
     "lint:fix": "npm run lint -- --fix"
   },
   "dependencies": {
@@ -79,7 +78,6 @@
     "@types/node": "26.6.12",
     "@vitest/coverage-v8": "5.1.2",
     "eslint-plugin-format": "2.0.1",
-    "tsx": "4.23.16",
     "typedoc": "0.28.20",
     "typescript": "6.0.3",
     "vitest": "5.1.2"
@@ -93,7 +91,6 @@
     }
   },
   "allowScripts": {
-    "esbuild": true,
     "fsevents": true
   }
 }

@@ -3,8 +3,9 @@ import type { Mp4StreamSample, Mp4StreamTracks } from './Mp4StreamReader.js'
 import type { SegmentRun } from './mp4Writer.js'
 
 import { Buffer } from 'node:buffer'
+import { describe, it } from 'node:test'
 
-import { describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 
 import { box, hvcC, initializationSegment, opusSampleEntry, streamTracksOf, uint32, visualSampleEntry } from '../../../test-utils/mp4Fixtures.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'

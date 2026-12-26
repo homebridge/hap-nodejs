@@ -5,8 +5,9 @@ import type { KeepingSink } from '../../../../test-utils/talkbackSink.js'
 import type { TalkbackSink, Talker } from '../../StreamingOptions.js'
 
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 import { RtpHeader, RtpPacket } from 'werift'
 
 import { captureDebugEvents } from '../../../../test-utils/engineDebug.js'
