@@ -507,6 +507,44 @@ describe('cameraBuffer', () => {
       expect(buffer.samples).toEqual([])
     })
 
+    it('keeps a full prebuffer when delayed pictures and sound arrive together after a pause', () => {
+      const { at, buffer } = rig(4000)
+
+      for (const seconds of halves(0, 4)) {
+        at(seconds, { keyframe: seconds === 0, sound: true })
+      }
+
+      expect(buffer.ready).toBe(true)
+
+      // The muxer holds the last samples before a pause until the source resumes.
+      at(4.04, { moment: 5540, sound: true })
+      at(4.08, { moment: 5540, sound: true })
+      at(5.58, { moment: 5580, sound: true })
+
+      expect(buffer.ready).toBe(true)
+
+      // The same advance again has no pause to account for it.
+      at(7.08, { keyframe: true, moment: 5620 })
+
+      expect(buffer.ready).toBe(false)
+    })
+
+    it('does not carry a delay in picture delivery over to sound', () => {
+      const { at, buffer, write } = rig(4000)
+
+      at(0, { keyframe: true, sound: true })
+      at(0.04, { moment: 1540 })
+      at(0.08, { moment: 1540 })
+      write(tierStreamFragment({
+        sound: [
+          soundSample(Buffer.alloc(40, 0x5A)),
+        ],
+        soundTime: BigInt(3 * SOUND_RATE),
+      }), 1580)
+
+      expect(buffer.samples).toEqual([])
+    })
+
     it('empties at a jump of more than a second in a track\'s times with no mark, ahead of the time since the sample before, and keeps a source that '
       + 'pauses on its own time', () => {
       const { at, buffer } = rig(30000)
