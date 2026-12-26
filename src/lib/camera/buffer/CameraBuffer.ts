@@ -18,8 +18,8 @@ import { decodable } from '../rtp/FrameCutter.js'
 const KEYFRAME_ALLOWANCE = 10 * 1000
 const OCTETS_PER_MILLISECOND = 2500
 
-// A sample timed more than a second ahead of where the sample before it and the time since that sample arrived put it marks a restart its source did not
-// mark, as the live path's run reads one. One timed at or before the sample before it never arrives, the stream reader refusing its stream.
+// A sample more than a second ahead of the time available for its track marks a restart its source did not mark.
+// The stream reader already refuses decode times that do not increase.
 const JUMP_LIMIT = 1000000
 
 // The most a run's clock moves later for each second of presentation time the run's pictures pass, in milliseconds: a reading later than the clock moves it
@@ -183,6 +183,7 @@ type KeptSample = Omit<BufferedSample, 'duration' | 'settled'> & { duration?: nu
 // What the buffer reads of one track since it last emptied: its newest sample, which a jump is read from and whose duration the next decode time settles.
 interface TrackRun {
   newest: KeptSample
+  delay: number
 }
 
 // A run's clock: the earliest any picture of the run has stood against its presentation time as the clock's rule reads it, in whole microseconds of the
@@ -593,7 +594,7 @@ export class TierBuffer {
     }
 
     if (run === undefined) {
-      this.runs[medium] = { newest: kept }
+      this.runs[medium] = { newest: kept, delay: 0 }
 
       return
     }
@@ -1009,7 +1010,14 @@ function keptOf(sample: Mp4StreamSample, moment: number, fragment: number, order
       }
 }
 
-// Whether a sample jumps from its track's run: timed more than the limit ahead of the sample before it and the time since that one arrived.
-function jumped({ newest }: TrackRun, kept: KeptSample): boolean {
-  return kept.time > newest.time + (kept.arrival - newest.arrival) * 1000 + JUMP_LIMIT
+// A muxer can release the last samples before a pause alongside the first after it. Keep the unused part of the wait on this track until its
+// decode time catches up. Taking the longer wait rather than adding the two keeps ordinary arrival jitter from accumulating across the run.
+function jumped(run: TrackRun, kept: KeptSample): boolean {
+  const elapsed = (kept.arrival - run.newest.arrival) * 1000
+  const advance = kept.time - run.newest.time
+  const available = Math.max(elapsed, run.delay)
+
+  run.delay = Math.max(0, available - advance)
+
+  return advance > available + JUMP_LIMIT
 }
