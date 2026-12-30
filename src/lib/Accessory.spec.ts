@@ -2609,7 +2609,8 @@ describe('Accessory', () => {
       })
 
       it.each([PermissionTypes.USER, PermissionTypes.ADMIN])(
-        'adding pairing: %p', async (type) => {
+        'adding pairing: %p',
+        async (type) => {
           accessory._accessoryInfo = accessoryInfoPaired
 
           // @ts-expect-error: private access
@@ -2629,7 +2630,8 @@ describe('Accessory', () => {
               : 1)
 
           expect(saveMock).toHaveBeenCalledTimes(1)
-        })
+        },
+      )
 
       it.each([
         { previous: PermissionTypes.USER, update: PermissionTypes.ADMIN },
@@ -2637,7 +2639,8 @@ describe('Accessory', () => {
         { previous: PermissionTypes.USER, update: PermissionTypes.USER },
         { previous: PermissionTypes.ADMIN, update: PermissionTypes.ADMIN },
       ])(
-        'update pairing: %p', async (type) => {
+        'update pairing: %p',
+        async (type) => {
           accessory._accessoryInfo = accessoryInfoPaired
           accessoryInfoPaired.addPairedClient(clientUsername1, clientPublicKey1, type.previous)
           expect(accessoryInfoPaired.pairedAdminClients)
@@ -2662,7 +2665,8 @@ describe('Accessory', () => {
               : 1)
 
           expect(saveMock).toHaveBeenCalledTimes(1)
-        })
+        },
+      )
 
       it('update permission with non-matching public key', async () => {
         accessory._accessoryInfo = accessoryInfoPaired
@@ -2716,7 +2720,8 @@ describe('Accessory', () => {
       })
 
       it.each([PermissionTypes.ADMIN, PermissionTypes.USER])(
-        'remove pairing: %s', async (type) => {
+        'remove pairing: %s',
+        async (type) => {
           const count = type === PermissionTypes.ADMIN
             ? 2
             : 1
@@ -2736,7 +2741,8 @@ describe('Accessory', () => {
           expect(EventedHTTPServer.destroyExistingConnectionsAfterUnpair).toHaveBeenCalledTimes(1)
           expect(EventedHTTPServer.destroyExistingConnectionsAfterUnpair)
             .toHaveBeenCalledWith(connection, clientUsername1)
-        })
+        },
+      )
 
       it('remove last ADMIN pairing', async () => {
         accessory._accessoryInfo = accessoryInfoPaired
@@ -3863,7 +3869,8 @@ describe('Accessory', () => {
       })
 
       it.each([true, false])(
-        'write-response characteristic with requesting r: %s', async (rValue) => {
+        'write-response characteristic with requesting r: %s',
+        async (rValue) => {
           onCharacteristic.props.perms.push(Perms.WRITE_RESPONSE)
 
           onCharacteristic.on(CharacteristicEventTypes.SET, (value, callback) => {
@@ -3886,7 +3893,8 @@ describe('Accessory', () => {
             status: HAPStatus.SUCCESS,
             value: rValue ? 1 : undefined,
           })
-        })
+        },
+      )
 
       it('should return a write response of false', async () => {
         onCharacteristic.props.perms.push(Perms.WRITE_RESPONSE)
@@ -4505,7 +4513,8 @@ describe('Accessory', () => {
       })
 
       it.each([false, true])(
-        'timed write with timed write being required: %s', async (timedWriteRequired) => {
+        'timed write with timed write being required: %s',
+        async (timedWriteRequired) => {
           if (timedWriteRequired) {
             onCharacteristic.props.perms.push(Perms.TIMED_WRITE)
 
@@ -4568,7 +4577,8 @@ describe('Accessory', () => {
             iid: iids.on,
             status: HAPStatus.INVALID_VALUE_IN_REQUEST,
           })
-        })
+        },
+      )
 
       it('empty write', async () => {
         await testRequestResponse({
@@ -4795,35 +4805,34 @@ describe('Accessory', () => {
         expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
       })
 
-      it('takes back the close listener and the max-listener slot a snapshot adds to a connection that stays open once it settles, answered and refused',
-        async () => {
-          const open = buildEmitterConnection()
-          const held = (): number[] => [
-            open.listenerCount(HAPConnectionEvent.CLOSED),
-            open.getMaxListeners(),
-          ]
-          const before = held()
-          const pending = testRequestResponse({}, open)
+      it('takes back the close listener and the max-listener slot a snapshot adds to a connection that stays open once it settles, answered and refused', async () => {
+        const open = buildEmitterConnection()
+        const held = (): number[] => [
+          open.listenerCount(HAPConnectionEvent.CLOSED),
+          open.getMaxListeners(),
+        ]
+        const before = held()
+        const pending = testRequestResponse({}, open)
 
-          expect(held()).toEqual([before[0] + 1, before[1] + 1])
+        expect(held()).toEqual([before[0] + 1, before[1] + 1])
 
-          await pending
+        await pending
 
-          expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
-          expect(held()).toEqual(before)
+        expect(callback).toHaveBeenCalledWith(undefined, MOCK_IMAGE)
+        expect(held()).toEqual(before)
 
-          callback.mockReset()
-          cameraController.recordingManagement!.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
+        callback.mockReset()
+        cameraController.recordingManagement!.operatingModeService.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
 
-          const refused = testRequestResponse({}, open)
+        const refused = testRequestResponse({}, open)
 
-          expect(held()).toEqual([before[0] + 1, before[1] + 1])
+        expect(held()).toEqual([before[0] + 1, before[1] + 1])
 
-          await refused
+        await refused
 
-          expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
-          expect(held()).toEqual(before)
-        })
+        expect(callback).toHaveBeenCalledWith({ httpCode: HAPHTTPCode.MULTI_STATUS, status: HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE })
+        expect(held()).toEqual(before)
+      })
     })
 
     describe('characteristic read/write characteristicWarning', () => {

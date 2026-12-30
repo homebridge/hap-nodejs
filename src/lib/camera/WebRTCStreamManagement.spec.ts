@@ -493,18 +493,17 @@ describe('webRTCStreamManagement', () => {
       expect(engine.createOffer).toHaveBeenCalledTimes(6)
     })
 
-    it('fails a solicit offer with the communication failure when the gate reads out of service, before capacity, with every slot full, calling no engine',
-      async () => {
-        const { engine, gate, service } = harness()
-        const connection = buildEmitterConnection()
-        for (let index = 0; index < 6; index++) {
-          sessionOf(await solicit(service, connection))
-        }
-        gate.reads = 'out of service'
+    it('fails a solicit offer with the communication failure when the gate reads out of service, before capacity, with every slot full, calling no engine', async () => {
+      const { engine, gate, service } = harness()
+      const connection = buildEmitterConnection()
+      for (let index = 0; index < 6; index++) {
+        sessionOf(await solicit(service, connection))
+      }
+      gate.reads = 'out of service'
 
-        await expect(solicit(service, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-        expect(engine.createOffer).toHaveBeenCalledTimes(6)
-      })
+      await expect(solicit(service, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      expect(engine.createOffer).toHaveBeenCalledTimes(6)
+    })
 
     it('publishes one debug event of a solicit offer failed while the camera is out of service and no answer\'s, and neither for one the gate refuses '
       + 'switched off', async () => {
@@ -2808,29 +2807,28 @@ describe('webRTCStreamManagement', () => {
       expect(numbers).toMatchObject(keptBy(held))
     })
 
-    it('gains each sensor\'s webrtc service above every number the accessory held at a restore of a camera saved with the block and no webrtc service',
-      () => {
-        // The camera as a run that built no WebRTC stream service saved it: its accessory numbered without those services, which means the cache holds no number
-        // for them, and its saved map holds no key for them.
-        const cache = new IdentifierCache(NUMBERED_USERNAME)
-        const saved = new Accessory('Camera', NUMBERED_ACCESSORY_UUID)
-        saved.configureController(plainCamera())
+    it('gains each sensor\'s webrtc service above every number the accessory held at a restore of a camera saved with the block and no webrtc service', () => {
+      // The camera as a run that built no WebRTC stream service saved it: its accessory numbered without those services, which means the cache holds no number
+      // for them, and its saved map holds no key for them.
+      const cache = new IdentifierCache(NUMBERED_USERNAME)
+      const saved = new Accessory('Camera', NUMBERED_ACCESSORY_UUID)
+      saved.configureController(plainCamera())
 
-        for (const service of saved.services.filter(candidate => candidate.UUID === Service.CameraWebRTCStreamManagement.UUID)) {
-          saved.removeService(service)
-        }
+      for (const service of saved.services.filter(candidate => candidate.UUID === Service.CameraWebRTCStreamManagement.UUID)) {
+        saved.removeService(service)
+      }
 
-        saved._assignIDs(cache)
+      saved._assignIDs(cache)
 
-        const held = numbersOf(saved)
-        const accessory = restoredAccessory(saved, plainCamera(), cache)
-        const gained = [FIRST_SENSOR, SECOND_SENSOR].map(sensor => accessory.getServiceById(Service.CameraWebRTCStreamManagement, sensor.uuid.toLowerCase()))
+      const held = numbersOf(saved)
+      const accessory = restoredAccessory(saved, plainCamera(), cache)
+      const gained = [FIRST_SENSOR, SECOND_SENSOR].map(sensor => accessory.getServiceById(Service.CameraWebRTCStreamManagement, sensor.uuid.toLowerCase()))
 
-        expect(gained.map(service => service?.subtype)).toEqual([FIRST_SENSOR, SECOND_SENSOR].map(sensor => sensor.uuid.toLowerCase()))
-        expect(Math.min(...gained.map(service => service!.iid!))).toBeGreaterThan(Math.max(...Object.values(held)))
-        expect(numbersOf(accessory)).toMatchObject(held)
-        expect(publishedLinks(accessory)).toEqual(expectedLinks(accessory, true))
-      })
+      expect(gained.map(service => service?.subtype)).toEqual([FIRST_SENSOR, SECOND_SENSOR].map(sensor => sensor.uuid.toLowerCase()))
+      expect(Math.min(...gained.map(service => service!.iid!))).toBeGreaterThan(Math.max(...Object.values(held)))
+      expect(numbersOf(accessory)).toMatchObject(held)
+      expect(publishedLinks(accessory)).toEqual(expectedLinks(accessory, true))
+    })
 
     it('leaves a saved map whose block keys stand last as it was saved at a restore that changes nothing', () => {
       const built = savedMapOf(wiredCamera())
@@ -3451,45 +3449,44 @@ describe('webRTCStreamManagement', () => {
       expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, reporter)
     })
 
-    it('tells the running camera\'s listeners of the end of a view from away inside a replacement on its published accessory, before the call returns',
-      async () => {
-        const camera = wiredCamera()
-        const accessory = new Accessory('Camera', uuid.generate('webrtc stream management replaced camera'))
-        const log: unknown[] = []
+    it('tells the running camera\'s listeners of the end of a view from away inside a replacement on its published accessory, before the call returns', async () => {
+      const camera = wiredCamera()
+      const accessory = new Accessory('Camera', uuid.generate('webrtc stream management replaced camera'))
+      const log: unknown[] = []
 
-        accessory.configureController(camera)
-        onTestFinished(async () => {
-          await accessory.destroy()
-        })
-        await accessory.publish({
-          advertiser: MDNSAdvertiser.BONJOUR,
-          category: Categories.CAMERA,
-          pincode: '031-45-154',
-          username: NUMBERED_USERNAME,
-        })
-
-        const first = accessory.getServiceById(Service.CameraWebRTCStreamManagement, FIRST_SENSOR.uuid.toLowerCase()) as CameraWebRTCStreamManagement
-        const sessionIdentifier = await connect(first, buildEmitterConnection())
-        const reporter = reporterOf(camera)
-
-        camera.on(CameraControllerEvents.LIVE_VIEW_ENDED, view => void log.push(view))
-        log.push('call')
-        accessory.replaceController(camera, wiredCamera())
-        log.push('returned')
-
-        expect(log).toStrictEqual([
-          'call',
-          {
-            sensorUUID: FIRST_SENSOR.uuid.toLowerCase(),
-            sessionIdentifier,
-            where: 'away',
-          },
-          'returned',
-        ])
-
-        await settle()
-
-        expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, reporter)
+      accessory.configureController(camera)
+      onTestFinished(async () => {
+        await accessory.destroy()
       })
+      await accessory.publish({
+        advertiser: MDNSAdvertiser.BONJOUR,
+        category: Categories.CAMERA,
+        pincode: '031-45-154',
+        username: NUMBERED_USERNAME,
+      })
+
+      const first = accessory.getServiceById(Service.CameraWebRTCStreamManagement, FIRST_SENSOR.uuid.toLowerCase()) as CameraWebRTCStreamManagement
+      const sessionIdentifier = await connect(first, buildEmitterConnection())
+      const reporter = reporterOf(camera)
+
+      camera.on(CameraControllerEvents.LIVE_VIEW_ENDED, view => void log.push(view))
+      log.push('call')
+      accessory.replaceController(camera, wiredCamera())
+      log.push('returned')
+
+      expect(log).toStrictEqual([
+        'call',
+        {
+          sensorUUID: FIRST_SENSOR.uuid.toLowerCase(),
+          sessionIdentifier,
+          where: 'away',
+        },
+        'returned',
+      ])
+
+      await settle()
+
+      expect(engine.endSession).toHaveBeenCalledExactlyOnceWith(sessionIdentifier, reporter)
+    })
   })
 })

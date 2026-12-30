@@ -360,11 +360,16 @@ export class HAPHTTPClient {
 
   async sendAddPairingRequest(identifier: HAPUsername, publicKey: Buffer, permission: PermissionTypes): Promise<void> {
     const requestTLV = tlv.encode(
-      TLVValues.METHOD, PairMethods.ADD_PAIRING,
-      TLVValues.STATE, PairingStates.M1,
-      TLVValues.IDENTIFIER, identifier,
-      TLVValues.PUBLIC_KEY, publicKey,
-      TLVValues.PERMISSIONS, permission,
+      TLVValues.METHOD,
+      PairMethods.ADD_PAIRING,
+      TLVValues.STATE,
+      PairingStates.M1,
+      TLVValues.IDENTIFIER,
+      identifier,
+      TLVValues.PUBLIC_KEY,
+      publicKey,
+      TLVValues.PERMISSIONS,
+      permission,
     )
 
     await this.sendPairingsRequest(requestTLV)
@@ -372,9 +377,12 @@ export class HAPHTTPClient {
 
   async sendRemovePairingRequest(identifier: HAPUsername): Promise<void> {
     const requestTLV = tlv.encode(
-      TLVValues.METHOD, PairMethods.REMOVE_PAIRING,
-      TLVValues.STATE, PairingStates.M1,
-      TLVValues.IDENTIFIER, identifier,
+      TLVValues.METHOD,
+      PairMethods.REMOVE_PAIRING,
+      TLVValues.STATE,
+      PairingStates.M1,
+      TLVValues.IDENTIFIER,
+      identifier,
     )
 
     await this.sendPairingsRequest(requestTLV)
@@ -382,8 +390,10 @@ export class HAPHTTPClient {
 
   async sendListPairingsRequest(): Promise<PairingInformation[]> {
     const requestTLV = tlv.encode(
-      TLVValues.METHOD, PairMethods.LIST_PAIRINGS,
-      TLVValues.STATE, PairingStates.M1,
+      TLVValues.METHOD,
+      PairMethods.LIST_PAIRINGS,
+      TLVValues.STATE,
+      PairingStates.M1,
     )
 
     const responseBody = await this.sendPairingsRequest(requestTLV)
@@ -471,7 +481,10 @@ export class HAPHTTPClient {
 
   public async sendCharacteristicWrite(writeRequest: CharacteristicsWriteRequest): Promise<HTTPResponse<CharacteristicsWriteResponse | undefined>> {
     const httpResponse = await this.writeHTTPRequest(
-      'PUT', '/characteristics', Buffer.from(JSON.stringify(writeRequest)), { contentType: HAPMimeTypes.HAP_JSON },
+      'PUT',
+      '/characteristics',
+      Buffer.from(JSON.stringify(writeRequest)),
+      { contentType: HAPMimeTypes.HAP_JSON },
     )
     if (httpResponse.statusCode !== HAPHTTPCode.NO_CONTENT) {
       expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
@@ -492,7 +505,10 @@ export class HAPHTTPClient {
 
   public async sendPrepareWrite(prepareWrite: PrepareWriteRequest): Promise<void> {
     const httpResponse = await this.writeHTTPRequest(
-      'PUT', '/prepare', Buffer.from(JSON.stringify(prepareWrite)), { contentType: HAPMimeTypes.HAP_JSON },
+      'PUT',
+      '/prepare',
+      Buffer.from(JSON.stringify(prepareWrite)),
+      { contentType: HAPMimeTypes.HAP_JSON },
     )
     expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
 
@@ -504,7 +520,10 @@ export class HAPHTTPClient {
 
   public async sendResourceRequest(resourceRequest: ResourceRequest): Promise<Buffer> {
     const httpResponse = await this.writeHTTPRequest(
-      'POST', '/resource', Buffer.from(JSON.stringify(resourceRequest)), { contentType: HAPMimeTypes.HAP_JSON },
+      'POST',
+      '/resource',
+      Buffer.from(JSON.stringify(resourceRequest)),
+      { contentType: HAPMimeTypes.HAP_JSON },
     )
 
     if (httpResponse.statusCode !== HAPHTTPCode.OK) {

@@ -185,76 +185,75 @@ afterEach(() => {
 })
 
 describe('tierKeeper', () => {
-  it('raises its tier\'s demand with no connection, calling tierDemandStarted once, and a session at home joining later cuts at its own server\'s size',
-    async () => {
-      vi.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout', 'performance'],
-      })
-
-      for (const [family, sizes] of [
-        [
-          'IPv4',
-          [12 + 1300],
-        ],
-        [
-          'IPv6',
-          [1228, 12 + 3 + 1298 - 1213],
-        ],
-      ] as const) {
-        const { delegate, keeper, table } = rig()
-
-        keeper.raise('recording')
-        keeper.raise('recording')
-        await settle()
-
-        const stream = streamOf(delegate)
-
-        expect(delegate.tierDemandStarted.mock.calls.map(([{ tier }]) => [tier.sensorUUID, tier.id])).toEqual([
-          [table.sensorUUID, 1],
-        ])
-
-        stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
-        stream.write(fragmentAt(0, true))
-
-        // With no session joined the demand cuts nothing.
-        expect(stream.statistics()).toMatchObject({ packets: 0, consumers: 1 })
-
-        const offered: number[] = []
-        const sent: number[] = []
-
-        table.join(table.videoTiers.get(1)!, scriptedHolder(), buildEmitterConnection(family), ['video'], (_medium, packetSize) => {
-          offered.push(packetSize)
-
-          return {
-            capacity: Number.POSITIVE_INFINITY,
-            free: Number.POSITIVE_INFINITY,
-            send: (packet) => {
-              sent.push(packet.length)
-
-              return true
-            },
-          }
-        })
-        // A picture of one slice of 1300 octets, whole under IPv4's packets and in two fragments under IPv6's.
-        stream.write(fragmentAt(0.5, false, 4 + 1300))
-        await vi.advanceTimersByTimeAsync(500)
-
-        // The session opens behind the keyframe the library's hold let go, which it is handed first, its parameter sets and its slice in one aggregation
-        // packet.
-        expect({ family, offered, sent }).toEqual({
-          family,
-          offered: [
-            family === 'IPv4'
-              ? 1378
-              : 1228,
-          ],
-          sent: [
-            12 + 2 + 3 * (2 + 12) + 2 + 96,
-            ...sizes,
-          ],
-        })
-      }
+  it('raises its tier\'s demand with no connection, calling tierDemandStarted once, and a session at home joining later cuts at its own server\'s size', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'performance'],
     })
+
+    for (const [family, sizes] of [
+      [
+        'IPv4',
+        [12 + 1300],
+      ],
+      [
+        'IPv6',
+        [1228, 12 + 3 + 1298 - 1213],
+      ],
+    ] as const) {
+      const { delegate, keeper, table } = rig()
+
+      keeper.raise('recording')
+      keeper.raise('recording')
+      await settle()
+
+      const stream = streamOf(delegate)
+
+      expect(delegate.tierDemandStarted.mock.calls.map(([{ tier }]) => [tier.sensorUUID, tier.id])).toEqual([
+        [table.sensorUUID, 1],
+      ])
+
+      stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+      stream.write(fragmentAt(0, true))
+
+      // With no session joined the demand cuts nothing.
+      expect(stream.statistics()).toMatchObject({ packets: 0, consumers: 1 })
+
+      const offered: number[] = []
+      const sent: number[] = []
+
+      table.join(table.videoTiers.get(1)!, scriptedHolder(), buildEmitterConnection(family), ['video'], (_medium, packetSize) => {
+        offered.push(packetSize)
+
+        return {
+          capacity: Number.POSITIVE_INFINITY,
+          free: Number.POSITIVE_INFINITY,
+          send: (packet) => {
+            sent.push(packet.length)
+
+            return true
+          },
+        }
+      })
+      // A picture of one slice of 1300 octets, whole under IPv4's packets and in two fragments under IPv6's.
+      stream.write(fragmentAt(0.5, false, 4 + 1300))
+      await vi.advanceTimersByTimeAsync(500)
+
+      // The session opens behind the keyframe the library's hold let go, which it is handed first, its parameter sets and its slice in one aggregation
+      // packet.
+      expect({ family, offered, sent }).toEqual({
+        family,
+        offered: [
+          family === 'IPv4'
+            ? 1378
+            : 1228,
+        ],
+        sent: [
+          12 + 2 + 3 * (2 + 12) + 2 + 96,
+          ...sizes,
+        ],
+      })
+    }
+  })
 
   it('keeps each sample as the stream reader handed it over, a view of the written chunk or the reader\'s own joined copy, and copies none', async () => {
     vi.useFakeTimers({
@@ -2008,43 +2007,41 @@ describe('tierKeeper', () => {
         ])
       })
 
-      it('leaves a tier not yet running to its first sample\'s bound and a released keeper doing nothing, a clock moved before the release among it',
-        async () => {
-          fakeClock()
+      it('leaves a tier not yet running to its first sample\'s bound and a released keeper doing nothing, a clock moved before the release among it', async () => {
+        fakeClock()
 
-          // A raised keeper whose tier's start has settled and whose stream has handed over nothing.
-          const waiting = rig()
+        // A raised keeper whose tier's start has settled and whose stream has handed over nothing.
+        const waiting = rig()
 
-          waiting.keeper.raise('recording')
-          await settle()
-          waiting.keeper.sourceRecovering()
+        waiting.keeper.raise('recording')
+        await settle()
+        waiting.keeper.sourceRecovering()
 
-          // A released keeper, told it is recovering before its release and after it.
-          const released = await running()
+        // A released keeper, told it is recovering before its release and after it.
+        const released = await running()
 
-          released.keeper.sourceRecovering()
-          released.keeper.release('recording')
-          released.keeper.sourceRecovering()
-          await vi.advanceTimersByTimeAsync(60000)
+        released.keeper.sourceRecovering()
+        released.keeper.release('recording')
+        released.keeper.sourceRecovering()
+        await vi.advanceTimersByTimeAsync(60000)
 
-          expect([waiting, released].map(({ alerts, delegate, gap }) => [
-            kinds(alerts),
-            gap.mock.calls.length,
-            delegate.tierDemandStarted.mock.calls.length,
-          ])).toEqual([
-            [
-              ['tier-failed'],
-              0,
-              2,
-            ],
-            [
-              [],
-              0,
-              1,
-            ],
-          ])
-        },
-      )
+        expect([waiting, released].map(({ alerts, delegate, gap }) => [
+          kinds(alerts),
+          gap.mock.calls.length,
+          delegate.tierDemandStarted.mock.calls.length,
+        ])).toEqual([
+          [
+            ['tier-failed'],
+            0,
+            2,
+          ],
+          [
+            [],
+            0,
+            1,
+          ],
+        ])
+      })
     })
 
     describe('an open\'s ask', () => {
@@ -2164,27 +2161,26 @@ describe('tierKeeper', () => {
             await vi.advanceTimersByTimeAsync(1000)
           },
         },
-      ])('leaves a hold that stands as it stands on a keeper with $hold, calling no tierDemandStarted, joining no second hold and setting the span',
-        async ({ raised }) => {
-          fakeClock()
-          vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      ])('leaves a hold that stands as it stands on a keeper with $hold, calling no tierDemandStarted, joining no second hold and setting the span', async ({ raised }) => {
+        fakeClock()
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-          const kept = rig(2000)
+        const kept = rig(2000)
 
-          await raised(kept)
+        await raised(kept)
 
-          const before = kept.delegate.tierDemandStarted.mock.calls.length
-          const consumers = streamOf(kept.delegate).statistics().consumers
+        const before = kept.delegate.tierDemandStarted.mock.calls.length
+        const consumers = streamOf(kept.delegate).statistics().consumers
 
-          kept.keeper.raiseNow('recording')
-          await settle()
+        kept.keeper.raiseNow('recording')
+        await settle()
 
-          expect([
-            kept.delegate.tierDemandStarted.mock.calls.length - before,
-            streamOf(kept.delegate).statistics().consumers - consumers,
-            kept.buffer().span,
-          ]).toEqual([0, 0, 2000])
-        })
+        expect([
+          kept.delegate.tierDemandStarted.mock.calls.length - before,
+          streamOf(kept.delegate).statistics().consumers - consumers,
+          kept.buffer().span,
+        ]).toEqual([0, 0, 2000])
+      })
 
       // The open's own turn cannot show a second hold over the wait on a failed demand, which forms only once that demand leaves the tier: the row reads
       // on until the other holder's release ends it.

@@ -379,8 +379,10 @@ describe('HAPServer', () => {
         'POST',
         '/pair-setup',
         tlv.encode(
-          TLVValues.STATE, PairingStates.M5,
-          TLVValues.ENCRYPTED_DATA, Buffer.alloc(8),
+          TLVValues.STATE,
+          PairingStates.M5,
+          TLVValues.ENCRYPTED_DATA,
+          Buffer.alloc(8),
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
@@ -427,8 +429,10 @@ describe('HAPServer', () => {
         'POST',
         '/pair-verify',
         tlv.encode(
-          TLVValues.STATE, PairingStates.M3,
-          TLVValues.ENCRYPTED_DATA, Buffer.alloc(15),
+          TLVValues.STATE,
+          PairingStates.M3,
+          TLVValues.ENCRYPTED_DATA,
+          Buffer.alloc(15),
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
@@ -737,8 +741,10 @@ describe('HAPServer', () => {
         'POST',
         '/pair-setup',
         tlv.encode(
-          TLVValues.STATE, PairingStates.M5,
-          TLVValues.ENCRYPTED_DATA, Buffer.alloc(48), // 32-byte payload + 16-byte tag, all zeros
+          TLVValues.STATE,
+          PairingStates.M5,
+          TLVValues.ENCRYPTED_DATA,
+          Buffer.alloc(48), // 32-byte payload + 16-byte tag, all zeros
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
@@ -775,8 +781,10 @@ describe('HAPServer', () => {
         'POST',
         '/pair-verify',
         tlv.encode(
-          TLVValues.STATE, PairingStates.M3,
-          TLVValues.ENCRYPTED_DATA, Buffer.alloc(48),
+          TLVValues.STATE,
+          PairingStates.M3,
+          TLVValues.ENCRYPTED_DATA,
+          Buffer.alloc(48),
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
@@ -929,8 +937,10 @@ describe('HAPServer', () => {
 
       // build a sub-TLV missing IDENTIFIER (only PUBLIC_KEY + SIGNATURE)
       const malformedSubTLV = tlv.encode(
-        TLVValues.PUBLIC_KEY, clientInfo.publicKey,
-        TLVValues.SIGNATURE, Buffer.alloc(64),
+        TLVValues.PUBLIC_KEY,
+        clientInfo.publicKey,
+        TLVValues.SIGNATURE,
+        Buffer.alloc(64),
       )
 
       const sessionKey = hapCrypto.HKDF(
@@ -941,15 +951,20 @@ describe('HAPServer', () => {
         32,
       )
       const encrypted = hapCrypto.chacha20_poly1305_encryptAndSeal(
-        sessionKey, Buffer.from('PS-Msg05'), null, malformedSubTLV,
+        sessionKey,
+        Buffer.from('PS-Msg05'),
+        null,
+        malformedSubTLV,
       )
 
       const response = await client.writeHTTPRequest(
         'POST',
         '/pair-setup',
         tlv.encode(
-          TLVValues.STATE, PairingStates.M5,
-          TLVValues.ENCRYPTED_DATA, Buffer.concat([encrypted.ciphertext, encrypted.authTag]),
+          TLVValues.STATE,
+          PairingStates.M5,
+          TLVValues.ENCRYPTED_DATA,
+          Buffer.concat([encrypted.ciphertext, encrypted.authTag]),
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
@@ -971,19 +986,25 @@ describe('HAPServer', () => {
 
       // build a sub-TLV missing PROOF/SIGNATURE (only IDENTIFIER)
       const malformedSubTLV = tlv.encode(
-        TLVValues.IDENTIFIER, Buffer.from(clientInfo.username),
+        TLVValues.IDENTIFIER,
+        Buffer.from(clientInfo.username),
       )
 
       const encrypted = hapCrypto.chacha20_poly1305_encryptAndSeal(
-        M2.sessionKey, Buffer.from('PV-Msg03'), null, malformedSubTLV,
+        M2.sessionKey,
+        Buffer.from('PV-Msg03'),
+        null,
+        malformedSubTLV,
       )
 
       const response = await client.writeHTTPRequest(
         'POST',
         '/pair-verify',
         tlv.encode(
-          TLVValues.STATE, PairingStates.M3,
-          TLVValues.ENCRYPTED_DATA, Buffer.concat([encrypted.ciphertext, encrypted.authTag]),
+          TLVValues.STATE,
+          PairingStates.M3,
+          TLVValues.ENCRYPTED_DATA,
+          Buffer.concat([encrypted.ciphertext, encrypted.authTag]),
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
@@ -1131,10 +1152,14 @@ describe('HAPServer', () => {
 
       it('ADD_PAIRING should reject when IDENTIFIER is missing', async () => {
         const malformed = tlv.encode(
-          TLVValues.METHOD, PairMethods.ADD_PAIRING,
-          TLVValues.STATE, PairingStates.M1,
-          TLVValues.PUBLIC_KEY, crypto.randomBytes(32),
-          TLVValues.PERMISSIONS, PermissionTypes.ADMIN,
+          TLVValues.METHOD,
+          PairMethods.ADD_PAIRING,
+          TLVValues.STATE,
+          PairingStates.M1,
+          TLVValues.PUBLIC_KEY,
+          crypto.randomBytes(32),
+          TLVValues.PERMISSIONS,
+          PermissionTypes.ADMIN,
         )
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
         const objects = tlv.decode(httpResponse.body)
@@ -1144,10 +1169,14 @@ describe('HAPServer', () => {
 
       it('ADD_PAIRING should reject when PUBLIC_KEY is missing', async () => {
         const malformed = tlv.encode(
-          TLVValues.METHOD, PairMethods.ADD_PAIRING,
-          TLVValues.STATE, PairingStates.M1,
-          TLVValues.IDENTIFIER, thirdUsername,
-          TLVValues.PERMISSIONS, PermissionTypes.ADMIN,
+          TLVValues.METHOD,
+          PairMethods.ADD_PAIRING,
+          TLVValues.STATE,
+          PairingStates.M1,
+          TLVValues.IDENTIFIER,
+          thirdUsername,
+          TLVValues.PERMISSIONS,
+          PermissionTypes.ADMIN,
         )
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
         const objects = tlv.decode(httpResponse.body)
@@ -1185,11 +1214,16 @@ describe('HAPServer', () => {
         const listener = vi.fn()
         server.on(HAPServerEventTypes.ADD_PAIRING, listener)
         const malformed = tlv.encode(
-          TLVValues.METHOD, PairMethods.ADD_PAIRING,
-          TLVValues.STATE, PairingStates.M1,
-          TLVValues.IDENTIFIER, thirdUsername,
-          TLVValues.PUBLIC_KEY, publicKey,
-          TLVValues.PERMISSIONS, permissions,
+          TLVValues.METHOD,
+          PairMethods.ADD_PAIRING,
+          TLVValues.STATE,
+          PairingStates.M1,
+          TLVValues.IDENTIFIER,
+          thirdUsername,
+          TLVValues.PUBLIC_KEY,
+          publicKey,
+          TLVValues.PERMISSIONS,
+          permissions,
         )
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
         const objects = tlv.decode(httpResponse.body)
@@ -1200,8 +1234,10 @@ describe('HAPServer', () => {
 
       it('REMOVE_PAIRING should reject when IDENTIFIER is missing', async () => {
         const malformed = tlv.encode(
-          TLVValues.METHOD, PairMethods.REMOVE_PAIRING,
-          TLVValues.STATE, PairingStates.M1,
+          TLVValues.METHOD,
+          PairMethods.REMOVE_PAIRING,
+          TLVValues.STATE,
+          PairingStates.M1,
         )
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
         const objects = tlv.decode(httpResponse.body)

@@ -1158,8 +1158,7 @@ export class RTPStreamManagement {
       return
     }
 
-    assert(this.activeConnection == null,
-      'Found non-nil `activeConnection` when trying to setup streaming endpoints, even though streamStatus is reported to be AVAILABLE!')
+    assert(this.activeConnection == null, 'Found non-nil `activeConnection` when trying to setup streaming endpoints, even though streamStatus is reported to be AVAILABLE!')
 
     this.activeConnection = connection
     this.activeConnection.setMaxListeners(this.activeConnection.getMaxListeners() + 1)
@@ -1170,16 +1169,26 @@ export class RTPStreamManagement {
 
     // The keys and salts are secrets and a debug log is often shared in public, which is why the line names each one's length and never its bytes.
     debug(
-      'Session: ', sessionIdentifier,
-      '\nControllerAddress: ', controllerAddress.address,
-      '\nVideoPort: ', controllerAddress.videoRTPPort,
-      '\nAudioPort: ', controllerAddress.audioRTPPort,
-      '\nVideo Crypto: ', videoSRTPParameters.cryptoSuite,
-      '\nVideo Master Key Length: ', videoSRTPParameters.masterKey.length,
-      '\nVideo Master Salt Length: ', videoSRTPParameters.masterSalt.length,
-      '\nAudio Crypto: ', audioSRTPParameters.cryptoSuite,
-      '\nAudio Master Key Length: ', audioSRTPParameters.masterKey.length,
-      '\nAudio Master Salt Length: ', audioSRTPParameters.masterSalt.length,
+      'Session: ',
+      sessionIdentifier,
+      '\nControllerAddress: ',
+      controllerAddress.address,
+      '\nVideoPort: ',
+      controllerAddress.videoRTPPort,
+      '\nAudioPort: ',
+      controllerAddress.audioRTPPort,
+      '\nVideo Crypto: ',
+      videoSRTPParameters.cryptoSuite,
+      '\nVideo Master Key Length: ',
+      videoSRTPParameters.masterKey.length,
+      '\nVideo Master Salt Length: ',
+      videoSRTPParameters.masterSalt.length,
+      '\nAudio Crypto: ',
+      audioSRTPParameters.cryptoSuite,
+      '\nAudio Master Key Length: ',
+      audioSRTPParameters.masterKey.length,
+      '\nAudio Master Salt Length: ',
+      audioSRTPParameters.masterSalt.length,
     )
 
     const prepareRequest: PrepareStreamRequest = {
@@ -1523,17 +1532,22 @@ export class RTPStreamManagement {
     }
 
     let codecParameters = tlv.encode(
-      VideoCodecParametersTypes.PROFILE_ID, videoOptions.codec.profiles,
-      VideoCodecParametersTypes.LEVEL, videoOptions.codec.levels,
-      VideoCodecParametersTypes.PACKETIZATION_MODE, VideoCodecPacketizationMode.NON_INTERLEAVED,
+      VideoCodecParametersTypes.PROFILE_ID,
+      videoOptions.codec.profiles,
+      VideoCodecParametersTypes.LEVEL,
+      videoOptions.codec.levels,
+      VideoCodecParametersTypes.PACKETIZATION_MODE,
+      VideoCodecPacketizationMode.NON_INTERLEAVED,
     )
 
     if (videoOptions.cvoId != null) {
       codecParameters = Buffer.concat([
         codecParameters,
         tlv.encode(
-          VideoCodecParametersTypes.CVO_ENABLED, VideoCodecCVO.SUPPORTED,
-          VideoCodecParametersTypes.CVO_ID, videoOptions.cvoId,
+          VideoCodecParametersTypes.CVO_ENABLED,
+          VideoCodecCVO.SUPPORTED,
+          VideoCodecParametersTypes.CVO_ID,
+          videoOptions.cvoId,
         ),
       ])
     }
@@ -1648,20 +1662,27 @@ export class RTPStreamManagement {
       }
 
       const audioParameters = tlv.encode(
-        AudioCodecParametersTypes.CHANNEL, Math.max(1, codec.audioChannels || 1),
-        AudioCodecParametersTypes.BIT_RATE, codec.bitrate || AudioBitrate.VARIABLE,
-        AudioCodecParametersTypes.SAMPLE_RATE, providedSamplerates,
+        AudioCodecParametersTypes.CHANNEL,
+        Math.max(1, codec.audioChannels || 1),
+        AudioCodecParametersTypes.BIT_RATE,
+        codec.bitrate || AudioBitrate.VARIABLE,
+        AudioCodecParametersTypes.SAMPLE_RATE,
+        providedSamplerates,
       )
 
       return tlv.encode(
-        AudioCodecConfigurationTypes.CODEC_TYPE, type,
-        AudioCodecConfigurationTypes.CODEC_PARAMETERS, audioParameters,
+        AudioCodecConfigurationTypes.CODEC_TYPE,
+        type,
+        AudioCodecConfigurationTypes.CODEC_PARAMETERS,
+        audioParameters,
       )
     })
 
     return tlv.encode(
-      SupportedAudioStreamConfigurationTypes.AUDIO_CODEC_CONFIGURATION, codecConfigurations,
-      SupportedAudioStreamConfigurationTypes.COMFORT_NOISE_SUPPORT, comfortNoise ? 1 : 0,
+      SupportedAudioStreamConfigurationTypes.AUDIO_CODEC_CONFIGURATION,
+      codecConfigurations,
+      SupportedAudioStreamConfigurationTypes.COMFORT_NOISE_SUPPORT,
+      comfortNoise ? 1 : 0,
     ).toString('base64')
   }
 
@@ -1672,8 +1693,10 @@ export class RTPStreamManagement {
 
   private resetSelectedStreamConfiguration(): void {
     this.selectedConfiguration = tlv.encode(
-      SelectedRTPStreamConfigurationTypes.SESSION_CONTROL, tlv.encode(
-        SessionControlTypes.COMMAND, SessionControlCommand.SUSPEND_SESSION,
+      SelectedRTPStreamConfigurationTypes.SESSION_CONTROL,
+      tlv.encode(
+        SessionControlTypes.COMMAND,
+        SessionControlCommand.SUSPEND_SESSION,
       ),
     ).toString('base64')
     guardedUpdate(this.service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration), this.selectedConfiguration)

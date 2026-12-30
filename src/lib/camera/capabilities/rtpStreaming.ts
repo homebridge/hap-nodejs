@@ -107,8 +107,10 @@ export interface RTPStreamingControlResponse {
  */
 export function encodeRTPStreamingControlRequest(request: RTPStreamingControlRequest): string {
   const commandFields = encode(
-    RTPStreamingControlTypes.SESSION_IDENTIFIER, writeUUID(request.sessionIdentifier, 'Session Identifier'),
-    RTPStreamingControlTypes.COMMAND, writeUInt8(request.command),
+    RTPStreamingControlTypes.SESSION_IDENTIFIER,
+    writeUUID(request.sessionIdentifier, 'Session Identifier'),
+    RTPStreamingControlTypes.COMMAND,
+    writeUInt8(request.command),
   )
 
   if (request.command === RTPStreamingCommand.END) {
@@ -118,10 +120,14 @@ export function encodeRTPStreamingControlRequest(request: RTPStreamingControlReq
   return Buffer.concat([
     commandFields,
     encode(
-      RTPStreamingControlTypes.VIDEO_TIER, writeUInt32(request.videoTier),
-      RTPStreamingControlTypes.VIDEO_SSRC, writeUInt32(request.videoSSRC),
-      RTPStreamingControlTypes.AUDIO_TIER, writeUInt32(request.audioTier),
-      RTPStreamingControlTypes.AUDIO_SSRC, writeUInt32(request.audioSSRC),
+      RTPStreamingControlTypes.VIDEO_TIER,
+      writeUInt32(request.videoTier),
+      RTPStreamingControlTypes.VIDEO_SSRC,
+      writeUInt32(request.videoSSRC),
+      RTPStreamingControlTypes.AUDIO_TIER,
+      writeUInt32(request.audioTier),
+      RTPStreamingControlTypes.AUDIO_SSRC,
+      writeUInt32(request.audioSSRC),
     ),
   ]).toString('base64')
 }
@@ -157,8 +163,10 @@ export function decodeRTPStreamingControlRequest(value: string): RTPStreamingCon
  */
 export function encodeRTPStreamingControlResponse(response: RTPStreamingControlResponse): string {
   return encode(
-    RTPStreamingStatusTypes.SESSION_IDENTIFIER, writeUUID(response.sessionIdentifier, 'Session Identifier'),
-    RTPStreamingStatusTypes.STATUS, writeUInt8(response.status),
+    RTPStreamingStatusTypes.SESSION_IDENTIFIER,
+    writeUUID(response.sessionIdentifier, 'Session Identifier'),
+    RTPStreamingStatusTypes.STATUS,
+    writeUInt8(response.status),
   ).toString('base64')
 }
 

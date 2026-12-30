@@ -216,13 +216,20 @@ export interface ContributingSensorsPayload {
 
 function encodeCameraVideoStreamCapabilities(capabilities: CameraVideoStreamCapabilities): Buffer {
   return encode(
-    CameraVideoStreamCapabilitiesTypes.IDENTIFIER, writeUUID(capabilities.identifier, 'Identifier'),
-    CameraVideoStreamCapabilitiesTypes.VIDEO_QUALITY, writeUInt8(capabilities.videoQuality),
-    CameraVideoStreamCapabilitiesTypes.WIDTH, writeUInt16(capabilities.width),
-    CameraVideoStreamCapabilitiesTypes.HEIGHT, writeUInt16(capabilities.height),
-    CameraVideoStreamCapabilitiesTypes.FRAMES_PER_SECOND, writeUInt8(capabilities.framesPerSecond),
-    CameraVideoStreamCapabilitiesTypes.AVERAGE_BIT_RATE, writeUInt32(capabilities.averageBitRate),
-    CameraVideoStreamCapabilitiesTypes.PEAK_BIT_RATE, writeUInt32(capabilities.peakBitRate),
+    CameraVideoStreamCapabilitiesTypes.IDENTIFIER,
+    writeUUID(capabilities.identifier, 'Identifier'),
+    CameraVideoStreamCapabilitiesTypes.VIDEO_QUALITY,
+    writeUInt8(capabilities.videoQuality),
+    CameraVideoStreamCapabilitiesTypes.WIDTH,
+    writeUInt16(capabilities.width),
+    CameraVideoStreamCapabilitiesTypes.HEIGHT,
+    writeUInt16(capabilities.height),
+    CameraVideoStreamCapabilitiesTypes.FRAMES_PER_SECOND,
+    writeUInt8(capabilities.framesPerSecond),
+    CameraVideoStreamCapabilitiesTypes.AVERAGE_BIT_RATE,
+    writeUInt32(capabilities.averageBitRate),
+    CameraVideoStreamCapabilitiesTypes.PEAK_BIT_RATE,
+    writeUInt32(capabilities.peakBitRate),
   )
 }
 
@@ -231,8 +238,7 @@ function decodeCameraVideoStreamCapabilities(buffer: Buffer): CameraVideoStreamC
 
   return {
     identifier: readUUID(requiredField(fields, CameraVideoStreamCapabilitiesTypes.IDENTIFIER, 'Identifier')),
-    videoQuality: readEnum<CameraVideoQuality>(requiredField(fields, CameraVideoStreamCapabilitiesTypes.VIDEO_QUALITY, 'Video Quality'),
-      CAMERA_VIDEO_QUALITY_VALUES),
+    videoQuality: readEnum<CameraVideoQuality>(requiredField(fields, CameraVideoStreamCapabilitiesTypes.VIDEO_QUALITY, 'Video Quality'), CAMERA_VIDEO_QUALITY_VALUES),
     width: readUInt16(requiredField(fields, CameraVideoStreamCapabilitiesTypes.WIDTH, 'Width')),
     height: readUInt16(requiredField(fields, CameraVideoStreamCapabilitiesTypes.HEIGHT, 'Height')),
     framesPerSecond: readUInt8(requiredField(fields, CameraVideoStreamCapabilitiesTypes.FRAMES_PER_SECOND, 'Frames Per Second')),
@@ -243,8 +249,10 @@ function decodeCameraVideoStreamCapabilities(buffer: Buffer): CameraVideoStreamC
 
 function encodeSensorDimensions(dimensions: SensorDimensions): Buffer {
   return encode(
-    SensorDimensionsTypes.WIDTH, writeUInt16(dimensions.width),
-    SensorDimensionsTypes.HEIGHT, writeUInt16(dimensions.height),
+    SensorDimensionsTypes.WIDTH,
+    writeUInt16(dimensions.width),
+    SensorDimensionsTypes.HEIGHT,
+    writeUInt16(dimensions.height),
   )
 }
 
@@ -264,11 +272,16 @@ function decodeSensorDimensions(buffer: Buffer): SensorDimensions {
  */
 export function encodeSensorConfiguration(sensor: SensorConfiguration): Buffer {
   return encode(
-    SensorConfigurationTypes.SENSOR_DIMENSIONS, encodeSensorDimensions(sensor.sensorDimensions),
-    SensorConfigurationTypes.SENSOR_UUID, writeUUID(sensor.sensorUUID, 'Sensor UUID'),
-    SensorConfigurationTypes.SENSOR_TYPE, writeUInt8(sensor.sensorType),
-    SensorConfigurationTypes.SENSOR_INTENT, writeUInt8(sensor.sensorIntent),
-    SensorConfigurationTypes.VIDEO_STREAM_CAPABILITIES, sensor.videoStreamCapabilities.map(encodeCameraVideoStreamCapabilities),
+    SensorConfigurationTypes.SENSOR_DIMENSIONS,
+    encodeSensorDimensions(sensor.sensorDimensions),
+    SensorConfigurationTypes.SENSOR_UUID,
+    writeUUID(sensor.sensorUUID, 'Sensor UUID'),
+    SensorConfigurationTypes.SENSOR_TYPE,
+    writeUInt8(sensor.sensorType),
+    SensorConfigurationTypes.SENSOR_INTENT,
+    writeUInt8(sensor.sensorIntent),
+    SensorConfigurationTypes.VIDEO_STREAM_CAPABILITIES,
+    sensor.videoStreamCapabilities.map(encodeCameraVideoStreamCapabilities),
   )
 }
 
@@ -309,8 +322,10 @@ export function encodeCameraCapabilities(payload: CameraCapabilitiesPayload): st
     : Buffer.alloc(0)
 
   return encode(
-    CameraCapabilitiesTypes.VERSION, writeUInt8(payload.version),
-    CameraCapabilitiesTypes.CAMERA_SENSORS, cameraSensors,
+    CameraCapabilitiesTypes.VERSION,
+    writeUInt8(payload.version),
+    CameraCapabilitiesTypes.CAMERA_SENSORS,
+    cameraSensors,
   ).toString('base64')
 }
 

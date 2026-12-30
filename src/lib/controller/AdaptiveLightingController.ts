@@ -441,7 +441,7 @@ function parseTransitionUpdate(buffer: Buffer): TransitionUpdate {
     transitionCurve.push(previous)
   }
 
-  const adjustmentIID = tlv.readVariableUIntLE((curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID] as Buffer))
+  const adjustmentIID = tlv.readVariableUIntLE(curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID] as Buffer)
   const adjustmentMultiplierRange = tlv.decode(curveConfiguration[TransitionCurveConfigurationTypes.ADJUSTMENT_MULTIPLIER_RANGE] as Buffer)
   const minAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
   const maxAdjustmentMultiplier = adjustmentMultiplierRange[TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER].readUInt32LE(0)
@@ -863,8 +863,7 @@ export class AdaptiveLightingController
     // or the result of a changed value returned by a read handler
     // or the change was done by the controller itself
     if (change.reason === ChangeReason.WRITE && !(isAdaptiveLightingContext(change.context) && change.context.controller === this)) {
-      debug('[%s] Received a manual write to an characteristic (newValue: %d, oldValue: %d, reason: %s). Thus disabling adaptive lighting!',
-        this.lightbulb.displayName, change.newValue, change.oldValue, change.reason)
+      debug('[%s] Received a manual write to an characteristic (newValue: %d, oldValue: %d, reason: %s). Thus disabling adaptive lighting!', this.lightbulb.displayName, change.newValue, change.oldValue, change.reason)
       this.disableAdaptiveLighting()
     }
   }
@@ -1003,8 +1002,7 @@ export class AdaptiveLightingController
 
     if (Number.isNaN(temperature)) { // infinite values are fine, they get clamped below
       // e.g. the cached brightness value isn't a number; skip this step instead of throwing inside the update timer
-      debug('[%s] Skipping adaptive lighting update as the calculated temperature is %d (for brightness %d)',
-        this.lightbulb.displayName, temperature, adjustmentMultiplier)
+      debug('[%s] Skipping adaptive lighting update as the calculated temperature is %d (for brightness %d)', this.lightbulb.displayName, temperature, adjustmentMultiplier)
       if (!dryRun) {
         this.updateTimeout = setTimeout(this.scheduleNextUpdate.bind(this), this.nextUpdateDelay(this.activeTransition.updateInterval))
         this.updateTimeout.unref()
@@ -1017,8 +1015,7 @@ export class AdaptiveLightingController
     temperature = Math.max(min, Math.min(max, temperature))
     const color = ColorUtils.colorTemperatureToHueAndSaturation(temperature)
 
-    debug('[%s] Next temperature value is %d (for brightness %d adj: %s)',
-      this.lightbulb.displayName, temperature, adjustmentMultiplier, this.customTemperatureAdjustment)
+    debug('[%s] Next temperature value is %d (for brightness %d adj: %s)', this.lightbulb.displayName, temperature, adjustmentMultiplier, this.customTemperatureAdjustment)
 
     const context: AdaptiveLightingCharacteristicContext = {
       controller: this,
@@ -1208,12 +1205,16 @@ export class AdaptiveLightingController
 
     return tlv.encode(SupportedCharacteristicValueTransitionConfigurationsTypes.SUPPORTED_TRANSITION_CONFIGURATION, [
       tlv.encode(
-        SupportedValueTransitionConfigurationTypes.CHARACTERISTIC_IID, tlv.writeVariableUIntLE(brightnessIID),
-        SupportedValueTransitionConfigurationTypes.TRANSITION_TYPE, TransitionType.BRIGHTNESS,
+        SupportedValueTransitionConfigurationTypes.CHARACTERISTIC_IID,
+        tlv.writeVariableUIntLE(brightnessIID),
+        SupportedValueTransitionConfigurationTypes.TRANSITION_TYPE,
+        TransitionType.BRIGHTNESS,
       ),
       tlv.encode(
-        SupportedValueTransitionConfigurationTypes.CHARACTERISTIC_IID, tlv.writeVariableUIntLE(temperatureIID),
-        SupportedValueTransitionConfigurationTypes.TRANSITION_TYPE, TransitionType.COLOR_TEMPERATURE,
+        SupportedValueTransitionConfigurationTypes.CHARACTERISTIC_IID,
+        tlv.writeVariableUIntLE(temperatureIID),
+        SupportedValueTransitionConfigurationTypes.TRANSITION_TYPE,
+        TransitionType.COLOR_TEMPERATURE,
       ),
     ]).toString('base64')
   }
@@ -1230,8 +1231,10 @@ export class AdaptiveLightingController
     const timeSinceStartBuffer = tlv.writeVariableUIntLE(timeSinceStart)
 
     let parameters = tlv.encode(
-      ValueTransitionParametersTypes.TRANSITION_ID, uuid.write(active.transitionId),
-      ValueTransitionParametersTypes.START_TIME, Buffer.from(active.transitionStartBuffer, 'hex'),
+      ValueTransitionParametersTypes.TRANSITION_ID,
+      uuid.write(active.transitionId),
+      ValueTransitionParametersTypes.START_TIME,
+      Buffer.from(active.transitionStartBuffer, 'hex'),
     )
     if (active.id3) {
       parameters = Buffer.concat([
@@ -1241,13 +1244,17 @@ export class AdaptiveLightingController
     }
 
     const status = tlv.encode(
-      ValueTransitionConfigurationStatusTypes.CHARACTERISTIC_IID, tlv.writeVariableUIntLE(active.iid),
-      ValueTransitionConfigurationStatusTypes.TRANSITION_PARAMETERS, parameters,
-      ValueTransitionConfigurationStatusTypes.TIME_SINCE_START, timeSinceStartBuffer,
+      ValueTransitionConfigurationStatusTypes.CHARACTERISTIC_IID,
+      tlv.writeVariableUIntLE(active.iid),
+      ValueTransitionConfigurationStatusTypes.TRANSITION_PARAMETERS,
+      parameters,
+      ValueTransitionConfigurationStatusTypes.TIME_SINCE_START,
+      timeSinceStartBuffer,
     )
 
     return tlv.encode(
-      ValueTransitionConfigurationResponseTypes.VALUE_CONFIGURATION_STATUS, status,
+      ValueTransitionConfigurationResponseTypes.VALUE_CONFIGURATION_STATUS,
+      status,
     )
   }
 
@@ -1302,8 +1309,10 @@ export class AdaptiveLightingController
       }
 
       let parameters = tlv.encode(
-        ValueTransitionParametersTypes.TRANSITION_ID, uuid.write(this.activeTransition.transitionId),
-        ValueTransitionParametersTypes.START_TIME, Buffer.from(this.activeTransition.transitionStartBuffer, 'hex'),
+        ValueTransitionParametersTypes.TRANSITION_ID,
+        uuid.write(this.activeTransition.transitionId),
+        ValueTransitionParametersTypes.START_TIME,
+        Buffer.from(this.activeTransition.transitionStartBuffer, 'hex'),
       )
       if (this.activeTransition.id3) {
         parameters = Buffer.concat([
@@ -1313,31 +1322,47 @@ export class AdaptiveLightingController
       }
 
       return tlv.encode(
-        TransitionControlTypes.READ_CURRENT_VALUE_TRANSITION_CONFIGURATION, tlv.encode(
-          ValueTransitionConfigurationTypes.CHARACTERISTIC_IID, tlv.writeVariableUIntLE(this.activeTransition.iid),
-          ValueTransitionConfigurationTypes.TRANSITION_PARAMETERS, parameters,
-          ValueTransitionConfigurationTypes.UNKNOWN_3, 1,
-          ValueTransitionConfigurationTypes.TRANSITION_CURVE_CONFIGURATION, tlv.encode(
-            TransitionCurveConfigurationTypes.TRANSITION_ENTRY, this.activeTransition.transitionCurve.map((entry, index, array) => {
+        TransitionControlTypes.READ_CURRENT_VALUE_TRANSITION_CONFIGURATION,
+        tlv.encode(
+          ValueTransitionConfigurationTypes.CHARACTERISTIC_IID,
+          tlv.writeVariableUIntLE(this.activeTransition.iid),
+          ValueTransitionConfigurationTypes.TRANSITION_PARAMETERS,
+          parameters,
+          ValueTransitionConfigurationTypes.UNKNOWN_3,
+          1,
+          ValueTransitionConfigurationTypes.TRANSITION_CURVE_CONFIGURATION,
+          tlv.encode(
+            TransitionCurveConfigurationTypes.TRANSITION_ENTRY,
+            this.activeTransition.transitionCurve.map((entry, index, array) => {
               const duration = array[index - 1]?.duration ?? 0 // we store stuff differently :sweat_smile:
 
               return tlv.encode(
-                TransitionEntryTypes.ADJUSTMENT_FACTOR, tlv.writeFloat32LE(entry.brightnessAdjustmentFactor),
-                TransitionEntryTypes.VALUE, tlv.writeFloat32LE(entry.temperature),
-                TransitionEntryTypes.TRANSITION_OFFSET, tlv.writeVariableUIntLE(entry.transitionTime),
-                TransitionEntryTypes.DURATION, tlv.writeVariableUIntLE(duration),
+                TransitionEntryTypes.ADJUSTMENT_FACTOR,
+                tlv.writeFloat32LE(entry.brightnessAdjustmentFactor),
+                TransitionEntryTypes.VALUE,
+                tlv.writeFloat32LE(entry.temperature),
+                TransitionEntryTypes.TRANSITION_OFFSET,
+                tlv.writeVariableUIntLE(entry.transitionTime),
+                TransitionEntryTypes.DURATION,
+                tlv.writeVariableUIntLE(duration),
               )
             }),
-            TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID, tlv.writeVariableUIntLE(this.activeTransition.brightnessCharacteristicIID),
-            TransitionCurveConfigurationTypes.ADJUSTMENT_MULTIPLIER_RANGE, tlv.encode(
+            TransitionCurveConfigurationTypes.ADJUSTMENT_CHARACTERISTIC_IID,
+            tlv.writeVariableUIntLE(this.activeTransition.brightnessCharacteristicIID),
+            TransitionCurveConfigurationTypes.ADJUSTMENT_MULTIPLIER_RANGE,
+            tlv.encode(
 
-              TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER, tlv.writeUInt32(this.activeTransition.brightnessAdjustmentRange.minBrightnessValue),
+              TransitionAdjustmentMultiplierRange.MINIMUM_ADJUSTMENT_MULTIPLIER,
+              tlv.writeUInt32(this.activeTransition.brightnessAdjustmentRange.minBrightnessValue),
 
-              TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER, tlv.writeUInt32(this.activeTransition.brightnessAdjustmentRange.maxBrightnessValue),
+              TransitionAdjustmentMultiplierRange.MAXIMUM_ADJUSTMENT_MULTIPLIER,
+              tlv.writeUInt32(this.activeTransition.brightnessAdjustmentRange.maxBrightnessValue),
             ),
           ),
-          ValueTransitionConfigurationTypes.UPDATE_INTERVAL, tlv.writeVariableUIntLE(this.activeTransition.updateInterval),
-          ValueTransitionConfigurationTypes.NOTIFY_INTERVAL_THRESHOLD, tlv.writeVariableUIntLE(this.activeTransition.notifyIntervalThreshold),
+          ValueTransitionConfigurationTypes.UPDATE_INTERVAL,
+          tlv.writeVariableUIntLE(this.activeTransition.updateInterval),
+          ValueTransitionConfigurationTypes.NOTIFY_INTERVAL_THRESHOLD,
+          tlv.writeVariableUIntLE(this.activeTransition.notifyIntervalThreshold),
         ),
       )
     } else {
@@ -1376,7 +1401,8 @@ export class AdaptiveLightingController
     this.handleActiveTransitionUpdated()
 
     return tlv.encode(
-      TransitionControlTypes.UPDATE_VALUE_TRANSITION_CONFIGURATION, this.buildTransitionControlResponseBuffer(0),
+      TransitionControlTypes.UPDATE_VALUE_TRANSITION_CONFIGURATION,
+      this.buildTransitionControlResponseBuffer(0),
     )
   }
 }

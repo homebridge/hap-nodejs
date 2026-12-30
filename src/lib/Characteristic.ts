@@ -2689,8 +2689,7 @@ export class Characteristic extends EventEmitter {
         try {
           value = this.validateUserInput(value)
         } catch (error) {
-          this.characteristicWarning(`An illegal value was supplied by the read handler for characteristic: ${errorMessage(error)}`,
-            CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
+          this.characteristicWarning(`An illegal value was supplied by the read handler for characteristic: ${errorMessage(error)}`, CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
           this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
           return Promise.reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         }
@@ -2723,8 +2722,7 @@ export class Characteristic extends EventEmitter {
         } else if (error instanceof HapStatusError) {
           this.statusCode = error.hapStatus
         } else {
-          this.characteristicWarning(`Unhandled error thrown inside read handler for characteristic: ${errorMessage(error)}`,
-            CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
+          this.characteristicWarning(`Unhandled error thrown inside read handler for characteristic: ${errorMessage(error)}`, CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
           this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
         }
         throw this.statusCode
@@ -2744,8 +2742,7 @@ export class Characteristic extends EventEmitter {
       try {
         return this.validateUserInput(this.value)
       } catch (error) {
-        this.characteristicWarning(`An illegal value was supplied by setting \`value\` for characteristic: ${errorMessage(error)}`,
-          CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
+        this.characteristicWarning(`An illegal value was supplied by setting \`value\` for characteristic: ${errorMessage(error)}`, CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
         return Promise.reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       }
     }
@@ -2773,8 +2770,7 @@ export class Characteristic extends EventEmitter {
             value = this.validateUserInput(value)
           } catch (error) {
             // this runs inside the plugin's callback; a throw would land in the plugin and leave the request unanswered
-            this.characteristicWarning(`An illegal value was supplied by the read handler for characteristic: ${errorMessage(error)}`,
-              CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
+            this.characteristicWarning(`An illegal value was supplied by the read handler for characteristic: ${errorMessage(error)}`, CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
             this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
             reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
             return
@@ -2804,8 +2800,7 @@ export class Characteristic extends EventEmitter {
           }
         }), context, connection)
       } catch (error) {
-        this.characteristicWarning(`Unhandled error thrown inside read handler for characteristic: ${errorMessage(error)}`,
-          CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
+        this.characteristicWarning(`Unhandled error thrown inside read handler for characteristic: ${errorMessage(error)}`, CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
         this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
         reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       }
@@ -2880,8 +2875,7 @@ export class Characteristic extends EventEmitter {
           }
 
           if (writeResponse != null) {
-            this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response',
-              CharacteristicWarningType.DEBUG_MESSAGE)
+            this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response', CharacteristicWarningType.DEBUG_MESSAGE)
           }
 
           this.value = value
@@ -2911,8 +2905,7 @@ export class Characteristic extends EventEmitter {
             unreadable?.()
           }
         } else {
-          this.characteristicWarning(`Unhandled error thrown inside write handler for characteristic: ${errorMessage(error)}`,
-            CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
+          this.characteristicWarning(`Unhandled error thrown inside write handler for characteristic: ${errorMessage(error)}`, CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
           this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
         }
         throw this.statusCode
@@ -2967,8 +2960,7 @@ export class Characteristic extends EventEmitter {
                 response = this.validateUserInput(writeResponse)
               } catch (error) {
                 // this runs inside the plugin's callback; a throw would land in the plugin and leave the request unanswered
-                this.characteristicWarning(`An illegal write response value was supplied by the write handler for characteristic: ${errorMessage(error)}`,
-                  CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
+                this.characteristicWarning(`An illegal write response value was supplied by the write handler for characteristic: ${errorMessage(error)}`, CharacteristicWarningType.WARN_MESSAGE, errorStack(error))
                 this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
                 this.answerTransientWrite(connection)
                 reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
@@ -2990,8 +2982,7 @@ export class Characteristic extends EventEmitter {
               }
 
               if (writeResponse != null) {
-                this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response',
-                  CharacteristicWarningType.DEBUG_MESSAGE)
+                this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response', CharacteristicWarningType.DEBUG_MESSAGE)
               }
 
               this.value = value
@@ -3010,8 +3001,7 @@ export class Characteristic extends EventEmitter {
             }
           }), context, connection)
         } catch (error) {
-          this.characteristicWarning(`Unhandled error thrown inside write handler for characteristic: ${errorMessage(error)}`,
-            CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
+          this.characteristicWarning(`Unhandled error thrown inside write handler for characteristic: ${errorMessage(error)}`, CharacteristicWarningType.ERROR_MESSAGE, errorStack(error))
           this.statusCode = HAPStatus.SERVICE_COMMUNICATION_FAILURE
           this.answerTransientWrite(connection)
           reject(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
@@ -3101,8 +3091,7 @@ export class Characteristic extends EventEmitter {
     try {
       answer = this.validateUserInput(writeResponse)
     } catch {
-      this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response',
-        CharacteristicWarningType.DEBUG_MESSAGE)
+      this.characteristicWarning('SET handler returned write response value, though the characteristic doesn\'t support write response', CharacteristicWarningType.DEBUG_MESSAGE)
       this.answerTransientWrite(connection)
       return
     }
@@ -3296,8 +3285,7 @@ export class Characteristic extends EventEmitter {
   private validateUserInput(value?: Nullable<CharacteristicValue>, warningType = CharacteristicWarningType.WARN_MESSAGE): Nullable<CharacteristicValue> {
     if (value === null) {
       if (this.UUID === Characteristic.Model.UUID || this.UUID === Characteristic.SerialNumber.UUID) { // mirrors the statement in case: Formats.STRING
-        this.characteristicWarning('characteristic must have a non null value otherwise HomeKit will reject this accessory, ignoring new value',
-          CharacteristicWarningType.ERROR_MESSAGE)
+        this.characteristicWarning('characteristic must have a non null value otherwise HomeKit will reject this accessory, ignoring new value', CharacteristicWarningType.ERROR_MESSAGE)
         return this.value // don't change the value
       }
 
@@ -3325,8 +3313,7 @@ export class Characteristic extends EventEmitter {
           return value // null is allowed as a value for ProgrammableSwitchEvent
         }
 
-        this.characteristicWarning('characteristic was supplied illegal value: null! Home App will reject null for Apple defined characteristics',
-          warningType)
+        this.characteristicWarning('characteristic was supplied illegal value: null! Home App will reject null for Apple defined characteristics', warningType)
 
         // if the value has been set previously, return it now, otherwise continue with validation to have a default value set.
         if (this.value !== null) {

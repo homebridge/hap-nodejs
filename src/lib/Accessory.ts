@@ -1639,8 +1639,7 @@ export class Accessory extends EventEmitter {
     // at an unpairing among it, is the record's first read.
     HAPStorage.records().getItem(RecordingProvisioning.persistKey(info.username))
 
-    hksvDebug('[%s] publish: UUID=%s lastKnownUsername=%s newUsername=%s',
-      this.displayName, this.UUID, this.lastKnownUsername, info.username)
+    hksvDebug('[%s] publish: UUID=%s lastKnownUsername=%s newUsername=%s', this.displayName, this.UUID, this.lastKnownUsername, info.username)
 
     if (this.lastKnownUsername && this.lastKnownUsername !== info.username) { // username changed since last publish
       hksvDebug('[%s] publish: wiping data for previous username %s', this.displayName, this.lastKnownUsername)
@@ -2478,17 +2477,15 @@ export class Accessory extends EventEmitter {
     }
 
     if (!this.mayRead(connection, characteristic)) {
-      debug('[%s] Refused a read of a Characteristic which requires admin permissions for reading on a connection without them (aid of %s and iid of %s)',
-        this.displayName, id.aid, id.iid)
+      debug('[%s] Refused a read of a Characteristic which requires admin permissions for reading on a connection without them (aid of %s and iid of %s)', this.displayName, id.aid, id.iid)
       return { status: HAPStatus.INSUFFICIENT_PRIVILEGES }
     }
 
     return characteristic.handleGetRequest(connection).then((value) => {
       value = formatOutgoingCharacteristicValue(value, characteristic.props)
-      debug('[%s] Got Characteristic "%s" value: "%s"', this.displayName, characteristic.displayName,
-        characteristic.props.sensitive
-          ? REDACTED_VALUE
-          : loggableValue(characteristic, value))
+      debug('[%s] Got Characteristic "%s" value: "%s"', this.displayName, characteristic.displayName, characteristic.props.sensitive
+        ? REDACTED_VALUE
+        : loggableValue(characteristic, value))
 
       const data: PartialCharacteristicReadData = {
         value: value ?? null,
@@ -2572,8 +2569,7 @@ export class Accessory extends EventEmitter {
 
     if (data.ev != null) { // register/unregister event notifications
       if (!characteristic.props.perms.includes(Perms.NOTIFY)) { // check if notify is allowed for this characteristic
-        debug('[%s] Tried %s notifications for Characteristic which does not allow notify (aid of %s and iid of %s)',
-          this.displayName, data.ev ? 'enabling' : 'disabling', data.aid, data.iid)
+        debug('[%s] Tried %s notifications for Characteristic which does not allow notify (aid of %s and iid of %s)', this.displayName, data.ev ? 'enabling' : 'disabling', data.aid, data.iid)
         return { status: HAPStatus.NOTIFICATION_NOT_SUPPORTED }
       }
 
@@ -2581,8 +2577,7 @@ export class Accessory extends EventEmitter {
         const accessoryInfo = this._accessoryInfo
         const username = connection.username
         if (!accessoryInfo || !username) {
-          debug('[%s] Could not verify admin permissions for Characteristic which requires admin permissions for notify (aid of %s and iid of %s)',
-            this.displayName, data.aid, data.iid)
+          debug('[%s] Could not verify admin permissions for Characteristic which requires admin permissions for notify (aid of %s and iid of %s)', this.displayName, data.aid, data.iid)
           return { status: HAPStatus.INSUFFICIENT_PRIVILEGES }
         }
 
@@ -2615,8 +2610,7 @@ export class Accessory extends EventEmitter {
         const accessoryInfo = this._accessoryInfo
         const username = connection.username
         if (!accessoryInfo || !username) {
-          debug('[%s] Could not verify admin permissions for Characteristic which requires admin permissions for write (aid of %s and iid of %s)',
-            this.displayName, data.aid, data.iid)
+          debug('[%s] Could not verify admin permissions for Characteristic which requires admin permissions for write (aid of %s and iid of %s)', this.displayName, data.aid, data.iid)
           return { status: HAPStatus.INSUFFICIENT_PRIVILEGES }
         }
 
@@ -2643,8 +2637,7 @@ export class Accessory extends EventEmitter {
       }
 
       if (characteristic.props.perms.includes(Perms.TIMED_WRITE) && writeState !== WriteRequestState.TIMED_WRITE_AUTHENTICATED) {
-        debug('[%s] Tried writing to a timed write only Characteristic without properly preparing (iid of %s and aid of %s)',
-          this.displayName, data.aid, data.iid)
+        debug('[%s] Tried writing to a timed write only Characteristic without properly preparing (iid of %s and aid of %s)', this.displayName, data.aid, data.iid)
         return { status: HAPStatus.INVALID_VALUE_IN_REQUEST }
       }
 

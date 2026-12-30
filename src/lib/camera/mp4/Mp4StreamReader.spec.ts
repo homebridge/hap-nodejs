@@ -1582,36 +1582,35 @@ describe('the live path\'s frames', () => {
     ])
   })
 
-  it('drops the box being read and a fragment waiting for its media at a discontinuity, keeps the track, and opens a new run at the next whole fragment\'s first frame',
-    () => {
-      const first = videoFragment(0n, picture(HEVC[0].slice(3), true))
-      const cut = videoFragment(6000n, picture(HEVC[1]))
-      const next = videoFragment(90000n, picture(HEVC[2]), picture(HEVC[3].slice(3), true))
-      const [moof, mdat] = walkBoxes(cut).boxes.map(({ end, start }) => cut.subarray(start, end))
-      const { frames, reader, reasons } = readFrames('video', INITIALIZATION, first, cut.subarray(0, 20))
+  it('drops the box being read and a fragment waiting for its media at a discontinuity, keeps the track, and opens a new run at the next whole fragment\'s first frame', () => {
+    const first = videoFragment(0n, picture(HEVC[0].slice(3), true))
+    const cut = videoFragment(6000n, picture(HEVC[1]))
+    const next = videoFragment(90000n, picture(HEVC[2]), picture(HEVC[3].slice(3), true))
+    const [moof, mdat] = walkBoxes(cut).boxes.map(({ end, start }) => cut.subarray(start, end))
+    const { frames, reader, reasons } = readFrames('video', INITIALIZATION, first, cut.subarray(0, 20))
 
-      reader.discontinuity()
-      reader.write(next)
-      reader.write(moof)
-      reader.discontinuity()
-      reader.write(mdat)
-      reader.write(next)
+    reader.discontinuity()
+    reader.write(next)
+    reader.write(moof)
+    reader.discontinuity()
+    reader.write(mdat)
+    reader.write(next)
 
-      expect(reasons).toEqual([])
-      expect(frames).toEqual([
-        frame(HEVC[0], 0, true),
-        frame(HEVC[2], 1000000),
-        frame([
-          ...HEVC_SETS,
-          ...HEVC[3].slice(3),
-        ], 1066666, true),
-        frame(HEVC[2], 1000000),
-        frame([
-          ...HEVC_SETS,
-          ...HEVC[3].slice(3),
-        ], 1066666, true),
-      ])
-    })
+    expect(reasons).toEqual([])
+    expect(frames).toEqual([
+      frame(HEVC[0], 0, true),
+      frame(HEVC[2], 1000000),
+      frame([
+        ...HEVC_SETS,
+        ...HEVC[3].slice(3),
+      ], 1066666, true),
+      frame(HEVC[2], 1000000),
+      frame([
+        ...HEVC_SETS,
+        ...HEVC[3].slice(3),
+      ], 1066666, true),
+    ])
+  })
 
   it('hands each frame of a fragment written its moof, its mdat\'s header and then each sample in a write of its own on at the write that completes it, in '
     + 'order', () => {
@@ -1713,25 +1712,24 @@ describe('the live path\'s frames', () => {
     expect(reasons).toHaveLength(1)
   })
 
-  it('keeps the frames a fragment handed on before a discontinuity inside its mdat, drops the rest, and reads the next fragment from its own first octet',
-    () => {
-      const fragment = videoFragment(0n, picture(HEVC[0].slice(3), true), picture(HEVC[1]), picture(HEVC[2]))
-      const [moof, mdat] = walkBoxes(fragment).boxes.map(({ end, start }) => fragment.subarray(start, end))
-      const { frames, reader, reasons } = readFrames('video', INITIALIZATION, moof, mdat.subarray(0, 8 + tierFrameData(HEVC[0].slice(3)).length))
+  it('keeps the frames a fragment handed on before a discontinuity inside its mdat, drops the rest, and reads the next fragment from its own first octet', () => {
+    const fragment = videoFragment(0n, picture(HEVC[0].slice(3), true), picture(HEVC[1]), picture(HEVC[2]))
+    const [moof, mdat] = walkBoxes(fragment).boxes.map(({ end, start }) => fragment.subarray(start, end))
+    const { frames, reader, reasons } = readFrames('video', INITIALIZATION, moof, mdat.subarray(0, 8 + tierFrameData(HEVC[0].slice(3)).length))
 
-      expect(frames).toEqual([
-        frame(HEVC[0], 0, true),
-      ])
+    expect(frames).toEqual([
+      frame(HEVC[0], 0, true),
+    ])
 
-      reader.discontinuity()
-      reader.write(videoFragment(90000n, picture(HEVC[2])))
+    reader.discontinuity()
+    reader.write(videoFragment(90000n, picture(HEVC[2])))
 
-      expect(reasons).toEqual([])
-      expect(frames).toEqual([
-        frame(HEVC[0], 0, true),
-        frame(HEVC[2], 1000000),
-      ])
-    })
+    expect(reasons).toEqual([])
+    expect(frames).toEqual([
+      frame(HEVC[0], 0, true),
+      frame(HEVC[2], 1000000),
+    ])
+  })
 
   it('rethrows a range error the consumer\'s own call throws from the reader\'s write, failing nothing', () => {
     const { reader, reasons } = frameReader('video', () => {
@@ -2011,8 +2009,7 @@ describe('the live path\'s frames', () => {
       ],
       limitReason,
     ],
-  ] as [string, StreamTierMedium, Buffer[], string][])('fails the stream once for %s, throwing nothing and ignoring every later chunk', (_name, medium, chunks,
-    reason) => {
+  ] as [string, StreamTierMedium, Buffer[], string][])('fails the stream once for %s, throwing nothing and ignoring every later chunk', (_name, medium, chunks, reason) => {
     const { frames, reader, reasons } = readFrames(medium, ...chunks)
 
     expect(() => {

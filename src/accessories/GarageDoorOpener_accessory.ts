@@ -1,6 +1,4 @@
-import type { CharacteristicSetCallback, CharacteristicValue,
-  NodeCallback,
-  VoidCallback } from '../index.js'
+import type { CharacteristicSetCallback, CharacteristicValue, NodeCallback, VoidCallback } from '../index.js'
 
 import {
   Accessory,

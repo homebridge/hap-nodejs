@@ -156,20 +156,30 @@ const CUT_SHORT = Buffer.from([0x01, 0x05, 0x00])
  */
 const VIDEO_ATTRIBUTES = tlv.encode(0x01, tlv.writeUInt16(1280), 0x02, tlv.writeUInt16(720), 0x03, 30)
 const START_VIDEO_PARAMETERS = tlv.encode(
-  0x01, 0x00,
-  0x02, tlv.encode(0x01, 0x00, 0x02, 0x00, 0x03, 0x00),
-  0x03, VIDEO_ATTRIBUTES,
-  0x04, tlv.encode(0x01, 99, 0x02, tlv.writeUInt32(1), 0x03, tlv.writeUInt16(300), 0x04, tlv.writeFloat32LE(0.5)),
+  0x01,
+  0x00,
+  0x02,
+  tlv.encode(0x01, 0x00, 0x02, 0x00, 0x03, 0x00),
+  0x03,
+  VIDEO_ATTRIBUTES,
+  0x04,
+  tlv.encode(0x01, 99, 0x02, tlv.writeUInt32(1), 0x03, tlv.writeUInt16(300), 0x04, tlv.writeFloat32LE(0.5)),
 )
 const START_AUDIO_PARAMETERS = tlv.encode(
-  0x01, 0x03,
-  0x02, tlv.encode(0x01, 1, 0x02, 0x00, 0x03, 0x01, 0x04, 20),
-  0x03, tlv.encode(0x01, 110, 0x02, tlv.writeUInt32(2), 0x03, tlv.writeUInt16(24), 0x04, tlv.writeFloat32LE(0.5), 0x06, 13),
-  0x04, 0x00,
+  0x01,
+  0x03,
+  0x02,
+  tlv.encode(0x01, 1, 0x02, 0x00, 0x03, 0x01, 0x04, 20),
+  0x03,
+  tlv.encode(0x01, 110, 0x02, tlv.writeUInt32(2), 0x03, tlv.writeUInt16(24), 0x04, tlv.writeFloat32LE(0.5), 0x06, 13),
+  0x04,
+  0x00,
 )
 const RECONFIGURE_VIDEO_PARAMETERS = tlv.encode(
-  0x03, VIDEO_ATTRIBUTES,
-  0x04, tlv.encode(0x03, tlv.writeUInt16(300), 0x04, tlv.writeFloat32LE(0.5)),
+  0x03,
+  VIDEO_ATTRIBUTES,
+  0x04,
+  tlv.encode(0x03, tlv.writeUInt16(300), 0x04, tlv.writeFloat32LE(0.5)),
 )
 
 // A Selected RTP Stream Configuration value: its session control, naming the session and the command, then each parameters entry by its type.
@@ -509,10 +519,14 @@ describe('RTPStreamManagement', () => {
       const maxBitRate = Buffer.alloc(2)
       maxBitRate.writeUInt16LE(300)
       const reconfigure = tlv.encode(
-        0x01, tlv.encode(0x01, uuid.write(sessionId), 0x02, 0x04), // session control: RECONFIGURE_SESSION
-        0x02, tlv.encode(
-          0x03, tlv.encode(0x01, tlv.writeUInt16(1280), 0x02, tlv.writeUInt16(720), 0x03, 30), // attributes
-          0x04, tlv.encode(0x03, maxBitRate, 0x04, tlv.writeFloat32LE(0.5)), // rtp parameters
+        0x01,
+        tlv.encode(0x01, uuid.write(sessionId), 0x02, 0x04), // session control: RECONFIGURE_SESSION
+        0x02,
+        tlv.encode(
+          0x03,
+          tlv.encode(0x01, tlv.writeUInt16(1280), 0x02, tlv.writeUInt16(720), 0x03, 30), // attributes
+          0x04,
+          tlv.encode(0x03, maxBitRate, 0x04, tlv.writeFloat32LE(0.5)), // rtp parameters
         ),
       ).toString('base64')
       const callback = vi.fn()

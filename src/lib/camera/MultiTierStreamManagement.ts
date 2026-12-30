@@ -1328,8 +1328,7 @@ export class MultiTierStreamManagement {
      * each publish makes a new server, which binds once, and an unpublish ends every session of the camera in its synchronous part.
      */
     const joining = (medium: StreamTierMedium, packetSize: number): TierSender => {
-      senders[medium] ??= new TierSender(session, session.media[medium], this.payloadTypes[medium], CLOCK_RATES[medium], packetSize, POOL_SIZES[medium],
-        POOL_CEILINGS[medium])
+      senders[medium] ??= new TierSender(session, session.media[medium], this.payloadTypes[medium], CLOCK_RATES[medium], packetSize, POOL_SIZES[medium], POOL_CEILINGS[medium])
 
       return senders[medium]
     }

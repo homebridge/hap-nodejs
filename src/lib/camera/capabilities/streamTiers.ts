@@ -241,12 +241,18 @@ export interface SupportedAudioStreamTiersPayload {
 
 function encodeVideoStreamTier(tier: VideoStreamTier): Buffer {
   return encode(
-    VideoStreamTierTypes.IDENTIFIER, writeUInt32(tier.identifier),
-    VideoStreamTierTypes.QUALITY, writeUInt8(tier.quality),
-    VideoStreamTierTypes.TARGET_AVERAGE_BITRATE, writeUInt32(tier.targetAverageBitrate),
-    VideoStreamTierTypes.WIDTH, writeUInt16(tier.width),
-    VideoStreamTierTypes.HEIGHT, writeUInt16(tier.height),
-    VideoStreamTierTypes.FRAME_RATE, writeUInt8(tier.frameRate),
+    VideoStreamTierTypes.IDENTIFIER,
+    writeUInt32(tier.identifier),
+    VideoStreamTierTypes.QUALITY,
+    writeUInt8(tier.quality),
+    VideoStreamTierTypes.TARGET_AVERAGE_BITRATE,
+    writeUInt32(tier.targetAverageBitrate),
+    VideoStreamTierTypes.WIDTH,
+    writeUInt16(tier.width),
+    VideoStreamTierTypes.HEIGHT,
+    writeUInt16(tier.height),
+    VideoStreamTierTypes.FRAME_RATE,
+    writeUInt8(tier.frameRate),
   )
 }
 
@@ -265,12 +271,18 @@ function decodeVideoStreamTier(buffer: Buffer): VideoStreamTier {
 
 function encodeAudioStreamTier(tier: AudioStreamTier): Buffer {
   return encode(
-    AudioStreamTierTypes.IDENTIFIER, writeUInt32(tier.identifier),
-    AudioStreamTierTypes.TARGET_AVERAGE_BITRATE, writeUInt32(tier.targetAverageBitrate),
-    AudioStreamTierTypes.SAMPLE_RATE, writeUInt8(tier.sampleRate),
-    AudioStreamTierTypes.BIT_DEPTH, writeUInt8(tier.bitDepth),
-    AudioStreamTierTypes.PACKET_TIME, writeUInt8(tier.packetTime),
-    AudioStreamTierTypes.NUMBER_OF_CHANNELS, writeUInt8(tier.numberOfChannels),
+    AudioStreamTierTypes.IDENTIFIER,
+    writeUInt32(tier.identifier),
+    AudioStreamTierTypes.TARGET_AVERAGE_BITRATE,
+    writeUInt32(tier.targetAverageBitrate),
+    AudioStreamTierTypes.SAMPLE_RATE,
+    writeUInt8(tier.sampleRate),
+    AudioStreamTierTypes.BIT_DEPTH,
+    writeUInt8(tier.bitDepth),
+    AudioStreamTierTypes.PACKET_TIME,
+    writeUInt8(tier.packetTime),
+    AudioStreamTierTypes.NUMBER_OF_CHANNELS,
+    writeUInt8(tier.numberOfChannels),
   )
 }
 
@@ -294,9 +306,12 @@ function decodeAudioStreamTier(buffer: Buffer): AudioStreamTier {
  */
 export function encodeSupportedVideoStreamTiers(payload: SupportedVideoStreamTiersPayload): string {
   return encode(
-    SupportedVideoStreamTiersTypes.CODEC, writeUInt8(payload.codec),
-    SupportedVideoStreamTiersTypes.PAYLOAD_TYPE, writeUInt8(payload.payloadType),
-    SupportedVideoStreamTiersTypes.TIERS, payload.tiers.map(encodeVideoStreamTier),
+    SupportedVideoStreamTiersTypes.CODEC,
+    writeUInt8(payload.codec),
+    SupportedVideoStreamTiersTypes.PAYLOAD_TYPE,
+    writeUInt8(payload.payloadType),
+    SupportedVideoStreamTiersTypes.TIERS,
+    payload.tiers.map(encodeVideoStreamTier),
   ).toString('base64')
 }
 
@@ -322,9 +337,12 @@ export function decodeSupportedVideoStreamTiers(value: string): SupportedVideoSt
  */
 export function encodeSupportedAudioStreamTiers(payload: SupportedAudioStreamTiersPayload): string {
   return encode(
-    SupportedAudioStreamTiersTypes.CODEC, writeUInt8(payload.codec),
-    SupportedAudioStreamTiersTypes.PAYLOAD_TYPE, writeUInt8(payload.payloadType),
-    SupportedAudioStreamTiersTypes.TIERS, payload.tiers.map(encodeAudioStreamTier),
+    SupportedAudioStreamTiersTypes.CODEC,
+    writeUInt8(payload.codec),
+    SupportedAudioStreamTiersTypes.PAYLOAD_TYPE,
+    writeUInt8(payload.payloadType),
+    SupportedAudioStreamTiersTypes.TIERS,
+    payload.tiers.map(encodeAudioStreamTier),
   ).toString('base64')
 }
 

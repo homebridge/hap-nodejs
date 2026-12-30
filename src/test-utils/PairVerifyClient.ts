@@ -97,8 +97,10 @@ export class PairVerifyClient {
       'POST',
       '/pair-verify',
       tlv.encode(
-        TLVValues.STATE, PairingStates.M1,
-        TLVValues.PUBLIC_KEY, Buffer.from(this.ephemeralKeyPair.publicKey),
+        TLVValues.STATE,
+        PairingStates.M1,
+        TLVValues.PUBLIC_KEY,
+        Buffer.from(this.ephemeralKeyPair.publicKey),
       ),
       { contentType: HAPMimeTypes.PAIRING_TLV8 },
     )
@@ -181,8 +183,10 @@ export class PairVerifyClient {
 
     // step 9
     const plainTextTLV_M3 = tlv.encode(
-      TLVValues.IDENTIFIER, clientInfo.username,
-      TLVValues.SIGNATURE, iOSDeviceSignature,
+      TLVValues.IDENTIFIER,
+      clientInfo.username,
+      TLVValues.SIGNATURE,
+      iOSDeviceSignature,
     )
 
     // step 10
@@ -203,8 +207,10 @@ export class PairVerifyClient {
       'POST',
       '/pair-verify',
       tlv.encode(
-        TLVValues.STATE, PairingStates.M3,
-        TLVValues.ENCRYPTED_DATA, Buffer.concat([m3.encryptedData.ciphertext, m3.encryptedData.authTag]),
+        TLVValues.STATE,
+        PairingStates.M3,
+        TLVValues.ENCRYPTED_DATA,
+        Buffer.concat([m3.encryptedData.ciphertext, m3.encryptedData.authTag]),
       ),
       { contentType: HAPMimeTypes.PAIRING_TLV8 },
     )

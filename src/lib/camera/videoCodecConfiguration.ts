@@ -90,14 +90,19 @@ export function encodeVideoCodecConfiguration(codecType: number, codecParameters
     frameRate.writeUInt8(resolution[2], 0)
 
     return tlv.encode(
-      VideoAttributesTypes.IMAGE_WIDTH, width,
-      VideoAttributesTypes.IMAGE_HEIGHT, height,
-      VideoAttributesTypes.FRAME_RATE, frameRate,
+      VideoAttributesTypes.IMAGE_WIDTH,
+      width,
+      VideoAttributesTypes.IMAGE_HEIGHT,
+      height,
+      VideoAttributesTypes.FRAME_RATE,
+      frameRate,
     )
   })
   const head = tlv.encode(
-    VideoCodecConfigurationTypes.CODEC_TYPE, codecType,
-    VideoCodecConfigurationTypes.CODEC_PARAMETERS, codecParameters,
+    VideoCodecConfigurationTypes.CODEC_TYPE,
+    codecType,
+    VideoCodecConfigurationTypes.CODEC_PARAMETERS,
+    codecParameters,
   )
   const unread: Resolution[] = []
 

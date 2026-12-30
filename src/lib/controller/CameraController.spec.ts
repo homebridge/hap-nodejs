@@ -1110,21 +1110,20 @@ describe('CameraController', () => {
     it.each([
       ['before its publish', 'before'],
       ['after its publish, as Homebridge restores a cached accessory, publishes it and then configures it', 'after'],
-    ] as const)('keeps its number at a restart with the same tier lists and raises it once at a changed tier\'s bitrate, the camera configured %s',
-      async (_, configure) => {
-        const harness = restartHarness()
-        const first = await harness.run(cameraAt(768), configure)
-        const same = await harness.run(cameraAt(768), configure)
-        const changed = await harness.run(cameraAt(900), configure)
-        const again = await harness.run(cameraAt(900), configure)
-        const raised = first.afterPass + 1
+    ] as const)('keeps its number at a restart with the same tier lists and raises it once at a changed tier\'s bitrate, the camera configured %s', async (_, configure) => {
+      const harness = restartHarness()
+      const first = await harness.run(cameraAt(768), configure)
+      const same = await harness.run(cameraAt(768), configure)
+      const changed = await harness.run(cameraAt(900), configure)
+      const again = await harness.run(cameraAt(900), configure)
+      const raised = first.afterPass + 1
 
-        expect([same.atPublish, same.afterPass]).toEqual([first.afterPass, first.afterPass])
-        expect([changed.atPublish, changed.afterPass]).toEqual(configure === 'before'
-          ? [raised, raised]
-          : [first.afterPass, raised])
-        expect([again.atPublish, again.afterPass]).toEqual([raised, raised])
-      }, 20000)
+      expect([same.atPublish, same.afterPass]).toEqual([first.afterPass, first.afterPass])
+      expect([changed.atPublish, changed.afterPass]).toEqual(configure === 'before'
+        ? [raised, raised]
+        : [first.afterPass, raised])
+      expect([again.atPublish, again.afterPass]).toEqual([raised, raised])
+    }, 20000)
 
     it('keeps its number at a restart that adds a tier whose use is \'record\', which no list advertises, and raises it once at a restart that gives an '
       + 'offered tier the use \'record\'', async () => {
@@ -3184,36 +3183,35 @@ describe('CameraController', () => {
       })).not.toThrow()
     })
 
-    it('hands the snapshot function no keyframe of an on-demand camera before any open, and the keyframe of its recording\'s stream while it runs',
-      async () => {
-        const { delegate, options } = bufferCamera({ prebuffer: false })
-        const made = camera(options)
-        const snapshot = vi.mocked(options.cameraCapabilities.snapshot)
+    it('hands the snapshot function no keyframe of an on-demand camera before any open, and the keyframe of its recording\'s stream while it runs', async () => {
+      const { delegate, options } = bufferCamera({ prebuffer: false })
+      const made = camera(options)
+      const snapshot = vi.mocked(options.cameraCapabilities.snapshot)
 
-        made.constructServices()
-        made.configureServices()
-        handPublishedContext(made)
-        made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
-        await made.handleSnapshotRequest(360, 640, 'Camera')
+      made.constructServices()
+      made.configureServices()
+      handPublishedContext(made)
+      made.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).updateValue(Characteristic.Active.ACTIVE)
+      await made.handleSnapshotRequest(360, 640, 'Camera')
 
-        const admission = (made.recordingManagement!.delegate as BufferRecorder).admit(1) as Extract<RecordingAdmission, { admitted: true }>
+      const admission = (made.recordingManagement!.delegate as BufferRecorder).admit(1) as Extract<RecordingAdmission, { admitted: true }>
 
-        void admission.serve()
-        await settle()
+      void admission.serve()
+      await settle()
 
-        const stream = streamsOf(delegate)[0]
+      const stream = streamsOf(delegate)[0]
 
-        stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
-        stream.write(tierStreamFragment({
-          picture: [
-            tierPicture({ keyframe: true }),
-          ],
-          pictureTime: 0n,
-        }))
-        await made.handleSnapshotRequest(360, 640, 'Camera')
+      stream.write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }))
+      stream.write(tierStreamFragment({
+        picture: [
+          tierPicture({ keyframe: true }),
+        ],
+        pictureTime: 0n,
+      }))
+      await made.handleSnapshotRequest(360, 640, 'Camera')
 
-        expect(snapshot.mock.calls.map(([request]) => request.keyframe !== undefined)).toEqual([false, true])
-      })
+      expect(snapshot.mock.calls.map(([request]) => request.keyframe !== undefined)).toEqual([false, true])
+    })
 
     it('reaches nothing a configure advertises, holds or calls from a change to the plugin\'s entries after construction', async () => {
       const zones = motionZonesFunction()
@@ -3580,8 +3578,7 @@ describe('CameraController', () => {
           [true, true],
           [],
         ],
-      ] as const)('moves no multi-tier status active to false at a configure after its accessory\'s publish, the accessory saved %s', async (_saved, order,
-        cached, moved) => {
+      ] as const)('moves no multi-tier status active to false at a configure after its accessory\'s publish, the accessory saved %s', async (_saved, order, cached, moved) => {
         const first = new Accessory('Camera', ACCESSORY_UUID)
         const earlier = camera(bufferCamera().options)
         let saved: SerializedAccessory
@@ -4376,18 +4373,17 @@ describe('CameraController', () => {
         expect(held.reasons()).toEqual(['keepRunning', 'keepRunning', 'keepRunning'])
       })
 
-      it('states keepRunning for a buffered camera\'s recorded tier left unmarked at the start allowing recording makes and at its join after a failure',
-        async () => {
-          const held = recordedTier({}, {})
+      it('states keepRunning for a buffered camera\'s recorded tier left unmarked at the start allowing recording makes and at its join after a failure', async () => {
+        const held = recordedTier({}, {})
 
-          await vi.advanceTimersByTimeAsync(0)
-          held.allow()
-          await vi.advanceTimersByTimeAsync(0)
-          held.stream().fail('The camera went away.')
-          await vi.advanceTimersByTimeAsync(1000)
+        await vi.advanceTimersByTimeAsync(0)
+        held.allow()
+        await vi.advanceTimersByTimeAsync(0)
+        held.stream().fail('The camera went away.')
+        await vi.advanceTimersByTimeAsync(1000)
 
-          expect(held.reasons()).toEqual(['keepRunning', 'keepRunning'])
-        })
+        expect(held.reasons()).toEqual(['keepRunning', 'keepRunning'])
+      })
     })
 
     it('raises no stream-fault under strict for a tier no viewer is offered whose stream runs past twice its peak, a recording served from it, since the '

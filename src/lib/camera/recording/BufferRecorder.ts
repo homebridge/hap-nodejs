@@ -2064,8 +2064,7 @@ export class BufferRecorder implements CameraRecordingDelegate, Disposable {
       closing: () => recording?.closeLevels() ?? [],
       hubClosed: reason => this.closed(streamId, outcomeOf(reason), reason),
       levelRefused: (tierId, error) => {
-        reporter.failure('library-failure', `The recording stream of stream ${streamId} refused a packet of the video level of ${this.tierName(tierId)}, and dropped it`,
-          error, { sensorUUID, tierId })
+        reporter.failure('library-failure', `The recording stream of stream ${streamId} refused a packet of the video level of ${this.tierName(tierId)}, and dropped it`, error, { sensorUUID, tierId })
       },
       serve: (signal) => {
         recording = this.serve({ opening, pluginSignal, start, tier })

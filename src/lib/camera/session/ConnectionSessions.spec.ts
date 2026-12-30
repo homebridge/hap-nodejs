@@ -399,49 +399,48 @@ describe('connectionSessions', () => {
     expect(sessions.size).toBe(0)
   })
 
-  it('gives its opener no listener and no slot for a session bound to its identifier, and exits at that opener\'s close the session bound to it alone',
-    () => {
-      const closed = vi.fn<(sessionIdentifier: string, session: TableSession) => void>()
-      const { sessions } = table()
-      const opener = buildEmitterConnection('IPv6', { paired: false })
-      const other = buildEmitterConnection('IPv6', { paired: false })
-      const limit = opener.getMaxListeners()
-      const viewed = session('a', opener, closed, 'identifier')
-      const bound = session('b', opener, closed)
-      // A connection's close listeners and its slots past the limit every fixture connection starts with.
-      const hold = (connection: HAPConnection): number[] => [
-        connection.listenerCount('closed'),
-        connection.getMaxListeners() - limit,
-      ]
+  it('gives its opener no listener and no slot for a session bound to its identifier, and exits at that opener\'s close the session bound to it alone', () => {
+    const closed = vi.fn<(sessionIdentifier: string, session: TableSession) => void>()
+    const { sessions } = table()
+    const opener = buildEmitterConnection('IPv6', { paired: false })
+    const other = buildEmitterConnection('IPv6', { paired: false })
+    const limit = opener.getMaxListeners()
+    const viewed = session('a', opener, closed, 'identifier')
+    const bound = session('b', opener, closed)
+    // A connection's close listeners and its slots past the limit every fixture connection starts with.
+    const hold = (connection: HAPConnection): number[] => [
+      connection.listenerCount('closed'),
+      connection.getMaxListeners() - limit,
+    ]
 
-      closed.mockImplementation((sessionIdentifier) => {
-        sessions.remove(sessionIdentifier)
-      })
-      sessions.add(viewed)
-
-      expect(hold(opener)).toEqual([0, 0])
-
-      sessions.add(bound)
-
-      expect(hold(opener)).toEqual([1, 1])
-
-      opener.emit('closed')
-
-      expect(closed.mock.calls).toEqual([
-        ['b', bound],
-      ])
-      expect(sessions.holds(viewed)).toBe(true)
-      expect(hold(opener)).toEqual([0, 0])
-      expect(sessions.remove('a')).toBe(viewed)
-      expect(hold(opener)).toEqual([0, 0])
-
-      // Another opener's session bound to it stands while one bound to its identifier comes and goes, its listener and slot untouched.
-      sessions.add(session('c', other))
-      sessions.add(session('d', other, closed, 'identifier'))
-      sessions.remove('d')
-
-      expect(hold(other)).toEqual([1, 1])
+    closed.mockImplementation((sessionIdentifier) => {
+      sessions.remove(sessionIdentifier)
     })
+    sessions.add(viewed)
+
+    expect(hold(opener)).toEqual([0, 0])
+
+    sessions.add(bound)
+
+    expect(hold(opener)).toEqual([1, 1])
+
+    opener.emit('closed')
+
+    expect(closed.mock.calls).toEqual([
+      ['b', bound],
+    ])
+    expect(sessions.holds(viewed)).toBe(true)
+    expect(hold(opener)).toEqual([0, 0])
+    expect(sessions.remove('a')).toBe(viewed)
+    expect(hold(opener)).toEqual([0, 0])
+
+    // Another opener's session bound to it stands while one bound to its identifier comes and goes, its listener and slot untouched.
+    sessions.add(session('c', other))
+    sessions.add(session('d', other, closed, 'identifier'))
+    sessions.remove('d')
+
+    expect(hold(other)).toEqual([1, 1])
+  })
 
   it('answers a session bound to its identifier to every connection the table serves, its opener before and after it completes Pair Verify and another, '
     + 'paired or not, and a session bound to its connection to that connection alone', () => {

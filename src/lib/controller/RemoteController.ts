@@ -763,31 +763,25 @@ export class RemoteController<O = unknown> extends EventEmitter
     }
 
     if (targetConfiguration.targetName) {
-      debug('Target name was updated \'%s\' => \'%s\' (%d)',
-        configuredTarget.targetName, targetConfiguration.targetName, configuredTarget.targetIdentifier)
+      debug('Target name was updated \'%s\' => \'%s\' (%d)', configuredTarget.targetName, targetConfiguration.targetName, configuredTarget.targetIdentifier)
 
       configuredTarget.targetName = targetConfiguration.targetName
       updates.push(TargetUpdates.NAME)
     }
     if (targetConfiguration.targetCategory) {
-      debug('Target category was updated \'%d\' => \'%d\' for target \'%s\' (%d)',
-        configuredTarget.targetCategory, targetConfiguration.targetCategory,
-        configuredTarget.targetName, configuredTarget.targetIdentifier)
+      debug('Target category was updated \'%d\' => \'%d\' for target \'%s\' (%d)', configuredTarget.targetCategory, targetConfiguration.targetCategory, configuredTarget.targetName, configuredTarget.targetIdentifier)
 
       configuredTarget.targetCategory = targetConfiguration.targetCategory
       updates.push(TargetUpdates.CATEGORY)
     }
     // the parsed buttonConfiguration is an empty object when the request didn't contain any buttons
     if (Object.keys(targetConfiguration.buttonConfiguration).length > 0) {
-      debug('%d button configurations were updated for target \'%s\' (%d)',
-        Object.keys(targetConfiguration.buttonConfiguration).length,
-        configuredTarget.targetName, configuredTarget.targetIdentifier)
+      debug('%d button configurations were updated for target \'%s\' (%d)', Object.keys(targetConfiguration.buttonConfiguration).length, configuredTarget.targetName, configuredTarget.targetIdentifier)
 
       for (const configuration of Object.values(targetConfiguration.buttonConfiguration)) {
         const savedConfiguration = configuredTarget.buttonConfiguration[configuration.buttonID]
         if (!savedConfiguration) {
-          debug('Ignoring update for unknown button %d of target \'%s\' (%d)',
-            configuration.buttonID, configuredTarget.targetName, configuredTarget.targetIdentifier)
+          debug('Ignoring update for unknown button %d of target \'%s\' (%d)', configuration.buttonID, configuredTarget.targetName, configuredTarget.targetIdentifier)
           continue
         }
 
@@ -821,8 +815,7 @@ export class RemoteController<O = unknown> extends EventEmitter
         }
       }
 
-      debug('Removed %d button configurations of target \'%s\' (%d)',
-        Object.keys(targetConfiguration.buttonConfiguration).length, configuredTarget.targetName, configuredTarget.targetIdentifier)
+      debug('Removed %d button configurations of target \'%s\' (%d)', Object.keys(targetConfiguration.buttonConfiguration).length, configuredTarget.targetName, configuredTarget.targetIdentifier)
       setTimeout(() => this.emit(RemoteControllerEvents.TARGET_UPDATED, configuredTarget, [TargetUpdates.REMOVED_BUTTONS]), 0)
     } else {
       this.targetConfigurations.delete(targetConfiguration.targetIdentifier)
@@ -946,20 +939,24 @@ export class RemoteController<O = unknown> extends EventEmitter
     }
 
     const buttonIdTlv = tlv.encode(
-      ButtonEvent.BUTTON_ID, buttonID,
+      ButtonEvent.BUTTON_ID,
+      buttonID,
     )
 
     const buttonStateTlv = tlv.encode(
-      ButtonEvent.BUTTON_STATE, buttonState,
+      ButtonEvent.BUTTON_STATE,
+      buttonState,
     )
 
     const timestampTlv = tlv.encode(
-      ButtonEvent.TIMESTAMP, tlv.writeVariableUIntLE(Date.now()),
+      ButtonEvent.TIMESTAMP,
+      tlv.writeVariableUIntLE(Date.now()),
       // timestamp should be uint64, but a regular number holds any millisecond timestamp exactly
     )
 
     const activeIdentifierTlv = tlv.encode(
-      ButtonEvent.ACTIVE_IDENTIFIER, tlv.writeUInt32(this.activeIdentifier),
+      ButtonEvent.ACTIVE_IDENTIFIER,
+      tlv.writeUInt32(this.activeIdentifier),
     )
 
     this.lastButtonEvent = Buffer.concat([
@@ -1020,29 +1017,35 @@ export class RemoteController<O = unknown> extends EventEmitter
     const bufferList = []
     for (const configuration of this.targetConfigurations.values()) {
       const targetIdentifier = tlv.encode(
-        TargetConfigurationTypes.TARGET_IDENTIFIER, tlv.writeUInt32(configuration.targetIdentifier),
+        TargetConfigurationTypes.TARGET_IDENTIFIER,
+        tlv.writeUInt32(configuration.targetIdentifier),
       )
 
       const targetName = tlv.encode(
-        TargetConfigurationTypes.TARGET_NAME, configuration.targetName!,
+        TargetConfigurationTypes.TARGET_NAME,
+        configuration.targetName!,
       )
 
       const targetCategory = tlv.encode(
-        TargetConfigurationTypes.TARGET_CATEGORY, tlv.writeUInt16(configuration.targetCategory!),
+        TargetConfigurationTypes.TARGET_CATEGORY,
+        tlv.writeUInt16(configuration.targetCategory!),
       )
 
       const buttonConfigurationBuffers: Buffer[] = []
       for (const value of Object.values(configuration.buttonConfiguration)) {
         let tlvBuffer = tlv.encode(
-          ButtonConfigurationTypes.BUTTON_ID, value.buttonID,
-          ButtonConfigurationTypes.BUTTON_TYPE, tlv.writeUInt16(value.buttonType),
+          ButtonConfigurationTypes.BUTTON_ID,
+          value.buttonID,
+          ButtonConfigurationTypes.BUTTON_TYPE,
+          tlv.writeUInt16(value.buttonType),
         )
 
         if (value.buttonName) {
           tlvBuffer = Buffer.concat([
             tlvBuffer,
             tlv.encode(
-              ButtonConfigurationTypes.BUTTON_NAME, value.buttonName,
+              ButtonConfigurationTypes.BUTTON_NAME,
+              value.buttonName,
             ),
           ])
         }
@@ -1051,7 +1054,8 @@ export class RemoteController<O = unknown> extends EventEmitter
       }
 
       const buttonConfiguration = tlv.encode(
-        TargetConfigurationTypes.BUTTON_CONFIGURATION, Buffer.concat(buttonConfigurationBuffers),
+        TargetConfigurationTypes.BUTTON_CONFIGURATION,
+        Buffer.concat(buttonConfigurationBuffers),
       )
 
       const targetConfiguration = Buffer.concat(
@@ -1075,23 +1079,28 @@ export class RemoteController<O = unknown> extends EventEmitter
 
   private buildTargetControlSupportedConfigurationTLV(configuration: SupportedConfiguration): string {
     const maximumTargets = tlv.encode(
-      TargetControlCommands.MAXIMUM_TARGETS, configuration.maximumTargets,
+      TargetControlCommands.MAXIMUM_TARGETS,
+      configuration.maximumTargets,
     )
 
     const ticksPerSecond = tlv.encode(
-      TargetControlCommands.TICKS_PER_SECOND, tlv.writeVariableUIntLE(configuration.ticksPerSecond),
+      TargetControlCommands.TICKS_PER_SECOND,
+      tlv.writeVariableUIntLE(configuration.ticksPerSecond),
     )
 
     const supportedButtonConfigurationBuffers: Uint8Array[] = []
     for (const value of configuration.supportedButtonConfiguration) {
       const tlvBuffer = tlv.encode(
-        SupportedButtonConfigurationTypes.BUTTON_ID, value.buttonID,
-        SupportedButtonConfigurationTypes.BUTTON_TYPE, tlv.writeUInt16(value.buttonType),
+        SupportedButtonConfigurationTypes.BUTTON_ID,
+        value.buttonID,
+        SupportedButtonConfigurationTypes.BUTTON_TYPE,
+        tlv.writeUInt16(value.buttonType),
       )
       supportedButtonConfigurationBuffers.push(tlvBuffer)
     }
     const supportedButtonConfiguration = tlv.encode(
-      TargetControlCommands.SUPPORTED_BUTTON_CONFIGURATION, Buffer.concat(supportedButtonConfigurationBuffers),
+      TargetControlCommands.SUPPORTED_BUTTON_CONFIGURATION,
+      Buffer.concat(supportedButtonConfigurationBuffers),
     )
 
     const type = tlv.encode(TargetControlCommands.TYPE, configuration.hardwareImplemented ? 1 : 0)
@@ -1313,7 +1322,8 @@ export class RemoteController<O = unknown> extends EventEmitter
     const codecConfigurationTLV = RemoteController.buildCodecConfigurationTLV(configuration.audioCodecConfiguration)
 
     const supportedAudioStreamConfiguration = tlv.encode(
-      SupportedAudioStreamConfigurationTypes.AUDIO_CODEC_CONFIGURATION, codecConfigurationTLV,
+      SupportedAudioStreamConfigurationTypes.AUDIO_CODEC_CONFIGURATION,
+      codecConfigurationTLV,
     )
     return supportedAudioStreamConfiguration.toString('base64')
   }
@@ -1322,7 +1332,8 @@ export class RemoteController<O = unknown> extends EventEmitter
     const codecConfigurationTLV = RemoteController.buildCodecConfigurationTLV(configuration.audioCodecConfiguration)
 
     const supportedAudioStreamConfiguration = tlv.encode(
-      SelectedAudioInputStreamConfigurationTypes.SELECTED_AUDIO_INPUT_STREAM_CONFIGURATION, codecConfigurationTLV,
+      SelectedAudioInputStreamConfigurationTypes.SELECTED_AUDIO_INPUT_STREAM_CONFIGURATION,
+      codecConfigurationTLV,
     )
     return supportedAudioStreamConfiguration.toString('base64')
   }
@@ -1331,9 +1342,12 @@ export class RemoteController<O = unknown> extends EventEmitter
     const parameters = codecConfiguration.parameters
 
     let parametersTLV = tlv.encode(
-      AudioCodecParametersTypes.CHANNEL, parameters.channels,
-      AudioCodecParametersTypes.BIT_RATE, parameters.bitrate,
-      AudioCodecParametersTypes.SAMPLE_RATE, parameters.samplerate,
+      AudioCodecParametersTypes.CHANNEL,
+      parameters.channels,
+      AudioCodecParametersTypes.BIT_RATE,
+      parameters.bitrate,
+      AudioCodecParametersTypes.SAMPLE_RATE,
+      parameters.samplerate,
     )
     if (parameters.rtpTime) {
       parametersTLV = Buffer.concat([
@@ -1343,8 +1357,10 @@ export class RemoteController<O = unknown> extends EventEmitter
     }
 
     return tlv.encode(
-      AudioCodecConfigurationTypes.CODEC_TYPE, codecConfiguration.codecType,
-      AudioCodecConfigurationTypes.CODEC_PARAMETERS, parametersTLV,
+      AudioCodecConfigurationTypes.CODEC_TYPE,
+      codecConfiguration.codecType,
+      AudioCodecConfigurationTypes.CODEC_PARAMETERS,
+      parametersTLV,
     )
   }
 
@@ -1812,10 +1828,9 @@ export class SiriAudioSession<O = unknown> extends EventEmitter {
   }
 
   handleDataSendCloseEvent(reason?: HDSProtocolSpecificErrorReason): void { // controller indicates it can't handle the audio request currently
-    debug('Received close event from controller with reason %s for stream with streamId %s',
-      reason !== undefined
-        ? HDSProtocolSpecificErrorReason[reason]
-        : reason, this.streamId)
+    debug('Received close event from controller with reason %s for stream with streamId %s', reason !== undefined
+      ? HDSProtocolSpecificErrorReason[reason]
+      : reason, this.streamId)
     if (this.state <= SiriAudioSessionState.SENDING) {
       this.stopAudioProducer()
     }

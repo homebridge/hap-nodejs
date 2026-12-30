@@ -171,8 +171,7 @@ export class ControllerStorage {
   public trackController(controller: SerializableController): void {
     controller.setupStateChangeDelegate(this.handleStateChange.bind(this, controller)) // setup delegate
 
-    hksvDebug('trackController acc=%s ctrl=%s initialized=%s',
-      this.accessoryUUID, controller.controllerId(), this.initialized)
+    hksvDebug('trackController acc=%s ctrl=%s initialized=%s', this.accessoryUUID, controller.controllerId(), this.initialized)
 
     if (!this.initialized) { // track controller if data isn't loaded yet
       this.trackedControllers.push(controller)
@@ -227,8 +226,7 @@ export class ControllerStorage {
     const id = controller.controllerId()
     const serialized = controller.serialize()
 
-    hksvDebug('handleStateChange acc=%s ctrl=%s hasSerialized=%s initialized=%s hasParent=%s',
-      this.accessoryUUID, id, !!serialized, this.initialized, !!this.parent)
+    hksvDebug('handleStateChange acc=%s ctrl=%s hasSerialized=%s initialized=%s hasParent=%s', this.accessoryUUID, id, !!serialized, this.initialized, !!this.parent)
 
     if (!serialized) { // can be undefined when controller wishes to delete data
       delete this.controllerData[id]
@@ -261,8 +259,7 @@ export class ControllerStorage {
 
     this.restoredControllers?.push(controller.controllerId())
 
-    hksvDebug('restoreController acc=%s ctrl=%s hasStoredData=%s',
-      this.accessoryUUID, controller.controllerId(), !!controllerData)
+    hksvDebug('restoreController acc=%s ctrl=%s hasStoredData=%s', this.accessoryUUID, controller.controllerId(), !!controllerData)
 
     if (controllerData) {
       const wasRestoring = this.restoring
@@ -381,15 +378,9 @@ export class ControllerStorage {
       delete saved.accessories[this.accessoryUUID]
     }
 
-    hksvDebug('load username=%s key=%s fileExisted=%s thisAcc=%s ownEntries=%s otherAccsInFile=%j',
-      username,
-      key,
-      !!saved,
-      this.accessoryUUID,
-      ownData ? ownData.length : 'none',
-      saved
-        ? Object.keys(saved.accessories)
-        : [])
+    hksvDebug('load username=%s key=%s fileExisted=%s thisAcc=%s ownEntries=%s otherAccsInFile=%j', username, key, !!saved, this.accessoryUUID, ownData ? ownData.length : 'none', saved
+      ? Object.keys(saved.accessories)
+      : [])
 
     this.init(ownData)
 
@@ -479,13 +470,10 @@ export class ControllerStorage {
       if (hksvDebug.enabled) {
         // Only build the per-accessory controller-id map when the namespace is enabled,
         // since the file is built at the end of every turn that changed the storage.
-        hksvDebug('save write %s accs=%j ctrlsPerAcc=%j',
-          key,
-          Object.keys(accessoryData),
-          Object.fromEntries(Object.entries(accessoryData).map(([acc, entries]) => [
-            acc,
-            entries.map(e => e.type),
-          ])))
+        hksvDebug('save write %s accs=%j ctrlsPerAcc=%j', key, Object.keys(accessoryData), Object.fromEntries(Object.entries(accessoryData).map(([acc, entries]) => [
+          acc,
+          entries.map(e => e.type),
+        ])))
       }
 
       this.fileCreated = true

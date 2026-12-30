@@ -594,8 +594,7 @@ export class WebRTCEngine implements WebRTCStreamEngine {
 
       // callStep read the budget and the signal as werift's answer settled, and no turn passes before the answer's apply begins. werift runs description
       // operations one at a time, which is why that apply, once begun, is awaited whole: a cut there would let the descriptions apply after the hub was told Error.
-      readStep(call, await peerConnection.setLocalDescription(answer).then(value => ({ value }), (error: unknown) => ({ error })),
-        'the reoffer answer\'s apply')
+      readStep(call, await peerConnection.setLocalDescription(answer).then(value => ({ value }), (error: unknown) => ({ error })), 'the reoffer answer\'s apply')
       owed = false
     } catch (error) {
       if (owed && !session.ending && !session.signal.aborted) {

@@ -109,8 +109,10 @@ export interface CameraClientCertificateStatusPayload {
  */
 export function encodeCameraKey(payload: CameraKeyPayload): string {
   return encode(
-    CameraKeyTypes.KEY, payload.key,
-    CameraKeyTypes.KEY_NUMBER, writeUInt64(payload.keyNumber),
+    CameraKeyTypes.KEY,
+    payload.key,
+    CameraKeyTypes.KEY_NUMBER,
+    writeUInt64(payload.keyNumber),
   ).toString('base64')
 }
 
@@ -175,8 +177,10 @@ export function decodeCameraClientCSRRequest(value: string): CameraClientCSRRequ
  */
 export function encodeCameraClientCSRResponse(response: CameraClientCSRResponse): string {
   return encode(
-    CameraClientCSRResponseTypes.CSR, response.csr,
-    CameraClientCSRResponseTypes.NONCE_SIGNATURE, response.nonceSignature,
+    CameraClientCSRResponseTypes.CSR,
+    response.csr,
+    CameraClientCSRResponseTypes.NONCE_SIGNATURE,
+    response.nonceSignature,
   ).toString('base64')
 }
 
@@ -201,8 +205,10 @@ export function decodeCameraClientCSRResponse(value: string): CameraClientCSRRes
  */
 export function encodeCameraClientCertificateRequest(request: CameraClientCertificateRequest): string {
   return encode(
-    CameraClientCertificateRequestTypes.CLIENT_CERTIFICATE, request.clientCertificate,
-    CameraClientCertificateRequestTypes.CA, request.ca,
+    CameraClientCertificateRequestTypes.CLIENT_CERTIFICATE,
+    request.clientCertificate,
+    CameraClientCertificateRequestTypes.CA,
+    request.ca,
   ).toString('base64')
 }
 

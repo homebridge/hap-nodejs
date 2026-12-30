@@ -826,8 +826,7 @@ export class TierBuffer {
         call(place)
       } catch (error) {
         this.takeOff(place)
-        this.reporter.failure('library-failure', `A reader of the camera buffer of ${this.tierName} failed to take the buffer's step, and its place is taken off`,
-          error, this.fields)
+        this.reporter.failure('library-failure', `A reader of the camera buffer of ${this.tierName} failed to take the buffer's step, and its place is taken off`, error, this.fields)
       }
     }
   }
