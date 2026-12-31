@@ -2568,8 +2568,8 @@ describe('bufferRecorder', () => {
       [0, 10],
       [2000, 12],
     ]) {
-      it(`cuts the stand-in of the newest picture of a segment closed as it stands to the time the limit of a prebuffer of ${prebuffer} milliseconds, `
-        + `${seconds} seconds, leaves it, and writes a stand-in under that limit whole`, async () => {
+      it('cuts the stand-in of the newest picture of a segment closed as it stands to the time the limit of a prebuffer of '
+        + `${prebuffer} milliseconds, ${seconds} seconds, leaves it, and writes a stand-in under that limit whole`, async () => {
         // The frames the limit holds, and the duration the newest picture states in place of its frame's step.
         const limit = seconds * 30
         const stated = 15 * FRAME_TICKS
@@ -5342,8 +5342,8 @@ describe('bufferRecorder', () => {
           written: 18.5,
         },
       ]) {
-        it(`takes no long gap of a waiting recording whose stream brings no decodable keyframe, its last pictures written ${written} seconds after the open, `
-          + `read a millisecond before ${before} ms and at ${after} ms`, async () => {
+        it('takes no long gap of a waiting recording whose stream brings no decodable keyframe, its last pictures written '
+          + `${written} seconds after the open, read a millisecond before ${before} ms and at ${after} ms`, async () => {
           const opened = await demanding()
 
           openRecording(opened.client, 1)

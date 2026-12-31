@@ -578,7 +578,7 @@ describe('HAPServer', () => {
   })
 
   describe('pairing requests with a missing or malformed key', () => {
-    function expectPairingError(response: { statusCode: number, headers: Record<string, string>, body: Buffer }, state: PairingStates): void {
+    function assertPairingError(response: { statusCode: number, headers: Record<string, string>, body: Buffer }, state: PairingStates): void {
       assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
       assert.deepEqual(response.headers['Content-Type'], HAPMimeTypes.PAIRING_TLV8)
       const objects = tlv.decode(response.body)
@@ -604,7 +604,7 @@ describe('HAPServer', () => {
         const response = await client.writeHTTPRequest('POST', '/pair-verify', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
 
         assert.notEqual(response.statusCode, HAPHTTPCode.INTERNAL_SERVER_ERROR)
-        expectPairingError(response, PairingStates.M2)
+        assertPairingError(response, PairingStates.M2)
       })
     }
 
@@ -637,7 +637,7 @@ describe('HAPServer', () => {
 
         const response = await client.writeHTTPRequest('POST', '/pair-setup', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
 
-        expectPairingError(response, PairingStates.M4)
+        assertPairingError(response, PairingStates.M4)
         // @ts-expect-error: private access
         assert.equal(server.unsuccessfulPairAttempts, 0) // only a wrong pincode counts as an attempt
       })

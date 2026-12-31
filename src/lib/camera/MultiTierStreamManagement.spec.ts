@@ -359,7 +359,7 @@ function endedCalls(delegate: ScriptedTierDelegate, tierId = 1): number {
 
 // Each demand the delegate started has ended once, through the disposable its start registered on the very stream its start handed out, released once
 // whether its start settled or was withdrawn while pending.
-function expectEndsNameTheirStreams(delegate: ScriptedTierDelegate, demands: number): void {
+function assertEndsNameTheirStreams(delegate: ScriptedTierDelegate, demands: number): void {
   const streams = streamsOf(delegate)
 
   assert.deepEqual([
@@ -1460,7 +1460,7 @@ describe('multiTierStreamManagement', () => {
       const answer = await streaming(service, connection, from)
 
       assert.equal(await end(service, connection, answer.sessionIdentifier), RTPStreamingStatus.SUCCESS)
-      expectEndsNameTheirStreams(delegate, 1)
+      assertEndsNameTheirStreams(delegate, 1)
 
       // A second Start is answered at once on video tier 2, whose start never settles until a reset withdraws that demand.
       const waiting = crypto.randomUUID()
@@ -1473,7 +1473,7 @@ describe('multiTierStreamManagement', () => {
 
       // The reset's withdrawal is the library's own, which is why it prints no warning.
       assert.equal(warn.mock.callCount(), 0)
-      expectEndsNameTheirStreams(delegate, 2)
+      assertEndsNameTheirStreams(delegate, 2)
 
       // The withdrawal released what the start registered, and its later settling releases nothing more.
       pending.resolve()

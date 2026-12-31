@@ -855,8 +855,8 @@ describe('operating-mode policy', () => {
     write: number
     told: OperatingModeChange[]
   }[]) {
-    it(`lets a field the hook writes through its characteristic at a ${name}'s first change stand, told by that write alone and never again by the `
-      + `${name}, each change saved`, () => {
+    it(`lets a field the hook writes through its characteristic at a ${name}'s first change stand, told by that write alone and never again by the ${name}, `
+      + 'each change saved', () => {
       const { policy, changes, saves } = camera(true, undefined, (_change, made) => {
         if (made.changes.length === 1) {
           made.operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, write)

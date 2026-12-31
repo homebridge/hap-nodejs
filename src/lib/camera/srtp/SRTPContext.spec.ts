@@ -158,7 +158,7 @@ function shapedPackets(): Buffer[] {
 /* A walk of short and long jumps, reorderings and replays across both words of a replay window whose receiver has accepted indexes 0, 1 and 64, each answer
  * checked against the set model of RFC 3711 3.3.2: the read answers the packet at an index, and an index the model admits answers its expected packet.
  */
-function expectReplayWalk(read: (index: number) => string | undefined, expected: (index: number) => string): void {
+function assertReplayWalk(read: (index: number) => string | undefined, expected: (index: number) => string): void {
   const order = '70 66 65 70 101 100 69 38 37 135 134 72 71 103 102 103 199 136 137 140 199 198 150 135 136'.split(' ').map(Number)
   const accepted = new Set([0, 1, 64])
   let highest = 64
@@ -390,7 +390,7 @@ describe('sRTPContext', () => {
     assert.equal(unprotectRTCP(receiver, packets[1]), RECEIVER_REPORT)
     assert.equal(unprotectRTCP(receiver, packets[1]), undefined)
 
-    expectReplayWalk(index => unprotectRTCP(receiver, packets[index]), () => RECEIVER_REPORT)
+    assertReplayWalk(index => unprotectRTCP(receiver, packets[index]), () => RECEIVER_REPORT)
   })
 
   it('calls no Buffer factory to unprotect a packet or to refuse one once constructed, and throws after disposal', () => {
@@ -496,7 +496,7 @@ describe('sRTPContext', () => {
     assert.equal(unprotect(receiver, packets[1]), expected(1))
     assert.equal(unprotect(receiver, packets[1]), undefined)
 
-    expectReplayWalk(index => unprotect(receiver, packets[index]), expected)
+    assertReplayWalk(index => unprotect(receiver, packets[index]), expected)
   })
 
   it('refuses an RTP packet whose payload or tag was altered, or one too short for its header and tag, past a sequence wrap, and moves nothing', () => {

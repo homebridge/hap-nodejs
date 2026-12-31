@@ -113,38 +113,41 @@ export default antfu(
   })
   .append({
     files: ['src/**/*.spec.ts'],
+    // The plugin behind the `test` rules takes a row for a test where its `it` comes from a module it knows, which is Vitest's alone until this setting names one
+    // more. The setting's name is the plugin's own.
+    settings: {
+      vitest: {
+        vitestImports: ['node:test'],
+      },
+    },
     rules: {
-      // testRequestResponse() makes its own assertions on the HAP response
+      // What counts as a row's check: a member of `assert`, a helper a spec names for what it asserts, a function the assertion bound's spec takes by name, and by
+      // `*.assert` a check of the row's own context, as context.assert.equal or t.assert.snapshot. testRequestResponse() makes its own assertions on the HAP response.
       'test/expect-expect': [
         'error',
         {
-          assertFunctionNames: ['expect', 'testRequestResponse'],
+          assertFunctionNames: [
+            'assert*',
+            '*.assert',
+            'deepEqual',
+            'equal',
+            'match',
+            'ok',
+            'testRequestResponse',
+          ],
         },
       ],
       'test/no-commented-out-tests': 'error',
-      'test/no-conditional-expect': 'error',
       'test/no-disabled-tests': 'warn',
       'test/no-focused-tests': 'error',
       'test/no-identical-title': 'error',
       // The specs run on Node's own test runner, whose import the preset refuses in a spec.
       'test/no-import-node-test': 'off',
-      'test/no-interpolation-in-snapshots': 'error',
       'test/no-mocks-import': 'error',
-      // A row's checks stand in Node's `it`, which the rule takes for a test block only where its options name it.
-      'test/no-standalone-expect': [
-        'error',
-        {
-          additionalTestBlockFunctions: ['it', 'itWithSymlinks'],
-        },
-      ],
-      'test/no-unneeded-async-expect-function': 'error',
       'test/padding-around-before-each-blocks': 'error',
       'test/padding-around-after-each-blocks': 'error',
-      'test/padding-around-before-all-blocks': 'error',
-      'test/padding-around-after-all-blocks': 'error',
       'test/padding-around-describe-blocks': 'error',
       'test/padding-around-test-blocks': 'error',
-      'test/prefer-called-exactly-once-with': 'error',
       // a describe block is often named after a class (HAPServer), and a test after a request or a constant (GET, ADD_PAIRING).
       // The autofix of this rule turned those into "hAPServer" and "gET", so such names are left alone
       'test/prefer-lowercase-title': [
@@ -160,11 +163,12 @@ export default antfu(
           ignore: ['describe'],
         },
       ],
-      'test/require-local-test-context-for-concurrent-snapshots': 'error',
       'test/valid-describe-callback': 'error',
-      'test/valid-expect': 'error',
-      'test/valid-expect-in-promise': 'error',
-      'test/valid-title': 'error',
+      // A row whose title a second place reads takes it from a constant, which the rule accepts under this option alone.
+      'test/valid-title': [
+        'error',
+        { allowArguments: true },
+      ],
     },
   })
   .append({

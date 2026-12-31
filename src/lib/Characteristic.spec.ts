@@ -444,12 +444,12 @@ describe('Characteristic', () => {
         characteristic.on(CharacteristicEventTypes.CHANGE, changedMock)
         const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-        const expectNoChange = () => {
+        const assertNoChange = () => {
           assert.equal(changedMock.mock.callCount(), 0)
           assert.equal(warningMock.mock.callCount(), 0)
         }
 
-        const expectChange = () => {
+        const assertChange = () => {
           assert.equal(changedMock.mock.callCount(), 1)
           assert.equal(warningMock.mock.callCount(), 1)
           assert.ok(callArguments(warningMock).some(([message, type, ...rest]) => message !== undefined && message !== null
@@ -469,7 +469,7 @@ describe('Characteristic', () => {
         })
 
         // a value of null must not be corrected!
-        expectNoChange()
+        assertNoChange()
 
         characteristic.setValue(0)
 
@@ -480,7 +480,7 @@ describe('Characteristic', () => {
         })
 
         // value should be corrected to 10. If changing the min/max value bounds, users should change the value first!
-        expectChange()
+        assertChange()
         assert.deepEqual(characteristic.value, 10)
 
         reset()
@@ -490,7 +490,7 @@ describe('Characteristic', () => {
         })
 
         // unsetting min/max value restriction must not make a difference
-        expectNoChange()
+        assertNoChange()
 
         reset()
         characteristic.setProps({
@@ -498,7 +498,7 @@ describe('Characteristic', () => {
         })
 
         // value should be corrected to 20
-        expectChange()
+        assertChange()
         assert.deepEqual(characteristic.value, 20)
 
         reset()
@@ -507,7 +507,7 @@ describe('Characteristic', () => {
         })
 
         // unsetting min/max value restriction must not make a difference
-        expectNoChange()
+        assertNoChange()
 
         reset()
         characteristic.setProps({
@@ -515,7 +515,7 @@ describe('Characteristic', () => {
         })
 
         // value should be corrected to the first valid value
-        expectChange()
+        assertChange()
         assert.equal(characteristic.value, 1)
       })
     }
@@ -530,12 +530,12 @@ describe('Characteristic', () => {
       characteristic.on(CharacteristicEventTypes.CHANGE, changedMock)
       const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      const expectNoChange = () => {
+      const assertNoChange = () => {
         assert.equal(changedMock.mock.callCount(), 0)
         assert.equal(warningMock.mock.callCount(), 0)
       }
 
-      const expectChange = () => {
+      const assertChange = () => {
         assert.equal(changedMock.mock.callCount(), 1)
         assert.equal(warningMock.mock.callCount(), 1)
         assert.ok(callArguments(warningMock).some(([message, type, ...rest]) => message !== undefined && message !== null
@@ -552,7 +552,7 @@ describe('Characteristic', () => {
         maxLen: 256,
       })
 
-      expectNoChange()
+      assertNoChange()
       assert.equal(characteristic.value, null)
 
       characteristic.setValue('Hello World')
@@ -562,7 +562,7 @@ describe('Characteristic', () => {
         maxLen: 5,
       })
 
-      expectChange()
+      assertChange()
       assert.equal(characteristic.value, 'Hello') // TODO string length cutting should happen on read only?
 
       reset()
@@ -570,7 +570,7 @@ describe('Characteristic', () => {
         maxLen: null,
       })
 
-      expectNoChange()
+      assertNoChange()
     })
 
     it('should not cut an over-long string in the middle of an emoji', () => {
