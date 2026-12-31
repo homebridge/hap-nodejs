@@ -1,5 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Mock } from 'node:test'
 
+import assert from 'node:assert/strict'
+import { afterEach, describe, it, mock } from 'node:test'
+
+import { callArguments } from '../../../test-utils/callArguments.js'
 import { detachedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
 import { settle } from '../../../test-utils/settle.js'
 import { HandleScope } from './HandleScope.js'
@@ -10,12 +14,12 @@ const NOT_DISPOSABLE = 'The value registered with use is not disposable: its [Sy
 const NOT_A_FUNCTION = 'The cleanup registered with defer is not a function.'
 
 // Each line a console spy took, its first line alone, since a logged error renders with its stack.
-function firstLines(log: { mock: { calls: unknown[][] } }): string[] {
-  return log.mock.calls.map(([line]) => String(line).split('\n')[0])
+function firstLines(log: Mock<typeof console.error>): string[] {
+  return callArguments(log).map(([line]) => String(line).split('\n')[0])
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('handleScope', () => {
@@ -37,12 +41,12 @@ describe('handleScope', () => {
       },
     }
 
-    expect(scope.use(both)).toBe(both)
-    expect(scope.use(syncOnly)).toBe(syncOnly)
-    expect([
+    assert.equal(scope.use(both), both)
+    assert.equal(scope.use(syncOnly), syncOnly)
+    assert.deepEqual([
       scope.use(null),
       scope.use(undefined),
-    ]).toEqual([null, undefined])
+    ], [null, undefined])
 
     // A method assigned to a value after its registration is not the one the release calls.
     both[Symbol.asyncDispose] = async (): Promise<void> => {
@@ -53,22 +57,22 @@ describe('handleScope', () => {
     }
     scope.release()
 
-    expect(calls.map(([name]) => name)).toEqual(['dispose', 'asyncDispose'])
-    expect(calls[0][1]).toBe(syncOnly)
-    expect(calls[1][1]).toBe(both)
+    assert.deepEqual(calls.map(([name]) => name), ['dispose', 'asyncDispose'])
+    assert.equal(calls[0][1], syncOnly)
+    assert.equal(calls[1][1], both)
   })
 
   it('calls each function defer registers at the release, with no argument', () => {
     const scope = new HandleScope(FAILURE, detachedReporter(), {})
-    const release = vi.fn<(...values: unknown[]) => void>()
+    const release = mock.fn<(...values: unknown[]) => void>()
 
     scope.defer(release)
 
-    expect(release).not.toHaveBeenCalled()
+    assert.equal(release.mock.callCount(), 0)
 
     scope.release()
 
-    expect(release.mock.calls).toEqual([[]])
+    assert.deepEqual(callArguments(release), [[]])
   })
 
   it('calls every cleanup newest first inside the release\'s own call, awaiting none, which is why a synchronous cleanup has run before the release returns and an '
@@ -95,7 +99,7 @@ describe('handleScope', () => {
     scope.release()
     await settle()
 
-    expect(order).toEqual([
+    assert.deepEqual(order, [
       'newest',
       'asynchronous begun',
       'oldest',
@@ -105,9 +109,9 @@ describe('handleScope', () => {
   })
 
   it('logs a cleanup that throws and one that rejects once each under the scope\'s sentence, and calls every other cleanup', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const scope = new HandleScope(FAILURE, detachedReporter(), {})
-    const called = vi.fn<() => void>()
+    const called = mock.fn<() => void>()
 
     scope.defer(called)
     scope.defer(async () => {
@@ -120,14 +124,14 @@ describe('handleScope', () => {
     scope.release()
     await settle()
 
-    expect(called).toHaveBeenCalledTimes(2)
-    expect(firstLines(error)).toEqual([
+    assert.equal(called.mock.callCount(), 2)
+    assert.deepEqual(firstLines(error), [
       `${FAILURE}: Error: The synthetic encoder would not stop.`,
       `${FAILURE}: Error: The synthetic feed would not close.`,
     ])
   })
 
-  it.each([
+  for (const { cleanup, defer } of [
     {
       cleanup: 'that throws',
       // The cleanup throws in the release's own call.
@@ -146,33 +150,38 @@ describe('handleScope', () => {
         })
       },
     },
-  ])('raises one plugin-failure problem at the level error with the scope\'s fields and the value thrown for a cleanup $cleanup', async ({ defer }) => {
-    const { problems, reporter } = problemsOf()
-    const failure = new Error('The synthetic encoder would not stop.')
-    const scope = new HandleScope(FAILURE, reporter, { sensorUUID: 'synthetic-sensor', sessionIdentifier: 'synthetic-session', tierId: 2 })
+  ]) {
+    it(`raises one plugin-failure problem at the level error with the scope's fields and the value thrown for a cleanup ${cleanup}`, async () => {
+      const { problems, reporter } = problemsOf()
+      const failure = new Error('The synthetic encoder would not stop.')
+      const scope = new HandleScope(FAILURE, reporter, { sensorUUID: 'synthetic-sensor', sessionIdentifier: 'synthetic-session', tierId: 2 })
 
-    defer(scope, failure)
-    scope.release()
-    await settle()
+      defer(scope, failure)
+      scope.release()
+      await settle()
 
-    // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-    expect(problems).toEqual([
-      {
-        accessoryUUID: expect.any(String),
-        error: failure,
-        kind: 'plugin-failure',
-        level: 'error',
-        sensorUUID: 'synthetic-sensor',
-        sentence: expect.any(String),
-        sessionIdentifier: 'synthetic-session',
-        tierId: 2,
-      },
-    ])
-  })
+      const [problem] = problems
+
+      // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
+      assert.deepEqual(problems, [
+        {
+          accessoryUUID: problem?.accessoryUUID,
+          error: failure,
+          kind: 'plugin-failure',
+          level: 'error',
+          sensorUUID: 'synthetic-sensor',
+          sentence: problem?.sentence,
+          sessionIdentifier: 'synthetic-session',
+          tierId: 2,
+        },
+      ])
+      assert.deepEqual([typeof problem.accessoryUUID, typeof problem.sentence], ['string', 'string'])
+    })
+  }
 
   it('releases in a microtask of its own a registration made inside a cleanup and one made after the release, each after the line that follows it, and '
     + 'logs its throw under the scope\'s sentence', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const scope = new HandleScope(FAILURE, detachedReporter(), {})
     const order: string[] = []
 
@@ -192,23 +201,23 @@ describe('handleScope', () => {
     })
     order.push('after the registration after')
 
-    expect(order).toEqual(['after the registration inside', 'released', 'after the registration after'])
+    assert.deepEqual(order, ['after the registration inside', 'released', 'after the registration after'])
 
     await settle()
 
-    expect(order).toEqual([
+    assert.deepEqual(order, [
       'after the registration inside',
       'released',
       'after the registration after',
       'inside released',
       'after released',
     ])
-    expect(firstLines(error)).toEqual([`${FAILURE}: Error: The synthetic late feed would not close.`])
+    assert.deepEqual(firstLines(error), [`${FAILURE}: Error: The synthetic late feed would not close.`])
   })
 
   it('refuses a value with neither dispose method and a defer of no function with a TypeError, open and released alike, registering nothing, and passes '
     + 'null through a released scope', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const scope = new HandleScope(FAILURE, detachedReporter(), {})
     const seven = 7 as unknown as Disposable
     const notAFunction = 7 as unknown as () => unknown
@@ -218,17 +227,17 @@ describe('handleScope', () => {
         scope.release()
       }
 
-      expect(() => scope.use(seven)).toThrow(TypeError)
-      expect(() => scope.use(seven)).toThrow(NOT_DISPOSABLE)
-      expect(() => scope.defer(notAFunction)).toThrow(TypeError)
-      expect(() => scope.defer(notAFunction)).toThrow(NOT_A_FUNCTION)
+      assert.throws(() => scope.use(seven), TypeError)
+      assert.throws(() => scope.use(seven), { message: NOT_DISPOSABLE })
+      assert.throws(() => scope.defer(notAFunction), TypeError)
+      assert.throws(() => scope.defer(notAFunction), { message: NOT_A_FUNCTION })
     }
 
-    expect(scope.use(null)).toBe(null)
+    assert.equal(scope.use(null), null)
 
     await settle()
 
-    expect(error).not.toHaveBeenCalled()
+    assert.equal(error.mock.callCount(), 0)
   })
 
   it('reads a value\'s [Symbol.dispose] only where its [Symbol.asyncDispose] is null or undefined, as the platform\'s stack does: an async member that is '
@@ -250,13 +259,13 @@ describe('handleScope', () => {
       },
     }
 
-    expect(() => scope.use(malformed)).toThrow(TypeError)
-    expect(() => scope.use(malformed)).toThrow(NOT_DISPOSABLE)
-    expect(scope.use(nullAsync)).toBe(nullAsync)
-    expect(scope.use(unreadSync)).toBe(unreadSync)
+    assert.throws(() => scope.use(malformed), TypeError)
+    assert.throws(() => scope.use(malformed), { message: NOT_DISPOSABLE })
+    assert.equal(scope.use(nullAsync), nullAsync)
+    assert.equal(scope.use(unreadSync), unreadSync)
 
     scope.release()
 
-    expect(calls).toEqual(['asyncDispose', 'fallback'])
+    assert.deepEqual(calls, ['asyncDispose', 'fallback'])
   })
 })

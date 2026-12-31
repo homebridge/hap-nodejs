@@ -1,7 +1,9 @@
 import type { BoundedSettlement } from './settleWithin.js'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import assert from 'node:assert/strict'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { fakeTimeoutSignals } from '../../../test-utils/settle.js'
 import { DELEGATE_CALL_TIMEOUT, settleWithinBound } from './settleWithin.js'
 
@@ -23,55 +25,54 @@ function recorded<T>(settlement: Promise<BoundedSettlement<T>>): { settled?: Bou
 
 describe('settleWithinBound', () => {
   beforeEach(() => {
-    vi.useFakeTimers({
-      toFake: ['setTimeout', 'clearTimeout'],
+    fakeTime.install({
+      fake: ['setTimeout'],
     })
     fakeTimeoutSignals()
   })
 
   afterEach(() => {
-    vi.useRealTimers()
-    vi.restoreAllMocks()
+    fakeTime.uninstall()
   })
 
   it('answers the value of a call that resolves, not cut at the bound', async () => {
-    expect(await settleWithinBound(Promise.resolve(7))).toEqual({
+    assert.deepEqual(await settleWithinBound(Promise.resolve(7)), {
       cutAtBound: false,
       outcome: { value: 7 },
     })
   })
 
   it('answers no outcome for a call that rejects, not cut at the bound', async () => {
-    expect(await settleWithinBound(Promise.reject(new Error('The delegate failed.')))).toEqual({ cutAtBound: false, outcome: undefined })
+    assert.deepEqual(await settleWithinBound(Promise.reject(new Error('The delegate failed.'))), { cutAtBound: false, outcome: undefined })
   })
 
   it('answers no outcome, not cut at the bound, when the caller\'s signal aborts first, and at once for a signal already aborted', async () => {
     const controller = new AbortController()
     const first = recorded(settleWithinBound(never(), controller.signal))
 
-    await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - 1)
+    await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 1)
     controller.abort()
-    await vi.advanceTimersByTimeAsync(0)
+    await fakeTime.advanceAsync(0)
 
-    expect(first.settled).toEqual({ cutAtBound: false, outcome: undefined })
+    assert.deepEqual(first.settled, { cutAtBound: false, outcome: undefined })
 
     const aborted = recorded(settleWithinBound(never(), AbortSignal.abort()))
-    await vi.advanceTimersByTimeAsync(0)
+    await fakeTime.advanceAsync(0)
 
-    expect(aborted.settled).toEqual({ cutAtBound: false, outcome: undefined })
+    assert.deepEqual(aborted.settled, { cutAtBound: false, outcome: undefined })
   })
 
   it('answers no outcome, cut at the bound, for a call that never settles, with a signal and with none', async () => {
     for (const signal of [undefined, new AbortController().signal]) {
       const settlement = recorded(settleWithinBound(never(), signal))
 
-      await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - 1)
+      await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - 1)
 
-      expect(settlement.settled).toBeUndefined()
+      assert.equal(settlement.settled, undefined)
 
-      await vi.advanceTimersByTimeAsync(1)
+      await fakeTime.advanceAsync(1)
 
-      expect(settlement.settled).toEqual({ cutAtBound: true, outcome: undefined })
+      assert.deepEqual(settlement.settled, { cutAtBound: true, outcome: undefined })
     }
   })
 
@@ -79,23 +80,23 @@ describe('settleWithinBound', () => {
     const apart = 10 * 1000
     const first = recorded(settleWithinBound(never()))
 
-    await vi.advanceTimersByTimeAsync(apart)
+    await fakeTime.advanceAsync(apart)
     const second = recorded(settleWithinBound(never()))
-    await vi.advanceTimersByTimeAsync(DELEGATE_CALL_TIMEOUT - apart - 1)
+    await fakeTime.advanceAsync(DELEGATE_CALL_TIMEOUT - apart - 1)
 
-    expect(first.settled).toBeUndefined()
+    assert.equal(first.settled, undefined)
 
-    await vi.advanceTimersByTimeAsync(1)
+    await fakeTime.advanceAsync(1)
 
-    expect(first.settled).toEqual({ cutAtBound: true, outcome: undefined })
-    expect(second.settled).toBeUndefined()
+    assert.deepEqual(first.settled, { cutAtBound: true, outcome: undefined })
+    assert.equal(second.settled, undefined)
 
-    await vi.advanceTimersByTimeAsync(apart - 1)
+    await fakeTime.advanceAsync(apart - 1)
 
-    expect(second.settled).toBeUndefined()
+    assert.equal(second.settled, undefined)
 
-    await vi.advanceTimersByTimeAsync(1)
+    await fakeTime.advanceAsync(1)
 
-    expect(second.settled).toEqual({ cutAtBound: true, outcome: undefined })
+    assert.deepEqual(second.settled, { cutAtBound: true, outcome: undefined })
   })
 })

@@ -1,6 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import { FrameCutter } from './FrameCutter.js'
 import { ClockRun, RTPClock } from './RTPClock.js'
@@ -38,10 +38,10 @@ describe('rtpClock', () => {
       timestamps.push(placeFrame(run, frameTime(base, frame), false, 2000 + frame * 33 + (frame % 7))!)
     }
 
-    expect(timestamps[0]).toBe(clock.timestamp('video', 2000))
-    expect(timestamps[0]).toBe(7 + 90000)
-    expect(timestamps.slice(1).every((timestamp, index) => timestamp - timestamps[index] === 3000)).toBe(true)
-    expect(timestamps[1000] - timestamps[0]).toBe(3000000)
+    assert.equal(timestamps[0], clock.timestamp('video', 2000))
+    assert.equal(timestamps[0], 7 + 90000)
+    assert.equal(timestamps.slice(1).every((timestamp, index) => timestamp - timestamps[index] === 3000), true)
+    assert.equal(timestamps[1000] - timestamps[0], 3000000)
   })
 
   it('places frames 33,339 microseconds apart by each one\'s distance from the run\'s first, 3000.51 ticks a frame, and never by summing rounded steps', () => {
@@ -49,24 +49,24 @@ describe('rtpClock', () => {
     const timestamps = Array.from({ length: 1001 }, (_timestamp, frame) => placeFrame(run, frame * 33339, false, frame * 33))
 
     // Steps rounded one at a time would land the thousandth frame at 3,001,000, where its own distance rounded once lands it at 3,000,510.
-    expect(timestamps.every((timestamp, frame) => timestamp === Math.round(frame * 33339 * 90000 / 1000000))).toBe(true)
-    expect(timestamps[1000]).toBe(3000510)
+    assert.equal(timestamps.every((timestamp, frame) => timestamp === Math.round(frame * 33339 * 90000 / 1000000)), true)
+    assert.equal(timestamps[1000], 3000510)
   })
 
   it('places a discontinuity at its moment, and one tick after the highest timestamp given when its moment is not past it', () => {
     const clock = new RTPClock(0, 0)
     const run = new ClockRun(clock)
 
-    expect(placeFrame(run, 0, false, 1000)).toBe(90000)
-    expect(placeFrame(run, 0, true, 6000)).toBe(540000)
-    expect(run.opened).toBe(true)
+    assert.equal(placeFrame(run, 0, false, 1000), 90000)
+    assert.equal(placeFrame(run, 0, true, 6000), 540000)
+    assert.equal(run.opened, true)
 
     // Ten seconds of the source's time arrive over ten seconds of the clock, which keeps the run, and a discontinuity at that same moment finds its
     // moment's timestamp no later than the highest the run placed.
-    expect(placeFrame(run, 10000000, false, 16000)).toBe(540000 + 900000)
-    expect(run.opened).toBe(false)
-    expect(placeFrame(run, 0, true, 16000)).toBe(540000 + 900000 + 1)
-    expect(run.opened).toBe(true)
+    assert.equal(placeFrame(run, 10000000, false, 16000), 540000 + 900000)
+    assert.equal(run.opened, false)
+    assert.equal(placeFrame(run, 0, true, 16000), 540000 + 900000 + 1)
+    assert.equal(run.opened, true)
   })
 
   it('keeps the run of a source that pauses ten seconds and resumes on its own time', () => {
@@ -75,8 +75,8 @@ describe('rtpClock', () => {
     placeFrame(run, 0, false, 0)
     placeFrame(run, 33333, false, 33)
 
-    expect(placeFrame(run, 33333 + 10000000, false, 10033)).toBe(3000 + 900000)
-    expect(run.opened).toBe(false)
+    assert.equal(placeFrame(run, 33333 + 10000000, false, 10033), 3000 + 900000)
+    assert.equal(run.opened, false)
   })
 
   it('keeps timestamps whole across 2^32: the wire wraps them with their steps kept and a later run never lands behind them', () => {
@@ -90,10 +90,10 @@ describe('rtpClock', () => {
     }
     const timestamps = [0, 1, 2].map(index => placeFrame(run, frameTime(0, index), false, index * 33)!)
 
-    expect(timestamps).toEqual([0x100000000 - 4000, 0x100000000 - 1000, 0x100000000 + 2000])
-    expect(timestamps.map(written)).toEqual([0xFFFFFFFF - 3999, 0xFFFFFFFF - 999, 2000])
-    expect(placeFrame(run, 0, true, 0)).toBe(0x100000000 + 2001)
-    expect(written(0x100000000 + 2001)).toBe(2001)
+    assert.deepEqual(timestamps, [0x100000000 - 4000, 0x100000000 - 1000, 0x100000000 + 2000])
+    assert.deepEqual(timestamps.map(written), [0xFFFFFFFF - 3999, 0xFFFFFFFF - 999, 2000])
+    assert.equal(placeFrame(run, 0, true, 0), 0x100000000 + 2001)
+    assert.equal(written(0x100000000 + 2001), 2001)
   })
 
   it('places a frame arriving at one moment on a video run and an audio run of one clock at that moment\'s timestamp, each at its own rate', () => {
@@ -104,8 +104,8 @@ describe('rtpClock', () => {
     video.openAt(123456789, 500)
     audio.openAt(987, 500)
 
-    expect(video.place('video', 123456789)).toBe(1000 + 45000)
-    expect(audio.place('audio', 987)).toBe(1000 + 24000)
+    assert.equal(video.place('video', 123456789), 1000 + 45000)
+    assert.equal(audio.place('audio', 987), 1000 + 24000)
   })
 
   it('places a picture and a sound of one run at their presentation times\' distance from its origin, the decode time of its first sample, each at '
@@ -127,7 +127,7 @@ describe('rtpClock', () => {
     place('video', 2100000)
     place('audio', 2520000)
 
-    expect(placed).toEqual([
+    assert.deepEqual(placed, [
       [90000 + 6000, true],
       [48000 + 24000, true],
       [90000 + 9000, false],
@@ -152,16 +152,16 @@ describe('rtpClock', () => {
 
     const opening = clock.momentOf('video', 270001)
 
-    expect([
+    assert.deepEqual([
       run.place('audio', 4990000),
       run.place('video', 4990000),
       run.place('audio', 5000000),
-    ]).toEqual([
+    ], [
       undefined,
       270001,
       clock.timestamp('audio', opening),
     ])
-    expect(clock.timestamp('audio', opening)).toBeGreaterThan(96000)
-    expect(opening).toBeCloseTo(3000 + 1 / 90)
+    assert.ok(clock.timestamp('audio', opening) > 96000)
+    assert.ok(Math.abs(opening - (3000 + 1 / 90)) < 10 ** -2 / 2)
   })
 })

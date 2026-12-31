@@ -1,10 +1,10 @@
 import type { KeyObject } from 'node:crypto'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { spawnSync } from 'node:child_process'
 import { createPublicKey, randomBytes, verify } from 'node:crypto'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import { createSigningRequest, NONCE_LENGTH } from './signingRequest.js'
 
@@ -48,12 +48,14 @@ function opensslVerify(csr: Buffer): { output: string, status: number | null } {
 }
 
 describe('createSigningRequest', () => {
-  it.each([0, 31, 33])('refuses a nonce of %i bytes', async (length) => {
-    await expect(createSigningRequest(Buffer.alloc(length), SUBJECT)).rejects.toThrow(RangeError)
-  })
+  for (const length of [0, 31, 33]) {
+    it(`refuses a nonce of ${length} bytes`, async () => {
+      await assert.rejects(createSigningRequest(Buffer.alloc(length), SUBJECT), RangeError)
+    })
+  }
 
   it('refuses an empty subject', async () => {
-    await expect(createSigningRequest(NONCE, '')).rejects.toThrow(RangeError)
+    await assert.rejects(createSigningRequest(NONCE, ''), RangeError)
   })
 
   it('builds the request the hubs accept, signed over its info by the key it certifies', async () => {
@@ -61,16 +63,16 @@ describe('createSigningRequest', () => {
     const spki = createPublicKey(privateKey).export({ format: 'der', type: 'spki' })
     const info = csr.subarray(3, 131)
 
-    expect(NONCE_LENGTH).toBe(32)
-    expect(csr.subarray(0, 2).toString('hex')).toBe('3081')
-    expect(csr[2]).toBe(csr.length - 3)
-    expect(spki.subarray(0, 27).toString('hex')).toBe(SPKI_OPENING)
-    expect(info.toString('hex')).toBe(`${INFO_OPENING}${spki.toString('hex')}a000`)
-    expect(csr.subarray(131, 143).toString('hex')).toBe(SIGNATURE_ALGORITHM)
-    expect(csr[143]).toBe(0x03)
-    expect(csr[144]).toBe(csr.length - 145)
-    expect(csr[145]).toBe(0)
-    expect(signedBy(privateKey, info, csr.subarray(146), 'der')).toBe(true)
+    assert.equal(NONCE_LENGTH, 32)
+    assert.equal(csr.subarray(0, 2).toString('hex'), '3081')
+    assert.equal(csr[2], csr.length - 3)
+    assert.equal(spki.subarray(0, 27).toString('hex'), SPKI_OPENING)
+    assert.equal(info.toString('hex'), `${INFO_OPENING}${spki.toString('hex')}a000`)
+    assert.equal(csr.subarray(131, 143).toString('hex'), SIGNATURE_ALGORITHM)
+    assert.equal(csr[143], 0x03)
+    assert.equal(csr[144], csr.length - 145)
+    assert.equal(csr[145], 0)
+    assert.equal(signedBy(privateKey, info, csr.subarray(146), 'der'), true)
   })
 
   it('writes the info\'s long-form length for a 40-character subject and still signs it', async () => {
@@ -78,18 +80,18 @@ describe('createSigningRequest', () => {
     const info = csr.subarray(3, 3 + 3 + 0x95)
     const end = 3 + info.length
 
-    expect(info.subarray(0, 3).toString('hex')).toBe('308195')
-    expect(csr.subarray(end, end + 12).toString('hex')).toBe(SIGNATURE_ALGORITHM)
-    expect(signedBy(privateKey, info, csr.subarray(end + 15), 'der')).toBe(true)
+    assert.equal(info.subarray(0, 3).toString('hex'), '308195')
+    assert.equal(csr.subarray(end, end + 12).toString('hex'), SIGNATURE_ALGORITHM)
+    assert.equal(signedBy(privateKey, info, csr.subarray(end + 15), 'der'), true)
   })
 
   it('signs the nonce in the fixed-width form with a key made for each call', async () => {
     const first = await createSigningRequest(NONCE, SUBJECT)
     const second = await createSigningRequest(randomBytes(NONCE_LENGTH), SUBJECT)
 
-    expect(first.nonceSignature).toHaveLength(64)
-    expect(signedBy(first.privateKey, NONCE, first.nonceSignature, 'ieee-p1363')).toBe(true)
-    expect(first.privateKey.equals(second.privateKey)).toBe(false)
+    assert.equal(first.nonceSignature.length, 64)
+    assert.equal(signedBy(first.privateKey, NONCE, first.nonceSignature, 'ieee-p1363'), true)
+    assert.equal(first.privateKey.equals(second.privateKey), false)
   })
 
   it('passes openssl\'s verification, which a request with a changed subject fails', async () => {
@@ -103,9 +105,9 @@ describe('createSigningRequest', () => {
     const verified = opensslVerify(csr)
     const refused = opensslVerify(changed)
 
-    expect(changed[subjectAt - 1]).toBe(SUBJECT.length)
-    expect(verified.status).toBe(0)
-    expect(verified.output).toContain('verify OK')
-    expect(refused.output).not.toContain('verify OK')
+    assert.equal(changed[subjectAt - 1], SUBJECT.length)
+    assert.equal(verified.status, 0)
+    assert.ok(verified.output.includes('verify OK'))
+    assert.ok(!refused.output.includes('verify OK'))
   })
 })

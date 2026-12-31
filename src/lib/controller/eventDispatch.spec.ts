@@ -2,8 +2,10 @@ import type { CameraProblem } from '../camera/diagnostics/problems.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { CameraRecordingStart } from './CameraController.js'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import assert from 'node:assert/strict'
+import { afterEach, describe, it, mock } from 'node:test'
 
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   bufferCamera,
   createCameraControllerOptions,
@@ -11,6 +13,7 @@ import {
   NUMBERED_ACCESSORY_UUID,
   twoSensorCameraOptions,
 } from '../../test-utils/cameraFixtures.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
 import { settle } from '../../test-utils/settle.js'
 import { onCameraProblem } from '../camera/diagnostics/problems.js'
 import { Characteristic } from '../Characteristic.js'
@@ -27,12 +30,12 @@ const START: CameraRecordingStart = {
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('eventDispatch', () => {
   it('calls every listener in turn, a throwing one among them, hears a once listener once and awaits nothing', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const camera = new CameraController(createCameraControllerOptions())
     const heard: string[] = []
 
@@ -57,7 +60,7 @@ describe('eventDispatch', () => {
     dispatchEvent(camera, CameraControllerEvents.RECORDING_STARTED, undefined, START)
     dispatchEvent(camera, CameraControllerEvents.RECORDING_STARTED, undefined, START)
 
-    expect(heard).toEqual([
+    assert.deepEqual(heard, [
       'throwing',
       'rejecting',
       'pending',
@@ -71,7 +74,7 @@ describe('eventDispatch', () => {
 
     await settle()
 
-    expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+    assert.deepEqual(callArguments(error).map(([line]) => String(line).split('\n')[0]), [
       'A listener of the camera controller\'s recording-started event failed: Error: The listener failed.',
       'A listener of the camera controller\'s recording-started event failed: Error: The listener failed.',
       'A listener of the camera controller\'s recording-started event failed: Error: The listener rejected.',
@@ -80,7 +83,7 @@ describe('eventDispatch', () => {
   })
 
   it('answers the write that carried an operating-mode change and a streaming enabled change whose listener throws, logging the throw', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const camera = new CameraController(twoSensorCameraOptions())
     const map = camera.constructServices()
 
@@ -97,11 +100,11 @@ describe('eventDispatch', () => {
     const [, streaming] = Object.entries(map).find(([key]) => key.startsWith('cameraCapabilities:multiTierStream:'))!
     const enabled = streaming!.getCharacteristic(Characteristic.StreamingEnabled)
 
-    await expect(active.handleSetRequest(0, HUB)).resolves.toBeUndefined()
-    await expect(enabled.handleSetRequest(false, HUB)).resolves.toBeUndefined()
+    assert.equal(await active.handleSetRequest(0, HUB), undefined)
+    assert.equal(await enabled.handleSetRequest(false, HUB), undefined)
 
-    expect([active.value, enabled.value]).toEqual([0, false])
-    expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+    assert.deepEqual([active.value, enabled.value], [0, false])
+    assert.deepEqual(callArguments(error).map(([line]) => String(line).split('\n')[0]), [
       'A listener of the camera controller\'s operating-mode-change event failed: Error: The operating-mode-change listener failed.',
       'A listener of the camera controller\'s streaming-enabled-change event failed: Error: The streaming-enabled-change listener failed.',
     ])
@@ -109,7 +112,7 @@ describe('eventDispatch', () => {
 
   it('reports a listener\'s throw and its rejection as the plugin\'s failures on the channel of a camera with the block and an accessory, printing nothing '
     + 'and calling the next listener', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const camera = new CameraController(twoSensorCameraOptions())
     const thrown = new Error('The listener failed.')
     const rejected = new Error('The listener rejected.')
@@ -117,7 +120,7 @@ describe('eventDispatch', () => {
     const problems: CameraProblem[] = []
     const subscription = onCameraProblem(NUMBERED_ACCESSORY_UUID, problem => problems.push(problem))
 
-    onTestFinished(() => {
+    afterRow(() => {
       subscription[Symbol.dispose]()
       camera.handleControllerRemoved()
     })
@@ -134,11 +137,11 @@ describe('eventDispatch', () => {
 
     const active = camera.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive)
 
-    await expect(active.handleSetRequest(0, HUB)).resolves.toBeUndefined()
+    assert.equal(await active.handleSetRequest(0, HUB), undefined)
     await settle()
 
-    expect(heard).toEqual(['homeKitCameraActive'])
-    expect(problems.map(problem => ({ ...problem, sentence: problem.sentence.split('\n')[0] }))).toEqual([
+    assert.deepEqual(heard, ['homeKitCameraActive'])
+    assert.deepEqual(problems.map(problem => ({ ...problem, sentence: problem.sentence.split('\n')[0] })), [
       {
         accessoryUUID: NUMBERED_ACCESSORY_UUID,
         error: thrown,
@@ -154,12 +157,12 @@ describe('eventDispatch', () => {
         sentence: 'A listener of the camera controller\'s operating-mode-change event failed: Error: The listener rejected.',
       },
     ])
-    expect(error).not.toHaveBeenCalled()
+    assert.equal(error.mock.callCount(), 0)
   })
 
   it('answers a write of each mute whose first listener throws, on a camera without the block and one with it, keeping the characteristic\'s status, '
     + 'calling the next listener and logging the throw', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
 
     const cameras = [
       createCameraControllerOptions(),
@@ -185,14 +188,14 @@ describe('eventDispatch', () => {
       const mutes = [map.microphone!, map.speaker!].map(service => service.getCharacteristic(Characteristic.Mute))
 
       for (const mute of mutes) {
-        await expect(mute.handleSetRequest(true, HUB)).resolves.toBeUndefined()
+        assert.equal(await mute.handleSetRequest(true, HUB), undefined)
       }
 
-      expect(mutes.map(({ statusCode, value }) => ({ statusCode, value }))).toEqual([
+      assert.deepEqual(mutes.map(({ statusCode, value }) => ({ statusCode, value })), [
         { statusCode: HAPStatus.SUCCESS, value: true },
         { statusCode: HAPStatus.SUCCESS, value: true },
       ])
-      expect(heard).toEqual([
+      assert.deepEqual(heard, [
         'microphone-change true',
         'speaker-change true',
       ])
@@ -200,7 +203,7 @@ describe('eventDispatch', () => {
       camera.handleControllerRemoved()
     }
 
-    expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+    assert.deepEqual(callArguments(error).map(([line]) => String(line).split('\n')[0]), [
       'A listener of the camera controller\'s microphone-change event failed: Error: The microphone-change listener failed.',
       'A listener of the camera controller\'s speaker-change event failed: Error: The speaker-change listener failed.',
       'A listener of the camera controller\'s microphone-change event failed: Error: The microphone-change listener failed.',

@@ -1,21 +1,26 @@
-import type { MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { HeldFileSteps } from '../../test-utils/storeFixtures.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
 import { deferred, settle } from '../../test-utils/settle.js'
 import { failWrites, holdFileSteps, holdWrites, storedText, watchFileCalls } from '../../test-utils/storeFixtures.js'
 import { HAPFileStorage } from './HAPFileStorage.js'
+
+// A value's own type where it is the one expected, and never otherwise, which no value satisfies: neither a type that takes the expected one nor `any` passes.
+type Exactly<Actual, Expected> = (<Value>() => Value extends Actual ? 1 : 2) extends (<Value>() => Value extends Expected ? 1 : 2) ? Actual : never
 
 function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'hap-nodejs-storage-test-'))
@@ -34,9 +39,8 @@ function symlinksPermitted(): boolean {
   }
 }
 
-const itWithSymlinks = symlinksPermitted()
-  ? it
-  : it.skip
+// Read once as the spec loads: the rows that make a symlink are skipped where the machine permits none.
+const SYMLINKS_REFUSED = !symlinksPermitted()
 
 // The methods the store implements, as its refusals name them.
 const IMPLEMENTED = 'initSync, getItem, setItem, removeItem, idle, settled, setItemSync and removeItemSync'
@@ -46,42 +50,87 @@ function temporaryFiles(directory: string): string[] {
   return fs.readdirSync(directory).filter(name => name.endsWith('.tmp'))
 }
 
-// The points in the call order at which a spy was called with the given descriptor, read by order rather than by the descriptor alone because the
-// system hands a closed descriptor's number out again to the next open.
-function callsWith(spy: { mock: { calls: unknown[][], invocationCallOrder: number[] } }, descriptor: unknown): number[] {
-  return spy.mock.invocationCallOrder.filter((_, index) => spy.mock.calls[index][0] === descriptor)
+// What a row's refusal is asked about one file call: its entry in the list, the entries before it, and the path it was made on.
+interface FileCall {
+  readonly call: string
+  readonly earlier: readonly string[]
+  readonly file: string
 }
 
-// Runs the callback with fs.openSync refusing the given path alone and passing every other open through.
-function withOpenRefused(refused: string, callback: () => void): void {
-  const { openSync } = fs
-  const spy = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
-    if (file === refused) {
-      throw Object.assign(new Error(`EPERM: operation not permitted, open '${refused}'`), { code: 'EPERM' })
+// The file calls a row refuses, and the code of the error each of them throws. Windows gives a directory's sync EPERM.
+interface Refusal {
+  readonly code: string
+  readonly refuses: (made: FileCall) => boolean
+}
+
+/* Mocks the synchronous calls that open, sync, close, rename and remove a file until the row ends, and answers the list each of them joins as it begins, by
+ * what it does and to what: `directory` for the storage directory, `temporary` for a name that opens with a dot, as no record's does, and its own name for
+ * any other file. A descriptor goes by the file it was last opened on, because the system hands a closed descriptor's number out again to the next open.
+ * A call the row refuses is listed as refused and throws, and every other call goes through.
+ */
+function listFileCalls(directory: string, refusal?: Refusal): string[] {
+  const { closeSync, fsyncSync, openSync, renameSync, rmSync } = fs
+  const calls: string[] = []
+  const opened = new Map<number, string>()
+
+  const nameOf = (file: string): string => {
+    if (file === directory) {
+      return 'directory'
     }
 
-    return openSync(file, flags, mode)
-  })
+    const name = path.basename(file)
 
-  try {
-    callback()
-  } finally {
-    spy.mockRestore()
+    return name.startsWith('.')
+      ? 'temporary'
+      : name
   }
-}
 
-// Spies on fs.fsyncSync, passing every sync through until the given spy is first called and refusing each one after it with the EPERM Windows gives a
-// directory's sync.
-function refuseSyncsAfter(trigger: { mock: { calls: unknown[][] } }): MockInstance<typeof fs.fsyncSync> {
-  const { fsyncSync } = fs
+  const begin = (act: string, file: string): void => {
+    const call = `${act} ${nameOf(file)}`
 
-  return vi.spyOn(fs, 'fsyncSync').mockImplementation((descriptor) => {
-    if (trigger.mock.calls.length > 0) {
-      throw Object.assign(new Error('EPERM: operation not permitted, fsync'), { code: 'EPERM' })
+    if (refusal?.refuses({ call, earlier: calls, file })) {
+      calls.push(`${call} refused`)
+
+      throw Object.assign(new Error(`${refusal.code}: a synthetic failure, ${call}`), { code: refusal.code })
     }
 
-    fsyncSync(descriptor)
+    calls.push(call)
+  }
+
+  const standIns = [
+    mock.method(fs, 'openSync', (...args: Parameters<typeof openSync>) => {
+      const file = String(args[0])
+      begin('open', file)
+      const descriptor = openSync(...args)
+      opened.set(descriptor, file)
+
+      return descriptor
+    }),
+    mock.method(fs, 'fsyncSync', (descriptor: number) => {
+      begin('sync', opened.get(descriptor)!)
+      fsyncSync(descriptor)
+    }),
+    mock.method(fs, 'closeSync', (descriptor: number) => {
+      begin('close', opened.get(descriptor)!)
+      closeSync(descriptor)
+    }),
+    mock.method(fs, 'renameSync', (...args: Parameters<typeof renameSync>) => {
+      begin('rename', String(args[0]))
+      renameSync(...args)
+    }),
+    mock.method(fs, 'rmSync', (...args: Parameters<typeof rmSync>) => {
+      begin('remove', String(args[0]))
+      rmSync(...args)
+    }),
+  ]
+
+  afterRow(() => {
+    for (const standIn of standIns) {
+      standIn.mock.restore()
+    }
   })
+
+  return calls
 }
 
 // Whether a path names one of the key's temporary files.
@@ -110,20 +159,20 @@ describe('HAPFileStorage', () => {
     it('should create the storage directory recursively if it does not exist', () => {
       const nested = path.join(dir, 'does', 'not', 'exist')
       storage.initSync({ dir: nested })
-      expect(fs.statSync(nested).isDirectory()).toBe(true)
+      assert.equal(fs.statSync(nested).isDirectory(), true)
     })
 
     it('should load existing files as raw-key filenames containing bare JSON values', () => {
       // layout written by node-persist 0.0.12: filename is the raw key, content is JSON.stringify(value)
       fs.writeFileSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json'), '{"displayName":"Outlet","configVersion":2}')
       storage.initSync({ dir })
-      expect(storage.getItem('AccessoryInfo.CC223DE3CEF3.json')).toEqual({ displayName: 'Outlet', configVersion: 2 })
+      assert.deepEqual(storage.getItem('AccessoryInfo.CC223DE3CEF3.json'), { displayName: 'Outlet', configVersion: 2 })
     })
 
     it('should ignore dotfiles when loading the storage directory', () => {
       fs.writeFileSync(path.join(dir, '.DS_Store'), '"junk"')
       storage.initSync({ dir })
-      expect(storage.getItem('.DS_Store')).toBeUndefined()
+      assert.equal(storage.getItem('.DS_Store'), undefined)
     })
 
     it('should ignore directories when loading the storage directory', () => {
@@ -131,37 +180,37 @@ describe('HAPFileStorage', () => {
       fs.mkdirSync(path.join(dir, 'backup'))
       fs.writeFileSync(path.join(dir, 'key.json'), '1')
 
-      expect(() => storage.initSync({ dir })).not.toThrow()
-      expect(storage.getItem('backup')).toBeUndefined()
-      expect(storage.getItem('key.json')).toEqual(1)
+      assert.doesNotThrow(() => storage.initSync({ dir }))
+      assert.equal(storage.getItem('backup'), undefined)
+      assert.deepEqual(storage.getItem('key.json'), 1)
     })
 
-    itWithSymlinks('should ignore a symlink pointing at a directory, which does not report as one', () => {
+    it('should ignore a symlink pointing at a directory, which does not report as one', { skip: SYMLINKS_REFUSED }, () => {
       // a symlink is not a directory to readdir, so it would otherwise reach readFileSync and throw EISDIR
       fs.mkdirSync(path.join(dir, 'backup'))
       fs.symlinkSync(path.join(dir, 'backup'), path.join(dir, 'backup-link'))
       fs.writeFileSync(path.join(dir, 'key.json'), '1')
 
-      expect(() => storage.initSync({ dir })).not.toThrow()
-      expect(storage.getItem('backup-link')).toBeUndefined()
-      expect(storage.getItem('key.json')).toEqual(1)
+      assert.doesNotThrow(() => storage.initSync({ dir }))
+      assert.equal(storage.getItem('backup-link'), undefined)
+      assert.deepEqual(storage.getItem('key.json'), 1)
     })
 
-    itWithSymlinks('should still load a symlink pointing at a file', () => {
+    it('should still load a symlink pointing at a file', { skip: SYMLINKS_REFUSED }, () => {
       fs.writeFileSync(path.join(dir, 'target.json'), '1')
       fs.symlinkSync(path.join(dir, 'target.json'), path.join(dir, 'link.json'))
 
       storage.initSync({ dir })
-      expect(storage.getItem('link.json')).toEqual(1)
+      assert.deepEqual(storage.getItem('link.json'), 1)
     })
 
-    itWithSymlinks('should ignore a symlink pointing at nothing rather than failing on it', () => {
+    it('should ignore a symlink pointing at nothing rather than failing on it', { skip: SYMLINKS_REFUSED }, () => {
       fs.symlinkSync(path.join(dir, 'missing.json'), path.join(dir, 'dangling.json'))
       fs.writeFileSync(path.join(dir, 'key.json'), '1')
 
-      expect(() => storage.initSync({ dir })).not.toThrow()
-      expect(storage.getItem('dangling.json')).toBeUndefined()
-      expect(storage.getItem('key.json')).toEqual(1)
+      assert.doesNotThrow(() => storage.initSync({ dir }))
+      assert.equal(storage.getItem('dangling.json'), undefined)
+      assert.deepEqual(storage.getItem('key.json'), 1)
     })
 
     it('should type the value as any without a type argument and as T or undefined with one', () => {
@@ -170,16 +219,20 @@ describe('HAPFileStorage', () => {
 
       // node-persist typed it as any, so a plugin which names the type of the variable must keep building
       const untyped: { a: number } = storage.getItem('key.json')
-      expect(untyped.a).toBe(1)
-      expectTypeOf(storage.getItem<{ a: number }>('key.json')).toEqualTypeOf<{ a: number } | undefined>()
+      assert.equal(untyped.a, 1)
+
+      const typed = storage.getItem<{ a: number }>('key.json')
+      typed satisfies Exactly<typeof typed, { a: number } | undefined>
+      // @ts-expect-error: the value is of that type and of no other.
+      typed satisfies Exactly<typeof typed, { a: number }>
     })
 
-    it.skipIf(process.getuid?.() === 0)('should say how to fix a file which this user can not read', () => {
+    it('should say how to fix a file which this user can not read', { skip: process.getuid?.() === 0 }, () => {
       const file = path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json')
       fs.writeFileSync(file, '{}', { mode: 0o000 }) // like a file saved by root with sudo, readable by its owner only
       try {
-        expect(() => storage.initSync({ dir })).toThrow(`'${file}' cannot be read by this user (EACCES)`)
-        expect(() => storage.initSync({ dir })).toThrow('chown')
+        assert.throws(() => storage.initSync({ dir }), (error: Error) => error.message.includes(`'${file}' cannot be read by this user (EACCES)`))
+        assert.throws(() => storage.initSync({ dir }), (error: Error) => error.message.includes('chown'))
       } finally {
         fs.chmodSync(file, 0o600)
       }
@@ -191,7 +244,7 @@ describe('HAPFileStorage', () => {
       const gone = path.join(dir, 'gone.json')
       const readFileSync = fs.readFileSync
       // the store reads each file as text
-      const read = vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, options: 'utf8') => {
+      const read = mock.method(fs, 'readFileSync', ((file: fs.PathOrFileDescriptor, options: 'utf8') => {
         if (String(file) === gone) {
           throw Object.assign(new Error(`ENOENT: no such file or directory, open '${gone}'`), { code: 'ENOENT' })
         }
@@ -200,28 +253,28 @@ describe('HAPFileStorage', () => {
       }) as typeof fs.readFileSync)
 
       try {
-        expect(() => storage.initSync({ dir })).not.toThrow()
+        assert.doesNotThrow(() => storage.initSync({ dir }))
       } finally {
-        read.mockRestore()
+        read.mock.restore()
       }
 
-      expect(storage.getItem('gone.json')).toBeUndefined()
-      expect(storage.getItem('key.json')).toBe(2)
+      assert.equal(storage.getItem('gone.json'), undefined)
+      assert.equal(storage.getItem('key.json'), 2)
     })
 
     it('should treat files with invalid JSON as undefined instead of throwing', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warn = mock.method(console, 'warn', () => {})
       try {
         fs.writeFileSync(path.join(dir, 'corrupt.json'), '{ not json !')
-        expect(() => storage.initSync({ dir })).not.toThrow()
-        expect(storage.getItem('corrupt.json')).toBeUndefined()
+        assert.doesNotThrow(() => storage.initSync({ dir }))
+        assert.equal(storage.getItem('corrupt.json'), undefined)
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
       }
     })
 
     it('should set a file with invalid JSON aside, so the next save does not overwrite what is left of it', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warn = mock.method(console, 'warn', () => {})
       try {
         fs.writeFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), '{"signSk":"53CR3T-K3Y"')
         storage.initSync({ dir })
@@ -229,21 +282,21 @@ describe('HAPFileStorage', () => {
         storage.setItemSync('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })
 
         const asideName = fs.readdirSync(dir).find(name => name.startsWith('.AccessoryInfo.AABBCCDDEEFF.json.corrupt-'))
-        expect(asideName).toBeDefined()
-        expect(fs.readFileSync(path.join(dir, asideName!), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
-        expect(warn.mock.calls[0].join(' ')).toContain(path.join(dir, asideName!))
+        assert.notEqual(asideName, undefined)
+        assert.equal(fs.readFileSync(path.join(dir, asideName!), 'utf8'), '{"signSk":"53CR3T-K3Y"')
+        assert.ok(warn.mock.calls[0].arguments.join(' ').includes(path.join(dir, asideName!)))
 
         // the dot keeps the copy from being loaded, and set aside again, at the next start
-        warn.mockClear()
+        warn.mock.resetCalls()
         new HAPFileStorage().initSync({ dir })
-        expect(warn).not.toHaveBeenCalled()
+        assert.equal(warn.mock.callCount(), 0)
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
       }
     })
 
     it('should leave a file which is not JSON alone while its key is not used, like the certificate of a plugin', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warn = mock.method(console, 'warn', () => {})
       try {
         // homebridge-govee keeps a binary certificate in the same persist folder
         const certificate = Buffer.from([0x30, 0x82, 0x0A, 0xFF, 0x00, 0x01])
@@ -252,31 +305,31 @@ describe('HAPFileStorage', () => {
         storage.setItemSync('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })
         storage.removeItemSync('IdentifierCache.AABBCCDDEEFF.json')
 
-        expect(fs.readFileSync(path.join(dir, 'govee.pfx'))).toEqual(certificate)
-        expect(fs.readdirSync(dir).filter(name => name.includes('corrupt'))).toEqual([])
-        expect(warn).not.toHaveBeenCalled()
+        assert.deepEqual(fs.readFileSync(path.join(dir, 'govee.pfx')), certificate)
+        assert.deepEqual(fs.readdirSync(dir).filter(name => name.includes('corrupt')), [])
+        assert.equal(warn.mock.callCount(), 0)
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
       }
     })
 
     it('should set a file with invalid JSON aside before its key is removed', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warn = mock.method(console, 'warn', () => {})
       try {
         fs.writeFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), '{"signSk":"53CR3T-K3Y"')
         storage.initSync({ dir })
         storage.removeItemSync('AccessoryInfo.AABBCCDDEEFF.json')
 
         const asideName = fs.readdirSync(dir).find(name => name.startsWith('.AccessoryInfo.AABBCCDDEEFF.json.corrupt-'))
-        expect(asideName).toBeDefined()
-        expect(fs.readFileSync(path.join(dir, asideName!), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
+        assert.notEqual(asideName, undefined)
+        assert.equal(fs.readFileSync(path.join(dir, asideName!), 'utf8'), '{"signSk":"53CR3T-K3Y"')
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
       }
     })
 
     it('should name a file with invalid JSON in a warning, without printing what it holds', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const warn = mock.method(console, 'warn', () => {})
       try {
         fs.writeFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), '{"signSk":"53CR3T-K3Y"')
         fs.writeFileSync(path.join(dir, 'valid.json'), '{"a":1}')
@@ -285,13 +338,13 @@ describe('HAPFileStorage', () => {
         storage.getItem('AccessoryInfo.AABBCCDDEEFF.json')
         storage.getItem('AccessoryInfo.AABBCCDDEEFF.json')
 
-        expect(warn).toHaveBeenCalledTimes(1) // not for the valid file, and once only
-        const message: string = warn.mock.calls[0].join(' ')
-        expect(message).toContain(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'))
-        expect(message).not.toContain('53CR3T')
-        expect(message).not.toContain('signSk')
+        assert.equal(warn.mock.callCount(), 1) // not for the valid file, and once only
+        const message: string = warn.mock.calls[0].arguments.join(' ')
+        assert.ok(message.includes(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json')))
+        assert.ok(!message.includes('53CR3T'))
+        assert.ok(!message.includes('signSk'))
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
       }
     })
 
@@ -301,30 +354,29 @@ describe('HAPFileStorage', () => {
         process.chdir(dir)
         storage.initSync()
         storage.setItemSync('key.json', { foo: 1 })
-        expect(fs.readFileSync(path.join(dir, 'persist', 'key.json'), 'utf8')).toEqual('{"foo":1}')
+        assert.deepEqual(fs.readFileSync(path.join(dir, 'persist', 'key.json'), 'utf8'), '{"foo":1}')
       } finally {
         process.chdir(previousCwd)
       }
     })
 
     it('should reject relative custom directories', () => {
-      expect(() => storage.initSync({ dir: 'relative/persist/path' }))
-        .toThrow(/absolute/)
+      assert.throws(() => storage.initSync({ dir: 'relative/persist/path' }), { message: /absolute/ })
     })
 
     it('should accept an absolute custom directory with a trailing separator', () => {
       storage.initSync({ dir: dir + path.sep })
       storage.setItemSync('key.json', 1)
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('1')
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '1')
     })
 
     it('should reject a dir option which is not a string instead of silently using the default directory', () => {
-      expect(() => storage.initSync({ dir: undefined })).toThrow(/absolute/)
+      assert.throws(() => storage.initSync({ dir: undefined }), { message: /absolute/ })
     })
 
     it('should reject unsupported node-persist init options instead of silently ignoring them', () => {
       // @ts-expect-error: deliberately test an illegal option
-      expect(() => storage.initSync({ dir, ttl: true })).toThrow(/ttl/)
+      assert.throws(() => storage.initSync({ dir, ttl: true }), { message: /ttl/ })
     })
 
     it('should merge keys of a second directory on re-init and redirect writes to it, like node-persist 0.0.12', () => {
@@ -336,12 +388,12 @@ describe('HAPFileStorage', () => {
         storage.initSync({ dir })
         storage.initSync({ dir: secondDir })
 
-        expect(storage.getItem('first.json')).toEqual(1)
-        expect(storage.getItem('second.json')).toEqual(2)
+        assert.deepEqual(storage.getItem('first.json'), 1)
+        assert.deepEqual(storage.getItem('second.json'), 2)
 
         storage.setItemSync('third.json', 3)
-        expect(fs.existsSync(path.join(secondDir, 'third.json'))).toBe(true)
-        expect(fs.existsSync(path.join(dir, 'third.json'))).toBe(false)
+        assert.equal(fs.existsSync(path.join(secondDir, 'third.json')), true)
+        assert.equal(fs.existsSync(path.join(dir, 'third.json')), false)
       } finally {
         fs.rmSync(secondDir, { recursive: true, force: true })
       }
@@ -358,28 +410,28 @@ describe('HAPFileStorage', () => {
       storage.setItemSync('AccessoryInfo.CC223DE3CEF3.json', value)
 
       const raw = fs.readFileSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json'))
-      expect(raw.equals(Buffer.from(JSON.stringify(value), 'utf8'))).toBe(true)
+      assert.equal(raw.equals(Buffer.from(JSON.stringify(value), 'utf8')), true)
     })
 
     it('should use the raw key as the filename without hashing or escaping', () => {
       storage.setItemSync('IdentifierCache.CC223DE3CEF3.json', {})
-      expect(fs.readdirSync(dir)).toEqual(['IdentifierCache.CC223DE3CEF3.json'])
+      assert.deepEqual(fs.readdirSync(dir), ['IdentifierCache.CC223DE3CEF3.json'])
     })
 
     it('should overwrite an existing value', () => {
       storage.setItemSync('key.json', { a: 1 })
       storage.setItemSync('key.json', { b: 2 })
-      expect(storage.getItem('key.json')).toEqual({ b: 2 })
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"b":2}')
+      assert.deepEqual(storage.getItem('key.json'), { b: 2 })
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"b":2}')
     })
 
     it('should leave no temporary file behind after writing atomically', () => {
       storage.setItemSync('key.json', { a: 1 })
-      expect(fs.readdirSync(dir)).toEqual(['key.json'])
+      assert.deepEqual(fs.readdirSync(dir), ['key.json'])
     })
 
     // Windows has no owner, group and other permission bits for a file
-    it.skipIf(process.platform === 'win32')('should keep a file private to its owner, as AccessoryInfo holds the pairing keys', () => {
+    it('should keep a file private to its owner, as AccessoryInfo holds the pairing keys', { skip: process.platform === 'win32' }, () => {
       // the usual umask, which leaves a new file readable by everyone (0644)
       const previous = process.umask(0o022)
       try {
@@ -390,8 +442,8 @@ describe('HAPFileStorage', () => {
         fs.chmodSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json'), 0o644)
         storage.setItemSync('AccessoryInfo.CC223DE3CEF3.json', { signSk: 'secret' })
 
-        expect(first).toBe(0o600)
-        expect(fs.statSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json')).mode & 0o777).toBe(0o600)
+        assert.equal(first, 0o600)
+        assert.equal(fs.statSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json')).mode & 0o777, 0o600)
       } finally {
         process.umask(previous)
       }
@@ -402,9 +454,9 @@ describe('HAPFileStorage', () => {
       const circular: Record<string, unknown> = {}
       circular.self = circular
 
-      expect(() => storage.setItemSync('key.json', circular)).toThrow()
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
-      expect(fs.readdirSync(dir)).toEqual(['key.json'])
+      assert.throws(() => storage.setItemSync('key.json', circular))
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
+      assert.deepEqual(fs.readdirSync(dir), ['key.json'])
     })
 
     it('should keep the previous in-memory value when the write fails, so memory matches the disk', () => {
@@ -412,29 +464,29 @@ describe('HAPFileStorage', () => {
       const circular: Record<string, unknown> = {}
       circular.self = circular
 
-      expect(() => storage.setItemSync('key.json', circular)).toThrow()
+      assert.throws(() => storage.setItemSync('key.json', circular))
       // everything is served from memory, so a cached value which never reached the disk reads as saved until a restart
-      expect(storage.getItem('key.json')).toEqual({ a: 1 })
+      assert.deepEqual(storage.getItem('key.json'), { a: 1 })
     })
 
     it('should not remember a key whose only write failed', () => {
       // renaming onto an existing directory fails, after the temporary file has been written
       fs.mkdirSync(path.join(dir, 'occupied'))
 
-      expect(() => storage.setItemSync('occupied', { a: 1 })).toThrow()
-      expect(storage.getItem('occupied')).toBeUndefined()
+      assert.throws(() => storage.setItemSync('occupied', { a: 1 }))
+      assert.equal(storage.getItem('occupied'), undefined)
     })
 
     it('should write the temporary file beside its target, as renaming across directories is not atomic', () => {
-      const renameSync = vi.spyOn(fs, 'renameSync')
+      const renameSync = mock.method(fs, 'renameSync')
       try {
         storage.setItemSync('key.json', { a: 1 })
 
-        expect(renameSync).toHaveBeenCalledTimes(1)
-        const [temporaryFile, file] = renameSync.mock.calls[0] as [string, string]
-        expect(path.dirname(temporaryFile)).toEqual(path.dirname(file))
+        assert.equal(renameSync.mock.callCount(), 1)
+        const [temporaryFile, file] = renameSync.mock.calls[0]?.arguments as [string, string]
+        assert.deepEqual(path.dirname(temporaryFile), path.dirname(file))
       } finally {
-        renameSync.mockRestore()
+        renameSync.mock.restore()
       }
     })
 
@@ -443,21 +495,23 @@ describe('HAPFileStorage', () => {
       fs.rmSync(dir, { recursive: true, force: true })
 
       storage.setItemSync('key.json', { a: 1 })
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
     })
 
-    it.each([
+    for (const [described, key] of [
       ['a key naming a subdirectory', 'nested/key.json'],
       ['a key containing a backslash', 'nested\\key.json'],
       ['a key starting with a dot', '.hidden'],
       ['the parent directory', '..'],
       ['the storage directory itself', '.'],
       ['an empty key', ''],
-    ])('should reject %s instead of writing where it could never be read back', (_, key) => {
-      // initSync skips both subdirectories and dotfiles, so such a value would silently come back undefined after a restart
-      expect(() => storage.setItemSync(key, { a: 1 })).toThrow(/plain filename/)
-      expect(fs.readdirSync(dir)).toEqual([])
-    })
+    ]) {
+      it(`should reject ${described} instead of writing where it could never be read back`, () => {
+        // initSync skips both subdirectories and dotfiles, so such a value would silently come back undefined after a restart
+        assert.throws(() => storage.setItemSync(key, { a: 1 }), { message: /plain filename/ })
+        assert.deepEqual(fs.readdirSync(dir), [])
+      })
+    }
 
     it('should reject a key escaping the storage directory rather than writing outside it', () => {
       const inner = new HAPFileStorage()
@@ -465,20 +519,20 @@ describe('HAPFileStorage', () => {
         dir: path.join(dir, 'inner'),
       })
 
-      expect(() => inner.setItemSync(`..${path.sep}escaped.json`, { a: 1 })).toThrow(/plain filename/)
-      expect(fs.readdirSync(dir)).toEqual(['inner'])
+      assert.throws(() => inner.setItemSync(`..${path.sep}escaped.json`, { a: 1 }), { message: /plain filename/ })
+      assert.deepEqual(fs.readdirSync(dir), ['inner'])
     })
 
     it('should clean up the temporary file when replacing the target fails', () => {
       // renaming onto an existing directory fails, after the temporary file has been written
       fs.mkdirSync(path.join(dir, 'occupied'))
 
-      expect(() => storage.setItemSync('occupied', { a: 1 })).toThrow()
+      assert.throws(() => storage.setItemSync('occupied', { a: 1 }))
       // the temporary file is cleaned up rather than left behind in the user's storage directory
-      expect(fs.readdirSync(dir)).toEqual(['occupied'])
+      assert.deepEqual(fs.readdirSync(dir), ['occupied'])
     })
 
-    it.skipIf(process.platform === 'win32')('should keep a temporary file an earlier process left out of the target, which takes the owner-only mode', () => {
+    it('should keep a temporary file an earlier process left out of the target, which takes the owner-only mode', { skip: process.platform === 'win32' }, () => {
       // as a crashed process would leave one, readable by all, under the name each form of the store has given a temporary file
       const leftovers = [`.key.json.${process.pid}.tmp`, `.key.json.${process.pid + 1}.1.tmp`].map(name => path.join(dir, name))
       const previous = process.umask(0o022)
@@ -494,9 +548,9 @@ describe('HAPFileStorage', () => {
         process.umask(previous)
       }
 
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
-      expect(fs.statSync(path.join(dir, 'key.json')).mode & 0o777).toBe(0o600)
-      expect(leftovers.map(leftover => fs.readFileSync(leftover, 'utf8'))).toEqual(['stale', 'stale'])
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
+      assert.equal(fs.statSync(path.join(dir, 'key.json')).mode & 0o777, 0o600)
+      assert.deepEqual(leftovers.map(leftover => fs.readFileSync(leftover, 'utf8')), ['stale', 'stale'])
     })
 
     it('should refuse a file which appears at the temporary name before the create, keeping the previous file and value', () => {
@@ -504,7 +558,8 @@ describe('HAPFileStorage', () => {
 
       // as another writer would plant it, which an exclusive create never writes through
       const { openSync } = fs
-      const spy = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      const spy = mock.method(fs, 'openSync')
+      spy.mock.mockImplementation((file, flags, mode) => {
         if (isTemporaryOf(file, 'key.json')) {
           fs.writeFileSync(file, 'planted')
         }
@@ -513,152 +568,96 @@ describe('HAPFileStorage', () => {
       })
 
       try {
-        expect(() => storage.setItemSync('key.json', { b: 2 })).toThrow(/EEXIST/)
+        assert.throws(() => storage.setItemSync('key.json', { b: 2 }), { message: /EEXIST/ })
       } finally {
-        spy.mockRestore()
+        spy.mock.restore()
       }
 
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
-      expect(storage.getItem('key.json')).toEqual({ a: 1 })
-      expect(fs.readdirSync(dir)).toEqual(['key.json'])
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
+      assert.deepEqual(storage.getItem('key.json'), { a: 1 })
+      assert.deepEqual(fs.readdirSync(dir), ['key.json'])
     })
 
     it('should sync the temporary file\'s bytes to the disk before renaming it over its target', () => {
-      const openSync = vi.spyOn(fs, 'openSync')
-      const fsyncSync = vi.spyOn(fs, 'fsyncSync')
-      const closeSync = vi.spyOn(fs, 'closeSync')
-      const renameSync = vi.spyOn(fs, 'renameSync')
+      const calls = listFileCalls(dir)
 
-      try {
-        storage.setItemSync('key.json', { a: 1 })
+      storage.setItemSync('key.json', { a: 1 })
 
-        const [temporaryFile] = renameSync.mock.calls[0] as [string, string]
-        const open = openSync.mock.calls.findIndex(([file]) => file === temporaryFile)
-
-        expect(open).not.toEqual(-1)
-
-        const opened = openSync.mock.invocationCallOrder[open]
-        const renamed = renameSync.mock.invocationCallOrder[0]
-        const syncs = callsWith(fsyncSync, openSync.mock.results[open].value)
-
-        expect(syncs.some(order => order > opened && order < renamed)).toBe(true)
-
-        // and closed between that sync and the rename, which must not act on a file this process still holds open
-        const synced = syncs.findLast(order => order > opened && order < renamed)!
-
-        expect(callsWith(closeSync, openSync.mock.results[open].value).some(order => order > synced && order < renamed)).toBe(true)
-      } finally {
-        renameSync.mockRestore()
-        closeSync.mockRestore()
-        fsyncSync.mockRestore()
-        openSync.mockRestore()
-      }
+      // synced, then closed ahead of the rename, which must not act on a file this process still holds open
+      assert.deepEqual(calls.filter(call => call.endsWith(' temporary') || call.startsWith('rename')), [
+        'open temporary',
+        'sync temporary',
+        'close temporary',
+        'rename temporary',
+      ])
     })
 
     it('should sync the storage directory after the rename, which keeps the renamed entry through a power loss', () => {
-      const openSync = vi.spyOn(fs, 'openSync')
-      const fsyncSync = vi.spyOn(fs, 'fsyncSync')
-      const closeSync = vi.spyOn(fs, 'closeSync')
-      const renameSync = vi.spyOn(fs, 'renameSync')
+      const calls = listFileCalls(dir)
 
-      try {
-        storage.setItemSync('key.json', { a: 1 })
+      storage.setItemSync('key.json', { a: 1 })
 
-        const open = openSync.mock.calls.findIndex(([file]) => file === dir)
-
-        expect(open).not.toEqual(-1)
-
-        const opened = openSync.mock.invocationCallOrder[open]
-        const descriptor = openSync.mock.results[open].value
-
-        expect(opened).toBeGreaterThan(renameSync.mock.invocationCallOrder[0])
-        expect(callsWith(fsyncSync, descriptor).some(order => order > opened)).toBe(true)
-        expect(callsWith(closeSync, descriptor).some(order => order > opened)).toBe(true)
-      } finally {
-        renameSync.mockRestore()
-        closeSync.mockRestore()
-        fsyncSync.mockRestore()
-        openSync.mockRestore()
-      }
+      assert.deepEqual(calls.filter(call => call === 'rename temporary' || call.includes(' directory')), [
+        'rename temporary',
+        'open directory',
+        'sync directory',
+        'close directory',
+      ])
     })
 
     it('should still save when the storage directory cannot be opened to sync it', () => {
-      withOpenRefused(dir, () => {
-        expect(() => storage.setItemSync('key.json', { a: 1 })).not.toThrow()
+      listFileCalls(dir, {
+        code: 'EPERM',
+        refuses: ({ call }) => call === 'open directory',
       })
 
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
-      expect(storage.getItem('key.json')).toEqual({ a: 1 })
-      expect(fs.readdirSync(dir)).toEqual(['key.json'])
+      assert.doesNotThrow(() => storage.setItemSync('key.json', { a: 1 }))
+
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
+      assert.deepEqual(storage.getItem('key.json'), { a: 1 })
+      assert.deepEqual(fs.readdirSync(dir), ['key.json'])
     })
 
     it('should still save when the storage directory opens but cannot be synced, closing its descriptor after the failed sync', () => {
       storage.setItemSync('key.json', { a: 1 })
 
-      const openSync = vi.spyOn(fs, 'openSync')
-      const closeSync = vi.spyOn(fs, 'closeSync')
-      const renameSync = vi.spyOn(fs, 'renameSync')
-      const fsyncSync = refuseSyncsAfter(renameSync)
+      const calls = listFileCalls(dir, {
+        code: 'EPERM',
+        refuses: ({ call, earlier }) => call.startsWith('sync') && earlier.includes('rename temporary'),
+      })
 
-      try {
-        expect(() => storage.setItemSync('key.json', { b: 2 })).not.toThrow()
+      assert.doesNotThrow(() => storage.setItemSync('key.json', { b: 2 }))
 
-        const open = openSync.mock.calls.findIndex(([file]) => file === dir)
-
-        expect(open).not.toEqual(-1)
-
-        const opened = openSync.mock.invocationCallOrder[open]
-        const descriptor = openSync.mock.results[open].value
-        const failed = fsyncSync.mock.calls.findIndex(([synced], index) => synced === descriptor && fsyncSync.mock.invocationCallOrder[index] > opened)
-
-        expect(failed).not.toEqual(-1)
-        expect(fsyncSync.mock.results[failed].type).toEqual('throw')
-        expect(callsWith(closeSync, descriptor).some(order => order > fsyncSync.mock.invocationCallOrder[failed])).toBe(true)
-      } finally {
-        fsyncSync.mockRestore()
-        renameSync.mockRestore()
-        closeSync.mockRestore()
-        openSync.mockRestore()
-      }
-
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"b":2}')
-      expect(storage.getItem('key.json')).toEqual({ b: 2 })
-      expect(fs.readdirSync(dir)).toEqual(['key.json'])
+      assert.deepEqual(calls.filter(call => call.includes(' directory')), [
+        'open directory',
+        'sync directory refused',
+        'close directory',
+      ])
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"b":2}')
+      assert.deepEqual(storage.getItem('key.json'), { b: 2 })
+      assert.deepEqual(fs.readdirSync(dir), ['key.json'])
     })
 
     it('should throw and keep the previous file and value, closing the descriptor and leaving no temporary file, when the sync fails', () => {
       storage.setItemSync('key.json', { a: 1 })
 
-      const openSync = vi.spyOn(fs, 'openSync')
-      const closeSync = vi.spyOn(fs, 'closeSync')
-      const rmSync = vi.spyOn(fs, 'rmSync')
-      const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
-        throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
+      const calls = listFileCalls(dir, {
+        code: 'EIO',
+        refuses: ({ call, file }) => call.startsWith('sync') && isTemporaryOf(file, 'key.json'),
       })
 
-      try {
-        expect(() => storage.setItemSync('key.json', { b: 2 })).toThrow(/EIO/)
+      assert.throws(() => storage.setItemSync('key.json', { b: 2 }), { message: /EIO/ })
 
-        // closed before the cleanup's removal, which would otherwise act on a file this process still holds open
-        const open = openSync.mock.calls.findIndex(([file]) => isTemporaryOf(file, 'key.json'))
-
-        expect(open).not.toEqual(-1)
-
-        const closes = callsWith(closeSync, openSync.mock.results[open].value)
-        const removal = rmSync.mock.calls.findIndex(([file]) => file === openSync.mock.calls[open][0])
-
-        expect(closes).toHaveLength(1)
-        expect(removal).not.toEqual(-1)
-        expect(closes[0]).toBeLessThan(rmSync.mock.invocationCallOrder[removal])
-        expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toEqual('{"a":1}')
-        expect(storage.getItem('key.json')).toEqual({ a: 1 })
-        expect(fs.readdirSync(dir)).toEqual(['key.json'])
-      } finally {
-        fsyncSync.mockRestore()
-        rmSync.mockRestore()
-        closeSync.mockRestore()
-        openSync.mockRestore()
-      }
+      // closed once, before the cleanup's removal, which would otherwise act on a file this process still holds open
+      assert.deepEqual(calls, [
+        'open temporary',
+        'sync temporary refused',
+        'close temporary',
+        'remove temporary',
+      ])
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
+      assert.deepEqual(storage.getItem('key.json'), { a: 1 })
+      assert.deepEqual(fs.readdirSync(dir), ['key.json'])
     })
   })
 
@@ -668,7 +667,7 @@ describe('HAPFileStorage', () => {
     })
 
     it('should return undefined for a missing key', () => {
-      expect(storage.getItem('missing.json')).toBeUndefined()
+      assert.equal(storage.getItem('missing.json'), undefined)
     })
 
     it('should return the in-memory value without re-reading from disk, like node-persist 0.0.12', () => {
@@ -676,15 +675,16 @@ describe('HAPFileStorage', () => {
         accessories: { uuid: [] },
       }
       storage.setItemSync('ControllerStorage.CC223DE3CEF3.json', value)
-      expect(storage.getItem('ControllerStorage.CC223DE3CEF3.json')).toEqual(value)
-      expect(storage.getItem('ControllerStorage.CC223DE3CEF3.json')).not.toBe(value)
+      assert.deepEqual(storage.getItem('ControllerStorage.CC223DE3CEF3.json'), value)
+      assert.notEqual(storage.getItem('ControllerStorage.CC223DE3CEF3.json'), value)
     })
 
     it('should fail loudly on node-persist\'s legacy callback form instead of never invoking the callback', () => {
       storage.setItemSync('key.json', 1)
       // @ts-expect-error: deliberately test the removed node-persist API
-      expect(() => storage.getItem('key.json', () => undefined))
-        .toThrow(new RegExp(`callback.*${IMPLEMENTED}`))
+      assert.throws(() => storage.getItem('key.json', () => undefined), {
+        message: new RegExp(`callback.*${IMPLEMENTED}`),
+      })
     })
 
     it('should answer a fresh copy at each read, which a change to it leaves the store untouched by', async () => {
@@ -695,10 +695,10 @@ describe('HAPFileStorage', () => {
       const first = storage.getItem<{ a: { b: number } }>('key.json')!
       first.a.b = 2
 
-      expect(storage.getItem('key.json')).toEqual({
+      assert.deepEqual(storage.getItem('key.json'), {
         a: { b: 1 },
       })
-      expect(storage.getItem('key.json')).not.toBe(storage.getItem('key.json'))
+      assert.notEqual(storage.getItem('key.json'), storage.getItem('key.json'))
     })
   })
 
@@ -710,33 +710,32 @@ describe('HAPFileStorage', () => {
     it('should remove the file and the in-memory value', () => {
       storage.setItemSync('key.json', { a: 1 })
       storage.removeItemSync('key.json')
-      expect(storage.getItem('key.json')).toBeUndefined()
-      expect(fs.existsSync(path.join(dir, 'key.json'))).toBe(false)
+      assert.equal(storage.getItem('key.json'), undefined)
+      assert.equal(fs.existsSync(path.join(dir, 'key.json')), false)
     })
 
     it('should silently do nothing for a key which was never persisted', () => {
-      expect(() => storage.removeItemSync('missing.json')).not.toThrow()
+      assert.doesNotThrow(() => storage.removeItemSync('missing.json'))
     })
 
-    // Regression: removeItemSync used to check existsSync and then unlinkSync.
-    // Child bridges share one persist directory, so another process could delete
-    // the file in the gap between those two calls, and the unlink then threw
-    // ENOENT out of a synchronous teardown path. Simulated here by making the
-    // existence check report a file that is not actually there - which is exactly
-    // the state the race leaves behind.
+    // Child bridges share one persist directory, so another process can delete a
+    // key's file just ahead of this one's removal, which must not throw ENOENT
+    // into a caller's synchronous teardown. The row deletes the file first and
+    // has the existence check report it still there, the state such a race
+    // leaves behind, which a removal that checked and then unlinked would fail.
     it('should not throw when the file disappears between the check and the removal', () => {
       storage.setItemSync('key.json', { a: 1 })
       fs.rmSync(path.join(dir, 'key.json')) // the racing process got there first
 
-      const existsSpy = vi.spyOn(fs, 'existsSync').mockReturnValue(true)
+      const existsSpy = mock.method(fs, 'existsSync', () => true)
       try {
-        expect(() => storage.removeItemSync('key.json')).not.toThrow()
+        assert.doesNotThrow(() => storage.removeItemSync('key.json'))
       } finally {
-        existsSpy.mockRestore()
+        existsSpy.mock.restore()
       }
 
       // and the in-memory entry still goes, so the two stores cannot drift apart
-      expect(storage.getItem('key.json')).toBeUndefined()
+      assert.equal(storage.getItem('key.json'), undefined)
     })
 
     it('should reject a key which is not a plain filename rather than unlinking outside the storage directory', () => {
@@ -746,76 +745,50 @@ describe('HAPFileStorage', () => {
       })
       fs.writeFileSync(path.join(dir, 'victim.json'), '1')
 
-      expect(() => inner.removeItemSync(`..${path.sep}victim.json`)).toThrow(/plain filename/)
-      expect(fs.existsSync(path.join(dir, 'victim.json'))).toBe(true)
+      assert.throws(() => inner.removeItemSync(`..${path.sep}victim.json`), { message: /plain filename/ })
+      assert.equal(fs.existsSync(path.join(dir, 'victim.json')), true)
     })
 
     it('should sync the storage directory after removing the file, and still remove it when the directory cannot be opened', () => {
       storage.setItemSync('first.json', 1)
       storage.setItemSync('second.json', 2)
 
-      const rmSync = vi.spyOn(fs, 'rmSync')
-      const openSync = vi.spyOn(fs, 'openSync')
-      const fsyncSync = vi.spyOn(fs, 'fsyncSync')
-
-      try {
-        storage.removeItemSync('first.json')
-
-        const removal = rmSync.mock.calls.findIndex(([file]) => file === path.join(dir, 'first.json'))
-        const open = openSync.mock.calls.findIndex(([file]) => file === dir)
-
-        expect(removal).not.toEqual(-1)
-        expect(open).not.toEqual(-1)
-
-        const opened = openSync.mock.invocationCallOrder[open]
-
-        expect(opened).toBeGreaterThan(rmSync.mock.invocationCallOrder[removal])
-        expect(callsWith(fsyncSync, openSync.mock.results[open].value).some(order => order > opened)).toBe(true)
-      } finally {
-        fsyncSync.mockRestore()
-        openSync.mockRestore()
-        rmSync.mockRestore()
-      }
-
-      withOpenRefused(dir, () => {
-        expect(() => storage.removeItemSync('second.json')).not.toThrow()
+      const calls = listFileCalls(dir, {
+        code: 'EPERM',
+        refuses: ({ call, earlier }) => call === 'open directory' && earlier.includes('remove second.json'),
       })
 
-      expect(fs.existsSync(path.join(dir, 'second.json'))).toBe(false)
-      expect(storage.getItem('second.json')).toBeUndefined()
+      storage.removeItemSync('first.json')
+
+      assert.deepEqual(calls.slice(calls.indexOf('remove first.json'), calls.indexOf('sync directory') + 1), [
+        'remove first.json',
+        'open directory',
+        'sync directory',
+      ])
+
+      assert.doesNotThrow(() => storage.removeItemSync('second.json'))
+
+      assert.equal(fs.existsSync(path.join(dir, 'second.json')), false)
+      assert.equal(storage.getItem('second.json'), undefined)
     })
 
     it('should still remove when the storage directory opens but cannot be synced, closing its descriptor after the failed sync', () => {
       storage.setItemSync('key.json', { a: 1 })
 
-      const openSync = vi.spyOn(fs, 'openSync')
-      const closeSync = vi.spyOn(fs, 'closeSync')
-      const rmSync = vi.spyOn(fs, 'rmSync')
-      const fsyncSync = refuseSyncsAfter(rmSync)
+      const calls = listFileCalls(dir, {
+        code: 'EPERM',
+        refuses: ({ call, earlier }) => call.startsWith('sync') && earlier.includes('remove key.json'),
+      })
 
-      try {
-        expect(() => storage.removeItemSync('key.json')).not.toThrow()
+      assert.doesNotThrow(() => storage.removeItemSync('key.json'))
 
-        const open = openSync.mock.calls.findIndex(([file]) => file === dir)
-
-        expect(open).not.toEqual(-1)
-
-        const opened = openSync.mock.invocationCallOrder[open]
-        const descriptor = openSync.mock.results[open].value
-        const failed = fsyncSync.mock.calls.findIndex(([synced], index) => synced === descriptor && fsyncSync.mock.invocationCallOrder[index] > opened)
-
-        expect(failed).not.toEqual(-1)
-        expect(fsyncSync.mock.results[failed].type).toEqual('throw')
-        expect(callsWith(closeSync, descriptor).some(order => order > fsyncSync.mock.invocationCallOrder[failed])).toBe(true)
-      } finally {
-        fsyncSync.mockRestore()
-        rmSync.mockRestore()
-        closeSync.mockRestore()
-        openSync.mockRestore()
-      }
-
-      expect(fs.existsSync(path.join(dir, 'key.json'))).toBe(false)
-      expect(storage.getItem('key.json')).toBeUndefined()
+      assert.deepEqual(calls.filter(call => call.includes(' directory')), [
+        'open directory',
+        'sync directory refused',
+        'close directory',
+      ])
+      assert.equal(fs.existsSync(path.join(dir, 'key.json')), false)
+      assert.equal(storage.getItem('key.json'), undefined)
     })
   })
 
@@ -828,12 +801,12 @@ describe('HAPFileStorage', () => {
       const value = { displayName: 'Outlet', pairedClients: {}, configVersion: 2 }
       const saved = storage.setItem('AccessoryInfo.CC223DE3CEF3.json', value)
 
-      expect(storage.getItem('AccessoryInfo.CC223DE3CEF3.json')).toEqual(value)
-      expect(fs.existsSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json'))).toBe(false)
+      assert.deepEqual(storage.getItem('AccessoryInfo.CC223DE3CEF3.json'), value)
+      assert.equal(fs.existsSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json')), false)
 
       await saved
 
-      expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json'), 'utf8')).toBe(JSON.stringify(value))
+      assert.equal(fs.readFileSync(path.join(dir, 'AccessoryInfo.CC223DE3CEF3.json'), 'utf8'), JSON.stringify(value))
     })
 
     it('should start no file call within its own call, the writer making its calls after it', async () => {
@@ -851,48 +824,48 @@ describe('HAPFileStorage', () => {
         watcher.restore()
       }
 
-      expect(during).toEqual([])
-      expect(after).toContain('promises.open')
+      assert.deepEqual(during, [])
+      assert.ok(after.includes('promises.open'))
     })
 
     it('should write a burst of saves to one record in one turn once, settling each, and leave no file after a removal that follows a save', async () => {
-      const open = vi.spyOn(fs.promises, 'open')
+      const open = mock.method(fs.promises, 'open')
 
       try {
         const saves = [1, 2, 3].map(a => storage.setItem('key.json', { a }))
 
-        await expect(Promise.all(saves)).resolves.toEqual([undefined, undefined, undefined])
-        expect(open.mock.calls.filter(([file]) => path.basename(String(file)).startsWith('.key.json.'))).toHaveLength(1)
-        expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":3}')
+        assert.deepEqual(await Promise.all(saves), [undefined, undefined, undefined])
+        assert.equal(callArguments(open).filter(([file]) => path.basename(String(file)).startsWith('.key.json.')).length, 1)
+        assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":3}')
 
         await Promise.all([
           storage.setItem('key.json', { a: 4 }),
           storage.removeItem('key.json'),
         ])
 
-        expect(fs.existsSync(path.join(dir, 'key.json'))).toBe(false)
-        expect(storage.getItem('key.json')).toBeUndefined()
+        assert.equal(fs.existsSync(path.join(dir, 'key.json')), false)
+        assert.equal(storage.getItem('key.json'), undefined)
       } finally {
-        open.mockRestore()
+        open.mock.restore()
       }
     })
 
     it('should write nothing for a state the disk holds, and make the directory again for a changed state after it was removed from outside', async () => {
       await storage.setItem('key.json', { a: 1 })
-      const open = vi.spyOn(fs.promises, 'open')
+      const open = mock.method(fs.promises, 'open')
 
       try {
         await storage.setItem('key.json', { a: 1 })
 
-        expect(open).not.toHaveBeenCalled()
+        assert.equal(open.mock.callCount(), 0)
       } finally {
-        open.mockRestore()
+        open.mock.restore()
       }
 
       fs.rmSync(dir, { recursive: true, force: true })
       await storage.setItem('key.json', { a: 2 })
 
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":2}')
+      assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":2}')
     })
 
     it('should create the temporary file exclusively at the owner-only mode under a counted name, sync its bytes before the close and close it before '
@@ -917,8 +890,8 @@ describe('HAPFileStorage', () => {
           }
         }
       }
-      const spies: MockInstance[] = [
-        vi.spyOn(fs.promises, 'open').mockImplementation(async (file, flags, mode) => {
+      const spies: Mock<(...args: any[]) => any>[] = [
+        mock.method(fs.promises, 'open', async (file, flags, mode) => {
           const handle = await open(file, flags, mode)
           const kind = String(file) === dir
             ? 'directory'
@@ -929,7 +902,7 @@ describe('HAPFileStorage', () => {
 
           return handle
         }),
-        vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+        mock.method(fs.promises, 'rename', async (from, to) => {
           events.push(`rename ${path.basename(String(to))}`)
 
           return rename(from, to)
@@ -937,15 +910,15 @@ describe('HAPFileStorage', () => {
       ]
 
       try {
-        await expect(storage.setItem('key.json', { a: 1 })).resolves.toBeUndefined()
+        assert.equal(await storage.setItem('key.json', { a: 1 }), undefined)
       } finally {
         for (const spy of spies) {
-          spy.mockRestore()
+          spy.mock.restore()
         }
       }
 
-      expect(events).toEqual([
-        expect.stringMatching(new RegExp(`^open file \\.key\\.json\\.${process.pid}\\.\\d+\\.tmp wx 600$`)),
+      assert.deepEqual(events, [
+        events[0],
         'writeFile file',
         'sync file',
         'close file',
@@ -954,7 +927,8 @@ describe('HAPFileStorage', () => {
         'sync directory',
         'close directory',
       ])
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":1}')
+      assert.match(events[0], new RegExp(`^open file \\.key\\.json\\.${process.pid}\\.\\d+\\.tmp wx 600$`))
+      assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
     })
 
     it('should store nothing of a change the caller makes to its object after the save', async () => {
@@ -965,42 +939,48 @@ describe('HAPFileStorage', () => {
       value.a.b = 2
       await saved
 
-      expect(storage.getItem('key.json')).toEqual({
+      assert.deepEqual(storage.getItem('key.json'), {
         a: { b: 1 },
       })
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":{"b":1}}')
+      assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":{"b":1}}')
     })
 
     it('should refuse node-persist\'s legacy callback form of each at the call, saving nothing', () => {
       // @ts-expect-error: deliberately test the removed node-persist API
-      expect(() => storage.setItem('key.json', 1, () => undefined)).toThrow(new RegExp(`setItem\\(\\) with a callback.*${IMPLEMENTED}`))
+      assert.throws(() => storage.setItem('key.json', 1, () => undefined), {
+        message: new RegExp(`setItem\\(\\) with a callback.*${IMPLEMENTED}`),
+      })
       // @ts-expect-error: deliberately test the removed node-persist API
-      expect(() => storage.removeItem('key.json', () => undefined)).toThrow(new RegExp(`removeItem\\(\\) with a callback.*${IMPLEMENTED}`))
-      expect(storage.getItem('key.json')).toBeUndefined()
+      assert.throws(() => storage.removeItem('key.json', () => undefined), {
+        message: new RegExp(`removeItem\\(\\) with a callback.*${IMPLEMENTED}`),
+      })
+      assert.equal(storage.getItem('key.json'), undefined)
     })
 
     it('should implement each rather than refuse it as one of the removed node-persist methods', async () => {
-      expect(Object.hasOwn(storage, 'setItem')).toBe(false)
-      expect(Object.hasOwn(storage, 'removeItem')).toBe(false)
+      assert.equal(Object.hasOwn(storage, 'setItem'), false)
+      assert.equal(Object.hasOwn(storage, 'removeItem'), false)
 
-      await expect(storage.setItem('key.json', 1)).resolves.toBeUndefined()
-      await expect(storage.removeItem('key.json')).resolves.toBeUndefined()
+      assert.equal(await storage.setItem('key.json', 1), undefined)
+      assert.equal(await storage.removeItem('key.json'), undefined)
     })
 
-    it.each([
+    for (const [described, key] of [
       ['a key naming a subdirectory', 'nested/key.json'],
       ['a key containing a backslash', 'nested\\key.json'],
       ['a key starting with a dot', '.hidden'],
       ['the parent directory', '..'],
       ['the storage directory itself', '.'],
       ['an empty key', ''],
-    ])('should refuse %s at the call of each, before any write', async (_, key) => {
-      expect(() => storage.setItem(key, { a: 1 })).toThrow(/plain filename/)
-      expect(() => storage.removeItem(key)).toThrow(/plain filename/)
+    ]) {
+      it(`should refuse ${described} at the call of each, before any write`, async () => {
+        assert.throws(() => storage.setItem(key, { a: 1 }), { message: /plain filename/ })
+        assert.throws(() => storage.removeItem(key), { message: /plain filename/ })
 
-      await storage.idle()
-      expect(fs.readdirSync(dir)).toEqual([])
-    })
+        await storage.idle()
+        assert.deepEqual(fs.readdirSync(dir), [])
+      })
+    }
 
     // Each value with no JSON form, with the type its refusal names.
     const formless: [string, string, unknown][] = [
@@ -1019,43 +999,45 @@ describe('HAPFileStorage', () => {
       ],
     ]
 
-    it.each(formless)('should refuse %s at the call of setItem and setItemSync with a TypeError that names the key and the type and holds no text of the '
-      + 'value, keeping memory and the disk as they were', async (_, type, value) => {
-      storage.setItemSync('key.json', { a: 1 })
+    for (const [described, type, value] of formless) {
+      it(`should refuse ${described} at the call of setItem and setItemSync with a TypeError that names the key and the type and holds no text of the `
+        + 'value, keeping memory and the disk as they were', async () => {
+        storage.setItemSync('key.json', { a: 1 })
 
-      const saves = [
-        () => storage.setItem('key.json', value),
-        () => storage.setItemSync('key.json', value),
-      ]
+        const saves = [
+          () => storage.setItem('key.json', value),
+          () => storage.setItemSync('key.json', value),
+        ]
 
-      for (const save of saves) {
-        expect(save).toThrow(TypeError)
-        expect(save).toThrow(`cannot save a value of type ${type} under "key.json"`)
-        expect(save).not.toThrow('the-text-of-the-function')
-      }
+        for (const save of saves) {
+          assert.throws(save, TypeError)
+          assert.throws(save, (error: Error) => error.message.includes(`cannot save a value of type ${type} under "key.json"`))
+          assert.throws(save, (error: Error) => !error.message.includes('the-text-of-the-function'))
+        }
 
-      await storage.idle()
+        await storage.idle()
 
-      expect(storage.getItem('key.json')).toEqual({ a: 1 })
-      expect(storedText('key.json', dir)).toBe('{"a":1}')
-    })
+        assert.deepEqual(storage.getItem('key.json'), { a: 1 })
+        assert.equal(storedText('key.json', dir), '{"a":1}')
+      })
+    }
   })
 
   describe('the background writer', () => {
-    let warn: MockInstance
+    let warn: Mock<(...args: any[]) => any>
 
     beforeEach(() => {
       storage.initSync({ dir })
-      warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      warn = mock.method(console, 'warn', () => undefined)
     })
 
     afterEach(() => {
-      warn.mockRestore()
+      warn.mock.restore()
     })
 
     it('should write one record at a time, the next waiting while one is held', async () => {
       const held = holdWrites('first.json')
-      const open = vi.spyOn(fs.promises, 'open')
+      const open = mock.method(fs.promises, 'open')
 
       try {
         const first = storage.setItem('first.json', 1)
@@ -1063,21 +1045,21 @@ describe('HAPFileStorage', () => {
         const second = storage.setItem('second.json', 2)
         await new Promise(resolve => setTimeout(resolve, 20))
 
-        expect(open.mock.calls.some(([file]) => path.basename(String(file)).startsWith('.second.json.'))).toBe(false)
+        assert.equal(callArguments(open).some(([file]) => path.basename(String(file)).startsWith('.second.json.')), false)
 
         held.release()
         await Promise.all([first, second])
 
-        expect(fs.readFileSync(path.join(dir, 'first.json'), 'utf8')).toBe('1')
-        expect(fs.readFileSync(path.join(dir, 'second.json'), 'utf8')).toBe('2')
+        assert.equal(fs.readFileSync(path.join(dir, 'first.json'), 'utf8'), '1')
+        assert.equal(fs.readFileSync(path.join(dir, 'second.json'), 'utf8'), '2')
       } finally {
         held.restore()
-        open.mockRestore()
+        open.mock.restore()
       }
     })
 
     it('should write the records in the order their wanted states first arose', async () => {
-      const rename = vi.spyOn(fs.promises, 'rename')
+      const rename = mock.method(fs.promises, 'rename')
 
       try {
         void storage.setItem('a.json', 1)
@@ -1085,9 +1067,9 @@ describe('HAPFileStorage', () => {
         void storage.setItem('a.json', 2)
         await storage.idle()
 
-        expect(rename.mock.calls.map(([, to]) => path.basename(String(to)))).toEqual(['a.json', 'b.json'])
+        assert.deepEqual(callArguments(rename).map(([, to]) => path.basename(String(to))), ['a.json', 'b.json'])
       } finally {
-        rename.mockRestore()
+        rename.mock.restore()
       }
     })
 
@@ -1096,30 +1078,30 @@ describe('HAPFileStorage', () => {
       const failing = failWrites('key.json', 'ENOSPC')
 
       try {
-        await expect(storage.setItem('key.json', { a: 1 })).rejects.toMatchObject({ code: 'ENOSPC' })
-        await expect(storage.setItem('key.json', { a: 2 })).rejects.toMatchObject({ code: 'ENOSPC' })
+        await assert.rejects(storage.setItem('key.json', { a: 1 }), { code: 'ENOSPC' })
+        await assert.rejects(storage.setItem('key.json', { a: 2 }), { code: 'ENOSPC' })
 
-        expect(warn).toHaveBeenCalledOnce()
-        expect(String(warn.mock.calls[0][0])).toContain(path.join(dir, 'key.json'))
-        expect(String(warn.mock.calls[0][0])).toContain('ENOSPC')
-        expect(String(warn.mock.calls[0][0])).not.toContain('"a"')
-        expect(storage.getItem('key.json')).toEqual({ a: 2 })
-        expect(fs.existsSync(path.join(dir, 'key.json'))).toBe(false)
+        assert.equal(warn.mock.callCount(), 1)
+        assert.ok(warn.mock.calls[0].arguments[0].includes(path.join(dir, 'key.json')))
+        assert.ok(warn.mock.calls[0].arguments[0].includes('ENOSPC'))
+        assert.ok(!warn.mock.calls[0].arguments[0].includes('"a"'))
+        assert.deepEqual(storage.getItem('key.json'), { a: 2 })
+        assert.equal(fs.existsSync(path.join(dir, 'key.json')), false)
 
         failing.restore()
-        await expect(storage.setItem('key.json', { a: 2 })).resolves.toBeUndefined()
+        assert.equal(await storage.setItem('key.json', { a: 2 }), undefined)
 
-        expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":2}')
+        assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":2}')
 
         // a write that succeeded clears the warning: the next failure is warned of again
         const again = failWrites('key.json', 'EIO')
         try {
-          await expect(storage.setItem('key.json', { a: 3 })).rejects.toMatchObject({ code: 'EIO' })
+          await assert.rejects(storage.setItem('key.json', { a: 3 }), { code: 'EIO' })
         } finally {
           again.restore()
         }
 
-        expect(warn).toHaveBeenCalledTimes(2)
+        assert.equal(warn.mock.callCount(), 2)
       } finally {
         failing.restore()
         await storage.settled('key.json')
@@ -1127,7 +1109,7 @@ describe('HAPFileStorage', () => {
     })
 
     it('should leave no unhandled rejection for a failed write or removal nobody waits on', async () => {
-      const unhandled = vi.fn()
+      const unhandled = mock.fn()
       storage.setItemSync('key.json', { a: 1 })
       const failing = failWrites('key.json', 'EIO')
       process.on('unhandledRejection', unhandled)
@@ -1140,8 +1122,8 @@ describe('HAPFileStorage', () => {
         await settle()
         await settle()
 
-        expect(unhandled).not.toHaveBeenCalled()
-        expect(failing.attempts()).toBe(2)
+        assert.equal(unhandled.mock.callCount(), 0)
+        assert.equal(failing.attempts(), 2)
       } finally {
         process.off('unhandledRejection', unhandled)
         failing.restore()
@@ -1156,16 +1138,16 @@ describe('HAPFileStorage', () => {
         const failed = storage.setItem('failed.json', 1)
         const fine = storage.setItem('fine.json', 2)
 
-        await expect(storage.idle()).resolves.toBeUndefined()
-        await expect(failed).rejects.toMatchObject({ code: 'EIO' })
-        await expect(fine).resolves.toBeUndefined()
-        expect(fs.readFileSync(path.join(dir, 'fine.json'), 'utf8')).toBe('2')
-        expect(failing.attempts()).toBe(1)
+        assert.equal(await storage.idle(), undefined)
+        await assert.rejects(failed, { code: 'EIO' })
+        assert.equal(await fine, undefined)
+        assert.equal(fs.readFileSync(path.join(dir, 'fine.json'), 'utf8'), '2')
+        assert.equal(failing.attempts(), 1)
 
-        await expect(storage.idle()).resolves.toBeUndefined()
+        assert.equal(await storage.idle(), undefined)
         await settle()
 
-        expect(failing.attempts()).toBe(1)
+        assert.equal(failing.attempts(), 1)
       } finally {
         failing.restore()
         await storage.settled('failed.json')
@@ -1174,24 +1156,24 @@ describe('HAPFileStorage', () => {
 
     it('should settle a record\'s pending settlement at once with nothing pending, with the write that covers its state, and with a write it wakes '
       + 'again for a record whose last write failed', async () => {
-      await expect(storage.settled('key.json')).resolves.toBeUndefined()
+      assert.equal(await storage.settled('key.json'), undefined)
 
       void storage.setItem('key.json', { a: 1 })
       await storage.settled('key.json')
 
-      expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":1}')
+      assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
 
       const failing = failWrites('key.json', 'EIO')
       try {
-        await expect(storage.setItem('key.json', { a: 2 })).rejects.toMatchObject({ code: 'EIO' })
-        await expect(storage.settled('key.json')).rejects.toMatchObject({ code: 'EIO' })
+        await assert.rejects(storage.setItem('key.json', { a: 2 }), { code: 'EIO' })
+        await assert.rejects(storage.settled('key.json'), { code: 'EIO' })
 
-        expect(failing.attempts()).toBe(2)
+        assert.equal(failing.attempts(), 2)
 
         failing.restore()
-        await expect(storage.settled('key.json')).resolves.toBeUndefined()
+        assert.equal(await storage.settled('key.json'), undefined)
 
-        expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":2}')
+        assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":2}')
       } finally {
         failing.restore()
         await storage.settled('key.json')
@@ -1209,13 +1191,13 @@ describe('HAPFileStorage', () => {
         const asked = storage.settled('key.json').then(() => settledAt.push('asked'))
         await settle()
 
-        expect(settledAt).toEqual([])
+        assert.deepEqual(settledAt, [])
 
         held.release()
         await Promise.all([first, again, asked])
 
-        expect(settledAt.sort()).toEqual(['again', 'asked'])
-        expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":1}')
+        assert.deepEqual(settledAt.sort(), ['again', 'asked'])
+        assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":1}')
       } finally {
         held.restore()
       }
@@ -1235,9 +1217,9 @@ describe('HAPFileStorage', () => {
         }
         held.release()
 
-        await expect(first).rejects.toMatchObject({ code: 'ENOENT' })
-        await expect(changed).resolves.toBeUndefined()
-        expect(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).toBe('{"a":2}')
+        await assert.rejects(first, { code: 'ENOENT' })
+        assert.equal(await changed, undefined)
+        assert.equal(fs.readFileSync(path.join(dir, 'key.json'), 'utf8'), '{"a":2}')
       } finally {
         held.restore()
       }
@@ -1256,7 +1238,7 @@ describe('HAPFileStorage', () => {
         await Promise.all([changed, back])
         await storage.idle()
 
-        expect(storedText('key.json', dir)).toBe('{"a":1}')
+        assert.equal(storedText('key.json', dir), '{"a":1}')
       } finally {
         held.restore()
       }
@@ -1264,7 +1246,7 @@ describe('HAPFileStorage', () => {
 
     it('should write nothing for a record whose state returns to the one on disk while it waits for the writer', async () => {
       await storage.setItem('key.json', { a: 1 })
-      const open = vi.spyOn(fs.promises, 'open')
+      const open = mock.method(fs.promises, 'open')
 
       try {
         await Promise.all([
@@ -1272,12 +1254,12 @@ describe('HAPFileStorage', () => {
           storage.setItem('key.json', { a: 1 }),
         ])
 
-        expect(open).not.toHaveBeenCalled()
+        assert.equal(open.mock.callCount(), 0)
       } finally {
-        open.mockRestore()
+        open.mock.restore()
       }
 
-      expect(storedText('key.json', dir)).toBe('{"a":1}')
+      assert.equal(storedText('key.json', dir), '{"a":1}')
     })
 
     it('should remove at a record\'s first write the temporary files earlier processes left for it, keeping its set-aside copy and another record\'s '
@@ -1289,48 +1271,49 @@ describe('HAPFileStorage', () => {
 
       await storage.setItem('key.json', { a: 1 })
 
-      expect(fs.readdirSync(dir).sort()).toEqual(['.key.json.corrupt-1700000000000', '.other.json.4242.tmp', 'key.json'])
+      assert.deepEqual(fs.readdirSync(dir).sort(), ['.key.json.corrupt-1700000000000', '.other.json.4242.tmp', 'key.json'])
     })
   })
 
   describe('a file which does not parse, at a background write', () => {
-    let warn: MockInstance
+    let warn: Mock<(...args: any[]) => any>
 
     beforeEach(() => {
       fs.writeFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), '{"signSk":"53CR3T-K3Y"')
       storage.initSync({ dir })
-      warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      warn = mock.method(console, 'warn', () => undefined)
     })
 
     afterEach(() => {
-      warn.mockRestore()
+      warn.mock.restore()
     })
 
     const asideCopies = (): string[] => fs.readdirSync(dir).filter(name => name.startsWith('.AccessoryInfo.AABBCCDDEEFF.json.corrupt-'))
 
     it('should be set aside before the new bytes land', async () => {
-      const rename = vi.spyOn(fs.promises, 'rename')
+      const rename = mock.method(fs.promises, 'rename')
 
       try {
         await storage.setItem('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })
 
-        expect(rename.mock.calls.map(([, to]) => path.basename(String(to)))).toEqual([
-          expect.stringMatching(/^\.AccessoryInfo\.AABBCCDDEEFF\.json\.corrupt-/),
-          'AccessoryInfo.AABBCCDDEEFF.json',
-        ])
+        const names = callArguments(rename).map(([, to]) => path.basename(String(to)))
+
+        assert.deepEqual(names, [names[0], 'AccessoryInfo.AABBCCDDEEFF.json'])
+        assert.match(names[0], /^\.AccessoryInfo\.AABBCCDDEEFF\.json\.corrupt-/)
       } finally {
-        rename.mockRestore()
+        rename.mock.restore()
       }
 
-      expect(asideCopies()).toHaveLength(1)
-      expect(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
-      expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8')).toBe('{"signSk":"new"}')
+      assert.equal(asideCopies().length, 1)
+      assert.equal(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8'), '{"signSk":"53CR3T-K3Y"')
+      assert.equal(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8'), '{"signSk":"new"}')
     })
 
     it('should keep its mark where the set-aside is refused, warning and failing that write, and be set aside by the next write first', async () => {
       const rename = fs.promises.rename.bind(fs.promises)
       let refused = 0
-      const refusing = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      const refusing = mock.method(fs.promises, 'rename')
+      refusing.mock.mockImplementation(async (from, to) => {
         if (path.basename(String(to)).includes('.corrupt-') && refused === 0) {
           refused++
           throw Object.assign(new Error(`EACCES: permission denied, rename '${String(from)}'`), { code: 'EACCES' })
@@ -1340,61 +1323,62 @@ describe('HAPFileStorage', () => {
       })
 
       try {
-        await expect(storage.setItem('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })).rejects.toMatchObject({ code: 'EACCES' })
+        await assert.rejects(storage.setItem('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' }), { code: 'EACCES' })
 
-        expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
-        expect(warn).toHaveBeenCalledOnce()
-        expect(String(warn.mock.calls[0][0])).toContain('EACCES')
+        assert.equal(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8'), '{"signSk":"53CR3T-K3Y"')
+        assert.equal(warn.mock.callCount(), 1)
+        assert.ok(warn.mock.calls[0].arguments[0].includes('EACCES'))
 
         await storage.setItem('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })
       } finally {
-        refusing.mockRestore()
+        refusing.mock.restore()
       }
 
-      expect(asideCopies()).toHaveLength(1)
-      expect(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
-      expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8')).toBe('{"signSk":"new"}')
+      assert.equal(asideCopies().length, 1)
+      assert.equal(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8'), '{"signSk":"53CR3T-K3Y"')
+      assert.equal(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8'), '{"signSk":"new"}')
     })
 
     it('should be set aside at a removal of its key', async () => {
       await storage.removeItem('AccessoryInfo.AABBCCDDEEFF.json')
 
-      expect(asideCopies()).toHaveLength(1)
-      expect(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
-      expect(fs.existsSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'))).toBe(false)
+      assert.equal(asideCopies().length, 1)
+      assert.equal(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8'), '{"signSk":"53CR3T-K3Y"')
+      assert.equal(fs.existsSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json')), false)
     })
 
     it('should keep its mark where the set-aside of setItemSync is refused, throwing from the call, and be set aside by the next write first', () => {
-      const refusing = vi.spyOn(fs, 'renameSync').mockImplementationOnce((from) => {
+      const refusing = mock.method(fs, 'renameSync')
+      refusing.mock.mockImplementationOnce((from) => {
         throw Object.assign(new Error(`EACCES: permission denied, rename '${String(from)}'`), { code: 'EACCES' })
       })
 
       try {
-        expect(() => storage.setItemSync('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })).toThrow(/EACCES/)
+        assert.throws(() => storage.setItemSync('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' }), { message: /EACCES/ })
       } finally {
-        refusing.mockRestore()
+        refusing.mock.restore()
       }
 
-      expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
+      assert.equal(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8'), '{"signSk":"53CR3T-K3Y"')
 
       storage.setItemSync('AccessoryInfo.AABBCCDDEEFF.json', { signSk: 'new' })
 
-      expect(asideCopies()).toHaveLength(1)
-      expect(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8')).toBe('{"signSk":"53CR3T-K3Y"')
-      expect(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8')).toBe('{"signSk":"new"}')
+      assert.equal(asideCopies().length, 1)
+      assert.equal(fs.readFileSync(path.join(dir, asideCopies()[0]), 'utf8'), '{"signSk":"53CR3T-K3Y"')
+      assert.equal(fs.readFileSync(path.join(dir, 'AccessoryInfo.AABBCCDDEEFF.json'), 'utf8'), '{"signSk":"new"}')
     })
   })
 
   describe('setItemSync and removeItemSync over a background write of their record', () => {
-    let warn: MockInstance
+    let warn: Mock<(...args: any[]) => any>
 
     beforeEach(() => {
       storage.initSync({ dir })
-      warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      warn = mock.method(console, 'warn', () => undefined)
     })
 
     afterEach(() => {
-      warn.mockRestore()
+      warn.mock.restore()
     })
 
     // Each released method with the record's state it leaves on disk.
@@ -1418,7 +1402,7 @@ describe('HAPFileStorage', () => {
       return [
         storedText('key.json', dir),
         temporaryFiles(dir),
-        warn.mock.calls.length,
+        warn.mock.callCount(),
       ]
     }
 
@@ -1427,57 +1411,59 @@ describe('HAPFileStorage', () => {
       await Promise.all(Array.from({ length: 8 }, () => promisify(crypto.pbkdf2)('busy', 'salt', 200000, 64, 'sha512')))
     }
 
-    it.each(released)('should leave the file on the state %s writes when it is called while the write is held between its steps', async (_, call, state) => {
-      const held = holdWrites('key.json')
+    for (const [method, call, state] of released) {
+      it(`should leave the file on the state ${method} writes when it is called while the write is held between its steps`, async () => {
+        const held = holdWrites('key.json')
 
-      try {
+        try {
+          const earlier = storage.setItem('key.json', { a: 1 })
+          await held.reached
+          call(storage)
+          held.release()
+
+          assert.equal(await earlier, undefined)
+          assert.deepEqual(await outcome(), [state, [], 0])
+        } finally {
+          held.restore()
+        }
+      })
+    }
+
+    for (const [method, call, state] of released) {
+      it(`should leave the file on the state ${method} writes when it is called with the write's rename issued behind busy file threads`, async () => {
+        const held = holdWrites('key.json')
+
+        try {
+          const earlier = storage.setItem('key.json', { a: 1 })
+          await held.reached
+
+          // the file threads are kept busy, which leaves the issued rename waiting behind them
+          const busy = keepFileThreadsBusy()
+          held.release()
+          await held.issued
+          call(storage)
+          await busy
+
+          assert.equal(await earlier, undefined)
+          assert.deepEqual(await outcome(), [state, [], 0])
+        } finally {
+          held.restore()
+        }
+      })
+    }
+
+    for (const [method, call, state] of released) {
+      it(`should leave the file on the state ${method} writes when it is called in the turn of a save of the same record`, async () => {
         const earlier = storage.setItem('key.json', { a: 1 })
-        await held.reached
         call(storage)
-        held.release()
 
-        await expect(earlier).resolves.toBeUndefined()
-        expect(await outcome()).toEqual([state, [], 0])
-      } finally {
-        held.restore()
-      }
-    })
-
-    it.each(released)('should leave the file on the state %s writes when it is called with the write\'s rename issued behind busy file threads', async (
-      _,
-      call,
-      state,
-    ) => {
-      const held = holdWrites('key.json')
-
-      try {
-        const earlier = storage.setItem('key.json', { a: 1 })
-        await held.reached
-
-        // the file threads are kept busy, which leaves the issued rename waiting behind them
-        const busy = keepFileThreadsBusy()
-        held.release()
-        await held.issued
-        call(storage)
-        await busy
-
-        await expect(earlier).resolves.toBeUndefined()
-        expect(await outcome()).toEqual([state, [], 0])
-      } finally {
-        held.restore()
-      }
-    })
-
-    it.each(released)('should leave the file on the state %s writes when it is called in the turn of a save of the same record', async (_, call, state) => {
-      const earlier = storage.setItem('key.json', { a: 1 })
-      call(storage)
-
-      // the released method took the record's waiting state as its own, which leaves nothing of the record to the writer
-      // @ts-expect-error: private access
-      expect(storage.queued.has('key.json')).toBe(false)
-      await expect(earlier).resolves.toBeUndefined()
-      expect(await outcome()).toEqual([state, [], 0])
-    })
+        // the released method took the record's waiting state as its own, which leaves nothing of the record to the writer
+        // @ts-expect-error: private access
+        assert.equal(storage.queued.has('key.json'), false)
+        assert.equal(await earlier, undefined)
+        assert.deepEqual(await outcome(), [state, [], 0])
+      })
+    }
 
     it('should hand a save it took in that save\'s turn back to the writer where setItemSync fails, which settles it with memory\'s state on disk', async () => {
       let settled = false
@@ -1486,42 +1472,45 @@ describe('HAPFileStorage', () => {
       })
 
       // the released write fails at the sync of its bytes
-      const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+      const fsyncSync = mock.method(fs, 'fsyncSync')
+      fsyncSync.mock.mockImplementationOnce(() => {
         throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
       })
 
       try {
-        expect(() => storage.setItemSync('key.json', { a: 2 })).toThrow(/EIO/)
+        assert.throws(() => storage.setItemSync('key.json', { a: 2 }), { message: /EIO/ })
       } finally {
-        fsyncSync.mockRestore()
+        fsyncSync.mock.restore()
       }
 
       await storage.idle()
 
-      expect(settled).toBe(true)
-      expect(storedText('key.json', dir)).toBe('{"a":1}')
+      assert.equal(settled, true)
+      assert.equal(storedText('key.json', dir), '{"a":1}')
     })
 
-    it.each(released)('should leave the file on the state %s writes when it is called while another record\'s write holds the writer', async (_, call, state) => {
-      const held = holdWrites('other.json')
+    for (const [method, call, state] of released) {
+      it(`should leave the file on the state ${method} writes when it is called while another record's write holds the writer`, async () => {
+        const held = holdWrites('other.json')
 
-      try {
-        const other = storage.setItem('other.json', 1)
-        await held.reached
-        const earlier = storage.setItem('key.json', { a: 1 })
-        call(storage)
+        try {
+          const other = storage.setItem('other.json', 1)
+          await held.reached
+          const earlier = storage.setItem('key.json', { a: 1 })
+          call(storage)
 
-        // the earlier save settles once the released method's own write returns, with the other record's write still held
-        await expect(earlier).resolves.toBeUndefined()
-        held.release()
+          // the earlier save settles once the released method's own write returns, with the other record's write still held
+          assert.equal(await earlier, undefined)
+          held.release()
 
-        await expect(other).resolves.toBeUndefined()
-        expect(await outcome()).toEqual([state, [], 0])
-        expect(storedText('other.json', dir)).toBe('1')
-      } finally {
-        held.restore()
-      }
-    })
+          assert.equal(await other, undefined)
+          assert.deepEqual(await outcome(), [state, [], 0])
+          assert.equal(storedText('other.json', dir), '1')
+        } finally {
+          held.restore()
+        }
+      })
+    }
 
     // The rounds of a race on the real file threads, a fresh store in each: with the threads idle, and kept busy by key derivations that a step handed to
     // them waits behind.
@@ -1543,43 +1532,47 @@ describe('HAPFileStorage', () => {
       await settle()
     }
 
-    it.each(rounds)('should leave the file the next start reads on the value setItemSync writes when it is called once a background removal of its record '
-      + 'is issued, with the file threads %s, in round %i', async (threads) => {
-      const held = holdFileSteps('key.json')
+    for (const [threads, round] of rounds) {
+      it('should leave the file the next start reads on the value setItemSync writes when it is called once a background removal of its record '
+        + `is issued, with the file threads ${threads}, in round ${round}`, async () => {
+        const held = holdFileSteps('key.json')
 
-      try {
-        storage.setItemSync('key.json', { a: 1 })
-        void storage.removeItem('key.json')
-        await callOnceIssued(held, threads)
-        await storage.idle()
+        try {
+          storage.setItemSync('key.json', { a: 1 })
+          void storage.removeItem('key.json')
+          await callOnceIssued(held, threads)
+          await storage.idle()
 
-        const next = new HAPFileStorage()
-        next.initSync({ dir })
+          const next = new HAPFileStorage()
+          next.initSync({ dir })
 
-        expect(storedText('key.json', dir)).toBe('{"a":2}')
-        expect(next.getItem('key.json')).toEqual({ a: 2 })
-      } finally {
-        held.restore()
-      }
-    })
+          assert.equal(storedText('key.json', dir), '{"a":2}')
+          assert.deepEqual(next.getItem('key.json'), { a: 2 })
+        } finally {
+          held.restore()
+        }
+      })
+    }
 
-    it.each(rounds)('should leave the file on the value setItemSync writes when it is called once a background set-aside of its record is issued, with '
-      + 'the file threads %s, in round %i', async (threads) => {
-      // the record's file does not parse, which a start reads as a file to set aside at the record's next write
-      fs.writeFileSync(path.join(dir, 'key.json'), '{"a"')
-      storage.initSync({ dir })
-      const held = holdFileSteps('key.json')
+    for (const [threads, round] of rounds) {
+      it('should leave the file on the value setItemSync writes when it is called once a background set-aside of its record is issued, with '
+        + `the file threads ${threads}, in round ${round}`, async () => {
+        // the record's file does not parse, which a start reads as a file to set aside at the record's next write
+        fs.writeFileSync(path.join(dir, 'key.json'), '{"a"')
+        storage.initSync({ dir })
+        const held = holdFileSteps('key.json')
 
-      try {
-        void storage.setItem('key.json', { a: 1 })
-        await callOnceIssued(held, threads)
-        await storage.idle()
+        try {
+          void storage.setItem('key.json', { a: 1 })
+          await callOnceIssued(held, threads)
+          await storage.idle()
 
-        expect(storedText('key.json', dir)).toBe('{"a":2}')
-      } finally {
-        held.restore()
-      }
-    })
+          assert.equal(storedText('key.json', dir), '{"a":2}')
+        } finally {
+          held.restore()
+        }
+      })
+    }
 
     it('should settle idle and a pending settlement asked over setItemSync while a background removal of its record is held only once the file holds '
       + 'memory\'s state', async () => {
@@ -1597,14 +1590,14 @@ describe('HAPFileStorage', () => {
         void storage.settled('key.json').then(() => settledOn.push(`settled ${storedText('key.json', dir)}`))
         await settle()
 
-        expect(settledOn).toEqual([])
+        assert.deepEqual(settledOn, [])
 
         held.release()
         await held.ended
         await settle()
         await storage.idle()
 
-        expect(settledOn.sort()).toEqual(['idle {"a":2}', 'settled {"a":2}'])
+        assert.deepEqual(settledOn.sort(), ['idle {"a":2}', 'settled {"a":2}'])
       } finally {
         held.restore()
       }
@@ -1621,14 +1614,15 @@ describe('HAPFileStorage', () => {
         storage.setItemSync('key.json', { a: 2 })
 
         // the later call fails at the sync of its bytes, with no save of the record waiting for it to take
-        const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+        const fsyncSync = mock.method(fs, 'fsyncSync')
+        fsyncSync.mock.mockImplementationOnce(() => {
           throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
         })
 
         try {
-          expect(() => storage.setItemSync('key.json', { a: 3 })).toThrow(/EIO/)
+          assert.throws(() => storage.setItemSync('key.json', { a: 3 }), { message: /EIO/ })
         } finally {
-          fsyncSync.mockRestore()
+          fsyncSync.mock.restore()
         }
 
         held.release()
@@ -1636,8 +1630,8 @@ describe('HAPFileStorage', () => {
         await settle()
         await storage.idle()
 
-        expect(storedText('key.json', dir)).toBe('{"a":2}')
-        expect(storage.getItem('key.json')).toEqual({ a: 2 })
+        assert.equal(storedText('key.json', dir), '{"a":2}')
+        assert.deepEqual(storage.getItem('key.json'), { a: 2 })
       } finally {
         held.restore()
       }
@@ -1663,8 +1657,8 @@ describe('HAPFileStorage', () => {
         const next = new HAPFileStorage()
         next.initSync({ dir })
 
-        expect(storedText('key.json', dir)).toBe('{"a":3}')
-        expect(next.getItem('key.json')).toEqual({ a: 3 })
+        assert.equal(storedText('key.json', dir), '{"a":3}')
+        assert.deepEqual(next.getItem('key.json'), { a: 3 })
       } finally {
         held.restore()
       }
@@ -1688,14 +1682,15 @@ describe('HAPFileStorage', () => {
         )
 
         // the later call takes the waiting save and fails at the sync of its bytes, which hands the save back to the writer
-        const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+        const fsyncSync = mock.method(fs, 'fsyncSync')
+        fsyncSync.mock.mockImplementationOnce(() => {
           throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
         })
 
         try {
-          expect(() => storage.setItemSync('key.json', { a: 4 })).toThrow(/EIO/)
+          assert.throws(() => storage.setItemSync('key.json', { a: 4 }), { message: /EIO/ })
         } finally {
-          fsyncSync.mockRestore()
+          fsyncSync.mock.restore()
         }
 
         held.release()
@@ -1703,8 +1698,8 @@ describe('HAPFileStorage', () => {
         await settle()
         await storage.idle()
 
-        expect(settledOn).toEqual(['settled {"a":3}'])
-        expect(storedText('key.json', dir)).toBe('{"a":3}')
+        assert.deepEqual(settledOn, ['settled {"a":3}'])
+        assert.equal(storedText('key.json', dir), '{"a":3}')
       } finally {
         held.restore()
       }
@@ -1718,17 +1713,18 @@ describe('HAPFileStorage', () => {
       // the writer's pass starts in a microtask and takes the removal, which then waits on the directory's creation, ahead of any step on the file
       await Promise.resolve()
       // @ts-expect-error: private access
-      expect(storage.flight?.key).toBe('key.json')
+      assert.equal(storage.flight?.key, 'key.json')
 
       // the call fails at the sync of its bytes, which leaves the file on the earlier value and abandons the removal before its step
-      const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+      const fsyncSync = mock.method(fs, 'fsyncSync')
+      fsyncSync.mock.mockImplementationOnce(() => {
         throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
       })
 
       try {
-        expect(() => storage.setItemSync('key.json', { a: 2 })).toThrow(/EIO/)
+        assert.throws(() => storage.setItemSync('key.json', { a: 2 }), { message: /EIO/ })
       } finally {
-        fsyncSync.mockRestore()
+        fsyncSync.mock.restore()
       }
 
       await storage.idle()
@@ -1736,9 +1732,9 @@ describe('HAPFileStorage', () => {
       const next = new HAPFileStorage()
       next.initSync({ dir })
 
-      expect(storedText('key.json', dir)).toBeUndefined()
-      expect(storage.getItem('key.json')).toBeUndefined()
-      expect(next.getItem('key.json')).toBeUndefined()
+      assert.equal(storedText('key.json', dir), undefined)
+      assert.equal(storage.getItem('key.json'), undefined)
+      assert.equal(next.getItem('key.json'), undefined)
     })
 
     it('should write the record from memory where a setItemSync that fails takes the record\'s place behind an ended background removal, with another '
@@ -1749,7 +1745,8 @@ describe('HAPFileStorage', () => {
       const open = fs.promises.open.bind(fs.promises)
 
       // the other record's write is held at the creation of its temporary file, which keeps the writer on that record
-      const opened = vi.spyOn(fs.promises, 'open').mockImplementation(async (file, ...args) => {
+      const opened = mock.method(fs.promises, 'open')
+      opened.mock.mockImplementation(async (file, ...args) => {
         if (path.basename(String(file)).startsWith('.other.json.')) {
           reached.resolve()
           await gate.promise
@@ -1771,35 +1768,36 @@ describe('HAPFileStorage', () => {
         await reached.promise
 
         // the abandoned removal has ended and taken the file, and the record waits behind the other record's write with no save of its own
-        expect(storedText('key.json', dir)).toBeUndefined()
+        assert.equal(storedText('key.json', dir), undefined)
 
         // the later call takes the record's place in the queue and fails at the sync of its bytes
-        const fsyncSync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+        const fsyncSync = mock.method(fs, 'fsyncSync')
+        fsyncSync.mock.mockImplementationOnce(() => {
           throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' })
         })
 
         try {
-          expect(() => storage.setItemSync('key.json', { a: 3 })).toThrow(/EIO/)
+          assert.throws(() => storage.setItemSync('key.json', { a: 3 }), { message: /EIO/ })
         } finally {
-          fsyncSync.mockRestore()
+          fsyncSync.mock.restore()
         }
 
         gate.resolve()
         await other
         await storage.idle()
 
-        expect(storedText('key.json', dir)).toBe('{"a":2}')
-        expect(storage.getItem('key.json')).toEqual({ a: 2 })
+        assert.equal(storedText('key.json', dir), '{"a":2}')
+        assert.deepEqual(storage.getItem('key.json'), { a: 2 })
       } finally {
         gate.resolve()
-        opened.mockRestore()
+        opened.mock.restore()
         held.restore()
       }
     })
   })
 
   describe('the exit', () => {
-    // The repository's root, where the child process resolves the source and tsx.
+    // The repository's root, where the child process resolves the compiled suite.
     const ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 
     /* The child's script: a store over the directory the row names, and the case the row names run in it before the child ends. A synthetic failure is
@@ -1807,7 +1805,7 @@ describe('HAPFileStorage', () => {
      */
     const SCRIPT = [
       'import fs from \'node:fs\'',
-      'import { HAPFileStorage } from \'./src/lib/model/HAPFileStorage.ts\'',
+      'import { HAPFileStorage } from \'./dist-spec/lib/model/HAPFileStorage.js\'',
       'const failure = () => Object.assign(new Error(\'EIO: a synthetic failure\'), { code: \'EIO\' })',
       'const store = new HAPFileStorage()',
       'store.initSync({ dir: process.env.STORE_DIR })',
@@ -1844,11 +1842,9 @@ describe('HAPFileStorage', () => {
       '}',
     ].join('\n')
 
-    // Runs the case in a child process of the Node line the suite runs on, its environment built from nothing but the path, tsx's cache turned off.
+    // Runs the case in a child process of the Node line the suite runs on, its environment built from nothing but the path and the case.
     async function run(name: string): Promise<{ stderr: string, stdout: string }> {
       return await promisify(execFile)(process.execPath, [
-        '--import',
-        'tsx',
         '--input-type=module',
         '-e',
         SCRIPT,
@@ -1858,7 +1854,6 @@ describe('HAPFileStorage', () => {
           PATH: process.env.PATH,
           STORE_CASE: name,
           STORE_DIR: dir,
-          TSX_DISABLE_CACHE: '1',
         },
       })
     }
@@ -1871,64 +1866,66 @@ describe('HAPFileStorage', () => {
       return next.getItem(key)
     }
 
-    it.each([
+    for (const [moment, name] of [
       ['in the save\'s own turn', 'now'],
       ['a turn after the save', 'later'],
       ['as the child ends with nothing left to run', 'end'],
-    ])('should leave the record pending at an exit %s on disk', async (_, name) => {
-      await run(name)
+    ]) {
+      it(`should leave the record pending at an exit ${moment} on disk`, { timeout: 30000 }, async () => {
+        await run(name)
 
-      expect(nextStart('key.json')).toEqual({ a: 1 })
-    }, 30000)
+        assert.deepEqual(nextStart('key.json'), { a: 1 })
+      })
+    }
 
-    it('should write at the exit a record whose background write failed before it, which the next start reads', async () => {
+    it('should write at the exit a record whose background write failed before it, which the next start reads', { timeout: 30000 }, async () => {
       const { stderr } = await run('failed')
 
-      expect(stderr).toContain('EIO')
-      expect(nextStart('key.json')).toEqual({ a: 1 })
-    }, 30000)
+      assert.ok(stderr.includes('EIO'))
+      assert.deepEqual(nextStart('key.json'), { a: 1 })
+    })
 
-    it('should leave no file for a removal pending at an exit in its own turn', async () => {
+    it('should leave no file for a removal pending at an exit in its own turn', { timeout: 30000 }, async () => {
       fs.writeFileSync(path.join(dir, 'key.json'), '{"a":0}')
 
       await run('remove')
 
-      expect(fs.existsSync(path.join(dir, 'key.json'))).toBe(false)
-    }, 30000)
+      assert.equal(fs.existsSync(path.join(dir, 'key.json')), false)
+    })
 
-    it('should remove at the next process\'s first write of the record the temporary file an earlier one left', async () => {
+    it('should remove at the next process\'s first write of the record the temporary file an earlier one left', { timeout: 30000 }, async () => {
       fs.writeFileSync(path.join(dir, '.key.json.99999.3.tmp'), '')
 
       await run('end')
 
-      expect(temporaryFiles(dir)).toEqual([])
-      expect(nextStart('key.json')).toEqual({ a: 1 })
-    }, 30000)
+      assert.deepEqual(temporaryFiles(dir), [])
+      assert.deepEqual(nextStart('key.json'), { a: 1 })
+    })
 
-    it('should warn of a record whose exit write fails and still write the next', async () => {
+    it('should warn of a record whose exit write fails and still write the next', { timeout: 30000 }, async () => {
       const { stderr } = await run('exit-fails')
 
-      expect(stderr).toContain(path.join(dir, 'first.json'))
-      expect(stderr).toContain('EIO')
-      expect(nextStart('first.json')).toBeUndefined()
-      expect(nextStart('second.json')).toBe(2)
-      expect(temporaryFiles(dir)).toEqual([])
-    }, 30000)
+      assert.ok(stderr.includes(path.join(dir, 'first.json')))
+      assert.ok(stderr.includes('EIO'))
+      assert.equal(nextStart('first.json'), undefined)
+      assert.equal(nextStart('second.json'), 2)
+      assert.deepEqual(temporaryFiles(dir), [])
+    })
 
-    it('should write nothing at an exit where nothing waits', async () => {
+    it('should write nothing at an exit where nothing waits', { timeout: 30000 }, async () => {
       fs.writeFileSync(path.join(dir, 'key.json'), '{"a":1}')
       const before = fs.statSync(path.join(dir, 'key.json')).mtimeMs
 
       const { stderr } = await run('unchanged')
 
-      expect(stderr).toBe('')
-      expect(fs.readdirSync(dir)).toEqual(['key.json'])
-      expect(fs.statSync(path.join(dir, 'key.json')).mtimeMs).toBe(before)
-    }, 30000)
+      assert.equal(stderr, '')
+      assert.deepEqual(fs.readdirSync(dir), ['key.json'])
+      assert.equal(fs.statSync(path.join(dir, 'key.json')).mtimeMs, before)
+    })
   })
 
   describe('unsupported node-persist methods', () => {
-    it.each([
+    for (const name of [
       'init',
       'key',
       'keys',
@@ -1942,11 +1939,15 @@ describe('HAPFileStorage', () => {
       'persist',
       'persistSync',
       'stopInterval',
-    ])('should fail loudly when calling %s()', (name) => {
-      storage.initSync({ dir })
-      const method = (storage as unknown as Record<string, (...args: unknown[]) => unknown>)[name]
-      expect(typeof method).toEqual('function')
-      expect(() => method()).toThrow(new RegExp(`${name}.*${IMPLEMENTED}`))
-    })
+    ]) {
+      it(`should fail loudly when calling ${name}()`, () => {
+        storage.initSync({ dir })
+        const method = (storage as unknown as Record<string, (...args: unknown[]) => unknown>)[name]
+        assert.deepEqual(typeof method, 'function')
+        assert.throws(() => method(), {
+          message: new RegExp(`${name}.*${IMPLEMENTED}`),
+        })
+      })
+    }
   })
 })

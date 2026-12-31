@@ -1,14 +1,16 @@
 import type { Buffer as NodeBuffer } from 'node:buffer'
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { KeepingSink } from '../../../../test-utils/talkbackSink.js'
 import type { TalkbackSink, Talker } from '../../StreamingOptions.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RtpHeader, RtpPacket } from 'werift'
 
+import { callArguments } from '../../../../test-utils/callArguments.js'
 import { captureDebugEvents } from '../../../../test-utils/engineDebug.js'
 import { detachedReporter } from '../../../../test-utils/reporterFixtures.js'
 import { settle } from '../../../../test-utils/settle.js'
@@ -116,7 +118,7 @@ interface Harness {
 function harness(speakerMuted: () => boolean = () => false): Harness {
   const stack = new DisposableStack()
   const sink = keepingSink()
-  const start = vi.fn((talker: Talker): TalkbackSink | undefined => sink.start(talker))
+  const start = mock.fn((talker: Talker): TalkbackSink | undefined => sink.start(talker))
   const talkback = new SessionTalkback({
     defer: release => stack.defer(release),
     ended: () => false,
@@ -176,7 +178,7 @@ function hex(opus: readonly number[]): string {
 function errorLines(): string[] {
   const lines: string[] = []
 
-  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+  mock.method(console, 'error', (...args: unknown[]) => {
     lines.push(args.map(String).join(' '))
   })
 
@@ -189,7 +191,7 @@ function summaries(events: readonly { kind: string }[]): unknown[] {
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('plainVoice', () => {
@@ -207,14 +209,16 @@ describe('plainVoice', () => {
       reader.take(send(stream, opus))
     }
 
-    expect(start).not.toHaveBeenCalled()
-    expect(sink.packets).toEqual([])
+    assert.equal(start.mock.callCount(), 0)
+    assert.deepEqual(sink.packets, [])
 
     reader.take(send(stream, speech(true, 2)))
     reader.take(send(stream, speech(true, 3)))
 
-    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sensorUUID: SENSOR_UUID }))
-    expect(written(sink.packets).map(({ opus }) => opus)).toEqual([
+    assert.deepEqual(callArguments(start).map(([{ sensorUUID }, ...rest]) => [sensorUUID, ...rest]), [
+      [SENSOR_UUID],
+    ])
+    assert.deepEqual(written(sink.packets).map(({ opus }) => opus), [
       hex(speech(true, 2)),
       hex(speech(true, 3)),
     ])
@@ -246,7 +250,7 @@ describe('plainVoice', () => {
       [5, false, 4005],
     ]
 
-    expect(written(sink.packets)).toEqual(expected.map(([name, marker, sequenceNumber]) => {
+    assert.deepEqual(written(sink.packets), expected.map(([name, marker, sequenceNumber]) => {
       const opus = (name === 0)
         ? speech(true, 0)
         : silence(name)
@@ -270,7 +274,7 @@ describe('plainVoice', () => {
       wrapping.reader.take(send(late, speech(true, name)))
     }
 
-    expect(written(wrapping.sink.packets).map(({ sequenceNumber, timestamp }) => [sequenceNumber, timestamp])).toEqual([
+    assert.deepEqual(written(wrapping.sink.packets).map(({ sequenceNumber, timestamp }) => [sequenceNumber, timestamp]), [
       [0xFFFE, TIMESTAMP_RANGE - PACKET_TICKS],
       [0xFFFF, 0],
       [0, PACKET_TICKS],
@@ -300,8 +304,8 @@ describe('plainVoice', () => {
     const overlapping = buffers.some((buffer, index) => buffers.slice(index + 1).some(other => (other.buffer === buffer.buffer)
       && (other.byteOffset < buffer.byteOffset + buffer.length) && (buffer.byteOffset < other.byteOffset + other.length)))
 
-    expect(written(sink.packets).map(({ opus }) => opus)).toEqual(read.map(({ payload }) => payload.toString('hex')))
-    expect(overlapping).toBe(false)
+    assert.deepEqual(written(sink.packets).map(({ opus }) => opus), read.map(({ payload }) => payload.toString('hex')))
+    assert.equal(overlapping, false)
   })
 
   it('reads a packet of another payload type as nothing, before the sink starts and after, its summary counting none of them', () => {
@@ -311,20 +315,21 @@ describe('plainVoice', () => {
 
     reader.take(send(stream, speech(true, 0), { payloadType: OTHER_PAYLOAD_TYPE }))
 
-    expect(start).not.toHaveBeenCalled()
+    assert.equal(start.mock.callCount(), 0)
 
     reader.take(send(stream, speech(true, 1)))
     reader.take(send(stream, speech(true, 2), { payloadType: OTHER_PAYLOAD_TYPE }))
     reader.take(send(stream, speech(true, 3)))
     stack.dispose()
 
-    expect(written(sink.packets).map(({ opus }) => opus)).toEqual([
+    const closings = summaries(events)
+
+    assert.deepEqual(written(sink.packets).map(({ opus }) => opus), [
       hex(speech(true, 1)),
       hex(speech(true, 3)),
     ])
-    expect(summaries(events)).toEqual([
-      expect.objectContaining({ kind: 'plain-voice-summary', read: 2, written: 2 }),
-    ])
+    assert.equal(closings.length, 1)
+    assert.partialDeepStrictEqual(closings[0], { kind: 'plain-voice-summary', read: 2, written: 2 })
   })
 
   it('reads no packet while the camera\'s Speaker is muted, starting nothing before talk and writing nothing in it, the talker kept, and writes the next '
@@ -336,7 +341,7 @@ describe('plainVoice', () => {
 
     reader.take(send(stream, speech(true, 0)))
 
-    expect(start).not.toHaveBeenCalled()
+    assert.equal(start.mock.callCount(), 0)
 
     muted = false
     reader.take(send(stream, speech(true, 1)))
@@ -344,22 +349,23 @@ describe('plainVoice', () => {
     reader.take(send(stream, speech(true, 2)))
     reader.take(send(stream, speech(true, 3)))
 
-    expect(start).toHaveBeenCalledOnce()
-    expect(sink.packets).toHaveLength(1)
-    expect(sink.release).not.toHaveBeenCalled()
+    assert.equal(start.mock.callCount(), 1)
+    assert.equal(sink.packets.length, 1)
+    assert.equal(sink.release.mock.callCount(), 0)
 
     muted = false
     reader.take(send(stream, speech(true, 4)))
     stack.dispose()
 
-    expect(written(sink.packets).map(({ opus }) => opus)).toEqual([
+    const closings = summaries(events)
+
+    assert.deepEqual(written(sink.packets).map(({ opus }) => opus), [
       hex(speech(true, 1)),
       hex(speech(true, 4)),
     ])
-    expect(written(sink.packets).map(({ sequenceNumber }) => sequenceNumber)).toEqual([4001, 4004])
-    expect(summaries(events)).toEqual([
-      expect.objectContaining({ kind: 'plain-voice-summary', read: 2, written: 2 }),
-    ])
+    assert.deepEqual(written(sink.packets).map(({ sequenceNumber }) => sequenceNumber), [4001, 4004])
+    assert.equal(closings.length, 1)
+    assert.partialDeepStrictEqual(closings[0], { kind: 'plain-voice-summary', read: 2, written: 2 })
   })
 
   it('follows a packet on a new SSRC in its stream\'s place, the first to say voice giving the sink its SSRC, and writes a new stream in talk under the '
@@ -372,7 +378,7 @@ describe('plainVoice', () => {
     before.reader.take(send(talking, speech(true, 1)))
     before.reader.take(send(talking, speech(true, 2)))
 
-    expect(written(before.sink.packets).map(({ sequenceNumber, ssrc }) => [ssrc, sequenceNumber])).toEqual([
+    assert.deepEqual(written(before.sink.packets).map(({ sequenceNumber, ssrc }) => [ssrc, sequenceNumber]), [
       [OTHER_SSRC, 7000],
       [OTHER_SSRC, 7001],
     ])
@@ -387,8 +393,8 @@ describe('plainVoice', () => {
     reader.take(send(second, speech(true, 3)))
     reader.take(send(second, speech(true, 5), { sequenceNumber: 7003, timestamp: 2000000 + 3 * PACKET_TICKS }))
 
-    expect(start).toHaveBeenCalledOnce()
-    expect(written(sink.packets).map(({ sequenceNumber, ssrc, timestamp }) => [ssrc, sequenceNumber, timestamp])).toEqual([
+    assert.equal(start.mock.callCount(), 1)
+    assert.deepEqual(written(sink.packets).map(({ sequenceNumber, ssrc, timestamp }) => [ssrc, sequenceNumber, timestamp]), [
       [SSRC, 100, 48000],
       [SSRC, 101, 48000 + PACKET_TICKS],
       [SSRC, 102, 2000000],
@@ -410,22 +416,20 @@ describe('plainVoice', () => {
     reader.take(send(second, silence(2)))
     reader.take(send(second, silence(4), { sequenceNumber: 7002, timestamp: 2000000 + 2 * PACKET_TICKS }))
 
-    expect(start).toHaveBeenCalledOnce()
-    expect(written(sink.packets).map(({ opus }) => opus)).toEqual([
+    assert.equal(start.mock.callCount(), 1)
+    assert.deepEqual(written(sink.packets).map(({ opus }) => opus), [
       hex(speech(true, 0)),
       hex(speech(true, 1)),
       hex(silence(2)),
       hex(silence(4)),
     ])
-    expect(written(sink.packets).map(({ sequenceNumber, ssrc }) => [ssrc, sequenceNumber])).toEqual([
+    assert.deepEqual(written(sink.packets).map(({ sequenceNumber, ssrc }) => [ssrc, sequenceNumber]), [
       [SSRC, 100],
       [SSRC, 101],
       [SSRC, 102],
       [SSRC, 104],
     ])
-    expect(events.filter(({ kind }) => kind === 'talkback-sink-started')).toEqual([
-      expect.objectContaining({ kind: 'talkback-sink-started', ssrc: SSRC }),
-    ])
+    assert.deepEqual(events.filter(({ kind }) => kind === 'talkback-sink-started').map(({ ssrc }) => ssrc), [SSRC])
   })
 
   it('declines the view\'s talker at an answer of nothing, a promise, a sink with no write and a throw, asking once, reading nothing after, and raising a '
@@ -445,63 +449,67 @@ describe('plainVoice', () => {
       const { reader, stack, start, talkback } = harness()
       const stream = page()
 
-      start.mockImplementation(answer)
+      start.mock.mockImplementation(answer)
       reader.take(send(stream, speech(true, 0)))
       reader.take(send(stream, speech(true, 1)))
       reader.take(send(stream, silence(2)))
       stack.dispose()
 
-      expect(start).toHaveBeenCalledOnce()
-      expect(talkback.closed).toBe(true)
+      assert.equal(start.mock.callCount(), 1)
+      assert.equal(talkback.closed, true)
     }
 
     await settle()
 
-    expect(summaries(events)).toEqual(answers.map(() => expect.objectContaining({ kind: 'plain-voice-summary', read: 1, written: 0 })))
-    expect(lines).toEqual([
+    const closings = summaries(events)
+    const thrown = lines[2]
+
+    assert.equal(closings.length, answers.length)
+    assert.partialDeepStrictEqual(closings, answers.map(() => ({ kind: 'plain-voice-summary', read: 1, written: 0 })))
+    assert.deepEqual(lines, [
       `MultiTierStreamingDelegate answered talkbackStarted with a promise rather than a sink, and talkback is declined for ${TALKER}.`,
       `MultiTierStreamingDelegate answered talkbackStarted with a sink that has no write function, and talkback is declined for ${TALKER}.`,
-      expect.stringContaining('MultiTierStreamingDelegate failed to start talkback: Error: The plugin failed to start talkback.'),
+      thrown,
     ])
+    assert.ok(thrown.includes('MultiTierStreamingDelegate failed to start talkback: Error: The plugin failed to start talkback.'))
   })
 
   it('raises a sink\'s first failed write at once and writes on, and states the rest in one closing line at the disposal in the talker\'s words', () => {
     const lines = errorLines()
-    const firstFailure = expect.stringContaining('TalkbackSink failed to write a packet: Error: The sink failed to write.')
+    const firstFailure = 'TalkbackSink failed to write a packet: Error: The sink failed to write.'
     const once = harness()
     const stream = page()
 
     once.reader.take(send(stream, speech(true, 0)))
-    once.sink.sink.write.mockImplementationOnce(() => {
+    once.sink.sink.write.mock.mockImplementationOnce(() => {
       throw new Error('The sink failed to write.')
     })
     once.reader.take(send(stream, speech(true, 1)))
     once.reader.take(send(stream, speech(true, 2)))
     once.stack.dispose()
 
-    expect(once.sink.sink.write).toHaveBeenCalledTimes(3)
-    expect(lines).toEqual([firstFailure])
+    assert.equal(once.sink.sink.write.mock.callCount(), 3)
+    assert.equal(lines.length, 1)
+    assert.ok(lines[0].includes(firstFailure))
 
     const always = harness()
     const failing = page()
 
     always.reader.take(send(failing, speech(true, 0)))
-    always.sink.sink.write.mockImplementation(() => {
+    always.sink.sink.write.mock.mockImplementation(() => {
       throw new Error('The sink failed to write.')
     })
     always.reader.take(send(failing, speech(true, 1)))
     always.reader.take(send(failing, speech(true, 2)))
     always.reader.take(send(failing, speech(true, 3)))
 
-    expect(lines).toEqual([firstFailure, firstFailure])
+    assert.equal(lines.length, 2)
+    assert.ok(lines.every(line => line.includes(firstFailure)))
 
     always.stack.dispose()
 
-    expect(lines).toEqual([
-      firstFailure,
-      firstFailure,
-      `TalkbackSink failed 2 more writes before ${TALKER} ended.`,
-    ])
+    assert.deepEqual(lines.slice(2), [`TalkbackSink failed 2 more writes before ${TALKER} ended.`])
+    assert.ok(lines.slice(0, 2).every(line => line.includes(firstFailure)))
   })
 
   it('ends no talkback at its disposal, its talker released by the stack\'s end alone, writing its summary once, one that read nothing among them, and '
@@ -514,22 +522,25 @@ describe('plainVoice', () => {
     alone.reader.take(send(stream, silence(1)))
     alone.reader[Symbol.dispose]()
 
-    expect(alone.sink.release).not.toHaveBeenCalled()
-    expect(alone.talkback.closed).toBe(false)
+    assert.equal(alone.sink.release.mock.callCount(), 0)
+    assert.equal(alone.talkback.closed, false)
 
     const stacked = harness()
 
     stacked.reader.take(send(page(), speech(true, 0)))
     stacked.stack.dispose()
 
-    expect(stacked.sink.release).toHaveBeenCalledOnce()
+    assert.equal(stacked.sink.release.mock.callCount(), 1)
 
     const idle = harness()
 
     idle.stack.dispose()
 
-    expect(idle.start).not.toHaveBeenCalled()
-    expect(events.filter(({ kind }) => kind === 'talkback-sink-started')).toEqual([
+    const started = events.filter(({ kind }) => kind === 'talkback-sink-started')
+    const closings = summaries(events)
+
+    assert.equal(idle.start.mock.callCount(), 0)
+    assert.deepEqual(started, [
       {
         form: 'plain',
         kind: 'talkback-sink-started',
@@ -537,9 +548,10 @@ describe('plainVoice', () => {
         sessionIdentifier: SESSION_IDENTIFIER,
         ssrc: SSRC,
       },
-      expect.objectContaining({ kind: 'talkback-sink-started', ssrc: SSRC }),
+      started[1],
     ])
-    expect(summaries(events)).toEqual([
+    assert.partialDeepStrictEqual(started[1], { kind: 'talkback-sink-started', ssrc: SSRC })
+    assert.deepEqual(closings, [
       {
         kind: 'plain-voice-summary',
         read: 2,
@@ -547,11 +559,7 @@ describe('plainVoice', () => {
         sessionIdentifier: SESSION_IDENTIFIER,
         written: 2,
       },
-      expect.objectContaining({
-        kind: 'plain-voice-summary',
-        read: 1,
-        sentence: `WebRTC session ${SESSION_IDENTIFIER} read 1 voice packet and wrote 1 of them to the talkback sink of its viewer.`,
-      }),
+      closings[1],
       {
         kind: 'plain-voice-summary',
         read: 0,
@@ -560,5 +568,10 @@ describe('plainVoice', () => {
         written: 0,
       },
     ])
+    assert.partialDeepStrictEqual(closings[1], {
+      kind: 'plain-voice-summary',
+      read: 1,
+      sentence: `WebRTC session ${SESSION_IDENTIFIER} read 1 voice packet and wrote 1 of them to the talkback sink of its viewer.`,
+    })
   })
 })

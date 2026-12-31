@@ -1,25 +1,42 @@
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 import type * as werift from 'werift'
 import type { RTCPeerConnection } from 'werift'
 
 import type { KeepingSink } from '../../../test-utils/talkbackSink.js'
-import type { LoopbackConnections } from '../../../test-utils/webRTCEngineFixtures.js'
 import type { AccessoryInformation, CameraWebRTCStreamManagement } from '../../definitions/index.js'
-import type * as packetRules from '../rtp/packetRules.js'
 import type { TierStream } from '../StreamingOptions.js'
 import type { WebRTCOffer, WebRTCOfferRequest } from '../WebRTCStreamManagement.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { H265RtpPayload } from 'werift'
 
+import { CameraController, Characteristic, Service } from '../../../index.js'
+import { callArguments } from '../../../test-utils/callArguments.js'
+import {
+  disposedOf,
+  endsOf,
+  FIRST_VIDEO_SENSOR,
+  handPublishedContext,
+  NUMBERED_ACCESSORY_UUID,
+  pendingStart,
+  scriptedTierDelegate,
+  SECOND_VIDEO_SENSOR,
+  signalOf,
+  streamsOf,
+  twoSensorCameraOptions,
+} from '../../../test-utils/cameraFixtures.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { withParameterSets, writeTierFrame } from '../../../test-utils/mp4Fixtures.js'
+import { onlyArgument } from '../../../test-utils/onlyArgument.js'
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { until } from '../../../test-utils/settle.js'
 import { openSFrameReference } from '../../../test-utils/sframeVectors.js'
+import { connections } from '../../../test-utils/shims/weriftLoader.js'
 import { keepingSink } from '../../../test-utils/talkbackSink.js'
 import { picture, realTimePause, SENSOR_UUID, ssrcsOf, STREAM_TIERS } from '../../../test-utils/webRTCEngineFixtures.js'
 import { TierBuffer } from '../buffer/CameraBuffer.js'
@@ -41,35 +58,15 @@ import { BETTER_VOICE, DEPENDABLE_VOICE } from './voice/ViewerVoice.js'
 import { WebRTCEngine } from './WebRTCEngine.js'
 import { loadWerift } from './werift.js'
 
-/* The suite's setup file imports the definitions, whose graph imports the engine's module through the camera controller, though nothing builds an engine
- * there. The engine and its loader stand evaluated before this file's mocks are in place. The module registry is reset first, which is why this file's imports
- * evaluate the engine over the mocked loader and the recorded draw.
- */
-vi.hoisted(() => vi.resetModules())
-
-// Every connection the mocked loader's class makes, the engine's and the far end's, in the order made.
-const connections = vi.hoisted((): LoopbackConnections => ({ configs: [], peers: [] }))
+// Every connection made through the stand-in for werift's loader, the engine's and the far end's, in the order made, each with its transports on 127.0.0.1.
 const { peers } = connections
-
-// The engine reaches werift through its one loader, mocked here to bind the loopback interface alone, and every socket of both ends stands on 127.0.0.1.
-vi.mock('./werift.js', async () => {
-  const { loopbackLoader } = await import('../../../test-utils/webRTCEngineFixtures.js')
-
-  return loopbackLoader(connections)
-})
-
-vi.mock('../rtp/packetRules.js', async (importOriginal) => {
-  const { recordedDraw } = await import('../../../test-utils/webRTCEngineFixtures.js')
-
-  return recordedDraw(await importOriginal<typeof packetRules>())
-})
 
 // The identifier the offer gives the RID header extension in every section, after the MID's.
 const RID_EXTENSION = 4
 
 // A session the engine offered, the far end answered and both connected over the loopback interface, with what the far end received by SSRC.
 interface Loopback {
-  readonly delegate: { readonly tierDemandStarted: Mock }
+  readonly delegate: { readonly tierDemandStarted: Mock<(...args: any[]) => any> }
   readonly engine: WebRTCEngine
   readonly far: RTCPeerConnection
   readonly near: RTCPeerConnection
@@ -84,8 +81,9 @@ interface Loopback {
   streamOf: (tierId: number) => TierStream
 }
 
-// A far end made from the mocked loader's exports, ICE-lite as Apple's relay is: the engine nominates toward it as toward a hub's view, and it takes the
-// DTLS client's part.
+// A far end made from the exports of the loader's stand-in, ICE-lite as Apple's relay is: the engine nominates toward it as toward a hub's view, and it takes the
+// DTLS client's part. It takes no STUN server, as the engine's own connection takes none: with an empty list alone werift still looks up the public server it
+// defaults to.
 async function farEnd(): Promise<RTCPeerConnection> {
   const { RTCPeerConnection: PeerConnection, RTCRtpCodecParameters, useSdesMid, useSdesRTPStreamId } = await loadWerift()
   const extensions = [
@@ -122,6 +120,8 @@ async function farEnd(): Promise<RTCPeerConnection> {
       video: extensions,
     },
     iceLite: true,
+    iceServers: [],
+    iceUseDefaultStunServer: false,
   })
 }
 
@@ -129,8 +129,8 @@ async function farEnd(): Promise<RTCPeerConnection> {
 function answerOf(far: RTCPeerConnection): string {
   const answer = far.localDescription?.sdp ?? ''
 
-  expect(answer).toContain('a=ice-lite')
-  expect(answer).toContain('a=setup:active')
+  assert.ok(answer.includes('a=ice-lite'))
+  assert.ok(answer.includes('a=setup:active'))
 
   return answer
 }
@@ -149,8 +149,8 @@ async function loopback({ answer = sdp => sdp, demands = 3, paired = true, talks
   const controller = new AbortController()
   const talkback = keepingSink()
   const delegate = {
-    talkbackStarted: vi.fn(() => talkback.sink),
-    tierDemandStarted: vi.fn(),
+    talkbackStarted: mock.fn(() => talkback.sink),
+    tierDemandStarted: mock.fn(),
   }
   const reporter = detachedReporter()
   const table = new TierTable(delegate, STREAM_TIERS, tier => new TierBuffer(tier), reporter)
@@ -163,7 +163,7 @@ async function loopback({ answer = sdp => sdp, demands = 3, paired = true, talks
     signal: controller.signal,
   }
   let engine: WebRTCEngine | undefined
-  const ended = vi.fn(async () => {
+  const ended = mock.fn(async () => {
     controller.abort()
     await engine?.endSession(offerRequest.sessionIdentifier, reporter)
   })
@@ -176,7 +176,8 @@ async function loopback({ answer = sdp => sdp, demands = 3, paired = true, talks
       : undefined,
   })
   const offer = await engine.createOffer(offerRequest)
-  const near = peers[0]
+  // The connection the offer stands on is the last one made: the engine closes a connection whose SSRCs share their low sixteen bits and builds another.
+  const near = peers[peers.length - 1]
   const far = await farEnd()
   const received = new Map<number, werift.RtpPacket[]>()
   // Each end that has reported connected, kept as it reports: a session can end at its first report, which closes the engine's end at once.
@@ -209,7 +210,7 @@ async function loopback({ answer = sdp => sdp, demands = 3, paired = true, talks
     additionalCandidates: [],
   })
   // Both ends report connected before a row sends: the far end, the DTLS client, may finish its handshake a moment after the engine's side does.
-  await until(() => (connected.size === 2) && (delegate.tierDemandStarted.mock.calls.length === demands), realTimePause)
+  await until(() => (connected.size === 2) && (delegate.tierDemandStarted.mock.callCount() === demands), realTimePause)
 
   return {
     delegate,
@@ -220,7 +221,7 @@ async function loopback({ answer = sdp => sdp, demands = 3, paired = true, talks
     offer,
     offerRequest,
     received,
-    streamOf: tierId => delegate.tierDemandStarted.mock.calls.find(([started]) => (started as TierStream).tier.id === tierId)![0] as TierStream,
+    streamOf: tierId => callArguments(delegate.tierDemandStarted).find(([started]) => (started as TierStream).tier.id === tierId)![0] as TierStream,
     talkback,
   }
 }
@@ -281,7 +282,7 @@ const videoRefused = (sdp: string): string => edited(sdp, ['0', '1', '2'])
 
 // The tiers whose demands a session started, in the order started.
 function startedTiers(delegate: Loopback['delegate']): number[] {
-  return delegate.tierDemandStarted.mock.calls.map(([started]) => (started as TierStream).tier.id)
+  return callArguments(delegate.tierDemandStarted).map(([started]) => (started as TierStream).tier.id)
 }
 
 // A stream's packets in the order sent, each read by its distance from the stream's first packet within the sequence range.
@@ -448,7 +449,7 @@ async function everyTierReceived(): Promise<EveryTierReceived> {
 }
 
 afterEach(async () => {
-  vi.restoreAllMocks()
+  mock.reset()
   connections.configs.length = 0
 
   for (const peer of peers.splice(0)) {
@@ -459,27 +460,33 @@ afterEach(async () => {
 })
 
 describe('webRTCEngine over the loopback interface', () => {
-  it('connects to an ICE-lite far end, which receives every tier\'s frames and the sound, each opening to what the plugin wrote, and no stream ID', async () => {
+  it('connects to an ICE-lite far end, which receives every tier\'s frames and the sound, each opening to what the plugin wrote, and no '
+    + 'stream ID', { timeout: 20000 }, async () => {
     const { opened, streamIdentified, written } = await everyTierReceived()
 
-    expect(opened).toEqual(written)
-    expect(streamIdentified).toEqual([])
-  }, 20000)
+    assert.deepEqual(opened, written)
+    assert.deepEqual(streamIdentified, [])
+  })
 
-  it('delivers every tier\'s frames and the sound in the order written when every stream starts at the sequence range\'s last number and wraps', async () => {
-    const draw = vi.mocked(firstSequence).mockReturnValue(SEQUENCE_RANGE - 1)
+  it('delivers every tier\'s frames and the sound in the order written when every stream starts at the sequence range\'s last number and '
+    + 'wraps', { timeout: 20000 }, async () => {
+    const draw = firstSequence as Mock<typeof firstSequence>
 
-    onTestFinished(() => {
-      draw.mockReset()
+    // One mock serves every row of this file and keeps the draws of the rows before, which would pass the check below without one of this row's own.
+    draw.mock.resetCalls()
+    draw.mock.mockImplementation(() => SEQUENCE_RANGE - 1)
+
+    afterRow(() => {
+      draw.mock.restore()
     })
 
     const { opened, written } = await everyTierReceived()
 
-    expect(draw).toHaveBeenCalled()
-    expect(opened).toEqual(written)
-  }, 20000)
+    assert.ok(draw.mock.callCount() > 0)
+    assert.deepEqual(opened, written)
+  })
 
-  it('hands the far end the best tier\'s picture and the sound each with its timestamps stepping as their one run places them', async () => {
+  it('hands the far end the best tier\'s picture and the sound each with its timestamps stepping as their one run places them', { timeout: 20000 }, async () => {
     const { end, offer, received, streamOf } = await loopback()
     const ssrcs = ssrcsOf(offer.sdpOffer)
     const stream = streamOf(1)
@@ -522,17 +529,17 @@ describe('webRTCEngine over the loopback interface', () => {
     await until(() => (received.get(ssrcs[0])?.length === 3) && (received.get(ssrcs[3])?.length === 3), realTimePause)
     await end()
 
-    expect([
+    assert.deepEqual([
       steps(ssrcs[0]),
       steps(ssrcs[3]),
-    ]).toEqual([
+    ], [
       [3000, 6000],
       [960, 1920],
     ])
-  }, 20000)
+  })
 
   it('brings the far end tier 2\'s picture again from its latest keyframe released at a PLI it sends for tier 2\'s SSRC, on timestamps above the last it '
-    + 'received', async () => {
+    + 'received', { timeout: 20000 }, async () => {
     const { end, far, offer, received, streamOf } = await loopback()
     const ssrcs = ssrcsOf(offer.sdpOffer)
     const key = Buffer.from(offer.sframeConfiguration?.key ?? Buffer.alloc(0))
@@ -572,47 +579,35 @@ describe('webRTCEngine over the loopback interface', () => {
 
     const packets = received.get(ssrcs[1])!
 
-    expect(ciphertextsOf(packets).map(ciphertext => openSFrameReference({
+    assert.deepEqual(ciphertextsOf(packets).map(ciphertext => openSFrameReference({
       ciphertext,
       sessionKey: key,
       ssrc: ssrcs[1],
       suite: 6,
       tagLength: 10,
-    }))).toEqual([frames[0], frames[1], ...frames])
-    expect(packets.slice(2).map(({ header }) => ((header.timestamp - last) >>> 0) > 0 && ((header.timestamp - last) >>> 0) < 90000)).toEqual([true, true, true])
-  }, 20000)
+    })), [frames[0], frames[1], ...frames])
+    assert.deepEqual(packets.slice(2).map(({ header }) => ((header.timestamp - last) >>> 0) > 0 && ((header.timestamp - last) >>> 0) < 90000), [true, true, true])
+  })
 
-  it('closes both transports at the session\'s end, leaving no socket open', async () => {
-    expect(sockets()).toBe(0)
+  it('closes both transports at the session\'s end, leaving no socket open', { timeout: 20000 }, async () => {
+    assert.equal(sockets(), 0)
 
     const { end, far, near } = await loopback()
 
-    expect(sockets()).toBeGreaterThan(0)
+    assert.ok(sockets() > 0)
 
     await end()
     await until(() => far.dtlsTransports[0].state === 'closed', realTimePause)
 
-    expect(near.connectionState).toBe('closed')
+    assert.equal(near.connectionState, 'closed')
 
     await far.close()
     await until(() => sockets() === 0, realTimePause)
-  }, 20000)
+  })
 
   it('serves a session on a two-sensor camera\'s second sensor from that sensor\'s tiers through the camera\'s engine, and ends it through that sensor\'s '
-    + 'service when the far end closes', async () => {
-    // The camera's graph comes through the package root, which imports the definitions first as the library's entry does, since the registry reset leaves
-    // this file's graph without them. Nothing the row runs reads storage, and that graph's own storage is never opened.
-    const { CameraController, Characteristic } = await import('../../../index.js')
-    const {
-      disposedOf,
-      endsOf,
-      handPublishedContext,
-      SECOND_VIDEO_SENSOR,
-      scriptedTierDelegate,
-      streamsOf,
-      twoSensorCameraOptions,
-    } = await import('../../../test-utils/cameraFixtures.js')
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    + 'service when the far end closes', { timeout: 20000 }, async () => {
+    const warn = mock.method(console, 'warn', () => undefined)
     const delegate = scriptedTierDelegate()
     const options = twoSensorCameraOptions()
     const camera = new CameraController({
@@ -627,7 +622,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       camera.handleControllerRemoved()
     })
 
@@ -647,7 +642,7 @@ describe('webRTCEngine over the loopback interface', () => {
     })
     const solicited = decodeWebRTCSolicitOfferResponse(await solicitOffer.handleSetRequest(solicit, connection) as string)
 
-    expect(solicited.status).toBe(WebRTCSolicitOfferStatus.SUCCESS)
+    assert.equal(solicited.status, WebRTCSolicitOfferStatus.SUCCESS)
 
     const { sdpOffer, sessionIdentifier } = solicited as Extract<typeof solicited, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>
     const far = await farEnd()
@@ -661,38 +656,29 @@ describe('webRTCEngine over the loopback interface', () => {
       sessionIdentifier,
     })
 
-    expect(decodeWebRTCSessionStatusResponse(await provideAnswer.handleSetRequest(answer, connection) as string)).toEqual({
+    assert.deepEqual(decodeWebRTCSessionStatusResponse(await provideAnswer.handleSetRequest(answer, connection) as string), {
       sessionIdentifier,
       status: WebRTCStreamingStatus.SUCCESS,
     })
 
-    await until(() => delegate.tierDemandStarted.mock.calls.length === 3, realTimePause)
+    await until(() => delegate.tierDemandStarted.mock.callCount() === 3, realTimePause)
 
-    expect(sensorsOf()).toEqual(Array.from({ length: 3 }).fill(sensorUUID))
-    expect(activeSessions()).toBe(1)
+    assert.deepEqual(sensorsOf(), Array.from({ length: 3 }).fill(sensorUUID))
+    assert.equal(activeSessions(), 1)
 
     await far.close()
     await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
 
     // Each demand of the sensor ended once, through the disposable its start registered on its own stream.
-    expect(streamsOf(delegate).map(stream => disposedOf(delegate, stream))).toEqual([1, 1, 1])
-    expect(warn).toHaveBeenCalledExactlyOnceWith(`[Camera] WebRTC session ${sessionIdentifier} had its DTLS transport closed. The session ends.`)
-  }, 20000)
+    assert.deepEqual(streamsOf(delegate).map(stream => disposedOf(delegate, stream)), [1, 1, 1])
+    assert.deepEqual(callArguments(warn), [
+      [`[Camera] WebRTC session ${sessionIdentifier} had its DTLS transport closed. The session ends.`],
+    ])
+  })
 
   it('ends a view from away whose joins wait on a pending start of its tier as the camera\'s accessory is unpublished, aborting the start\'s signal and '
-    + 'warning neither that the tier refused the session nor that the start did not settle', async () => {
-    const { CameraController, Characteristic, Service } = await import('../../../index.js')
-    const {
-      FIRST_VIDEO_SENSOR,
-      handPublishedContext,
-      NUMBERED_ACCESSORY_UUID,
-      pendingStart,
-      scriptedTierDelegate,
-      signalOf,
-      streamsOf,
-      twoSensorCameraOptions,
-    } = await import('../../../test-utils/cameraFixtures.js')
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    + 'warning neither that the tier refused the session nor that the start did not settle', { timeout: 20000 }, async () => {
+    const warn = mock.method(console, 'warn', () => undefined)
     const delegate = scriptedTierDelegate()
     // The session's first join raises video tier 1, whose start stays pending, and every join on that tier waits on it.
     const pending = pendingStart(delegate)
@@ -709,7 +695,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       pending.resolve()
       camera.handleControllerRemoved()
     })
@@ -736,7 +722,7 @@ describe('webRTCEngine over the loopback interface', () => {
       sdpAnswer: answerOf(far),
       sessionIdentifier,
     }), connection)
-    await until(() => delegate.tierDemandStarted.mock.calls.length === 3, realTimePause)
+    await until(() => delegate.tierDemandStarted.mock.callCount() === 3, realTimePause)
 
     const [waitedOn] = streamsOf(delegate)
 
@@ -750,26 +736,17 @@ describe('webRTCEngine over the loopback interface', () => {
     await until(() => activeSessions() === 0, realTimePause)
     await new Promise(resolve => setTimeout(resolve, 100))
 
-    expect([
+    assert.deepEqual([
       waitedOn.tier.id,
       activeSessions(),
       signalOf(delegate, waitedOn).aborted,
-      warn.mock.calls.filter(([line]) => ['refused WebRTC session', 'did not settle tierDemandStarted'].some(words => String(line).includes(words))),
-    ]).toEqual([1, 0, true, []])
-  }, 20000)
+      callArguments(warn).filter(([line]) => ['refused WebRTC session', 'did not settle tierDemandStarted'].some(words => String(line).includes(words))),
+    ], [1, 0, true, []])
+  })
 
   it('keeps a camera\'s view from away through the loss and return of a tier\'s stream, telling one live-view-started, Number of Active Sessions at one, '
-    + 'and one live-view-ended at its end', async () => {
-    const { CameraController, Characteristic } = await import('../../../index.js')
-    const {
-      FIRST_VIDEO_SENSOR,
-      handPublishedContext,
-      scriptedTierDelegate,
-      streamsOf,
-      twoSensorCameraOptions,
-    } = await import('../../../test-utils/cameraFixtures.js')
-
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    + 'and one live-view-ended at its end', { timeout: 20000 }, async () => {
+    mock.method(console, 'warn', () => undefined)
 
     const delegate = scriptedTierDelegate()
     const options = twoSensorCameraOptions()
@@ -785,7 +762,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       camera.handleControllerRemoved()
     })
 
@@ -814,7 +791,7 @@ describe('webRTCEngine over the loopback interface', () => {
       sdpAnswer: answerOf(far),
       sessionIdentifier,
     }), connection)
-    await until(() => delegate.tierDemandStarted.mock.calls.length === 3, realTimePause)
+    await until(() => delegate.tierDemandStarted.mock.callCount() === 3, realTimePause)
 
     // The plugin fails tier 2's stream, and the view's join asks for the tier again a second later.
     const [, lost] = streamsOf(delegate)
@@ -827,13 +804,13 @@ describe('webRTCEngine over the loopback interface', () => {
       return streamsOf(delegate, 2).length === 2
     }, realTimePause)
 
-    expect([
+    assert.deepEqual([
       lost.tier.id,
       [
         ...new Set(across),
       ],
       views,
-    ]).toEqual([
+    ], [
       2,
       [1],
       ['started away'],
@@ -842,10 +819,11 @@ describe('webRTCEngine over the loopback interface', () => {
     await far.close()
     await until(() => activeSessions() === 0, realTimePause)
 
-    expect(views).toEqual(['started away', 'ended away'])
-  }, 20000)
+    assert.deepEqual(views, ['started away', 'ended away'])
+  })
 
-  it('hands the plugin\'s sink the sealed voice the far end sends on both payload types and SSRCs no section names, as one stream in order', async () => {
+  it('hands the plugin\'s sink the sealed voice the far end sends on both payload types and SSRCs no section names, as one stream in '
+    + 'order', { timeout: 20000 }, async () => {
     const { end, engine, far, offer, offerRequest, talkback } = await loopback()
     const { RtpHeader } = await loadWerift()
     const key = Buffer.alloc(16, 0x4E)
@@ -872,10 +850,10 @@ describe('webRTCEngine over the loopback interface', () => {
     const sent = new Set<string>()
     const [transport] = far.dtlsTransports
 
-    expect([
+    assert.deepEqual([
       ...ssrcsOf(offer.sdpOffer),
       ...ssrcsOf(answerOf(far)),
-    ].filter(ssrc => streams.some(stream => stream.ssrc === ssrc))).toEqual([])
+    ].filter(ssrc => streams.some(stream => stream.ssrc === ssrc)), [])
 
     await engine.updateReceiveKeys(offerRequest.sessionIdentifier, {
       receiveKeysToAdd: [
@@ -936,20 +914,19 @@ describe('webRTCEngine over the loopback interface', () => {
       timestamp: packet.readUInt32BE(4),
     }))
 
-    expect(new Set(handed.map(({ payloadType }) => payloadType))).toEqual(new Set([STREAM_TIERS.audioStreamTiers.payloadType]))
-    expect(new Set(handed.map(({ ssrc }) => ssrc)).size).toBe(1)
-    expect(streams.map(({ ssrc }) => ssrc)).toContain(handed[0].ssrc)
-    expect(handed.slice(1).every(({ sequenceNumber }, index) => (sequenceNumber - handed[index].sequenceNumber + SEQUENCE_RANGE) % SEQUENCE_RANGE === 1))
-      .toBe(true)
-    expect(handed.every(({ opus }) => sent.has(opus))).toBe(true)
-    expect(new Set(handed.map(({ opus }) => opus)).size).toBe(handed.length)
+    assert.deepEqual(new Set(handed.map(({ payloadType }) => payloadType)), new Set([STREAM_TIERS.audioStreamTiers.payloadType]))
+    assert.equal(new Set(handed.map(({ ssrc }) => ssrc)).size, 1)
+    assert.ok(streams.map(({ ssrc }) => ssrc).includes(handed[0].ssrc))
+    assert.equal(handed.slice(1).every(({ sequenceNumber }, index) => (sequenceNumber - handed[index].sequenceNumber + SEQUENCE_RANGE) % SEQUENCE_RANGE === 1), true)
+    assert.equal(handed.every(({ opus }) => sent.has(opus)), true)
+    assert.equal(new Set(handed.map(({ opus }) => opus)).size, handed.length)
 
     // Every packet lasts its stream's step: each one handed starts where the one before it ends, a change of stream among them.
-    expect(handed.slice(1).map(({ timestamp }, index) => timestamp - handed[index].timestamp - handed[index].duration)).toEqual(handed.slice(1).map(() => 0))
-  }, 20000)
+    assert.deepEqual(handed.slice(1).map(({ timestamp }, index) => timestamp - handed[index].timestamp - handed[index].duration), handed.slice(1).map(() => 0))
+  })
 
   it('sends a plain view asked for on an unpaired connection to an ICE-lite far end, each tier\'s pictures as a cutter of the engine\'s size cuts them, '
-    + 'read back by werift\'s reader of RFC 7798 to the units written, and the sound as written, with no stream ID', async () => {
+    + 'read back by werift\'s reader of RFC 7798 to the units written, and the sound as written, with no stream ID', { timeout: 20000 }, async () => {
     const { end, offer, received, streamOf } = await loopback({ paired: false })
     const ssrcs = ssrcsOf(offer.sdpOffer)
     const written = new Map<number, Buffer[]>([
@@ -1012,17 +989,17 @@ describe('webRTCEngine over the loopback interface', () => {
     ]))
     const streamIdentified = Array.from(received.values()).flat().filter(({ header }) => header.extensions.some(({ id }) => id === RID_EXTENSION))
 
-    expect(payloads).toEqual(expected)
+    assert.deepEqual(payloads, expected)
 
     for (const ssrc of ssrcs.slice(0, 3)) {
-      expect(unitsRead(payloads.get(ssrc)!)).toEqual(Buffer.concat(written.get(ssrc)!.map(annexB)))
+      assert.deepEqual(unitsRead(payloads.get(ssrc)!), Buffer.concat(written.get(ssrc)!.map(annexB)))
     }
 
-    expect(streamIdentified).toEqual([])
-  }, 20000)
+    assert.deepEqual(streamIdentified, [])
+  })
 
   it('hands the plugin\'s sink the voice a plain view\'s far end sends on its audio section answered two-way, from its first packet that says voice on and '
-    + 'under the library\'s own header, while the far end receives the sound as written', async () => {
+    + 'under the library\'s own header, while the far end receives the sound as written', { timeout: 20000 }, async () => {
     const { delegate, end, far, near, offer, received, streamOf, talkback } = await loopback({ paired: false, talks: true })
     const { RtpHeader, RtpPacket } = await loadWerift()
     const ssrcs = ssrcsOf(offer.sdpOffer)
@@ -1041,7 +1018,7 @@ describe('webRTCEngine over the loopback interface', () => {
     ]
     const stream = streamOf(1)
 
-    expect(near.getTransceivers().at(-1)?.currentDirection).toBe('sendrecv')
+    assert.equal(near.getTransceivers().at(-1)?.currentDirection, 'sendrecv')
 
     writeTierFrame(stream, 'video', {
       data: withParameterSets(picture(300, 1)),
@@ -1074,19 +1051,16 @@ describe('webRTCEngine over the loopback interface', () => {
       ssrc: packet.readUInt32BE(8),
     }))
 
-    expect((delegate as Loopback['delegate'] & { readonly talkbackStarted: Mock }).talkbackStarted).toHaveBeenCalledOnce()
-    expect(handed.map(({ opus }) => opus)).toEqual(voice.slice(1).map(opus => Buffer.from(opus).toString('hex')))
-    expect(handed.every(({ first, ssrc }) => (first === 0x80) && (ssrc === sender.ssrc))).toBe(true)
-    expect(handed.slice(1).every(({ sequenceNumber }, index) => (sequenceNumber - handed[index].sequenceNumber + SEQUENCE_RANGE) % SEQUENCE_RANGE === 1))
-      .toBe(true)
-    expect(inSequence(received.get(ssrcs[3])!).map(({ payload }) => payload)).toEqual(sounds)
-  }, 20000)
+    assert.equal((delegate as Loopback['delegate'] & { readonly talkbackStarted: Mock<(...args: any[]) => any> }).talkbackStarted.mock.callCount(), 1)
+    assert.deepEqual(handed.map(({ opus }) => opus), voice.slice(1).map(opus => Buffer.from(opus).toString('hex')))
+    assert.equal(handed.every(({ first, ssrc }) => (first === 0x80) && (ssrc === sender.ssrc)), true)
+    assert.equal(handed.slice(1).every(({ sequenceNumber }, index) => (sequenceNumber - handed[index].sequenceNumber + SEQUENCE_RANGE) % SEQUENCE_RANGE === 1), true)
+    assert.deepEqual(inSequence(received.get(ssrcs[3])!).map(({ payload }) => payload), sounds)
+  })
 
   it('answers a solicit written through a camera\'s webrtc service on an unpaired connection with no key, connecting its answer and starting three '
-    + 'demands, and one written on a paired connection with a key', async () => {
-    const { CameraController, Characteristic } = await import('../../../index.js')
-    const { SECOND_VIDEO_SENSOR, endsOf, handPublishedContext, scriptedTierDelegate, twoSensorCameraOptions } = await import('../../../test-utils/cameraFixtures.js')
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    + 'demands, and one written on a paired connection with a key', { timeout: 20000 }, async () => {
+    const warn = mock.method(console, 'warn', () => undefined)
     const delegate = scriptedTierDelegate()
     const options = twoSensorCameraOptions()
     const camera = new CameraController({
@@ -1101,7 +1075,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       camera.handleControllerRemoved()
     })
 
@@ -1119,45 +1093,45 @@ describe('webRTCEngine over the loopback interface', () => {
 
     const plain = decodeWebRTCSolicitOfferResponse(await solicitOffer.handleSetRequest(solicit, unpaired) as string)
 
-    expect(plain.status).toBe(WebRTCSolicitOfferStatus.SUCCESS)
+    assert.equal(plain.status, WebRTCSolicitOfferStatus.SUCCESS)
 
     const { sdpOffer, sessionIdentifier, sframeConfiguration } = plain as Extract<typeof plain, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>
     const far = await farEnd()
 
-    expect(sframeConfiguration).toBeUndefined()
+    assert.equal(sframeConfiguration, undefined)
 
     await far.setRemoteDescription({ sdp: sdpOffer, type: 'offer' })
     await far.setLocalDescription(await far.createAnswer())
 
-    expect(decodeWebRTCSessionStatusResponse(await service.getCharacteristic(Characteristic.WebRTCProvideAnswer).handleSetRequest(
+    assert.deepEqual(decodeWebRTCSessionStatusResponse(await service.getCharacteristic(Characteristic.WebRTCProvideAnswer).handleSetRequest(
       encodeWebRTCProvideAnswerRequest({
         additionalCandidates: [],
         sdpAnswer: answerOf(far),
         sessionIdentifier,
       }),
       unpaired,
-    ) as string)).toEqual({
+    ) as string), {
       sessionIdentifier,
       status: WebRTCStreamingStatus.SUCCESS,
     })
 
-    await until(() => (delegate.tierDemandStarted.mock.calls.length === 3) && (far.connectionState === 'connected'), realTimePause)
+    await until(() => (delegate.tierDemandStarted.mock.callCount() === 3) && (far.connectionState === 'connected'), realTimePause)
 
-    expect(activeSessions()).toBe(1)
+    assert.equal(activeSessions(), 1)
 
     const sealed = decodeWebRTCSolicitOfferResponse(await solicitOffer.handleSetRequest(solicit, buildEmitterConnection()) as string)
 
-    expect(sealed.status).toBe(WebRTCSolicitOfferStatus.SUCCESS)
-    expect((sealed as Extract<typeof sealed, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>).sframeConfiguration?.key).toHaveLength(32)
+    assert.equal(sealed.status, WebRTCSolicitOfferStatus.SUCCESS)
+    assert.equal((sealed as Extract<typeof sealed, { status: typeof WebRTCSolicitOfferStatus.SUCCESS }>).sframeConfiguration?.key.length, 32)
 
     await far.close()
     await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
 
-    expect(warn).not.toHaveBeenCalled()
-  }, 20000)
+    assert.equal(warn.mock.callCount(), 0)
+  })
 
   it('starts a plain view on the tiers whose sections its viewer\'s answer takes alone, its far end sent tier 1\'s picture and the sound and nothing on '
-    + 'a section refused or answered inactive', async () => {
+    + 'a section refused or answered inactive', { timeout: 20000 }, async () => {
     const { delegate, end, near, offer, received, streamOf } = await loopback({
       answer: refusedAndIdle,
       demands: 1,
@@ -1166,8 +1140,8 @@ describe('webRTCEngine over the loopback interface', () => {
     const ssrcs = ssrcsOf(offer.sdpOffer)
     const stream = streamOf(1)
 
-    expect(near.getTransceivers().map(({ currentDirection }) => currentDirection)).toEqual(REFUSED_AND_IDLE_DIRECTIONS)
-    expect(startedTiers(delegate)).toEqual([1])
+    assert.deepEqual(near.getTransceivers().map(({ currentDirection }) => currentDirection), REFUSED_AND_IDLE_DIRECTIONS)
+    assert.deepEqual(startedTiers(delegate), [1])
 
     writeTierFrame(stream, 'video', {
       data: withParameterSets(picture(300, 1)),
@@ -1182,21 +1156,21 @@ describe('webRTCEngine over the loopback interface', () => {
     await new Promise(resolve => setTimeout(resolve, 100))
     await end()
 
-    expect([ssrcs[1], ssrcs[2]].map(ssrc => received.get(ssrc))).toEqual([undefined, undefined])
-  }, 20000)
+    assert.deepEqual([ssrcs[1], ssrcs[2]].map(ssrc => received.get(ssrc)), [undefined, undefined])
+  })
 
-  it('starts a paired view on every tier whatever its viewer\'s answer takes, a section refused and another answered inactive', async () => {
+  it('starts a paired view on every tier whatever its viewer\'s answer takes, a section refused and another answered inactive', { timeout: 20000 }, async () => {
     const { delegate, end, near } = await loopback({ answer: refusedAndIdle })
 
-    expect(near.getTransceivers().map(({ currentDirection }) => currentDirection)).toEqual(REFUSED_AND_IDLE_DIRECTIONS)
-    expect(startedTiers(delegate)).toEqual([1, 2, 3])
+    assert.deepEqual(near.getTransceivers().map(({ currentDirection }) => currentDirection), REFUSED_AND_IDLE_DIRECTIONS)
+    assert.deepEqual(startedTiers(delegate), [1, 2, 3])
 
     await end()
-  }, 20000)
+  })
 
   it('ends a plain view whose viewer\'s answer refuses every video section at its connected report, with one view-failed warning and no tier started',
-    async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    { timeout: 20000 }, async () => {
+      const warn = mock.method(console, 'warn', () => undefined)
       const { delegate, near, offerRequest } = await loopback({
         answer: videoRefused,
         demands: 0,
@@ -1205,23 +1179,15 @@ describe('webRTCEngine over the loopback interface', () => {
 
       await until(() => near.connectionState === 'closed', realTimePause)
 
-      expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
-      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`The viewer of WebRTC session ${offerRequest.sessionIdentifier} accepted none `
-        + 'of its video sections. The session ends.'))
-    }, 20000)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 0)
+
+      const line = onlyArgument(warn)
+      assert.ok(line.includes(`The viewer of WebRTC session ${offerRequest.sessionIdentifier} accepted none of its video sections. The session ends.`))
+    })
 
   it('serves a plain view whose answer comes through a camera\'s webrtc service on an unpaired connection other than its asker\'s, sending on past both '
-    + 'connections\' close and ending through that service at its far end\'s close', async () => {
-    const { CameraController, Characteristic } = await import('../../../index.js')
-    const {
-      endsOf,
-      handPublishedContext,
-      SECOND_VIDEO_SENSOR,
-      scriptedTierDelegate,
-      streamsOf,
-      twoSensorCameraOptions,
-    } = await import('../../../test-utils/cameraFixtures.js')
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    + 'connections\' close and ending through that service at its far end\'s close', { timeout: 20000 }, async () => {
+    const warn = mock.method(console, 'warn', () => undefined)
     const delegate = scriptedTierDelegate()
     const options = twoSensorCameraOptions()
     const camera = new CameraController({
@@ -1236,7 +1202,7 @@ describe('webRTCEngine over the loopback interface', () => {
       },
     })
 
-    onTestFinished(() => {
+    afterRow(() => {
       camera.handleControllerRemoved()
     })
 
@@ -1267,19 +1233,19 @@ describe('webRTCEngine over the loopback interface', () => {
       }
     })
 
-    expect(decodeWebRTCSessionStatusResponse(await service.getCharacteristic(Characteristic.WebRTCProvideAnswer).handleSetRequest(
+    assert.deepEqual(decodeWebRTCSessionStatusResponse(await service.getCharacteristic(Characteristic.WebRTCProvideAnswer).handleSetRequest(
       encodeWebRTCProvideAnswerRequest({
         additionalCandidates: [],
         sdpAnswer: answerOf(far),
         sessionIdentifier,
       }),
       answering,
-    ) as string)).toEqual({
+    ) as string), {
       sessionIdentifier,
       status: WebRTCStreamingStatus.SUCCESS,
     })
 
-    await until(() => (delegate.tierDemandStarted.mock.calls.length === 3) && (far.connectionState === 'connected'), realTimePause)
+    await until(() => (delegate.tierDemandStarted.mock.callCount() === 3) && (far.connectionState === 'connected'), realTimePause)
 
     asker.emit('closed')
     answering.emit('closed')
@@ -1292,11 +1258,11 @@ describe('webRTCEngine over the loopback interface', () => {
     })
     await until(() => received.length > 0, realTimePause)
 
-    expect(activeSessions()).toBe(1)
+    assert.equal(activeSessions(), 1)
 
     await far.close()
     await until(() => (endsOf(delegate) === 3) && (activeSessions() === 0), realTimePause)
 
-    expect(warn).not.toHaveBeenCalled()
-  }, 20000)
+    assert.equal(warn.mock.callCount(), 0)
+  })
 })

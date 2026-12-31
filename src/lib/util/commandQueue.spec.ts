@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
 
 import { deferred, settle } from '../../test-utils/settle.js'
 import { CommandQueue } from './commandQueue.js'
@@ -32,18 +33,18 @@ describe('commandQueue', () => {
     ]
     await settle()
 
-    expect(log).toEqual(['first started'])
+    assert.deepEqual(log, ['first started'])
 
     first.resolve('one')
     await settle()
 
-    expect(log).toEqual(['first started', 'second started'])
+    assert.deepEqual(log, ['first started', 'second started'])
 
     second.resolve('two')
     third.resolve('three')
 
-    await expect(Promise.all(results)).resolves.toEqual(['one', 'two', 'three'])
-    expect(log).toEqual(['first started', 'second started', 'third started'])
+    assert.deepEqual(await Promise.all(results), ['one', 'two', 'three'])
+    assert.deepEqual(log, ['first started', 'second started', 'third started'])
   })
 
   it('rejects only the caller whose command rejects and runs the next command', async () => {
@@ -58,14 +59,14 @@ describe('commandQueue', () => {
 
     failing.reject(failure)
 
-    await expect(failed).rejects.toBe(failure)
+    await assert.rejects(failed, (reason: unknown) => reason === failure)
     await settle()
 
-    expect(log).toEqual(['failing started', 'next started'])
+    assert.deepEqual(log, ['failing started', 'next started'])
 
     next.resolve('ran')
 
-    await expect(following).resolves.toBe('ran')
+    assert.equal(await following, 'ran')
   })
 
   it('answers each caller with its own command\'s value', async () => {
@@ -77,8 +78,8 @@ describe('commandQueue', () => {
       queue.run(async () => ({ three: 3 })),
     ])
 
-    expect(number).toBe(1)
-    expect(text).toBe('two')
-    expect(object).toEqual({ three: 3 })
+    assert.equal(number, 1)
+    assert.equal(text, 'two')
+    assert.deepEqual(object, { three: 3 })
   })
 })

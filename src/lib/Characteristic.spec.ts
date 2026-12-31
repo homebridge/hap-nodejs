@@ -7,11 +7,14 @@ import type {
 } from './Characteristic.js'
 import type { HAPConnection } from './util/eventedhttp.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
+import { beforeEach, describe, it, mock } from 'node:test'
+import util, { isDeepStrictEqual } from 'node:util'
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../test-utils/callArguments.js'
 import { buildEmitterConnection } from '../test-utils/connectionFixtures.js'
+import { waitFor } from '../test-utils/runner/waitFor.js'
 import { CharacteristicWarningType } from './Accessory.js'
 import {
   Access,
@@ -29,6 +32,12 @@ import { HAPConnectionEvent } from './util/eventedhttp.js'
 import { HapStatusError } from './util/hapStatusError.js'
 import * as uuid from './util/uuid.js'
 
+// The private methods the rows mock on a characteristic, which the class's own type lets no mock name.
+interface PrivateMethods {
+  characteristicWarning: Characteristic['characteristicWarning']
+  validateClientSuppliedValue: Characteristic['validateClientSuppliedValue']
+}
+
 function createCharacteristic(type: Formats, customUUID?: string): Characteristic {
   return new Characteristic('Test', customUUID || uuid.generate('Foo'), {
     format: type,
@@ -42,8 +51,8 @@ function createCharacteristicWithProps(props: CharacteristicProps, customUUID?: 
 
 describe('isValidPerms', () => {
   it('accepts an array in which every entry is a permission', () => {
-    expect(isValidPerms([Perms.PAIRED_READ])).toBe(true)
-    expect(isValidPerms([
+    assert.equal(isValidPerms([Perms.PAIRED_READ]), true)
+    assert.equal(isValidPerms([
       Perms.PAIRED_READ,
       Perms.PAIRED_WRITE,
       Perms.NOTIFY,
@@ -51,12 +60,12 @@ describe('isValidPerms', () => {
       Perms.TIMED_WRITE,
       Perms.HIDDEN,
       Perms.WRITE_RESPONSE,
-    ])).toBe(true)
+    ]), true)
     // the EVENTS alias shares NOTIFY's wire value and is accepted through it
-    expect(isValidPerms([Perms.EVENTS])).toBe(true)
+    assert.equal(isValidPerms([Perms.EVENTS]), true)
   })
 
-  it.each([
+  for (const { label, value } of [
     { label: 'an empty array', value: [] },
     { label: 'a bare string', value: 'pr' },
     { label: 'null', value: null },
@@ -75,37 +84,35 @@ describe('isValidPerms', () => {
         [Perms.PAIRED_READ],
       ],
     },
-  ])('rejects $label', ({ value }) => {
-    expect(isValidPerms(value)).toBe(false)
-  })
+  ]) {
+    it(`rejects ${label}`, () => {
+      assert.equal(isValidPerms(value), false)
+    })
+  }
 
   it('rejects a sparse array, whose holes would serialize to null', () => {
     const sparse: (Perms | undefined)[] = [Perms.PAIRED_READ, Perms.NOTIFY]
 
     delete sparse[0]
 
-    expect(isValidPerms(sparse)).toBe(false)
+    assert.equal(isValidPerms(sparse), false)
   })
 })
 
 describe('describePerms', () => {
   it('renders any value without throwing', () => {
-    expect(describePerms([Perms.PAIRED_READ, null])).toBe('["pr",null]')
-    expect(describePerms(undefined)).toBe('undefined')
+    assert.equal(describePerms([Perms.PAIRED_READ, null]), '["pr",null]')
+    assert.equal(describePerms(undefined), 'undefined')
 
     const cyclic: unknown[] = [Perms.NOTIFY]
     cyclic.push(cyclic)
 
-    expect(typeof describePerms(cyclic)).toBe('string')
-    expect(typeof describePerms([1n])).toBe('string')
+    assert.equal(typeof describePerms(cyclic), 'string')
+    assert.equal(typeof describePerms([1n]), 'string')
   })
 })
 
 describe('Characteristic', () => {
-  beforeEach(() => {
-    vi.resetAllMocks()
-  })
-
   describe('#setProps()', () => {
     it('should overwrite existing properties', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
@@ -116,10 +123,10 @@ describe('Characteristic', () => {
       }
       characteristic.setProps(NEW_PROPS)
 
-      expect(characteristic.props).toEqual(NEW_PROPS)
+      assert.deepEqual(characteristic.props, NEW_PROPS)
     })
 
-    it.each([
+    for (const { perms } of [
       {
         perms: [undefined, Perms.NOTIFY],
       },
@@ -137,77 +144,80 @@ describe('Characteristic', () => {
       },
       { perms: [] },
       { perms: 'pr' },
-    ])('should warn about invalid permissions $perms and keep them', ({ perms }) => {
-      const characteristic = createCharacteristic(Formats.BOOL)
-      const warnings: { type: CharacteristicWarningType, message: string }[] = []
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (type, message) => {
-        warnings.push({ type, message })
-      })
+    ]) {
+      // The title states a text as it is and an array with its brackets and quotes, which a template alone would drop.
+      it(`should warn about invalid permissions ${util.format(perms)} and keep them`, () => {
+        const characteristic = createCharacteristic(Formats.BOOL)
+        const warnings: { type: CharacteristicWarningType, message: string }[] = []
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (type, message) => {
+          warnings.push({ type, message })
+        })
 
-      characteristic.setProps({
-        perms: perms as unknown as Perms[],
-      })
+        characteristic.setProps({
+          perms: perms as unknown as Perms[],
+        })
 
-      expect(warnings).toHaveLength(1)
-      expect(warnings[0].type).toEqual(CharacteristicWarningType.ERROR_MESSAGE)
-      expect(warnings[0].message).toMatch(/contains invalid permissions/)
-      // An array the plugin declared is what the model carries, which is what the serving boundary quarantines the accessory over. A non-array
-      // becomes an empty array instead, because everything downstream indexes and iterates this - see the test below.
-      expect(characteristic.props.perms).toEqual(Array.isArray(perms)
-        ? perms
-        : [])
-    })
+        assert.equal(warnings.length, 1)
+        assert.deepEqual(warnings[0].type, CharacteristicWarningType.ERROR_MESSAGE)
+        assert.match(warnings[0].message, /contains invalid permissions/)
+        // An array the plugin declared is what the model carries, which is what the serving boundary quarantines the accessory over. A non-array
+        // becomes an empty array instead, because everything downstream indexes and iterates this - see the test below.
+        assert.deepEqual(characteristic.props.perms, Array.isArray(perms)
+          ? perms
+          : [])
+      })
+    }
 
     it('substitutes an empty array for a non-array permissions value, so the array consumers stay safe', () => {
-      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const consoleWarnSpy = mock.method(console, 'warn', () => {})
       const characteristic = createCharacteristic(Formats.BOOL)
 
       // A bare string is the dangerous shape: String.prototype.includes substring-matches, so `props.perms.includes(Perms.PAIRED_READ)`
       // would answer true and silently grant read access.
       characteristic.setProps({ perms: Perms.PAIRED_READ as unknown as Perms[] })
 
-      expect(Array.isArray(characteristic.props.perms)).toBe(true)
-      expect(characteristic.props.perms.includes(Perms.PAIRED_READ)).toBe(false)
+      assert.equal(Array.isArray(characteristic.props.perms), true)
+      assert.equal(characteristic.props.perms.includes(Perms.PAIRED_READ), false)
       // An empty array is still invalid, so the serving boundary quarantines the accessory rather than serving it with no permissions.
-      expect(isValidPerms(characteristic.props.perms)).toBe(false)
-      expect(() => characteristic.setupAdditionalAuthorization(() => true)).not.toThrow()
+      assert.equal(isValidPerms(characteristic.props.perms), false)
+      assert.doesNotThrow(() => characteristic.setupAdditionalAuthorization(() => true))
 
-      consoleWarnSpy.mockRestore()
+      consoleWarnSpy.mock.restore()
     })
 
     // Characterisation, not a regression test: the set lookup already rejected these, and the explicit `typeof` check in isValidPerms exists so
     // VALID_PERMS can be typed ReadonlySet<string> without casting the unknown entry back to a string.
     it('rejects a permissions entry that is not a string at all', () => {
-      expect(isValidPerms([Perms.NOTIFY, 1])).toBe(false)
-      expect(isValidPerms([
+      assert.equal(isValidPerms([Perms.NOTIFY, 1]), false)
+      assert.equal(isValidPerms([
         Perms.NOTIFY,
         {
           toString: () => Perms.NOTIFY,
         },
-      ])).toBe(false)
+      ]), false)
     })
 
     it('warns through the console when nothing is subscribed to the characteristic', () => {
-      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const consoleWarnSpy = mock.method(console, 'warn', () => {})
       const characteristic = createCharacteristic(Formats.BOOL)
 
       characteristic.setProps({
         perms: [null, Perms.NOTIFY] as unknown as Perms[],
       })
 
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(1)
-      expect(consoleWarnSpy.mock.calls[0][0]).toMatch(/^HAP-NodeJS WARNING: \[Test \(.*\)\] characteristic contains invalid permissions/)
+      assert.equal(consoleWarnSpy.mock.callCount(), 1)
+      assert.match(consoleWarnSpy.mock.calls[0].arguments[0], /^HAP-NodeJS WARNING: \[Test \(.*\)\] characteristic contains invalid permissions/)
       // Nothing else will report this warning, and a characteristic with no service carries no accessory or service name, so the stack that the
       // event subscribers would have received has to reach the console too - it is the only thing that points at the line responsible.
-      expect(consoleWarnSpy.mock.calls[0][0]).toMatch(/\nThrown at: (?:[^\n]*\n\S)*[^\n]*\n\s+(?:\S(?:[^\n]*\n\S)*[^\n]*\n\s+)*at /)
-      expect(characteristic.props.perms).toEqual([null, Perms.NOTIFY])
+      assert.match(consoleWarnSpy.mock.calls[0].arguments[0], /\nThrown at: (?:[^\n]*\n\S)*[^\n]*\n\s+(?:\S(?:[^\n]*\n\S)*[^\n]*\n\s+)*at /)
+      assert.deepEqual(characteristic.props.perms, [null, Perms.NOTIFY])
 
-      consoleWarnSpy.mockRestore()
+      consoleWarnSpy.mock.restore()
     })
 
     it('keeps a characteristic\'s own value out of the console when nothing is subscribed', () => {
-      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
-      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const consoleWarnSpy = mock.method(console, 'warn', () => {})
+      const consoleErrorSpy = mock.method(console, 'error', () => {})
       // A value warning quotes the value that was rejected, and on something like PasswordSetting that value is the secret itself. The console
       // fallback exists for a malformed *declaration*, which never carries one, so a value warning on an unheard characteristic still goes nowhere.
       const characteristic = createCharacteristicWithProps({
@@ -219,19 +229,19 @@ describe('Characteristic', () => {
       characteristic.updateValue('hunter2-the-actual-password')
 
       for (const spy of [consoleWarnSpy, consoleErrorSpy]) {
-        for (const call of spy.mock.calls) {
-          expect(String(call[0])).not.toContain('hunter2-the-actual-password')
+        for (const call of callArguments(spy)) {
+          assert.ok(!String(call[0]).includes('hunter2-the-actual-password'))
         }
       }
-      expect(consoleWarnSpy).not.toHaveBeenCalled()
-      expect(consoleErrorSpy).not.toHaveBeenCalled()
+      assert.equal(consoleWarnSpy.mock.callCount(), 0)
+      assert.equal(consoleErrorSpy.mock.callCount(), 0)
 
-      consoleWarnSpy.mockRestore()
-      consoleErrorSpy.mockRestore()
+      consoleWarnSpy.mock.restore()
+      consoleErrorSpy.mock.restore()
     })
 
     it('warns about permissions whose diagnostic cannot be JSON-serialized', () => {
-      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const consoleWarnSpy = mock.method(console, 'warn', () => {})
       const characteristic = createCharacteristic(Formats.BOOL)
       const cyclic: unknown[] = [Perms.NOTIFY]
       cyclic.push(cyclic)
@@ -241,14 +251,14 @@ describe('Characteristic', () => {
         perms: [1n] as unknown as Perms[],
       })
 
-      expect(consoleWarnSpy).toHaveBeenCalledTimes(2)
-      for (const call of consoleWarnSpy.mock.calls) {
-        expect(typeof call[0]).toBe('string')
-        expect(call[0]).toMatch(/contains invalid permissions/)
+      assert.equal(consoleWarnSpy.mock.callCount(), 2)
+      for (const call of callArguments(consoleWarnSpy)) {
+        assert.equal(typeof call[0], 'string')
+        assert.match(call[0], /contains invalid permissions/)
       }
-      expect(characteristic.props.perms).toEqual([1n])
+      assert.deepEqual(characteristic.props.perms, [1n])
 
-      consoleWarnSpy.mockRestore()
+      consoleWarnSpy.mock.restore()
     })
 
     it('should fail when setting invalid value range', () => {
@@ -259,10 +269,10 @@ describe('Characteristic', () => {
         maxValue: max,
       })
 
-      expect(() => setProps(-256, -512)).toThrow(Error)
-      expect(() => setProps(0, -3)).toThrow(Error)
-      expect(() => setProps(6, 0)).toThrow(Error)
-      expect(() => setProps(678, 234)).toThrow(Error)
+      assert.throws(() => setProps(-256, -512), Error)
+      assert.throws(() => setProps(0, -3), Error)
+      assert.throws(() => setProps(6, 0), Error)
+      assert.throws(() => setProps(678, 234), Error)
 
       // should allow setting equal values
       setProps(0, 0)
@@ -277,37 +287,37 @@ describe('Characteristic', () => {
         maxValue: 255,
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         minValue: 700,
         maxValue: 1000,
       })
 
-      expect(characteristic.props.minValue).toEqual(0) // min for UINT8
-      expect(characteristic.props.maxValue).toEqual(255) // max for UINT8
-      expect(mock).toHaveBeenCalledTimes(2)
+      assert.deepEqual(characteristic.props.minValue, 0) // min for UINT8
+      assert.deepEqual(characteristic.props.maxValue, 255) // max for UINT8
+      assert.equal(warningMock.mock.callCount(), 2)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         minValue: -1000,
         maxValue: -500,
       })
 
-      expect(characteristic.props.minValue).toEqual(0) // min for UINT8
-      expect(characteristic.props.maxValue).toEqual(255) // max for UINT8
-      expect(mock).toHaveBeenCalledTimes(2)
+      assert.deepEqual(characteristic.props.minValue, 0) // min for UINT8
+      assert.deepEqual(characteristic.props.maxValue, 255) // max for UINT8
+      assert.equal(warningMock.mock.callCount(), 2)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         minValue: 10,
         maxValue: 1000,
       })
 
-      expect(characteristic.props.minValue).toEqual(10)
-      expect(characteristic.props.maxValue).toEqual(255) // max for UINT8
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.props.minValue, 10)
+      assert.deepEqual(characteristic.props.maxValue, 255) // max for UINT8
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
     it('should reject update to minValue and maxValue when minValue is greater than maxValue', () => {
@@ -316,15 +326,15 @@ describe('Characteristic', () => {
         perms: [Perms.NOTIFY, Perms.PAIRED_READ],
       })
 
-      expect(() => {
+      assert.throws(() => {
         characteristic.setProps({
           minValue: 1000,
           maxValue: 500,
         })
-      }).toThrow()
+      })
 
-      expect(characteristic.props.minValue).toBeUndefined()
-      expect(characteristic.props.maxValue).toBeUndefined()
+      assert.equal(characteristic.props.minValue, undefined)
+      assert.equal(characteristic.props.maxValue, undefined)
     })
 
     it('should accept update to minValue and maxValue when they are in range for format type', () => {
@@ -335,27 +345,27 @@ describe('Characteristic', () => {
         maxValue: 255,
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         minValue: 10,
         maxValue: 240,
       })
 
-      expect(characteristic.props.minValue).toEqual(10)
-      expect(characteristic.props.maxValue).toEqual(240)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.props.minValue, 10)
+      assert.deepEqual(characteristic.props.maxValue, 240)
+      assert.equal(warningMock.mock.callCount(), 0)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         minValue: -2147483648,
         maxValue: 2147483647,
       })
 
-      expect(characteristic.props.minValue).toEqual(-2147483648)
-      expect(characteristic.props.maxValue).toEqual(2147483647)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.props.minValue, -2147483648)
+      assert.deepEqual(characteristic.props.maxValue, 2147483647)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
 
     it('should reject non-finite numbers for minValue and maxValue for numeric characteristics', () => {
@@ -364,25 +374,27 @@ describe('Characteristic', () => {
         perms: [Perms.NOTIFY, Perms.PAIRED_READ],
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         minValue: Number.NEGATIVE_INFINITY,
       })
 
-      expect(characteristic.props.minValue).toEqual(undefined)
-      expect(mock).toHaveBeenCalledTimes(1)
-      expect(mock).toHaveBeenCalledWith(expect.stringContaining('Property \'minValue\' must be a finite number'), expect.anything())
+      assert.deepEqual(characteristic.props.minValue, undefined)
+      assert.equal(warningMock.mock.callCount(), 1)
+      assert.ok(callArguments(warningMock).some(([message, type, ...rest]) => message.includes('Property \'minValue\' must be a finite number')
+        && type !== undefined && type !== null && rest.length === 0))
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         maxValue: Number.POSITIVE_INFINITY,
       })
 
-      expect(characteristic.props.maxValue).toEqual(undefined)
-      expect(mock).toHaveBeenCalledTimes(1)
-      expect(mock).toHaveBeenCalledWith(expect.stringContaining('Property \'maxValue\' must be a finite number'), expect.anything())
+      assert.deepEqual(characteristic.props.maxValue, undefined)
+      assert.equal(warningMock.mock.callCount(), 1)
+      assert.ok(callArguments(warningMock).some(([message, type, ...rest]) => message.includes('Property \'maxValue\' must be a finite number')
+        && type !== undefined && type !== null && rest.length === 0))
     })
 
     it('should reject NaN numbers for minValue and maxValue for numeric characteristics', () => {
@@ -391,59 +403,62 @@ describe('Characteristic', () => {
         perms: [Perms.NOTIFY, Perms.PAIRED_READ],
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         minValue: NaN,
       })
 
-      expect(characteristic.props.minValue).toEqual(undefined)
-      expect(mock).toHaveBeenCalledTimes(1)
-      expect(mock).toHaveBeenCalledWith(expect.stringContaining('Property \'minValue\' must be a finite number'), expect.anything())
+      assert.deepEqual(characteristic.props.minValue, undefined)
+      assert.equal(warningMock.mock.callCount(), 1)
+      assert.ok(callArguments(warningMock).some(([message, type, ...rest]) => message.includes('Property \'minValue\' must be a finite number')
+        && type !== undefined && type !== null && rest.length === 0))
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setProps({
         maxValue: NaN,
       })
 
-      expect(characteristic.props.maxValue).toEqual(undefined)
-      expect(mock).toHaveBeenCalledTimes(1)
-      expect(mock).toHaveBeenCalledWith(expect.stringContaining('Property \'maxValue\' must be a finite number'), expect.anything())
+      assert.deepEqual(characteristic.props.maxValue, undefined)
+      assert.equal(warningMock.mock.callCount(), 1)
+      assert.ok(callArguments(warningMock).some(([message, type, ...rest]) => message.includes('Property \'maxValue\' must be a finite number')
+        && type !== undefined && type !== null && rest.length === 0))
     })
 
-    it.each([
+    for (const format of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'numeric values of format %p should be corrected on setProps call with min/max restrictions', (format) => {
+    ]) {
+      it('numeric values of format %p should be corrected on setProps call with min/max restrictions', () => {
         const characteristic = createCharacteristicWithProps({
           format,
           perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const changedMock = vi.fn()
+        const changedMock = mock.fn()
         characteristic.on(CharacteristicEventTypes.CHANGE, changedMock)
-        const warningMock = vi.spyOn(characteristic, 'characteristicWarning')
+        const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-        const expectNoChange = () => {
-          expect(changedMock).toHaveBeenCalledTimes(0)
-          expect(warningMock).toHaveBeenCalledTimes(0)
+        const assertNoChange = () => {
+          assert.equal(changedMock.mock.callCount(), 0)
+          assert.equal(warningMock.mock.callCount(), 0)
         }
 
-        const expectChange = () => {
-          expect(changedMock).toHaveBeenCalledTimes(1)
-          expect(warningMock).toHaveBeenCalledTimes(1)
-          expect(warningMock).toHaveBeenCalledWith(expect.anything(), CharacteristicWarningType.DEBUG_MESSAGE)
+        const assertChange = () => {
+          assert.equal(changedMock.mock.callCount(), 1)
+          assert.equal(warningMock.mock.callCount(), 1)
+          assert.ok(callArguments(warningMock).some(([message, type, ...rest]) => message !== undefined && message !== null
+            && type === CharacteristicWarningType.DEBUG_MESSAGE && rest.length === 0))
         }
 
         const reset = () => {
-          changedMock.mockReset()
-          warningMock.mockReset()
+          changedMock.mock.resetCalls()
+          warningMock.mock.resetCalls()
         }
 
         reset()
@@ -454,7 +469,7 @@ describe('Characteristic', () => {
         })
 
         // a value of null must not be corrected!
-        expectNoChange()
+        assertNoChange()
 
         characteristic.setValue(0)
 
@@ -465,8 +480,8 @@ describe('Characteristic', () => {
         })
 
         // value should be corrected to 10. If changing the min/max value bounds, users should change the value first!
-        expectChange()
-        expect(characteristic.value).toEqual(10)
+        assertChange()
+        assert.deepEqual(characteristic.value, 10)
 
         reset()
         characteristic.setProps({
@@ -475,7 +490,7 @@ describe('Characteristic', () => {
         })
 
         // unsetting min/max value restriction must not make a difference
-        expectNoChange()
+        assertNoChange()
 
         reset()
         characteristic.setProps({
@@ -483,8 +498,8 @@ describe('Characteristic', () => {
         })
 
         // value should be corrected to 20
-        expectChange()
-        expect(characteristic.value).toEqual(20)
+        assertChange()
+        assert.deepEqual(characteristic.value, 20)
 
         reset()
         characteristic.setProps({
@@ -492,7 +507,7 @@ describe('Characteristic', () => {
         })
 
         // unsetting min/max value restriction must not make a difference
-        expectNoChange()
+        assertNoChange()
 
         reset()
         characteristic.setProps({
@@ -500,9 +515,10 @@ describe('Characteristic', () => {
         })
 
         // value should be corrected to the first valid value
-        expectChange()
-        expect(characteristic.value).toBe(1)
+        assertChange()
+        assert.equal(characteristic.value, 1)
       })
+    }
 
     it('string values should be corrected on setProps call with length restrictions', () => {
       const characteristic = createCharacteristicWithProps({
@@ -510,24 +526,25 @@ describe('Characteristic', () => {
         perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const changedMock = vi.fn()
+      const changedMock = mock.fn()
       characteristic.on(CharacteristicEventTypes.CHANGE, changedMock)
-      const warningMock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      const expectNoChange = () => {
-        expect(changedMock).toHaveBeenCalledTimes(0)
-        expect(warningMock).toHaveBeenCalledTimes(0)
+      const assertNoChange = () => {
+        assert.equal(changedMock.mock.callCount(), 0)
+        assert.equal(warningMock.mock.callCount(), 0)
       }
 
-      const expectChange = () => {
-        expect(changedMock).toHaveBeenCalledTimes(1)
-        expect(warningMock).toHaveBeenCalledTimes(1)
-        expect(warningMock).toHaveBeenCalledWith(expect.anything(), CharacteristicWarningType.DEBUG_MESSAGE)
+      const assertChange = () => {
+        assert.equal(changedMock.mock.callCount(), 1)
+        assert.equal(warningMock.mock.callCount(), 1)
+        assert.ok(callArguments(warningMock).some(([message, type, ...rest]) => message !== undefined && message !== null
+          && type === CharacteristicWarningType.DEBUG_MESSAGE && rest.length === 0))
       }
 
       const reset = () => {
-        changedMock.mockReset()
-        warningMock.mockReset()
+        changedMock.mock.resetCalls()
+        warningMock.mock.resetCalls()
       }
 
       reset()
@@ -535,8 +552,8 @@ describe('Characteristic', () => {
         maxLen: 256,
       })
 
-      expectNoChange()
-      expect(characteristic.value).toBeNull()
+      assertNoChange()
+      assert.equal(characteristic.value, null)
 
       characteristic.setValue('Hello World')
 
@@ -545,15 +562,15 @@ describe('Characteristic', () => {
         maxLen: 5,
       })
 
-      expectChange()
-      expect(characteristic.value).toBe('Hello') // TODO string length cutting should happen on read only?
+      assertChange()
+      assert.equal(characteristic.value, 'Hello') // TODO string length cutting should happen on read only?
 
       reset()
       characteristic.setProps({
         maxLen: null,
       })
 
-      expectNoChange()
+      assertNoChange()
     })
 
     it('should not cut an over-long string in the middle of an emoji', () => {
@@ -562,16 +579,16 @@ describe('Characteristic', () => {
         perms: [Perms.NOTIFY, Perms.PAIRED_READ],
         maxLen: 5,
       })
-      const warningMock = vi.spyOn(characteristic, 'characteristicWarning').mockImplementation(() => {})
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning', () => {})
 
       // the emoji takes two UTF-16 code units, the 5th and the 6th: half of it would be an invalid character
       characteristic.updateValue('Hall🔥 light')
-      expect(characteristic.value).toBe('Hall')
-      expect(warningMock).toHaveBeenCalledTimes(1)
+      assert.equal(characteristic.value, 'Hall')
+      assert.equal(warningMock.mock.callCount(), 1)
 
       // a cut between two characters stays where it is
       characteristic.updateValue('Hello🔥')
-      expect(characteristic.value).toBe('Hello')
+      assert.equal(characteristic.value, 'Hello')
     })
 
     it('setProps call should not remove error state', () => {
@@ -580,23 +597,23 @@ describe('Characteristic', () => {
         perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const changedMock = vi.fn()
+      const changedMock = mock.fn()
       characteristic.on(CharacteristicEventTypes.CHANGE, changedMock)
-      const warningMock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       characteristic.setValue('Hello World')
       characteristic.updateValue(new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE))
 
-      changedMock.mockReset()
-      warningMock.mockReset()
+      changedMock.mock.resetCalls()
+      warningMock.mock.resetCalls()
 
       characteristic.setProps({
         maxLen: 5,
       })
 
-      expect(changedMock).toHaveBeenCalledTimes(0)
-      expect(warningMock).toHaveBeenCalledTimes(0)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(changedMock.mock.callCount(), 0)
+      assert.equal(warningMock.mock.callCount(), 0)
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
     })
 
     it('setProps should not try to correct value if impossible', () => {
@@ -605,63 +622,63 @@ describe('Characteristic', () => {
         perms: [Perms.NOTIFY, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const changedMock = vi.fn()
+      const changedMock = mock.fn()
       characteristic.on(CharacteristicEventTypes.CHANGE, changedMock)
-      const warningMock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       characteristic.setValue('Hello World')
 
-      changedMock.mockReset()
-      warningMock.mockReset()
+      changedMock.mock.resetCalls()
+      warningMock.mock.resetCalls()
 
       characteristic.setProps({
         format: Formats.INT,
       })
 
-      expect(changedMock).toHaveBeenCalledTimes(0)
-      expect(warningMock).toHaveBeenCalledTimes(0)
-      expect(characteristic.value).toEqual('Hello World')
+      assert.equal(changedMock.mock.callCount(), 0)
+      assert.equal(warningMock.mock.callCount(), 0)
+      assert.deepEqual(characteristic.value, 'Hello World')
       // when changing the format, users must change the value after changing setProps!
     })
 
     it('setProps must not emit a change event for event-type characteristics: ProgrammableSwitchEvent', () => {
       const switchEvent = new Characteristic.ProgrammableSwitchEvent()
 
-      const changedMock = vi.fn()
+      const changedMock = mock.fn()
       switchEvent.on(CharacteristicEventTypes.CHANGE, changedMock)
-      const warningMock = vi.spyOn(switchEvent, 'characteristicWarning')
+      const warningMock = mock.method(switchEvent as unknown as PrivateMethods, 'characteristicWarning')
 
       switchEvent.updateValue(Characteristic.ProgrammableSwitchEvent.DOUBLE_PRESS)
-      changedMock.mockReset()
-      warningMock.mockReset()
+      changedMock.mock.resetCalls()
+      warningMock.mock.resetCalls()
 
       switchEvent.setProps({
         validValues: [0, 2],
       })
 
-      expect(changedMock).toHaveBeenCalledTimes(0)
-      expect(warningMock).toHaveBeenCalledTimes(0)
-      expect(switchEvent.value).toEqual(1)
+      assert.equal(changedMock.mock.callCount(), 0)
+      assert.equal(warningMock.mock.callCount(), 0)
+      assert.deepEqual(switchEvent.value, 1)
     })
 
     it('setProps must not emit a change event for event-type characteristics: ButtonEvent', () => {
       const buttonEvent = new Characteristic.ButtonEvent()
 
-      const changedMock = vi.fn()
+      const changedMock = mock.fn()
       buttonEvent.on(CharacteristicEventTypes.CHANGE, changedMock)
-      const warningMock = vi.spyOn(buttonEvent, 'characteristicWarning')
+      const warningMock = mock.method(buttonEvent as unknown as PrivateMethods, 'characteristicWarning')
 
       buttonEvent.updateValue('0000') // some empty tlv
-      changedMock.mockReset()
-      warningMock.mockReset()
+      changedMock.mock.resetCalls()
+      warningMock.mock.resetCalls()
 
       // we actually don't modify anything
       buttonEvent.setProps({
       })
 
-      expect(changedMock).toHaveBeenCalledTimes(0)
-      expect(warningMock).toHaveBeenCalledTimes(0)
-      expect(buttonEvent.value).toEqual('0000')
+      assert.equal(changedMock.mock.callCount(), 0)
+      assert.equal(warningMock.mock.callCount(), 0)
+      assert.deepEqual(buttonEvent.value, '0000')
     })
   })
 
@@ -673,7 +690,7 @@ describe('Characteristic', () => {
       // @ts-expect-error: the property is read-only
       characteristic.props.minStep = 5
 
-      expect(characteristic.props.minStep).toBe(5)
+      assert.equal(characteristic.props.minStep, 5)
     })
 
     it('lands where it changes a list', () => {
@@ -682,7 +699,7 @@ describe('Characteristic', () => {
       // @ts-expect-error: the list is read-only
       characteristic.props.perms.push(Perms.NOTIFY)
 
-      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.NOTIFY])
+      assert.deepEqual(characteristic.props.perms, [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.NOTIFY])
     })
 
     it('lands where it assigns a list', () => {
@@ -691,7 +708,7 @@ describe('Characteristic', () => {
       // @ts-expect-error: the property is read-only
       characteristic.props.perms = [Perms.NOTIFY]
 
-      expect(characteristic.props.perms).toEqual([Perms.NOTIFY])
+      assert.deepEqual(characteristic.props.perms, [Perms.NOTIFY])
     })
   })
 
@@ -706,26 +723,28 @@ describe('Characteristic', () => {
       return warnings
     }
 
-    it.each([
+    for (const { perms, described } of [
       { perms: 'pr', described: '"pr"' },
       { perms: 'aa', described: '"aa"' },
       { perms: undefined, described: 'undefined' },
-    ])('reports $described assigned to the permissions once as a declaration, sets up the handler and leaves an empty array', ({ perms, described }) => {
-      const characteristic = createCharacteristic(Formats.BOOL)
-      const warnings = warningsOf(characteristic)
-      const handler = vi.fn(() => true)
-      ;(characteristic.props as { perms: unknown }).perms = perms
+    ]) {
+      it(`reports ${described} assigned to the permissions once as a declaration, sets up the handler and leaves an empty array`, () => {
+        const characteristic = createCharacteristic(Formats.BOOL)
+        const warnings = warningsOf(characteristic)
+        const handler = mock.fn(() => true)
+        ;(characteristic.props as { perms: unknown }).perms = perms
 
-      characteristic.setupAdditionalAuthorization(handler)
+        characteristic.setupAdditionalAuthorization(handler)
 
-      expect(warnings).toEqual([
-        [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${described}`, true],
-      ])
-      expect(characteristic.additionalAuthorizationHandler).toBe(handler)
-      expect(characteristic.props.perms).toEqual([])
-    })
+        assert.deepEqual(warnings, [
+          [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${described}`, true],
+        ])
+        assert.equal(characteristic.additionalAuthorizationHandler, handler)
+        assert.deepEqual(characteristic.props.perms, [])
+      })
+    }
 
-    it.each([
+    for (const { label, declare, left } of [
       {
         label: 'the empty array setProps leaves',
         declare: (characteristic: Characteristic) => characteristic.setProps({ perms: 'pr' as unknown as Perms[] }),
@@ -751,21 +770,23 @@ describe('Characteristic', () => {
         }),
         left: [null, Perms.NOTIFY],
       },
-    ])('adds nothing to $label, reports it and sets up the handler', ({ declare, left }) => {
-      const characteristic = createCharacteristic(Formats.BOOL)
-      const warnings = warningsOf(characteristic)
-      const handler = vi.fn(() => true)
-      declare(characteristic)
-      warnings.length = 0
+    ]) {
+      it(`adds nothing to ${label}, reports it and sets up the handler`, () => {
+        const characteristic = createCharacteristic(Formats.BOOL)
+        const warnings = warningsOf(characteristic)
+        const handler = mock.fn(() => true)
+        declare(characteristic)
+        warnings.length = 0
 
-      characteristic.setupAdditionalAuthorization(handler)
+        characteristic.setupAdditionalAuthorization(handler)
 
-      expect(characteristic.additionalAuthorizationHandler).toBe(handler)
-      expect(characteristic.props.perms).toEqual(left)
-      expect(warnings).toEqual([
-        [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${JSON.stringify(left)}`, true],
-      ])
-    })
+        assert.equal(characteristic.additionalAuthorizationHandler, handler)
+        assert.deepEqual(characteristic.props.perms, left)
+        assert.deepEqual(warnings, [
+          [CharacteristicWarningType.ERROR_MESSAGE, `characteristic contains invalid permissions: ${JSON.stringify(left)}`, true],
+        ])
+      })
+    }
 
     it('adds the permission once to valid permissions and reports nothing', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
@@ -774,8 +795,8 @@ describe('Characteristic', () => {
       characteristic.setupAdditionalAuthorization(() => true)
       characteristic.setupAdditionalAuthorization(() => true)
 
-      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
-      expect(warnings).toEqual([])
+      assert.deepEqual(characteristic.props.perms, [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
+      assert.deepEqual(warnings, [])
     })
 
     it('adds nothing to declared permissions which hold the permission', () => {
@@ -786,7 +807,7 @@ describe('Characteristic', () => {
 
       characteristic.setupAdditionalAuthorization(() => true)
 
-      expect(characteristic.props.perms).toEqual([Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
+      assert.deepEqual(characteristic.props.perms, [Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
     })
 
     it('leaves the list a characteristic was given, and another characteristic given the same one, without the permission', () => {
@@ -796,9 +817,9 @@ describe('Characteristic', () => {
 
       characteristic.setupAdditionalAuthorization(() => true)
 
-      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
-      expect(other.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE])
-      expect(perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE])
+      assert.deepEqual(characteristic.props.perms, [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
+      assert.deepEqual(other.props.perms, [Perms.PAIRED_READ, Perms.PAIRED_WRITE])
+      assert.deepEqual(perms, [Perms.PAIRED_READ, Perms.PAIRED_WRITE])
     })
 
     it('adds the permission where the list the characteristic was given is frozen, and sets up the handler', () => {
@@ -806,12 +827,12 @@ describe('Characteristic', () => {
         format: Formats.BOOL,
         perms: Object.freeze([Perms.PAIRED_READ, Perms.PAIRED_WRITE]),
       })
-      const handler = vi.fn(() => true)
+      const handler = mock.fn(() => true)
 
       characteristic.setupAdditionalAuthorization(handler)
 
-      expect(characteristic.props.perms).toEqual([Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
-      expect(characteristic.additionalAuthorizationHandler).toBe(handler)
+      assert.deepEqual(characteristic.props.perms, [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.ADDITIONAL_AUTHORIZATION])
+      assert.equal(characteristic.additionalAuthorizationHandler, handler)
     })
   })
 
@@ -825,7 +846,7 @@ describe('Characteristic', () => {
       })
 
       const result = Array.from(characteristic.validValuesIterator())
-      expect(result).toEqual([2, 3, 4, 5])
+      assert.deepEqual(result, [2, 3, 4, 5])
     })
 
     it ('should iterate over min/max value definition with minStep defined', () => {
@@ -838,7 +859,7 @@ describe('Characteristic', () => {
       })
 
       const result = Array.from(characteristic.validValuesIterator())
-      expect(result).toEqual([2, 4, 6, 8, 10])
+      assert.deepEqual(result, [2, 4, 6, 8, 10])
     })
 
     it('should iterate over a decimal minStep and end exactly on the maximum', () => {
@@ -851,7 +872,7 @@ describe('Characteristic', () => {
       })
 
       const result = Array.from(characteristic.validValuesIterator())
-      expect(result).toEqual([
+      assert.deepEqual(result, [
         0,
         0.1,
         0.2,
@@ -866,60 +887,66 @@ describe('Characteristic', () => {
       ])
     })
 
-    it.each([0, -1, Number.NaN])('should come to an end when the props carry a minStep of %d', (minStep) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.FLOAT,
-        perms: [Perms.PAIRED_READ],
-        minValue: 0,
-        maxValue: 3,
-        minStep,
-      })
+    for (const minStep of [0, -1, Number.NaN]) {
+      it(`should come to an end when the props carry a minStep of ${minStep}`, () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.FLOAT,
+          perms: [Perms.PAIRED_READ],
+          minValue: 0,
+          maxValue: 3,
+          minStep,
+        })
 
-      const result: number[] = []
-      for (const value of characteristic.validValuesIterator()) {
-        result.push(value)
-        if (result.length > 10) {
-          break // it never ended before
+        const result: number[] = []
+        for (const value of characteristic.validValuesIterator()) {
+          result.push(value)
+          if (result.length > 10) {
+            break // it never ended before
+          }
         }
-      }
-      expect(result).toEqual([0, 1, 2, 3])
-    })
-
-    it.each([0, -1, Number.NaN, '2'])('should warn about and ignore a minStep of %j in setProps', (minStep) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.FLOAT,
-        perms: [Perms.PAIRED_READ],
-        minValue: 0,
-        maxValue: 3,
-        minStep: 0.5,
+        assert.deepEqual(result, [0, 1, 2, 3])
       })
-      const warning = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+    }
 
-      characteristic.setProps({ minStep: minStep as number })
+    for (const minStep of [0, -1, Number.NaN, '2']) {
+      it(`should warn about and ignore a minStep of ${JSON.stringify(minStep)} in setProps`, () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.FLOAT,
+          perms: [Perms.PAIRED_READ],
+          minValue: 0,
+          maxValue: 3,
+          minStep: 0.5,
+        })
+        const warning = mock.fn()
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
-      expect(characteristic.props.minStep).toBe(0.5)
-      expect(warning).toHaveBeenCalledTimes(1)
-      expect(warning.mock.calls[0][1]).toContain('`minStep` must be a number above 0')
-    })
+        characteristic.setProps({ minStep: minStep as number })
 
-    it.each([0.5, 1.5])('should warn about and not publish a minStep of %d for an integer format', (minStep) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.UINT8,
-        perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
-        minValue: 0,
-        maxValue: 100,
+        assert.equal(characteristic.props.minStep, 0.5)
+        assert.equal(warning.mock.callCount(), 1)
+        assert.ok(warning.mock.calls[0].arguments[1].includes('`minStep` must be a number above 0'))
       })
-      const warning = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+    }
 
-      characteristic.setProps({ minStep })
+    for (const minStep of [0.5, 1.5]) {
+      it(`should warn about and not publish a minStep of ${minStep} for an integer format`, () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.UINT8,
+          perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
+          minValue: 0,
+          maxValue: 100,
+        })
+        const warning = mock.fn()
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
-      // a published step of 0.5 lets the Home app write 21.5, which the integer format refuses
-      expect(characteristic.props.minStep).toBeUndefined()
-      expect(warning).toHaveBeenCalledTimes(1)
-      expect(warning.mock.calls[0][1]).toContain('must be a whole number')
-    })
+        characteristic.setProps({ minStep })
+
+        // a published step of 0.5 lets the Home app write 21.5, which the integer format refuses
+        assert.equal(characteristic.props.minStep, undefined)
+        assert.equal(warning.mock.callCount(), 1)
+        assert.ok(warning.mock.calls[0].arguments[1].includes('must be a whole number'))
+      })
+    }
 
     it ('should iterate over validValues array definition', () => {
       const validValues = [1, 3, 4, 5, 8]
@@ -930,7 +957,7 @@ describe('Characteristic', () => {
       })
 
       const result = Array.from(characteristic.validValuesIterator())
-      expect(result).toEqual(validValues)
+      assert.deepEqual(result, validValues)
     })
 
     it ('should iterate over validValueRanges definition', () => {
@@ -941,14 +968,14 @@ describe('Characteristic', () => {
       })
 
       const result = Array.from(characteristic.validValuesIterator())
-      expect(result).toEqual([2, 3, 4, 5])
+      assert.deepEqual(result, [2, 3, 4, 5])
     })
 
     it('should iterate over UINT8 definition', () => {
       const characteristic = createCharacteristic(Formats.UINT8)
 
       const result = Array.from(characteristic.validValuesIterator())
-      expect(result).toEqual(Array.from(new Uint8Array(256).map((_value, i) => i)))
+      assert.deepEqual(result, Array.from(new Uint8Array(256).map((_value, i) => i)))
     })
 
     // we could do the same for UINT16, UINT32 and UINT64 but i think thats kind of pointless and takes to long
@@ -957,49 +984,49 @@ describe('Characteristic', () => {
   describe('#subscribe()', () => {
     it('correctly adds a single subscription', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
-      const subscribeSpy = vi.fn()
+      const subscribeSpy = mock.fn()
       characteristic.on(CharacteristicEventTypes.SUBSCRIBE, subscribeSpy)
       characteristic.subscribe()
 
-      expect(subscribeSpy).toHaveBeenCalledTimes(1)
+      assert.equal(subscribeSpy.mock.callCount(), 1)
       // @ts-expect-error: private access
-      expect(characteristic.subscriptions).toEqual(1)
+      assert.deepEqual(characteristic.subscriptions, 1)
     })
 
     it('correctly adds multiple subscriptions', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
-      const subscribeSpy = vi.fn()
+      const subscribeSpy = mock.fn()
       characteristic.on(CharacteristicEventTypes.SUBSCRIBE, subscribeSpy)
       characteristic.subscribe()
       characteristic.subscribe()
       characteristic.subscribe()
 
-      expect(subscribeSpy).toHaveBeenCalledTimes(1)
+      assert.equal(subscribeSpy.mock.callCount(), 1)
       // @ts-expect-error: private access
-      expect(characteristic.subscriptions).toEqual(3)
+      assert.deepEqual(characteristic.subscriptions, 3)
     })
   })
 
   describe('#unsubscribe()', () => {
     it('correctly removes a single subscription', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
-      const subscribeSpy = vi.fn()
-      const unsubscribeSpy = vi.fn()
+      const subscribeSpy = mock.fn()
+      const unsubscribeSpy = mock.fn()
       characteristic.on(CharacteristicEventTypes.SUBSCRIBE, subscribeSpy)
       characteristic.on(CharacteristicEventTypes.UNSUBSCRIBE, unsubscribeSpy)
       characteristic.subscribe()
       characteristic.unsubscribe()
 
-      expect(subscribeSpy).toHaveBeenCalledTimes(1)
-      expect(unsubscribeSpy).toHaveBeenCalledTimes(1)
+      assert.equal(subscribeSpy.mock.callCount(), 1)
+      assert.equal(unsubscribeSpy.mock.callCount(), 1)
       // @ts-expect-error: private access
-      expect(characteristic.subscriptions).toEqual(0)
+      assert.deepEqual(characteristic.subscriptions, 0)
     })
 
     it('correctly removes multiple subscriptions', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
-      const subscribeSpy = vi.fn()
-      const unsubscribeSpy = vi.fn()
+      const subscribeSpy = mock.fn()
+      const unsubscribeSpy = mock.fn()
       characteristic.on(CharacteristicEventTypes.SUBSCRIBE, subscribeSpy)
       characteristic.on(CharacteristicEventTypes.UNSUBSCRIBE, unsubscribeSpy)
       characteristic.subscribe()
@@ -1009,10 +1036,10 @@ describe('Characteristic', () => {
       characteristic.unsubscribe()
       characteristic.unsubscribe()
 
-      expect(subscribeSpy).toHaveBeenCalledTimes(1)
-      expect(unsubscribeSpy).toHaveBeenCalledTimes(1)
+      assert.equal(subscribeSpy.mock.callCount(), 1)
+      assert.equal(unsubscribeSpy.mock.callCount(), 1)
       // @ts-expect-error: private access
-      expect(characteristic.subscriptions).toEqual(0)
+      assert.deepEqual(characteristic.subscriptions, 0)
     })
   })
 
@@ -1021,8 +1048,8 @@ describe('Characteristic', () => {
       const characteristic = createCharacteristic(Formats.BOOL, Characteristic.ProgrammableSwitchEvent.UUID)
 
       characteristic.handleGetRequest().then(() => {
-        expect(characteristic.statusCode).toEqual(HAPStatus.SUCCESS)
-        expect(characteristic.value).toEqual(null)
+        assert.deepEqual(characteristic.statusCode, HAPStatus.SUCCESS)
+        assert.deepEqual(characteristic.value, null)
         callback()
       })
     }))
@@ -1031,8 +1058,8 @@ describe('Characteristic', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
 
       characteristic.handleGetRequest().then(() => {
-        expect(characteristic.statusCode).toEqual(HAPStatus.SUCCESS)
-        expect(characteristic.value).toEqual(null)
+        assert.deepEqual(characteristic.statusCode, HAPStatus.SUCCESS)
+        assert.deepEqual(characteristic.value, null)
         callback()
       })
     }))
@@ -1048,21 +1075,22 @@ describe('Characteristic', () => {
         perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+      const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
       // set initial known good value
       characteristic.setValue(1)
 
       // this should throw an error
-      await expect(characteristic.handleSetRequest(undefined as unknown as boolean, null as unknown as undefined))
-        .rejects
-        .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      await assert.rejects(
+        characteristic.handleSetRequest(undefined as unknown as boolean, null as unknown as undefined),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+      )
 
       // the existing valid value should remain
-      expect(characteristic.value).toEqual(1)
+      assert.deepEqual(characteristic.value, 1)
 
       // ensure validator was actually called
-      expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
+      assert.equal(validateClientSuppliedValueMock.mock.callCount(), 1)
     })
 
     it('rejects invalid values for the boolean format type', async () => {
@@ -1074,49 +1102,47 @@ describe('Characteristic', () => {
         perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+      const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
       // set initial known good value
       characteristic.setValue(true)
 
       // numbers other than 1 or 0 should throw an error
-      await expect(characteristic.handleSetRequest(20, null as unknown as undefined))
-        .rejects
-        .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      await assert.rejects(
+        characteristic.handleSetRequest(20, null as unknown as undefined),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+      )
 
       // strings should throw an error
-      await expect(characteristic.handleSetRequest('true', null as unknown as undefined))
-        .rejects
-        .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      await assert.rejects(
+        characteristic.handleSetRequest('true', null as unknown as undefined),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+      )
 
       // the existing valid value should remain
-      expect(characteristic.value).toEqual(true)
+      assert.deepEqual(characteristic.value, true)
 
       // 0 should set the value to false
-      await expect(characteristic.handleSetRequest(0, null as unknown as undefined))
-        .resolves
-        .toEqual(undefined)
-      expect(characteristic.value).toEqual(false)
+      assert.deepEqual(await characteristic.handleSetRequest(0, null as unknown as undefined), undefined)
+      assert.deepEqual(characteristic.value, false)
 
       // 1 should set the value to true
-      await expect(characteristic.handleSetRequest(1, null as unknown as undefined))
-        .resolves
-        .toEqual(undefined)
-      expect(characteristic.value).toEqual(true)
+      assert.deepEqual(await characteristic.handleSetRequest(1, null as unknown as undefined), undefined)
+      assert.deepEqual(characteristic.value, true)
 
       // ensure validator was actually called
-      expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(4)
+      assert.equal(validateClientSuppliedValueMock.mock.callCount(), 4)
     })
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'boolean types sent for %p types should be transformed from false to 0', async (intType) => {
+    ]) {
+      it('boolean types sent for %p types should be transformed from false to 0', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1125,24 +1151,25 @@ describe('Characteristic', () => {
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         await characteristic.handleSetRequest(false, null as unknown as undefined)
-        expect(characteristic.value).toEqual(0)
+        assert.deepEqual(characteristic.value, 0)
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'boolean types sent for %p types should be transformed from true to 1', async (intType) => {
+    ]) {
+      it('boolean types sent for %p types should be transformed from true to 1', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1151,24 +1178,25 @@ describe('Characteristic', () => {
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         await characteristic.handleSetRequest(true, null as unknown as undefined)
-        expect(characteristic.value).toEqual(1)
+        assert.deepEqual(characteristic.value, 1)
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'rejects string values sent for %p types sent from client', async (intType) => {
+    ]) {
+      it('rejects string values sent for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1177,32 +1205,34 @@ describe('Characteristic', () => {
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         // set initial known good value
         characteristic.setValue(1)
 
         // this should throw an error
-        await expect(characteristic.handleSetRequest('what is this!', null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest('what is this!', null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // the existing valid value should remain
-        expect(characteristic.value).toEqual(1)
+        assert.deepEqual(characteristic.value, 1)
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure maxValue is not exceeded for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure maxValue is not exceeded for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1211,45 +1241,46 @@ describe('Characteristic', () => {
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         // set initial known good value
         characteristic.setValue(1)
 
         // this should throw an error
-        await expect(characteristic.handleSetRequest(100, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(100, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // this should throw an error
-        await expect(characteristic.handleSetRequest(-100, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(-100, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // value should revert to
-        expect(characteristic.value).toEqual(1)
+        assert.deepEqual(characteristic.value, 1)
 
         // this should pass
-        await expect(characteristic.handleSetRequest(0, null as unknown as undefined))
-          .resolves
-          .toEqual(undefined)
+        assert.deepEqual(await characteristic.handleSetRequest(0, null as unknown as undefined), undefined)
 
         // value should now be 3
-        expect(characteristic.value).toEqual(0)
+        assert.deepEqual(characteristic.value, 0)
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 3)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure NaN is rejected for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure NaN is rejected for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1,
@@ -1258,63 +1289,67 @@ describe('Characteristic', () => {
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         // set initial known good value
         characteristic.setValue(1)
 
         // this should throw an error
-        await expect(characteristic.handleSetRequest(NaN, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(NaN, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // value should revert to
-        expect(characteristic.value).toEqual(1)
+        assert.deepEqual(characteristic.value, 1)
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure non-finite values are rejected for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure non-finite values are rejected for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         // set initial known good value
         characteristic.setValue(1)
 
         // this should throw an error
-        await expect(characteristic.handleSetRequest(Infinity, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(Infinity, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // value should revert to
-        expect(characteristic.value).toEqual(1)
+        assert.deepEqual(characteristic.value, 1)
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 1)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure value is rejected if outside valid values for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure value is rejected if outside valid values for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 10,
@@ -1324,40 +1359,40 @@ describe('Characteristic', () => {
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         // set initial known good value
         characteristic.setValue(1)
 
         // this should throw an error
-        await expect(characteristic.handleSetRequest(6, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(6, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // value should revert to
-        expect(characteristic.value).toEqual(1)
+        assert.deepEqual(characteristic.value, 1)
 
         // this should pass
-        await expect(characteristic.handleSetRequest(3, null as unknown as undefined))
-          .resolves
-          .toEqual(undefined)
+        assert.deepEqual(await characteristic.handleSetRequest(3, null as unknown as undefined), undefined)
 
         // value should now be 3
-        expect(characteristic.value).toEqual(3)
+        assert.deepEqual(characteristic.value, 3)
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(2)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 2)
       })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'ensure value is rejected if outside valid value ranges for %p types sent from client', async (intType) => {
+    ]) {
+      it('ensure value is rejected if outside valid value ranges for %p types sent from client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           maxValue: 1000,
@@ -1367,72 +1402,74 @@ describe('Characteristic', () => {
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         // set initial known good value
         characteristic.setValue(50)
 
         // this should throw an error
-        await expect(characteristic.handleSetRequest(100, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(100, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // this should throw an error
-        await expect(characteristic.handleSetRequest(20, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(20, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // value should still be 50
-        expect(characteristic.value).toEqual(50)
+        assert.deepEqual(characteristic.value, 50)
 
         // this should pass
-        await expect(characteristic.handleSetRequest(52, null as unknown as undefined))
-          .resolves
-          .toEqual(undefined)
+        assert.deepEqual(await characteristic.handleSetRequest(52, null as unknown as undefined), undefined)
 
         // value should now be 52
-        expect(characteristic.value).toEqual(52)
+        assert.deepEqual(characteristic.value, 52)
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 3)
       })
+    }
 
-    it.each([Formats.STRING, Formats.TLV8, Formats.DATA])(
-      'rejects non-string values for the %p format type from the client', async (stringType) => {
+    for (const stringType of [Formats.STRING, Formats.TLV8, Formats.DATA]) {
+      it('rejects non-string values for the %p format type from the client', async () => {
         const characteristic = createCharacteristicWithProps({
           format: stringType,
           perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
         })
 
-        const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+        const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
         // set initial known good value
         characteristic.setValue('some string')
 
         // numbers should throw an error
-        await expect(characteristic.handleSetRequest(1234, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(1234, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // booleans should throw an error
-        await expect(characteristic.handleSetRequest(false, null as unknown as undefined))
-          .rejects
-          .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(
+          characteristic.handleSetRequest(false, null as unknown as undefined),
+          (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+        )
 
         // the existing valid value should remain
-        expect(characteristic.value).toEqual('some string')
+        assert.deepEqual(characteristic.value, 'some string')
 
         // strings should pass
-        await expect(characteristic.handleSetRequest('some other test string', null as unknown as undefined))
-          .resolves
-          .toEqual(undefined)
+        assert.deepEqual(await characteristic.handleSetRequest('some other test string', null as unknown as undefined), undefined)
 
         // value should now be updated
-        expect(characteristic.value).toEqual('some other test string')
+        assert.deepEqual(characteristic.value, 'some other test string')
 
         // ensure validator was actually called
-        expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(3)
+        assert.equal(validateClientSuppliedValueMock.mock.callCount(), 3)
       })
+    }
 
     it('should accept Formats.FLOAT with precision provided by client', async () => {
       const characteristic = createCharacteristicWithProps({
@@ -1440,24 +1477,22 @@ describe('Characteristic', () => {
         perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+      const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
       // set initial known good value
       characteristic.setValue(0.0005)
 
       // the existing valid value should remain
-      expect(characteristic.value).toEqual(0.0005)
+      assert.deepEqual(characteristic.value, 0.0005)
 
       // should allow float
-      await expect(characteristic.handleSetRequest(0.0001005, null as unknown as undefined))
-        .resolves
-        .toEqual(undefined)
+      assert.deepEqual(await characteristic.handleSetRequest(0.0001005, null as unknown as undefined), undefined)
 
       // value should now be updated
-      expect(characteristic.value).toEqual(0.0001005)
+      assert.deepEqual(characteristic.value, 0.0001005)
 
       // ensure validator was actually called
-      expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
+      assert.equal(validateClientSuppliedValueMock.mock.callCount(), 1)
     })
 
     it('should accept negative floats in range for Formats.FLOAT provided by the client', async () => {
@@ -1468,18 +1503,16 @@ describe('Characteristic', () => {
         maxValue: 1000,
       })
 
-      const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+      const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
       // should allow negative float
-      await expect(characteristic.handleSetRequest(-0.013, null as unknown as undefined))
-        .resolves
-        .toEqual(undefined)
+      assert.deepEqual(await characteristic.handleSetRequest(-0.013, null as unknown as undefined), undefined)
 
       // value should now be updated
-      expect(characteristic.value).toEqual(-0.013)
+      assert.deepEqual(characteristic.value, -0.013)
 
       // ensure validator was actually called
-      expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(1)
+      assert.equal(validateClientSuppliedValueMock.mock.callCount(), 1)
     })
 
     it('rejects string values exceeding the max length from the client', async () => {
@@ -1489,29 +1522,28 @@ describe('Characteristic', () => {
         perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+      const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
       // set initial known good value
       characteristic.setValue('abcde')
 
       // should reject strings that are to long
-      await expect(characteristic.handleSetRequest('this is to long', null as unknown as undefined))
-        .rejects
-        .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      await assert.rejects(
+        characteristic.handleSetRequest('this is to long', null as unknown as undefined),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+      )
 
       // the existing valid value should remain
-      expect(characteristic.value).toEqual('abcde')
+      assert.deepEqual(characteristic.value, 'abcde')
 
       // strings should pass
-      await expect(characteristic.handleSetRequest('abc', null as unknown as undefined))
-        .resolves
-        .toEqual(undefined)
+      assert.deepEqual(await characteristic.handleSetRequest('abc', null as unknown as undefined), undefined)
 
       // value should now be updated
-      expect(characteristic.value).toEqual('abc')
+      assert.deepEqual(characteristic.value, 'abc')
 
       // ensure validator was actually called
-      expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(2)
+      assert.equal(validateClientSuppliedValueMock.mock.callCount(), 2)
     })
 
     it('rejects data values exceeding the max length from the client', async () => {
@@ -1521,46 +1553,45 @@ describe('Characteristic', () => {
         perms: [Perms.EVENTS, Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const validateClientSuppliedValueMock = vi.spyOn(characteristic, 'validateClientSuppliedValue')
+      const validateClientSuppliedValueMock = mock.method(characteristic as unknown as PrivateMethods, 'validateClientSuppliedValue')
 
       // set initial known good value
       characteristic.setValue('abcde')
 
       // should reject strings that are to long
-      await expect(characteristic.handleSetRequest('this is to long', null as unknown as undefined))
-        .rejects
-        .toEqual(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      await assert.rejects(
+        characteristic.handleSetRequest('this is to long', null as unknown as undefined),
+        (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.INVALID_VALUE_IN_REQUEST),
+      )
 
       // the existing valid value should remain
-      expect(characteristic.value).toEqual('abcde')
+      assert.deepEqual(characteristic.value, 'abcde')
 
       // strings should pass
-      await expect(characteristic.handleSetRequest('abc', null as unknown as undefined))
-        .resolves
-        .toEqual(undefined)
+      assert.deepEqual(await characteristic.handleSetRequest('abc', null as unknown as undefined), undefined)
 
       // value should now be updated
-      expect(characteristic.value).toEqual('abc')
+      assert.deepEqual(characteristic.value, 'abc')
 
       // ensure validator was actually called
-      expect(validateClientSuppliedValueMock).toHaveBeenCalledTimes(2)
+      assert.equal(validateClientSuppliedValueMock.mock.callCount(), 2)
     })
   })
 
   it('should word the warning about a too short Model without the warning type, and pass the type on', () => {
     const characteristic = new Characteristic.Model()
     characteristic.updateValue('Model 1')
-    const warning = vi.fn()
+    const warning = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
 
     // @ts-expect-error: private access
     characteristic.validateUserInput('X', CharacteristicWarningType.ERROR_MESSAGE)
 
-    expect(warning).toHaveBeenCalledTimes(1)
-    const [type, message] = warning.mock.calls[0]
-    expect(type).toEqual(CharacteristicWarningType.ERROR_MESSAGE)
-    expect(message).toMatch(/ignoring new value$/)
-    expect(message).not.toContain('[Model]')
+    assert.equal(warning.mock.callCount(), 1)
+    const [type, message] = warning.mock.calls[0].arguments
+    assert.deepEqual(type, CharacteristicWarningType.ERROR_MESSAGE)
+    assert.match(message, /ignoring new value$/)
+    assert.ok(!message.includes('[Model]'))
   })
 
   it('should not share its props with the characteristic it was replaced by', () => {
@@ -1577,10 +1608,10 @@ describe('Characteristic', () => {
     ;(replacement.props.perms as Perms[]).push(Perms.PAIRED_WRITE)
     ;(replacement.props.validValues as number[]).push(4)
 
-    expect(replacement.props.maxValue).toBe(5)
-    expect(original.props.maxValue).toBe(100)
-    expect(original.props.perms).toEqual([Perms.PAIRED_READ, Perms.NOTIFY])
-    expect(original.props.validValues).toEqual([1, 2, 3])
+    assert.equal(replacement.props.maxValue, 5)
+    assert.equal(original.props.maxValue, 100)
+    assert.deepEqual(original.props.perms, [Perms.PAIRED_READ, Perms.NOTIFY])
+    assert.deepEqual(original.props.validValues, [1, 2, 3])
   })
 
   it('should leave the object passed to setProps unchanged', () => {
@@ -1589,26 +1620,28 @@ describe('Characteristic', () => {
 
     characteristic.setProps(props)
 
-    expect(props).toEqual({ maxLen: 999, minValue: -5 })
-    expect(characteristic.props.maxLen).toBe(256)
-    expect(characteristic.props.minValue).toBeUndefined()
+    assert.deepEqual(props, { maxLen: 999, minValue: -5 })
+    assert.equal(characteristic.props.maxLen, 256)
+    assert.equal(characteristic.props.minValue, undefined)
   })
 
   describe('a string characteristic which is given no string', () => {
-    it.each([undefined, {}, true])('should stay empty, and not hold the text of %j, when it had no value', (value) => {
-      const characteristic = new Characteristic('Text', uuid.generate('text without a value'), {
-        format: Formats.STRING,
-        perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+    for (const value of [undefined, {}, true]) {
+      it(`should stay empty, and not hold the text of ${JSON.stringify(value)}, when it had no value`, () => {
+        const characteristic = new Characteristic('Text', uuid.generate('text without a value'), {
+          format: Formats.STRING,
+          perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+        })
+        characteristic.value = null
+        const warning = mock.fn()
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+        characteristic.updateValue(value as unknown as string)
+
+        assert.equal(characteristic.value, '')
+        assert.equal(warning.mock.callCount(), 1)
       })
-      characteristic.value = null
-      const warning = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
-
-      characteristic.updateValue(value as unknown as string)
-
-      expect(characteristic.value).toBe('')
-      expect(warning).toHaveBeenCalledTimes(1)
-    })
+    }
 
     it('should keep its value when it had one', () => {
       const characteristic = createCharacteristic(Formats.STRING)
@@ -1616,40 +1649,42 @@ describe('Characteristic', () => {
 
       characteristic.updateValue(undefined as unknown as string)
 
-      expect(characteristic.value).toBe('Living Room')
+      assert.equal(characteristic.value, 'Living Room')
     })
   })
 
   describe('client writes of a number which is not whole', () => {
-    it.each([
+    for (const format of [
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
       Formats.INT,
-    ])('should be refused for the format %s', async (format) => {
-      const characteristic = createCharacteristic(format)
-      const handler = vi.fn()
-      characteristic.onSet(handler)
+    ]) {
+      it(`should be refused for the format ${format}`, async () => {
+        const characteristic = createCharacteristic(format)
+        const handler = mock.fn()
+        characteristic.onSet(handler)
 
-      await expect(characteristic.handleSetRequest(1.5, {} as HAPConnection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(handler).not.toHaveBeenCalled()
+        await assert.rejects(characteristic.handleSetRequest(1.5, {} as HAPConnection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+        assert.equal(handler.mock.callCount(), 0)
 
-      await characteristic.handleSetRequest(2, {} as HAPConnection)
-      expect(handler).toHaveBeenCalledTimes(1)
-    })
+        await characteristic.handleSetRequest(2, {} as HAPConnection)
+        assert.equal(handler.mock.callCount(), 1)
+      })
+    }
 
     it('should be accepted for the format float', async () => {
       const characteristic = createCharacteristic(Formats.FLOAT)
 
       await characteristic.handleSetRequest(1.5, {} as HAPConnection)
 
-      expect(characteristic.value).toBe(1.5)
+      assert.equal(characteristic.value, 1.5)
     })
   })
 
   describe('#validateUserInput()', () => {
-    it.each([
+    for (const [minValue, maxValue, minStep] of [
       [0, 0.3, 0.1],
       [0, 0.6, 0.1],
       [0, 0.7, 0.1],
@@ -1658,22 +1693,24 @@ describe('Characteristic', () => {
       [10, 38, 0.1],
       [0.5, 2.3, 0.3],
       [0, 100, 1],
-    ])('should accept the maximum of a float characteristic with min %d, max %d and step %d', (minValue, maxValue, minStep) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.FLOAT,
-        perms: [Perms.PAIRED_READ, Perms.NOTIFY],
-        minValue,
-        maxValue,
-        minStep,
+    ]) {
+      it(`should accept the maximum of a float characteristic with min ${minValue}, max ${maxValue} and step ${minStep}`, () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.FLOAT,
+          perms: [Perms.PAIRED_READ, Perms.NOTIFY],
+          minValue,
+          maxValue,
+          minStep,
+        })
+        const warning = mock.fn()
+        characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
+
+        characteristic.updateValue(maxValue)
+
+        assert.equal(characteristic.value, maxValue)
+        assert.equal(warning.mock.callCount(), 0)
       })
-      const warning = vi.fn()
-      characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
-
-      characteristic.updateValue(maxValue)
-
-      expect(characteristic.value).toBe(maxValue)
-      expect(warning).not.toHaveBeenCalled()
-    })
+    }
 
     it('should still cut a float maximum down to the last whole step below it', () => {
       const characteristic = createCharacteristicWithProps({
@@ -1686,14 +1723,14 @@ describe('Characteristic', () => {
 
       characteristic.updateValue(25)
 
-      expect(characteristic.value).toBe(24)
+      assert.equal(characteristic.value, 24)
     })
 
     it('should validate an integer property', () => {
       const VALUE = 1024
       const characteristic = createCharacteristic(Formats.INT)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a float property', () => {
@@ -1705,63 +1742,63 @@ describe('Characteristic', () => {
         perms: [Perms.NOTIFY],
       })
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a UINT8 property', () => {
       const VALUE = 10
       const characteristic = createCharacteristic(Formats.UINT8)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a UINT16 property', () => {
       const VALUE = 10
       const characteristic = createCharacteristic(Formats.UINT16)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a UINT32 property', () => {
       const VALUE = 10
       const characteristic = createCharacteristic(Formats.UINT32)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a UINT64 property', () => {
       const VALUE = 10
       const characteristic = createCharacteristic(Formats.UINT64)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a boolean property', () => {
       const VALUE = true
       const characteristic = createCharacteristic(Formats.BOOL)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a string property', () => {
       const VALUE = 'Test'
       const characteristic = createCharacteristic(Formats.STRING)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a data property', () => {
       const VALUE = Buffer.from('Hello my good friend. Have a nice day!', 'ascii').toString('base64')
       const characteristic = createCharacteristic(Formats.DATA)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate a TLV8 property', () => {
       const VALUE = ''
       const characteristic = createCharacteristic(Formats.TLV8)
       // @ts-expect-error: private access
-      expect(characteristic.validateUserInput(VALUE)).toEqual(VALUE)
+      assert.deepEqual(characteristic.validateUserInput(VALUE), VALUE)
     })
 
     it('should validate boolean inputs', () => {
@@ -1770,35 +1807,35 @@ describe('Characteristic', () => {
         perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       characteristic.setValue(true)
-      expect(characteristic.value).toEqual(true)
+      assert.deepEqual(characteristic.value, true)
 
       characteristic.setValue(false)
-      expect(characteristic.value).toEqual(false)
+      assert.deepEqual(characteristic.value, false)
 
       characteristic.setValue(1)
-      expect(characteristic.value).toEqual(true)
+      assert.deepEqual(characteristic.value, true)
 
       characteristic.setValue(0)
-      expect(characteristic.value).toEqual(false)
+      assert.deepEqual(characteristic.value, false)
 
       characteristic.setValue('1')
-      expect(characteristic.value).toEqual(true)
+      assert.deepEqual(characteristic.value, true)
 
       characteristic.setValue('true')
-      expect(characteristic.value).toEqual(true)
+      assert.deepEqual(characteristic.value, true)
 
       characteristic.setValue('0')
-      expect(characteristic.value).toEqual(false)
+      assert.deepEqual(characteristic.value, false)
 
       characteristic.setValue('false')
-      expect(characteristic.value).toEqual(false)
+      assert.deepEqual(characteristic.value, false)
 
       characteristic.setValue({ some: 'object' })
-      expect(characteristic.value).toEqual(false)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, false)
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
     it('should validate boolean inputs when value is undefined', () => {
@@ -1807,22 +1844,22 @@ describe('Characteristic', () => {
         perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       characteristic.setValue(undefined as unknown as boolean)
-      expect(characteristic.value).toEqual(false)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, false)
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'should validate %p inputs', (intType) => {
+    ]) {
+      it('should validate %p inputs', () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1830,75 +1867,81 @@ describe('Characteristic', () => {
           maxValue: 100,
         })
 
-        const mock = vi.spyOn(characteristic, 'characteristicWarning')
+        const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
         characteristic.setValue(1)
-        expect(characteristic.value).toEqual(1)
+        assert.deepEqual(characteristic.value, 1)
 
         // round to nearest valid value, trigger warning
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(-100)
-        expect(characteristic.value).toEqual(0)
-        expect(mock).toHaveBeenCalledTimes(1)
+        assert.deepEqual(characteristic.value, 0)
+        assert.equal(warningMock.mock.callCount(), 1)
 
         // round to nearest valid value, trigger warning
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(200)
-        expect(characteristic.value).toEqual(100)
-        expect(mock).toHaveBeenCalledTimes(1)
+        assert.deepEqual(characteristic.value, 100)
+        assert.equal(warningMock.mock.callCount(), 1)
 
         // parse string
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue('50')
-        expect(characteristic.value).toEqual(50)
-        expect(mock).toHaveBeenCalledTimes(0)
+        assert.deepEqual(characteristic.value, 50)
+        assert.equal(warningMock.mock.callCount(), 0)
 
         // handle NaN from non-numeric string, restore last known value, trigger warning
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(50)
         characteristic.setValue('SOME STRING')
-        expect(characteristic.value).toEqual(50)
-        expect(mock).toHaveBeenCalledTimes(1)
-        expect(mock).toHaveBeenCalledWith('characteristic value expected valid finite number and received "NaN" (number)', 'warn-message')
+        assert.deepEqual(characteristic.value, 50)
+        assert.equal(warningMock.mock.callCount(), 1)
+        assert.ok(callArguments(warningMock).some(given => isDeepStrictEqual(given, [
+          'characteristic value expected valid finite number and received "NaN" (number)',
+          'warn-message',
+        ])))
 
         // handle NaN: number from number value
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(50)
         characteristic.setValue(NaN)
-        expect(characteristic.value).toEqual(50)
-        expect(mock).toHaveBeenCalledTimes(1)
-        expect(mock).toHaveBeenCalledWith('characteristic value expected valid finite number and received "NaN" (number)', 'warn-message')
+        assert.deepEqual(characteristic.value, 50)
+        assert.equal(warningMock.mock.callCount(), 1)
+        assert.ok(callArguments(warningMock).some(given => isDeepStrictEqual(given, [
+          'characteristic value expected valid finite number and received "NaN" (number)',
+          'warn-message',
+        ])))
 
         // handle object, restore last known value, trigger warning
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(50)
         characteristic.setValue({ some: 'object' })
-        expect(characteristic.value).toEqual(50)
-        expect(mock).toHaveBeenCalledTimes(1)
+        assert.deepEqual(characteristic.value, 50)
+        assert.equal(warningMock.mock.callCount(), 1)
 
         // handle boolean - true -> 1
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(true)
-        expect(characteristic.value).toEqual(1)
-        expect(mock).toHaveBeenCalledTimes(0)
+        assert.deepEqual(characteristic.value, 1)
+        assert.equal(warningMock.mock.callCount(), 0)
 
         // handle boolean - false -> 0
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(false)
-        expect(characteristic.value).toEqual(0)
-        expect(mock).toHaveBeenCalledTimes(0)
-      },
-    )
+        assert.deepEqual(characteristic.value, 0)
+        assert.equal(warningMock.mock.callCount(), 0)
+      })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.FLOAT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'should validate %p inputs when value is undefined', (intType) => {
+    ]) {
+      it('should validate %p inputs when value is undefined', () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1906,31 +1949,31 @@ describe('Characteristic', () => {
           maxValue: 100,
         })
 
-        const mock = vi.spyOn(characteristic, 'characteristicWarning')
+        const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
         // undefined values should be set to the minValue if not yet set
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(undefined as unknown as boolean)
-        expect(characteristic.value).toEqual(0)
-        expect(mock).toHaveBeenCalledTimes(1)
+        assert.deepEqual(characteristic.value, 0)
+        assert.equal(warningMock.mock.callCount(), 1)
 
         // undefined values should be set to the existing value if set
-        mock.mockReset()
+        warningMock.mock.resetCalls()
         characteristic.setValue(50)
         characteristic.setValue(undefined as unknown as boolean)
-        expect(characteristic.value).toEqual(50)
-        expect(mock).toHaveBeenCalledTimes(1)
-      },
-    )
+        assert.deepEqual(characteristic.value, 50)
+        assert.equal(warningMock.mock.callCount(), 1)
+      })
+    }
 
-    it.each([
+    for (const intType of [
       Formats.INT,
       Formats.UINT8,
       Formats.UINT16,
       Formats.UINT32,
       Formats.UINT64,
-    ])(
-      'should round when a float is provided for %p inputs', (intType) => {
+    ]) {
+      it('should round when a float is provided for %p inputs', () => {
         const characteristic = createCharacteristicWithProps({
           format: intType,
           perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
@@ -1939,12 +1982,12 @@ describe('Characteristic', () => {
         })
 
         characteristic.setValue(99.5)
-        expect(characteristic.value).toEqual(100)
+        assert.deepEqual(characteristic.value, 100)
 
         characteristic.setValue(0.1)
-        expect(characteristic.value).toEqual(0)
-      },
-    )
+        assert.deepEqual(characteristic.value, 0)
+      })
+    }
 
     it('should adjust maxValue based on minStep', () => {
       const characteristic = createCharacteristicWithProps({
@@ -1957,7 +2000,7 @@ describe('Characteristic', () => {
 
       // @ts-expect-error: private access
       const adjustedMaxValue = characteristic.validateUserInput(25)
-      expect(adjustedMaxValue).toEqual(24) // maxValue should be adjusted to 24
+      assert.deepEqual(adjustedMaxValue, 24) // maxValue should be adjusted to 24
     })
 
     it('should quantize values based on minStep', () => {
@@ -1971,7 +2014,7 @@ describe('Characteristic', () => {
 
       // @ts-expect-error: private access
       const quantizedValue = characteristic.validateUserInput(23)
-      expect(quantizedValue).toEqual(24) // value should be quantized to 24
+      assert.deepEqual(quantizedValue, 24) // value should be quantized to 24
     })
 
     it('should truncate values to minValue', () => {
@@ -1985,7 +2028,7 @@ describe('Characteristic', () => {
 
       // @ts-expect-error: private access
       const truncatedValue = characteristic.validateUserInput(5)
-      expect(truncatedValue).toEqual(10) // value should be truncated to minValue 10
+      assert.deepEqual(truncatedValue, 10) // value should be truncated to minValue 10
     })
 
     it('should truncate values to maxValue', () => {
@@ -1999,7 +2042,7 @@ describe('Characteristic', () => {
 
       // @ts-expect-error: private access
       const truncatedValue = characteristic.validateUserInput(30)
-      expect(truncatedValue).toEqual(24) // value should be truncated to adjusted maxValue 24
+      assert.deepEqual(truncatedValue, 24) // value should be truncated to adjusted maxValue 24
     })
 
     it('should not round floats for Formats.FLOAT', () => {
@@ -2011,10 +2054,10 @@ describe('Characteristic', () => {
       })
 
       characteristic.setValue(99.5)
-      expect(characteristic.value).toEqual(99.5)
+      assert.deepEqual(characteristic.value, 99.5)
 
       characteristic.setValue(0.1)
-      expect(characteristic.value).toEqual(0.1)
+      assert.deepEqual(characteristic.value, 0.1)
     })
 
     it('should accept Formats.FLOAT with non-defined min/max value', () => {
@@ -2024,43 +2067,43 @@ describe('Characteristic', () => {
         perms: [Perms.PAIRED_READ, Perms.NOTIFY],
       }, uuid.generate('051'))
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.updateValue(0.09)
-      expect(characteristic.value).toEqual(0.09)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, 0.09)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
 
     it('should validate Formats.FLOAT with precision', () => {
       const characteristic = new Characteristic.CurrentAmbientLightLevel()
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(0)
-      expect(characteristic.value).toEqual(0.0001)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 0.0001)
+      assert.equal(warningMock.mock.callCount(), 1)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(0.0001)
-      expect(characteristic.value).toEqual(0.0001)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, 0.0001)
+      assert.equal(warningMock.mock.callCount(), 0)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue('0.0001')
-      expect(characteristic.value).toEqual(0.0001)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, 0.0001)
+      assert.equal(warningMock.mock.callCount(), 0)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(100000.00000001)
-      expect(characteristic.value).toEqual(100000)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 100000)
+      assert.equal(warningMock.mock.callCount(), 1)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(100000)
-      expect(characteristic.value).toEqual(100000)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, 100000)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
 
     it('should validate Formats.FLOAT with precision with minimum steps', () => {
@@ -2076,7 +2119,7 @@ describe('Characteristic', () => {
       for (let i = 1; i <= 7; i++) {
         const desiredValue = Math.min(Math.max(i * minStep, 0), 100)
         characteristic.setValue(i * minStep)
-        expect(characteristic.value).toEqual(desiredValue)
+        assert.deepEqual(characteristic.value, desiredValue)
       }
 
       minStep = 1
@@ -2088,7 +2131,7 @@ describe('Characteristic', () => {
       for (let i = 1; i <= 4; i++) {
         const desiredValue = Math.min(Math.max(i * minStep + 0.5, 0.5), 2.5)
         characteristic.setValue(i * minStep + 0.5)
-        expect(characteristic.value).toEqual(desiredValue)
+        assert.deepEqual(characteristic.value, desiredValue)
       }
 
       minStep = 100 / 3
@@ -2100,7 +2143,7 @@ describe('Characteristic', () => {
       for (let i = 1; i <= 4; i++) {
         const desiredValue = Math.min(Math.max(i * minStep, 0), 100)
         characteristic.setValue(i * minStep)
-        expect(characteristic.value).toEqual(desiredValue)
+        assert.deepEqual(characteristic.value, desiredValue)
       }
     })
 
@@ -2112,12 +2155,12 @@ describe('Characteristic', () => {
         maxValue: 1000,
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(-0.013)
-      expect(characteristic.value).toEqual(-0.013)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, -0.013)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
 
     it('should not allow non-finite floats in range for Formats.FLOAT', () => {
@@ -2126,22 +2169,22 @@ describe('Characteristic', () => {
         perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(Infinity)
-      expect(characteristic.value).toEqual(0)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 0)
+      assert.equal(warningMock.mock.callCount(), 1)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(Number.POSITIVE_INFINITY)
-      expect(characteristic.value).toEqual(0)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 0)
+      assert.equal(warningMock.mock.callCount(), 1)
 
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(Number.NEGATIVE_INFINITY)
-      expect(characteristic.value).toEqual(0)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 0)
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
     it('should validate string inputs', () => {
@@ -2151,32 +2194,32 @@ describe('Characteristic', () => {
         maxLen: 15,
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // valid string
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue('ok string')
-      expect(characteristic.value).toEqual('ok string')
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, 'ok string')
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // number - convert to string - trigger warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(12345)
-      expect(characteristic.value).toEqual('12345')
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, '12345')
+      assert.equal(warningMock.mock.callCount(), 1)
 
       // not a string or number, use last known good value and trigger warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue('ok string')
       characteristic.setValue({ ok: 'an object' })
-      expect(characteristic.value).toEqual('ok string')
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 'ok string')
+      assert.equal(warningMock.mock.callCount(), 1)
 
       // max length exceeded
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue('this string exceeds the max length allowed')
-      expect(characteristic.value).toEqual('this string exc')
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 'this string exc')
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
     it('should validate string inputs when undefined', () => {
@@ -2186,20 +2229,20 @@ describe('Characteristic', () => {
         maxLen: 15,
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // undefined values leave the string empty if no valid value is set yet (and not the text "undefined")
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(undefined as unknown as boolean)
-      expect(characteristic.value).toEqual('')
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, '')
+      assert.equal(warningMock.mock.callCount(), 1)
 
       // undefined values should revert back to last known good value if set
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue('ok string')
       characteristic.setValue(undefined as unknown as boolean)
-      expect(characteristic.value).toEqual('ok string')
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 'ok string')
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
     it('should validate data type inputs', () => {
@@ -2209,23 +2252,23 @@ describe('Characteristic', () => {
         maxDataLen: 15,
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // valid data
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue('some data')
-      expect(characteristic.value).toEqual('some data')
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, 'some data')
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // not valid data
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue({ some: 'data' })
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.equal(warningMock.mock.callCount(), 1)
 
       // max length exceeded
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue('this string exceeds the max length allowed')
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
     it('should handle null inputs correctly for scalar Apple characteristics', () => {
@@ -2236,20 +2279,20 @@ describe('Characteristic', () => {
         maxValue: 100,
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // if the initial value is null, validation should set a valid default
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(null as unknown as boolean)
-      expect(characteristic.value).toEqual(0)
-      expect(mock).toHaveBeenCalledTimes(2)
+      assert.deepEqual(characteristic.value, 0)
+      assert.equal(warningMock.mock.callCount(), 2)
 
       // if the value has been previously set, and null is received, the previous value should be returned,
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(50)
       characteristic.setValue(null as unknown as boolean)
-      expect(characteristic.value).toEqual(50)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 50)
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
     it('should handle null inputs for an Apple characteristic built with its UUID in lowercase as it does in capitals', () => {
@@ -2262,11 +2305,11 @@ describe('Characteristic', () => {
 
       characteristic.setValue(50)
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       characteristic.setValue(null as unknown as boolean)
-      expect(characteristic.value).toEqual(50)
-      expect(mock).toHaveBeenCalledTimes(1)
+      assert.deepEqual(characteristic.value, 50)
+      assert.equal(warningMock.mock.callCount(), 1)
     })
 
     it('should take null for Programmable Switch Event built with its UUID in lowercase as it does in capitals', () => {
@@ -2279,11 +2322,11 @@ describe('Characteristic', () => {
 
       characteristic.setValue(1)
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       characteristic.setValue(null as unknown as boolean)
-      expect(characteristic.value).toBeNull()
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.equal(characteristic.value, null)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
 
     it('should handle null inputs correctly for scalar non-scalar Apple characteristics', () => {
@@ -2295,23 +2338,23 @@ describe('Characteristic', () => {
 
       const exampleString = 'Example String' // data and tlv8 are both string based
 
-      const mock = vi.spyOn(characteristicTLV, 'characteristicWarning')
+      const warningMock = mock.method(characteristicTLV as unknown as PrivateMethods, 'characteristicWarning')
 
       // null is a valid value for tlv8 format
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristicTLV.setValue(exampleString)
-      expect(characteristicTLV.value).toEqual(exampleString)
+      assert.deepEqual(characteristicTLV.value, exampleString)
       characteristicTLV.setValue(null as unknown as string)
-      expect(characteristicTLV.value).toEqual(null)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristicTLV.value, null)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // null is a valid value for data format
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristicData.setValue(exampleString)
-      expect(characteristicData.value).toEqual(exampleString)
+      assert.deepEqual(characteristicData.value, exampleString)
       characteristicData.setValue(null as unknown as string)
-      expect(characteristicData.value).toEqual(null)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristicData.value, null)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
 
     it('should handle null inputs correctly for non-Apple characteristics', () => {
@@ -2320,20 +2363,20 @@ describe('Characteristic', () => {
         perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       })
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // if the initial value is null, still allow null for non-Apple characteristics
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(null as unknown as boolean)
-      expect(characteristic.value).toEqual(null)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, null)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // if the value has been previously set, and null is received, still allow null for non-Apple characteristics
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.setValue(50)
       characteristic.setValue(null as unknown as boolean)
-      expect(characteristic.value).toEqual(null)
-      expect(mock).toHaveBeenCalledTimes(0)
+      assert.deepEqual(characteristic.value, null)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
   })
 
@@ -2341,25 +2384,25 @@ describe('Characteristic', () => {
     it('should get the correct default value for a boolean property', () => {
       const characteristic = createCharacteristic(Formats.BOOL)
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual(false)
+      assert.deepEqual(characteristic.getDefaultValue(), false)
     })
 
     it('should get the correct default value for a string property', () => {
       const characteristic = createCharacteristic(Formats.STRING)
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual('')
+      assert.deepEqual(characteristic.getDefaultValue(), '')
     })
 
     it('should get the correct default value for a data property', () => {
       const characteristic = createCharacteristic(Formats.DATA)
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual('')
+      assert.deepEqual(characteristic.getDefaultValue(), '')
     })
 
     it('should get the correct default value for a TLV8 property', () => {
       const characteristic = createCharacteristic(Formats.TLV8)
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual('')
+      assert.deepEqual(characteristic.getDefaultValue(), '')
     })
 
     it('should get the correct default value a UINT8 property without minValue', () => {
@@ -2368,8 +2411,8 @@ describe('Characteristic', () => {
         perms: [Perms.TIMED_WRITE, Perms.PAIRED_READ],
       })
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual(0)
-      expect(characteristic.value).toEqual(null) // null if never set
+      assert.deepEqual(characteristic.getDefaultValue(), 0)
+      assert.deepEqual(characteristic.value, null) // null if never set
     })
 
     it('should get the correct default value a UINT8 property with minValue', () => {
@@ -2379,8 +2422,8 @@ describe('Characteristic', () => {
         minValue: 50,
       })
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual(50)
-      expect(characteristic.value).toEqual(null) // null if never set
+      assert.deepEqual(characteristic.getDefaultValue(), 50)
+      assert.deepEqual(characteristic.value, null) // null if never set
     })
 
     it('should get the correct default value a INT property without minValue', () => {
@@ -2389,8 +2432,8 @@ describe('Characteristic', () => {
         perms: [Perms.TIMED_WRITE, Perms.PAIRED_READ],
       })
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual(0)
-      expect(characteristic.value).toEqual(null) // null if never set
+      assert.deepEqual(characteristic.getDefaultValue(), 0)
+      assert.deepEqual(characteristic.value, null) // null if never set
     })
 
     it('should get the correct default value a INT property with minValue', () => {
@@ -2400,15 +2443,15 @@ describe('Characteristic', () => {
         minValue: 50,
       })
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual(50)
-      expect(characteristic.value).toEqual(null) // null if never set
+      assert.deepEqual(characteristic.getDefaultValue(), 50)
+      assert.deepEqual(characteristic.value, null) // null if never set
     })
 
     it('should get the correct default value for the current temperature characteristic', () => {
       const characteristic = new Characteristic.CurrentTemperature()
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual(0)
-      expect(characteristic.value).toEqual(0)
+      assert.deepEqual(characteristic.getDefaultValue(), 0)
+      assert.deepEqual(characteristic.value, 0)
     })
 
     it('should get the default value from the first item in the validValues prop', () => {
@@ -2419,8 +2462,8 @@ describe('Characteristic', () => {
       })
 
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual(5)
-      expect(characteristic.value).toEqual(null) // null if never set
+      assert.deepEqual(characteristic.getDefaultValue(), 5)
+      assert.deepEqual(characteristic.value, null) // null if never set
     })
 
     it('should get the default value from minValue prop if set', () => {
@@ -2432,8 +2475,8 @@ describe('Characteristic', () => {
       })
 
       // @ts-expect-error: private access
-      expect(characteristic.getDefaultValue()).toEqual(100)
-      expect(characteristic.value).toEqual(null) // null if never set
+      assert.deepEqual(characteristic.getDefaultValue(), 100)
+      assert.deepEqual(characteristic.value, null) // null if never set
     })
   })
 
@@ -2441,12 +2484,12 @@ describe('Characteristic', () => {
     it('should call any listeners for the event', () => new Promise<void>((callback) => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const listenerCallback = vi.fn()
+      const listenerCallback = mock.fn()
 
       characteristic.handleGetRequest().then(() => {
         characteristic.on(CharacteristicEventTypes.GET, listenerCallback)
         characteristic.handleGetRequest()
-        expect(listenerCallback).toHaveBeenCalledTimes(1)
+        assert.equal(listenerCallback.mock.callCount(), 1)
         callback()
       })
     }))
@@ -2454,47 +2497,47 @@ describe('Characteristic', () => {
     it('should handle GET event errors gracefully when using on(\'get\')', async () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // throw HapStatusError - should not trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.removeAllListeners('get')
       characteristic.on('get', (callback) => {
         callback(new HapStatusError(HAPStatus.RESOURCE_BUSY))
       })
-      await expect(characteristic.handleGetRequest()).rejects.toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(characteristic.statusCode).toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleGetRequest(), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.RESOURCE_BUSY))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.RESOURCE_BUSY)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw number - should not trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.removeAllListeners('get')
       characteristic.on('get', (callback) => {
         callback(HAPStatus.RESOURCE_BUSY)
       })
-      await expect(characteristic.handleGetRequest()).rejects.toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(characteristic.statusCode).toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleGetRequest(), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.RESOURCE_BUSY))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.RESOURCE_BUSY)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw out of range number - should convert status code to SERVICE_COMMUNICATION_FAILURE
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.removeAllListeners('get')
       characteristic.on('get', (callback) => {
         callback(234234234234 as HAPStatus)
       })
-      await expect(characteristic.handleGetRequest()).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleGetRequest(), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw other error - callback style getters should still not trigger warning when error is passed in
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.removeAllListeners('get')
       characteristic.on('get', (callback) => {
         callback(new Error('Something else'))
       })
-      await expect(characteristic.handleGetRequest()).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleGetRequest(), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
 
     it('should reject, not throw into the plugin, when a later on(\'get\') callback supplies an illegal value', async () => {
@@ -2502,18 +2545,18 @@ describe('Characteristic', () => {
         format: Formats.DATA,
         perms: [Perms.PAIRED_READ],
       })
-      const warning = vi.spyOn(characteristic, 'characteristicWarning')
+      const warning = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
       let answer: CharacteristicGetCallback | undefined
       characteristic.on('get', (callback) => {
         answer = callback // the plugin answers later, from its own code
       })
 
       const result = characteristic.handleGetRequest()
-      expect(() => answer!(null, undefined)).not.toThrow()
-      await expect(result).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining('An illegal value was supplied by the read handler'),
-        CharacteristicWarningType.WARN_MESSAGE, expect.anything())
+      assert.doesNotThrow(() => answer!(null, undefined))
+      await assert.rejects(result, (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.ok(callArguments(warning).some(([message, type, stack, ...rest]) => message.includes('An illegal value was supplied by the read handler')
+        && type === CharacteristicWarningType.WARN_MESSAGE && stack !== undefined && stack !== null && rest.length === 0))
     })
   })
 
@@ -2521,10 +2564,10 @@ describe('Characteristic', () => {
     it('should ignore GET event handler when onGet was specified', async () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const listenerCallback = vi.fn().mockImplementation((callback) => {
+      const listenerCallback = mock.fn((callback) => {
         callback(undefined, 'OddValue')
       })
-      const handlerMock = vi.fn()
+      const handlerMock = mock.fn()
 
       characteristic.onGet(() => {
         handlerMock()
@@ -2533,52 +2576,52 @@ describe('Characteristic', () => {
       characteristic.on(CharacteristicEventTypes.GET, listenerCallback)
       const value = await characteristic.handleGetRequest()
 
-      expect(value).toEqual('CurrentValue')
-      expect(handlerMock).toHaveBeenCalledTimes(1)
-      expect(listenerCallback).toHaveBeenCalledTimes(0)
+      assert.deepEqual(value, 'CurrentValue')
+      assert.equal(handlerMock.mock.callCount(), 1)
+      assert.equal(listenerCallback.mock.callCount(), 0)
     })
 
     it('should handle GET event errors gracefully when using the onGet handler', async () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // throw HapStatusError - should not trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.onGet(() => {
         throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       })
-      await expect(characteristic.handleGetRequest()).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleGetRequest(), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw number - should not trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.onGet(() => {
         throw HAPStatus.SERVICE_COMMUNICATION_FAILURE
       })
-      await expect(characteristic.handleGetRequest()).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleGetRequest(), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw out of range number - should convert status code to SERVICE_COMMUNICATION_FAILURE
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.onGet(() => {
         // eslint-disable-next-line no-throw-literal -- a plugin throwing something that is not an Error
         throw 234234234234
       })
-      await expect(characteristic.handleGetRequest()).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleGetRequest(), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw other error - should trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.onGet(() => {
         throw new Error('A Random Error')
       })
-      await expect(characteristic.handleGetRequest()).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(1)
+      await assert.rejects(characteristic.handleGetRequest(), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 1)
     })
   })
 
@@ -2587,59 +2630,59 @@ describe('Characteristic', () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
       const VALUE = 'NewValue'
-      const listenerCallback = vi.fn()
+      const listenerCallback = mock.fn()
 
       characteristic.handleSetRequest(VALUE)
       characteristic.on(CharacteristicEventTypes.SET, listenerCallback)
       characteristic.handleSetRequest(VALUE)
 
-      expect(listenerCallback).toHaveBeenCalledTimes(1)
+      assert.equal(listenerCallback.mock.callCount(), 1)
     })
 
     it('should handle SET event errors gracefully when using on(\'set\')', async () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // throw HapStatusError - should not trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.removeAllListeners('set')
       characteristic.on('set', (_value, callback) => {
         callback(new HapStatusError(HAPStatus.RESOURCE_BUSY))
       })
-      await expect(characteristic.handleSetRequest('hello')).rejects.toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(characteristic.statusCode).toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleSetRequest('hello'), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.RESOURCE_BUSY))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.RESOURCE_BUSY)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw number - should not trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.removeAllListeners('set')
       characteristic.on('set', (_value, callback) => {
         callback(HAPStatus.RESOURCE_BUSY)
       })
-      await expect(characteristic.handleSetRequest('hello')).rejects.toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(characteristic.statusCode).toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleSetRequest('hello'), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.RESOURCE_BUSY))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.RESOURCE_BUSY)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw out of range number - should convert status code to SERVICE_COMMUNICATION_FAILURE
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.removeAllListeners('set')
       characteristic.on('set', (_value, callback) => {
         callback(234234234234 as HAPStatus)
       })
-      await expect(characteristic.handleSetRequest('hello')).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleSetRequest('hello'), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw other error - callback style setters should still not trigger warning when error is passed in
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.removeAllListeners('set')
       characteristic.on('set', (_value, callback) => {
         callback(new Error('Something else'))
       })
-      await expect(characteristic.handleSetRequest('hello')).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleSetRequest('hello'), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 0)
     })
 
     it('should reject, not throw into the plugin, when a later on(\'set\') callback supplies an illegal write response', async () => {
@@ -2648,7 +2691,7 @@ describe('Characteristic', () => {
         perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
         maxDataLen: 4,
       })
-      const warning = vi.spyOn(characteristic, 'characteristicWarning')
+      const warning = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
       let answer: CharacteristicSetCallback | undefined
       characteristic.on('set', (_value, callback) => {
         answer = callback // the plugin answers later, from its own code
@@ -2656,11 +2699,11 @@ describe('Characteristic', () => {
 
       const result = characteristic.handleSetRequest('AA==')
       await new Promise(resolve => setImmediate(resolve))
-      expect(() => answer!(null, 'AAAAAAAA')).not.toThrow()
-      await expect(result).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining('An illegal write response value was supplied by the write handler'),
-        CharacteristicWarningType.WARN_MESSAGE, expect.anything())
+      assert.doesNotThrow(() => answer!(null, 'AAAAAAAA'))
+      await assert.rejects(result, (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.ok(callArguments(warning).some(([message, type, stack, ...rest]) => message.includes('An illegal write response value was supplied by the write handler')
+        && type === CharacteristicWarningType.WARN_MESSAGE && stack !== undefined && stack !== null && rest.length === 0))
     })
   })
 
@@ -2668,18 +2711,18 @@ describe('Characteristic', () => {
     it('should ignore SET event handler when onSet was specified', () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const listenerCallback = vi.fn()
-      const handlerMock = vi.fn()
+      const listenerCallback = mock.fn()
+      const handlerMock = mock.fn()
 
       characteristic.onSet((value) => {
         handlerMock(value)
-        expect(value).toEqual('NewValue')
+        assert.deepEqual(value, 'NewValue')
       })
       characteristic.on(CharacteristicEventTypes.SET, listenerCallback)
       characteristic.handleSetRequest('NewValue')
 
-      expect(handlerMock).toHaveBeenCalledTimes(1)
-      expect(listenerCallback).toHaveBeenCalledTimes(0)
+      assert.equal(handlerMock.mock.callCount(), 1)
+      assert.equal(listenerCallback.mock.callCount(), 0)
     })
 
     it('should keep the error state when a client write is refused', async () => {
@@ -2690,79 +2733,83 @@ describe('Characteristic', () => {
       })
       characteristic.updateValue(3)
       characteristic.updateValue(new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE))
-      expect(characteristic.statusCode).toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.equal(characteristic.statusCode, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
-      await expect(characteristic.handleSetRequest(999, {} as HAPConnection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(characteristic.statusCode).toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(characteristic.handleSetRequest(999, {} as HAPConnection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.equal(characteristic.statusCode, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       // a write which is accepted clears it
       await characteristic.handleSetRequest(5, {} as HAPConnection)
-      expect(characteristic.statusCode).toBe(HAPStatus.SUCCESS)
+      assert.equal(characteristic.statusCode, HAPStatus.SUCCESS)
     })
 
     it('should keep the error state when an event notification has an invalid value', () => {
       const characteristic = createCharacteristic(Formats.DATA)
       characteristic.updateValue(new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE))
 
-      expect(() => characteristic.sendEventNotification(undefined as unknown as string)).toThrow()
-      expect(characteristic.statusCode).toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.throws(() => characteristic.sendEventNotification(undefined as unknown as string))
+      assert.equal(characteristic.statusCode, HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
     })
 
-    it.each([0, 4])('should pass a write response of %d to the setValue callback', async (response) => {
-      const characteristic = createCharacteristicWithProps({
-        format: Formats.UINT8,
-        perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+    for (const response of [0, 4]) {
+      it(`should pass a write response of ${response} to the setValue callback`, async () => {
+        const characteristic = createCharacteristicWithProps({
+          format: Formats.UINT8,
+          perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
+        })
+        characteristic.onSet(() => response)
+
+        const callback = mock.fn()
+        characteristic.setValue(5, callback)
+        await waitFor(() => assert.ok(callback.mock.callCount() > 0))
+
+        assert.deepEqual(callArguments(callback), [
+          [null, response],
+        ])
       })
-      characteristic.onSet(() => response)
-
-      const callback = vi.fn()
-      characteristic.setValue(5, callback)
-      await vi.waitFor(() => expect(callback).toHaveBeenCalled())
-
-      expect(callback).toHaveBeenCalledExactlyOnceWith(null, response)
-    })
+    }
 
     it('should handle SET event errors gracefully when using onSet handler', async () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const mock = vi.spyOn(characteristic, 'characteristicWarning')
+      const warningMock = mock.method(characteristic as unknown as PrivateMethods, 'characteristicWarning')
 
       // throw HapStatusError - should not trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.onSet(() => {
         throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
       })
-      await expect(characteristic.handleSetRequest('hello')).rejects.toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(characteristic.statusCode).toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleSetRequest('hello'), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.RESOURCE_BUSY))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.RESOURCE_BUSY)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw number - should not trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.onSet(() => {
         throw HAPStatus.RESOURCE_BUSY
       })
-      await expect(characteristic.handleSetRequest('hello')).rejects.toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(characteristic.statusCode).toEqual(HAPStatus.RESOURCE_BUSY)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleSetRequest('hello'), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.RESOURCE_BUSY))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.RESOURCE_BUSY)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw out of range number - should convert status code to SERVICE_COMMUNICATION_FAILURE
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.onSet(() => {
         // eslint-disable-next-line no-throw-literal -- a plugin throwing something that is not an Error
         throw 234234234234
       })
-      await expect(characteristic.handleSetRequest('hello')).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(0)
+      await assert.rejects(characteristic.handleSetRequest('hello'), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 0)
 
       // throw other error - should trigger characteristic warning
-      mock.mockReset()
+      warningMock.mock.resetCalls()
       characteristic.onSet(() => {
         throw new Error('A Random Error')
       })
-      await expect(characteristic.handleSetRequest('hello')).rejects.toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(characteristic.statusCode).toEqual(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-      expect(mock).toHaveBeenCalledTimes(1)
+      await assert.rejects(characteristic.handleSetRequest('hello'), (reason: unknown) => isDeepStrictEqual(reason, HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+      assert.deepEqual(characteristic.statusCode, HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      assert.equal(warningMock.mock.callCount(), 1)
     })
   })
 
@@ -2771,8 +2818,8 @@ describe('Characteristic', () => {
       const characteristic = createCharacteristic(Formats.STRING, Characteristic.ProgrammableSwitchEvent.UUID)
 
       const VALUE = 'NewValue'
-      const listenerCallback = vi.fn()
-      const setValueCallback = vi.fn()
+      const listenerCallback = mock.fn()
+      const setValueCallback = mock.fn()
 
       characteristic.setValue(VALUE, () => {
         setValueCallback()
@@ -2781,8 +2828,8 @@ describe('Characteristic', () => {
         characteristic.setValue(VALUE, () => {
           setValueCallback()
 
-          expect(listenerCallback).toHaveBeenCalledTimes(1)
-          expect(setValueCallback).toHaveBeenCalledTimes(2)
+          assert.equal(listenerCallback.mock.callCount(), 1)
+          assert.equal(setValueCallback.mock.callCount(), 2)
           callback()
         })
       })
@@ -2793,15 +2840,15 @@ describe('Characteristic', () => {
       // characteristic.eventOnlyCharacteristic = true;
 
       const VALUE = 'NewValue'
-      const listenerCallback = vi.fn()
-      const updateValueCallback = vi.fn()
+      const listenerCallback = mock.fn()
+      const updateValueCallback = mock.fn()
 
       characteristic.on(CharacteristicEventTypes.CHANGE, listenerCallback)
       // noinspection JSDeprecatedSymbols
       characteristic.updateValue(VALUE, updateValueCallback)
 
-      expect(listenerCallback).toHaveBeenCalledTimes(1)
-      expect(updateValueCallback).toHaveBeenCalledTimes(1)
+      assert.equal(listenerCallback.mock.callCount(), 1)
+      assert.equal(updateValueCallback.mock.callCount(), 1)
     })
 
     it('should call the change listener with proper context when supplied as second argument to updateValue', () => {
@@ -2810,15 +2857,15 @@ describe('Characteristic', () => {
       const VALUE = 'NewValue'
       const CONTEXT = 'Context'
 
-      const listener = vi.fn().mockImplementation((change: CharacteristicChange) => {
-        expect(change.newValue).toEqual(VALUE)
-        expect(change.context).toEqual(CONTEXT)
+      const listener = mock.fn((change: CharacteristicChange) => {
+        assert.deepEqual(change.newValue, VALUE)
+        assert.deepEqual(change.context, CONTEXT)
       })
 
       characteristic.on(CharacteristicEventTypes.CHANGE, listener)
       characteristic.updateValue(VALUE, CONTEXT)
 
-      expect(listener).toHaveBeenCalledTimes(1)
+      assert.equal(listener.mock.callCount(), 1)
     })
 
     it('should call the change listener with proper context when supplied as second argument to setValue', () => {
@@ -2827,15 +2874,15 @@ describe('Characteristic', () => {
       const VALUE = 'NewValue'
       const CONTEXT = 'Context'
 
-      const listener = vi.fn().mockImplementation((change: CharacteristicChange) => {
-        expect(change.newValue).toEqual(VALUE)
-        expect(change.context).toEqual(CONTEXT)
+      const listener = mock.fn((change: CharacteristicChange) => {
+        assert.deepEqual(change.newValue, VALUE)
+        assert.deepEqual(change.context, CONTEXT)
       })
 
       characteristic.on(CharacteristicEventTypes.CHANGE, listener)
       characteristic.setValue(VALUE, CONTEXT)
 
-      expect(listener).toHaveBeenCalledTimes(1)
+      assert.equal(listener.mock.callCount(), 1)
     })
   })
 
@@ -2843,12 +2890,12 @@ describe('Characteristic', () => {
     it('should call any listeners for the event', () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const cb = vi.fn()
+      const cb = mock.fn()
 
       characteristic.on(CharacteristicEventTypes.SUBSCRIBE, cb)
       characteristic.subscribe()
 
-      expect(cb).toHaveBeenCalledTimes(1)
+      assert.equal(cb.mock.callCount(), 1)
     })
   })
 
@@ -2856,24 +2903,24 @@ describe('Characteristic', () => {
     it('should call any listeners for the event', () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const cb = vi.fn()
+      const cb = mock.fn()
 
       characteristic.subscribe()
       characteristic.on(CharacteristicEventTypes.UNSUBSCRIBE, cb)
       characteristic.unsubscribe()
 
-      expect(cb).toHaveBeenCalledTimes(1)
+      assert.equal(cb.mock.callCount(), 1)
     })
 
     it('should not call any listeners for the event if none are registered', () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      const cb = vi.fn()
+      const cb = mock.fn()
 
       characteristic.on(CharacteristicEventTypes.UNSUBSCRIBE, cb)
       characteristic.unsubscribe()
 
-      expect(cb).not.toHaveBeenCalled()
+      assert.equal(cb.mock.callCount(), 0)
     })
   })
 
@@ -2893,12 +2940,13 @@ describe('Characteristic', () => {
       characteristic.value = 'TestValue'
 
       const json = Characteristic.serialize(characteristic)
-      expect(json).toEqual({
+      assert.deepEqual(json, {
         displayName: characteristic.displayName,
         UUID: characteristic.UUID,
         props,
         value: 'TestValue',
         eventOnlyCharacteristic: true,
+        constructorName: undefined,
       })
     })
 
@@ -2907,7 +2955,7 @@ describe('Characteristic', () => {
       characteristic.updateValue('New Name!')
 
       const json = Characteristic.serialize(characteristic)
-      expect(json).toEqual({
+      assert.deepEqual(json, {
         displayName: 'Name',
         UUID: '00000023-0000-1000-8000-0026BB765291',
         eventOnlyCharacteristic: false,
@@ -2934,23 +2982,23 @@ describe('Characteristic', () => {
         }
       }
       const json = JSON.parse(JSON.stringify(Characteristic.serialize(new Version())))
-      expect(json.constructorName).toEqual('Version')
+      assert.deepEqual(json.constructorName, 'Version')
 
       const restored = Characteristic.deserialize(json)
 
-      expect(restored.UUID).toEqual(customUUID)
-      expect(restored).not.toBeInstanceOf(Characteristic.Version)
+      assert.deepEqual(restored.UUID, customUUID)
+      assert.ok(!(restored instanceof Characteristic.Version))
     })
 
     it('should restore a definition as its own class, and ignore names which are no definition', () => {
       const json = JSON.parse(JSON.stringify(Characteristic.serialize(new Characteristic.Version())))
 
-      expect(Characteristic.deserialize(json)).toBeInstanceOf(Characteristic.Version)
+      assert.ok(Characteristic.deserialize(json) instanceof Characteristic.Version)
 
       // inherited from EventEmitter and from Function: neither is a characteristic class
       for (const constructorName of ['EventEmitter', 'Formats', 'Bind']) {
         const restored = Characteristic.deserialize({ ...json, constructorName })
-        expect(restored.UUID).toEqual(Characteristic.Version.UUID)
+        assert.deepEqual(restored.UUID, Characteristic.Version.UUID)
       }
     })
 
@@ -2960,14 +3008,14 @@ describe('Characteristic', () => {
         + '"value": false, "eventOnlyCharacteristic": false}')
       const characteristic = Characteristic.deserialize(json)
 
-      expect(characteristic.displayName).toEqual(json.displayName)
-      expect(characteristic.UUID).toEqual(json.UUID)
+      assert.deepEqual(characteristic.displayName, json.displayName)
+      assert.deepEqual(characteristic.UUID, json.UUID)
       // a minStep which is not a whole number is not restored for an integer format: published, it let the Home app write
       // values the format refuses
       const { minStep, ...props } = json.props
-      expect(minStep).toBe(0.1)
-      expect(characteristic.props).toEqual(props)
-      expect(characteristic.value).toEqual(json.value)
+      assert.equal(minStep, 0.1)
+      assert.deepEqual(characteristic.props, props)
+      assert.deepEqual(characteristic.value, json.value)
     })
 
     it('should deserialize complete json', () => {
@@ -2989,10 +3037,10 @@ describe('Characteristic', () => {
 
       const characteristic = Characteristic.deserialize(json)
 
-      expect(characteristic.displayName).toEqual(json.displayName)
-      expect(characteristic.UUID).toEqual(json.UUID)
-      expect(characteristic.props).toEqual(json.props)
-      expect(characteristic.value).toEqual(json.value)
+      assert.deepEqual(characteristic.displayName, json.displayName)
+      assert.deepEqual(characteristic.UUID, json.UUID)
+      assert.deepEqual(characteristic.props, json.props)
+      assert.deepEqual(characteristic.value, json.value)
     })
 
     it('should deserialize from json with constructor name', () => {
@@ -3011,11 +3059,11 @@ describe('Characteristic', () => {
 
       const characteristic = Characteristic.deserialize(json)
 
-      expect(characteristic instanceof Characteristic.Name).toBeTruthy()
+      assert.ok(characteristic instanceof Characteristic.Name)
     })
 
     it('should deserialize json carrying malformed permissions, on either branch', () => {
-      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const consoleWarnSpy = mock.method(console, 'warn', () => {})
       const perms = [null, Perms.NOTIFY] as unknown as Perms[]
       const json: SerializedCharacteristic = {
         displayName: 'Name',
@@ -3026,10 +3074,10 @@ describe('Characteristic', () => {
       }
 
       // A restore reaches setProps whether or not the cached json names a constructor, so both routes out of a poisoned cache have to survive it.
-      expect(Characteristic.deserialize(json).props.perms).toEqual(perms)
-      expect(Characteristic.deserialize({ ...json, constructorName: 'Name' }).props.perms).toEqual(perms)
+      assert.deepEqual(Characteristic.deserialize(json).props.perms, perms)
+      assert.deepEqual(Characteristic.deserialize({ ...json, constructorName: 'Name' }).props.perms, perms)
 
-      consoleWarnSpy.mockRestore()
+      consoleWarnSpy.mock.restore()
     })
   })
 
@@ -3037,10 +3085,8 @@ describe('Characteristic', () => {
     it('setValue should emit "Unknown error" when validateUserInput throws an object without a message', () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      // throw a non-Error (no `message` property) — without the fix this
-      // produced `error?.message + ""` === "undefined" in the warning text
-
-      vi.spyOn(characteristic as any, 'validateUserInput').mockImplementation(() => {
+      // The validation throws a value that is no `Error`, and for such a value the warning says "Unknown error".
+      mock.method(characteristic as any, 'validateUserInput', () => {
         // eslint-disable-next-line no-throw-literal -- a plugin throwing something that is not an Error
         throw {}
       })
@@ -3053,15 +3099,15 @@ describe('Characteristic', () => {
       characteristic.setValue('anything')
 
       const errorWarnings = warnings.filter(w => w.type === CharacteristicWarningType.ERROR_MESSAGE)
-      expect(errorWarnings.length).toBe(1)
-      expect(errorWarnings[0].message).toBe('Unknown error')
-      expect(errorWarnings[0].message).not.toBe('undefined')
+      assert.equal(errorWarnings.length, 1)
+      assert.equal(errorWarnings[0].message, 'Unknown error')
+      assert.notEqual(errorWarnings[0].message, 'undefined')
     })
 
     it('setValue should preserve a real Error message when validateUserInput throws an Error', () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      vi.spyOn(characteristic as any, 'validateUserInput').mockImplementation(() => {
+      mock.method(characteristic as any, 'validateUserInput', () => {
         throw new Error('validation failed: bad value')
       })
 
@@ -3073,14 +3119,14 @@ describe('Characteristic', () => {
       characteristic.setValue('anything')
 
       const errorWarnings = warnings.filter(w => w.type === CharacteristicWarningType.ERROR_MESSAGE)
-      expect(errorWarnings.length).toBe(1)
-      expect(errorWarnings[0].message).toBe('validation failed: bad value')
+      assert.equal(errorWarnings.length, 1)
+      assert.equal(errorWarnings[0].message, 'validation failed: bad value')
     })
 
     it('updateValue should emit "Unknown error" when validateUserInput throws an object without a message', () => {
       const characteristic = createCharacteristic(Formats.STRING)
 
-      vi.spyOn(characteristic as any, 'validateUserInput').mockImplementation(() => {
+      mock.method(characteristic as any, 'validateUserInput', () => {
         // eslint-disable-next-line no-throw-literal -- a plugin throwing something that is not an Error
         throw {}
       })
@@ -3093,9 +3139,9 @@ describe('Characteristic', () => {
       characteristic.updateValue('anything')
 
       const errorWarnings = warnings.filter(w => w.type === CharacteristicWarningType.ERROR_MESSAGE)
-      expect(errorWarnings.length).toBe(1)
-      expect(errorWarnings[0].message).toBe('Unknown error')
-      expect(errorWarnings[0].message).not.toBe('undefined')
+      assert.equal(errorWarnings.length, 1)
+      assert.equal(errorWarnings[0].message, 'Unknown error')
+      assert.notEqual(errorWarnings[0].message, 'undefined')
     })
   })
 })
@@ -3119,101 +3165,101 @@ describe('transient characteristics', () => {
   it('keeps the flag through construction and clears it with null', () => {
     const characteristic = createTransientCharacteristic()
 
-    expect(characteristic.props.transient).toBe(true)
-    expect(characteristic.value).toBeNull()
+    assert.equal(characteristic.props.transient, true)
+    assert.equal(characteristic.value, null)
 
     characteristic.setProps({ transient: null })
 
-    expect(characteristic.props.transient).toBeUndefined()
+    assert.equal(characteristic.props.transient, undefined)
   })
 
   it('resolves an onSet write response without storing it or emitting a change', async () => {
     const characteristic = createTransientCharacteristic()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
     characteristic.onSet(() => 'AQEB')
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), 'AQEB')
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('resolves an on(\'set\') write response without storing it or emitting a change', async () => {
     const characteristic = createTransientCharacteristic()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
     characteristic.on('set', (_value, callback) => {
       callback(undefined, 'AQEB')
     })
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), 'AQEB')
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('stores no value and emits no change for an onSet write without a response', async () => {
     const characteristic = createTransientCharacteristic()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
-    characteristic.onSet(vi.fn())
+    characteristic.onSet(mock.fn())
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), undefined)
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('stores no value and emits no change for a write without a handler', async () => {
     const characteristic = createTransientCharacteristic()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), undefined)
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('stores no value and emits no change for an on(\'set\') write without a response', async () => {
     const characteristic = createTransientCharacteristic()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
     characteristic.on('set', (_value, callback) => {
       callback()
     })
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), undefined)
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('reads the format\'s default value rather than a stored value when it has no read handler', async () => {
     const characteristic = createTransientCharacteristic()
     characteristic.value = 'AQEB'
 
-    await expect(characteristic.handleGetRequest()).resolves.toBe('')
+    assert.equal(await characteristic.handleGetRequest(), '')
   })
 
   it('resolves an onGet value without storing it or emitting a change', async () => {
     const characteristic = createTransientCharacteristic()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
     characteristic.onGet(() => 'AgEA')
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AgEA')
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleGetRequest(connection), 'AgEA')
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('resolves an on(\'get\') value without storing it or emitting a change', async () => {
     const characteristic = createTransientCharacteristic()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
     characteristic.on(CharacteristicEventTypes.GET, (callback) => {
       callback(undefined, 'AgEA')
     })
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AgEA')
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleGetRequest(connection), 'AgEA')
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('serves the format\'s default value from the cached representation', async () => {
@@ -3223,7 +3269,7 @@ describe('transient characteristics', () => {
 
     const json = await characteristic.toHAP(connection, false)
 
-    expect(json.value).toBe('')
+    assert.equal(json.value, '')
   })
 
   it('serves the format\'s default value when the read handler throws', async () => {
@@ -3235,7 +3281,7 @@ describe('transient characteristics', () => {
 
     const json = await characteristic.toHAP(connection)
 
-    expect(json.value).toBe('')
+    assert.equal(json.value, '')
   })
 
   it('serializes no value and keeps the flag', () => {
@@ -3244,24 +3290,24 @@ describe('transient characteristics', () => {
 
     const json = Characteristic.serialize(characteristic)
 
-    expect(json.value).toBeNull()
-    expect(json.props.transient).toBe(true)
+    assert.equal(json.value, null)
+    assert.equal(json.props.transient, true)
   })
 
   it('keeps the flag through deserialize with and without a known constructor', () => {
     const json = Characteristic.serialize(createTransientCharacteristic())
 
-    expect(Characteristic.deserialize(json).props.transient).toBe(true)
-    expect(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).props.transient).toBe(true)
+    assert.equal(Characteristic.deserialize(json).props.transient, true)
+    assert.equal(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).props.transient, true)
   })
 
   it('stores and serves an onSet write response without the flag', async () => {
     const characteristic = createCharacteristicWithProps({ format: Formats.TLV8, perms: WRITE_RESPONSE_PERMS })
     characteristic.onSet(() => 'AQEB')
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    expect(characteristic.value).toBe('AQEB')
-    await expect(characteristic.handleGetRequest()).resolves.toBe('AQEB')
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), 'AQEB')
+    assert.equal(characteristic.value, 'AQEB')
+    assert.equal(await characteristic.handleGetRequest(), 'AQEB')
   })
 
   it('stores and serves an on(\'set\') write response without the flag', async () => {
@@ -3270,9 +3316,9 @@ describe('transient characteristics', () => {
       callback(undefined, 'AQEB')
     })
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    expect(characteristic.value).toBe('AQEB')
-    await expect(characteristic.handleGetRequest()).resolves.toBe('AQEB')
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), 'AQEB')
+    assert.equal(characteristic.value, 'AQEB')
+    assert.equal(await characteristic.handleGetRequest(), 'AQEB')
   })
 
   it('restores no value from a cache that carries one, with and without a known constructor', () => {
@@ -3288,40 +3334,40 @@ describe('transient characteristics', () => {
       },
     }
 
-    expect(Characteristic.deserialize(json).value).toBeNull()
-    expect(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).value).toBe('')
+    assert.equal(Characteristic.deserialize(json).value, null)
+    assert.equal(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).value, '')
   })
 
   it('holds an onSet answer for its writer, whose read answers it, while another connection and a read without one answer the default', async () => {
     const characteristic = createTransientCharacteristic()
     const other = buildEmitterConnection()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
     characteristic.onSet(() => 'AQEB')
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQEB')
-    await expect(characteristic.handleGetRequest(other)).resolves.toBe('')
-    await expect(characteristic.handleGetRequest()).resolves.toBe('')
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), 'AQEB')
+    assert.equal(await characteristic.handleGetRequest(connection), 'AQEB')
+    assert.equal(await characteristic.handleGetRequest(other), '')
+    assert.equal(await characteristic.handleGetRequest(), '')
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('holds an on(\'set\') answer for its writer, whose read answers it, while another connection and a read without one answer the default', async () => {
     const characteristic = createTransientCharacteristic()
     const other = buildEmitterConnection()
-    const change = vi.fn()
+    const change = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHANGE, change)
     characteristic.on('set', (_value, callback) => {
       callback(undefined, 'AQEB')
     })
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQEB')
-    await expect(characteristic.handleGetRequest(other)).resolves.toBe('')
-    await expect(characteristic.handleGetRequest()).resolves.toBe('')
-    expect(characteristic.value).toBeNull()
-    expect(change).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), 'AQEB')
+    assert.equal(await characteristic.handleGetRequest(connection), 'AQEB')
+    assert.equal(await characteristic.handleGetRequest(other), '')
+    assert.equal(await characteristic.handleGetRequest(), '')
+    assert.equal(characteristic.value, null)
+    assert.equal(change.mock.callCount(), 0)
   })
 
   it('holds the answer of a transient characteristic without write response, resolving the write empty and warning of nothing', async () => {
@@ -3330,13 +3376,13 @@ describe('transient characteristics', () => {
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE],
       transient: true,
     })
-    const warning = vi.fn()
+    const warning = mock.fn()
     characteristic.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, warning)
     characteristic.onSet(() => 'AQEB')
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQEB')
-    expect(warning).not.toHaveBeenCalled()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), undefined)
+    assert.equal(await characteristic.handleGetRequest(connection), 'AQEB')
+    assert.equal(warning.mock.callCount(), 0)
   })
 
   it('replaces a held answer at the next answered write and releases it at an answerless, a refused, an invalid and a handlerless write', async () => {
@@ -3354,33 +3400,33 @@ describe('transient characteristics', () => {
     handler.answer = 'AQED'
     await characteristic.handleSetRequest('AQEC', connection)
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQED')
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
+    assert.equal(await characteristic.handleGetRequest(connection), 'AQED')
+    assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), 1)
 
     handler.answer = undefined
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), undefined)
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    assert.equal(await characteristic.handleGetRequest(connection), '')
 
     handler.answer = 'AQEB'
     await characteristic.handleSetRequest('AQEC', connection)
     handler.refuses = true
-    await expect(characteristic.handleSetRequest('AQEC', connection)).rejects.toBe(HAPStatus.RESOURCE_BUSY)
+    await assert.rejects(characteristic.handleSetRequest('AQEC', connection), (reason: unknown) => reason === HAPStatus.RESOURCE_BUSY)
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    assert.equal(await characteristic.handleGetRequest(connection), '')
 
     handler.refuses = false
     await characteristic.handleSetRequest('AQEC', connection)
-    await expect(characteristic.handleSetRequest(1, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    await assert.rejects(characteristic.handleSetRequest(1, connection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    assert.equal(await characteristic.handleGetRequest(connection), '')
 
     await characteristic.handleSetRequest('AQEC', connection)
     characteristic.removeOnSet()
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBeUndefined()
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), undefined)
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+    assert.equal(await characteristic.handleGetRequest(connection), '')
+    assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), 0)
   })
 
   it('releases a held answer, its close listener and its extra max-listener slot at its writer\'s close', async () => {
@@ -3390,14 +3436,14 @@ describe('transient characteristics', () => {
 
     await characteristic.handleSetRequest('AQEC', connection)
 
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
-    expect(connection.getMaxListeners()).toBe(limit + 1)
+    assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), 1)
+    assert.equal(connection.getMaxListeners(), limit + 1)
 
     connection.emit(HAPConnectionEvent.CLOSED)
 
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
-    expect(connection.getMaxListeners()).toBe(limit)
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), 0)
+    assert.equal(connection.getMaxListeners(), limit)
+    assert.equal(await characteristic.handleGetRequest(connection), '')
   })
 
   it('holds nothing and adds no listener for a write answered after its connection closed', async () => {
@@ -3406,13 +3452,13 @@ describe('transient characteristics', () => {
 
     connection.emit(HAPConnectionEvent.CLOSED)
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
+    assert.equal(await characteristic.handleSetRequest('AQEC', connection), 'AQEB')
+    assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), 0)
+    assert.equal(await characteristic.handleGetRequest(connection), '')
   })
 
   // An unpaired writer is one a server in insecure mode lets through: alive until its close, and never authenticated.
-  it.each([
+  for (const { writer, before, held } of [
     {
       before: (): void => undefined,
       held: ['AQEB', '', 1],
@@ -3425,43 +3471,45 @@ describe('transient characteristics', () => {
       held: ['', '', 0],
       writer: 'that closed before its write',
     },
-  ])('holds a write\'s answer for an unpaired writer $writer as for a paired one, for its read alone and until its close', async ({ before, held }) => {
-    const characteristic = createTransientCharacteristic()
-    const unpaired = buildEmitterConnection('IPv6', { paired: false })
-    const other = buildEmitterConnection()
-    characteristic.onSet(() => 'AQEB')
+  ]) {
+    it(`holds a write's answer for an unpaired writer ${writer} as for a paired one, for its read alone and until its close`, async () => {
+      const characteristic = createTransientCharacteristic()
+      const unpaired = buildEmitterConnection('IPv6', { paired: false })
+      const other = buildEmitterConnection()
+      characteristic.onSet(() => 'AQEB')
 
-    before(unpaired)
-    await expect(characteristic.handleSetRequest('AQEC', unpaired)).resolves.toBe('AQEB')
+      before(unpaired)
+      assert.equal(await characteristic.handleSetRequest('AQEC', unpaired), 'AQEB')
 
-    const kept = [
-      await characteristic.handleGetRequest(unpaired),
-      await characteristic.handleGetRequest(other),
-      unpaired.listenerCount(HAPConnectionEvent.CLOSED),
-    ]
+      const kept = [
+        await characteristic.handleGetRequest(unpaired),
+        await characteristic.handleGetRequest(other),
+        unpaired.listenerCount(HAPConnectionEvent.CLOSED),
+      ]
 
-    unpaired.emit(HAPConnectionEvent.CLOSED)
+      unpaired.emit(HAPConnectionEvent.CLOSED)
 
-    expect([
-      kept,
-      await characteristic.handleGetRequest(unpaired),
-      unpaired.listenerCount(HAPConnectionEvent.CLOSED),
-    ]).toEqual([held, '', 0])
-  })
+      assert.deepEqual([
+        kept,
+        await characteristic.handleGetRequest(unpaired),
+        unpaired.listenerCount(HAPConnectionEvent.CLOSED),
+      ], [held, '', 0])
+    })
+  }
 
   it('serves a held answer ahead of an onGet handler, which the writer\'s read does not call and another connection\'s read does', async () => {
     const characteristic = createTransientCharacteristic()
     const other = buildEmitterConnection()
-    const getHandler = vi.fn(() => 'AgEA')
+    const getHandler = mock.fn(() => 'AgEA')
     characteristic.onGet(getHandler)
     characteristic.onSet(() => 'AQEB')
 
     await characteristic.handleSetRequest('AQEC', connection)
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('AQEB')
-    expect(getHandler).not.toHaveBeenCalled()
-    await expect(characteristic.handleGetRequest(other)).resolves.toBe('AgEA')
-    expect(getHandler).toHaveBeenCalledTimes(1)
+    assert.equal(await characteristic.handleGetRequest(connection), 'AQEB')
+    assert.equal(getHandler.mock.callCount(), 0)
+    assert.equal(await characteristic.handleGetRequest(other), 'AgEA')
+    assert.equal(getHandler.mock.callCount(), 1)
   })
 
   it('answers the default to a read after a refused write when it has no read handler, never the status the write left', async () => {
@@ -3470,11 +3518,11 @@ describe('transient characteristics', () => {
       throw new HapStatusError(HAPStatus.RESOURCE_BUSY)
     })
 
-    await expect(characteristic.handleSetRequest('AQEC', connection)).rejects.toBe(HAPStatus.RESOURCE_BUSY)
+    await assert.rejects(characteristic.handleSetRequest('AQEC', connection), (reason: unknown) => reason === HAPStatus.RESOURCE_BUSY)
 
-    expect(characteristic.statusCode).toBe(HAPStatus.RESOURCE_BUSY)
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
-    await expect(characteristic.handleGetRequest()).resolves.toBe('')
+    assert.equal(characteristic.statusCode, HAPStatus.RESOURCE_BUSY)
+    assert.equal(await characteristic.handleGetRequest(connection), '')
+    assert.equal(await characteristic.handleGetRequest(), '')
   })
 
   it('releases one connection\'s answer or every connection\'s at its release entry point, and leaves a connection holding none as it was', async () => {
@@ -3482,7 +3530,7 @@ describe('transient characteristics', () => {
     const second = buildEmitterConnection()
     const idle = buildEmitterConnection()
     const limit = connection.getMaxListeners()
-    const unrelated = vi.fn()
+    const unrelated = mock.fn()
     idle.on(HAPConnectionEvent.CLOSED, unrelated)
     characteristic.onSet(() => 'AQEB')
 
@@ -3492,26 +3540,26 @@ describe('transient characteristics', () => {
     await characteristic.handleSetRequest('AQEC', second)
     characteristic.releaseTransientAnswers(connection)
 
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
-    expect(connection.getMaxListeners()).toBe(limit)
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
-    expect(second.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
-    expect(second.getMaxListeners()).toBe(limit + 1)
-    await expect(characteristic.handleGetRequest(second)).resolves.toBe('AQEB')
+    assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), 0)
+    assert.equal(connection.getMaxListeners(), limit)
+    assert.equal(await characteristic.handleGetRequest(connection), '')
+    assert.equal(second.listenerCount(HAPConnectionEvent.CLOSED), 1)
+    assert.equal(second.getMaxListeners(), limit + 1)
+    assert.equal(await characteristic.handleGetRequest(second), 'AQEB')
 
     characteristic.releaseTransientAnswers(idle)
 
-    expect(idle.listenerCount(HAPConnectionEvent.CLOSED)).toBe(1)
-    expect(idle.getMaxListeners()).toBe(limit)
+    assert.equal(idle.listenerCount(HAPConnectionEvent.CLOSED), 1)
+    assert.equal(idle.getMaxListeners(), limit)
 
     characteristic.releaseTransientAnswers()
 
-    expect(second.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
-    expect(second.getMaxListeners()).toBe(limit)
-    await expect(characteristic.handleGetRequest(second)).resolves.toBe('')
+    assert.equal(second.listenerCount(HAPConnectionEvent.CLOSED), 0)
+    assert.equal(second.getMaxListeners(), limit)
+    assert.equal(await characteristic.handleGetRequest(second), '')
   })
 
-  it.each([
+  for (const [change, boundary] of [
     [
       'taken off',
       (characteristic: Characteristic): void => {
@@ -3524,20 +3572,22 @@ describe('transient characteristics', () => {
         characteristic.onSet(() => 'AQED').releaseTransientAnswers()
       },
     ],
-  ] as const)('holds no answer for a write whose handler was %s while it ran, and still answers the write', async (_name, boundary) => {
-    const characteristic = createTransientCharacteristic()
-    const limit = connection.getMaxListeners()
-    characteristic.onSet(() => {
-      boundary(characteristic)
+  ] as const) {
+    it(`holds no answer for a write whose handler was ${change} while it ran, and still answers the write`, async () => {
+      const characteristic = createTransientCharacteristic()
+      const limit = connection.getMaxListeners()
+      characteristic.onSet(() => {
+        boundary(characteristic)
 
-      return 'AQEB'
+        return 'AQEB'
+      })
+
+      assert.equal(await characteristic.handleSetRequest('AQEC', connection), 'AQEB')
+      assert.equal(await characteristic.handleGetRequest(connection), '')
+      assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), 0)
+      assert.equal(connection.getMaxListeners(), limit)
     })
-
-    await expect(characteristic.handleSetRequest('AQEC', connection)).resolves.toBe('AQEB')
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
-    expect(connection.getMaxListeners()).toBe(limit)
-  })
+  }
 
   it('holds no answer without the Write Response permission for a write whose handler was taken off while it ran', async () => {
     const characteristic = createCharacteristicWithProps({
@@ -3553,8 +3603,8 @@ describe('transient characteristics', () => {
 
     await characteristic.handleSetRequest('AQEC', connection)
 
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe('')
-    expect(connection.listenerCount(HAPConnectionEvent.CLOSED)).toBe(0)
+    assert.equal(await characteristic.handleGetRequest(connection), '')
+    assert.equal(connection.listenerCount(HAPConnectionEvent.CLOSED), 0)
   })
 })
 
@@ -3570,18 +3620,18 @@ describe('sensitive characteristics', () => {
   it('keeps the flag through construction and clears it with null', () => {
     const characteristic = createSensitiveCharacteristic()
 
-    expect(characteristic.props.sensitive).toBe(true)
+    assert.equal(characteristic.props.sensitive, true)
 
     characteristic.setProps({ sensitive: null })
 
-    expect(characteristic.props.sensitive).toBeUndefined()
+    assert.equal(characteristic.props.sensitive, undefined)
   })
 
   it('keeps the flag through serialize and deserialize with and without a known constructor', () => {
     const json = Characteristic.serialize(createSensitiveCharacteristic())
 
-    expect(json.props.sensitive).toBe(true)
-    expect(Characteristic.deserialize(json).props.sensitive).toBe(true)
-    expect(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).props.sensitive).toBe(true)
+    assert.equal(json.props.sensitive, true)
+    assert.equal(Characteristic.deserialize(json).props.sensitive, true)
+    assert.equal(Characteristic.deserialize({ ...json, constructorName: 'DisplayOrder', UUID: Characteristic.DisplayOrder.UUID }).props.sensitive, true)
   })
 })

@@ -1,7 +1,12 @@
 import type { ControllerIdentifier, ControllerServiceMap, SerializableController, StateChangeDelegate } from '../controller/index.js'
 
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import assert from 'node:assert/strict'
+import { describe, it, mock } from 'node:test'
 
+import { callArguments } from '../../test-utils/callArguments.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
+import { afterRow } from '../../test-utils/runner/afterRow.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { storedText } from '../../test-utils/storeFixtures.js'
 import { Accessory, Categories, MDNSAdvertiser } from '../Accessory.js'
 import { Bridge } from '../Bridge.js'
@@ -147,19 +152,19 @@ describe('ControllerStorage', () => {
       },
     ])
 
-    expect(controller.state).toEqual({ first: 'a', second: 'b' })
+    assert.deepEqual(controller.state, { first: 'a', second: 'b' })
     // @ts-expect-error: private access
-    expect(storage.controllerData.stepped.data).toEqual({ first: 'a', second: 'b' })
+    assert.deepEqual(storage.controllerData.stepped.data, { first: 'a', second: 'b' })
 
     controller.state.second = 'c'
     // @ts-expect-error: private access
     storage.handleStateChange(controller)
     // @ts-expect-error: private access
-    expect(storage.controllerData.stepped.data).toEqual({ first: 'a', second: 'c' })
+    assert.deepEqual(storage.controllerData.stepped.data, { first: 'a', second: 'c' })
   })
 
   it('stored data which the restored controller has no use for is removed', async () => {
-    vi.useFakeTimers()
+    fakeTime.install()
     try {
       const username = 'AA:BB:CC:00:00:0B'
       const lightbulb = new Service.Lightbulb('Light')
@@ -205,20 +210,20 @@ describe('ControllerStorage', () => {
       storage.load(username)
       await turnSaved()
 
-      expect(controller.isAdaptiveLightingActive()).toBe(false)
+      assert.equal(controller.isAdaptiveLightingActive(), false)
       // @ts-expect-error: private access
-      expect(storage.controllerData[controller.controllerId()]).toBeUndefined()
+      assert.equal(storage.controllerData[controller.controllerId()], undefined)
       // the file held the expired schedule alone, which leaves nothing to keep
-      expect(storedText(ControllerStorage.persistKey(username))).toBeUndefined()
+      assert.equal(storedText(ControllerStorage.persistKey(username)), undefined)
     } finally {
-      vi.useRealTimers()
+      fakeTime.uninstall()
     }
   })
 
   it('restores a running schedule whose Color Temperature listener throws at the restore\'s notification, reporting the throw as its warning', async () => {
-    vi.useFakeTimers()
+    fakeTime.install()
 
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     const lightbulb = new Service.Lightbulb('Light')
 
     lightbulb.addCharacteristic(Characteristic.ColorTemperature)
@@ -276,18 +281,18 @@ describe('ControllerStorage', () => {
       storage.load(username)
       await turnSaved()
 
-      expect(warn.mock.calls.filter(([text]) => String(text).startsWith('Could not initialize controller'))).toEqual([])
-      expect(warnings).toEqual(['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
-      expect(controller.isAdaptiveLightingActive()).toBe(true)
+      assert.deepEqual(callArguments(warn).filter(([text]) => String(text).startsWith('Could not initialize controller')), [])
+      assert.deepEqual(warnings, ['Unhandled error thrown inside change listener for characteristic: The listener failed.'])
+      assert.equal(controller.isAdaptiveLightingActive(), true)
     } finally {
       controller.disableAdaptiveLighting()
-      warn.mockRestore()
-      vi.useRealTimers()
+      warn.mock.restore()
+      fakeTime.uninstall()
     }
   })
 
   it('a save which is still queued does not bring back the data of a destroyed accessory', async () => {
-    vi.useFakeTimers()
+    fakeTime.install()
     try {
       const username = 'AA:BB:CC:00:00:08'
       const accessory = new Accessory('Test', uuid.generate('controller-storage-destroyed'))
@@ -303,16 +308,16 @@ describe('ControllerStorage', () => {
       await accessory.destroy()
       await turnSaved()
 
-      expect(HAPStorage.storage().getItem(ControllerStorage.persistKey(username))).toBeUndefined()
-      expect(storedText(ControllerStorage.persistKey(username))).toBeUndefined()
+      assert.equal(HAPStorage.storage().getItem(ControllerStorage.persistKey(username)), undefined)
+      assert.equal(storedText(ControllerStorage.persistKey(username)), undefined)
     } finally {
-      vi.useRealTimers()
+      fakeTime.uninstall()
     }
   })
 
   it('a state change after a destroy writes nothing back, a bridged accessory\'s after its bridge\'s destroy among them', async () => {
-    vi.useFakeTimers()
-    const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+    fakeTime.install()
+    const setItem = mock.method(HAPStorage.storage(), 'setItem')
     try {
       const username = 'AA:BB:CC:00:00:09'
       const accessory = new Accessory('Test', uuid.generate('controller-storage-retired'))
@@ -339,11 +344,11 @@ describe('ControllerStorage', () => {
       await turnSaved()
 
       const keys = [username, bridgeName].map(name => ControllerStorage.persistKey(name))
-      expect(setItem.mock.calls.filter(([key]) => keys.includes(key))).toEqual([])
-      expect(keys.map(key => storedText(key))).toEqual([undefined, undefined])
+      assert.deepEqual(callArguments(setItem).filter(([key]) => keys.includes(key)), [])
+      assert.deepEqual(keys.map(key => storedText(key)), [undefined, undefined])
     } finally {
-      setItem.mockRestore()
-      vi.useRealTimers()
+      setItem.mock.restore()
+      fakeTime.uninstall()
     }
   })
 
@@ -359,28 +364,28 @@ describe('ControllerStorage', () => {
     accessory._accessoryInfo = AccessoryInfo.create(username)
     await accessory.destroy()
 
-    const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+    const setItem = mock.method(HAPStorage.storage(), 'setItem')
 
     try {
       controller.state = { first: 'a' }
 
-      await expect(storage.save()).resolves.toBeUndefined()
-      expect(setItem.mock.calls.filter(([written]) => written === key)).toEqual([])
-      expect(storedText(key)).toBeUndefined()
+      assert.equal(await storage.save(), undefined)
+      assert.deepEqual(callArguments(setItem).filter(([written]) => written === key), [])
+      assert.equal(storedText(key), undefined)
     } finally {
-      setItem.mockRestore()
+      setItem.mock.restore()
     }
   })
 
   it('reads loaded once its load has run to its end, throws at a second load, and reads not loaded after a load that threw partway', () => {
     const storage = new ControllerStorage(new Accessory('Test', uuid.generate('controller-storage-loaded')))
 
-    expect(storage.loaded).toBe(false)
+    assert.equal(storage.loaded, false)
 
     storage.load('AB:CD:EF:00:22:01')
 
-    expect(storage.loaded).toBe(true)
-    expect(() => storage.load('AB:CD:EF:00:22:01')).toThrow('ControllerStorage was already loaded!')
+    assert.equal(storage.loaded, true)
+    assert.throws(() => storage.load('AB:CD:EF:00:22:01'), (error: Error) => error.message.includes('ControllerStorage was already loaded!'))
 
     // A bridged accessory's stored entry that is no list makes the load throw after it has taken its username and initialized the bridge's own storage.
     const bridge = new Bridge('Test', uuid.generate('controller-storage-load-throws'))
@@ -389,19 +394,20 @@ describe('ControllerStorage', () => {
     bridge.addBridgedAccessory(bridged)
 
     const broken = bridge.controllerStorage
-    const read = vi.spyOn(HAPStorage.storage(), 'getItem').mockReturnValue({
+    const stored = {
       accessories: {
         [bridged.UUID]: 'no list',
       },
-    })
+    }
+    const read = mock.method(HAPStorage.storage(), 'getItem', () => stored)
 
     try {
-      expect(() => broken.load('AB:CD:EF:00:22:02')).toThrow()
-      expect(broken.loaded).toBe(false)
-      expect(() => broken.load('AB:CD:EF:00:22:02')).toThrow('ControllerStorage was already loaded!')
-      expect(broken.loaded).toBe(false)
+      assert.throws(() => broken.load('AB:CD:EF:00:22:02'))
+      assert.equal(broken.loaded, false)
+      assert.throws(() => broken.load('AB:CD:EF:00:22:02'), (error: Error) => error.message.includes('ControllerStorage was already loaded!'))
+      assert.equal(broken.loaded, false)
     } finally {
-      read.mockRestore()
+      read.mock.restore()
     }
   })
 
@@ -410,7 +416,7 @@ describe('ControllerStorage', () => {
     const storage = new ControllerStorage(accessory)
     const controller = new UnreadableController()
     storage.trackController(controller)
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
 
     // @ts-expect-error: private access
     storage.init([
@@ -422,10 +428,10 @@ describe('ControllerStorage', () => {
       },
     ])
 
-    expect(warn).toHaveBeenCalledTimes(1)
+    assert.equal(warn.mock.callCount(), 1)
     // @ts-expect-error: private access
-    expect(storage.controllerData.unreadable.data).toEqual({})
-    warn.mockRestore()
+    assert.deepEqual(storage.controllerData.unreadable.data, {})
+    warn.mock.restore()
   })
 
   it('restores and resets the next controller whose stored data cannot be read after a reset that throws, logging that failure once', () => {
@@ -433,17 +439,17 @@ describe('ControllerStorage', () => {
     const storage = new ControllerStorage(accessory)
     const throwing = new ThrowingResetController()
     const second = new UnreadableController()
-    const restore = vi.spyOn(second, 'deserialize')
-    const reset = vi.spyOn(second, 'handleFactoryReset')
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const restore = mock.method(second, 'deserialize')
+    const reset = mock.method(second, 'handleFactoryReset')
+    const warn = mock.method(console, 'warn', () => undefined)
+    const error = mock.method(console, 'error', () => undefined)
 
     storage.trackController(throwing)
     storage.trackController(second)
 
     try {
       // @ts-expect-error: private access
-      expect(() => storage.init([
+      assert.doesNotThrow(() => storage.init([
         {
           type: 'throwing-reset',
           controllerData: {
@@ -456,18 +462,18 @@ describe('ControllerStorage', () => {
             data: { first: 'b' },
           },
         },
-      ])).not.toThrow()
+      ]))
 
-      expect(restore).toHaveBeenCalledOnce()
-      expect(reset).toHaveBeenCalledOnce()
-      expect(warn).toHaveBeenCalledTimes(2)
-      expect(error).toHaveBeenCalledOnce()
-      expect(error.mock.calls[0][0]).toContain('[Test] A controller failed its factory reset')
+      assert.equal(restore.mock.callCount(), 1)
+      assert.equal(reset.mock.callCount(), 1)
+      assert.equal(warn.mock.callCount(), 2)
+      assert.equal(error.mock.callCount(), 1)
+      assert.ok(error.mock.calls[0].arguments[0].includes('[Test] A controller failed its factory reset'))
       // @ts-expect-error: private access
-      expect(storage.controllerData.unreadable.data).toEqual({})
+      assert.deepEqual(storage.controllerData.unreadable.data, {})
     } finally {
-      warn.mockRestore()
-      error.mockRestore()
+      warn.mock.restore()
+      error.mock.restore()
     }
   })
 
@@ -484,7 +490,7 @@ describe('ControllerStorage', () => {
           })),
         },
       })
-      onTestFinished(async () => {
+      afterRow(async () => {
         await accessory.destroy()
       })
 
@@ -496,7 +502,7 @@ describe('ControllerStorage', () => {
       })
     }
 
-    it.each([
+    for (const { what, removed, remover, username } of [
       {
         removed: 'b',
         remover: 'b',
@@ -509,35 +515,37 @@ describe('ControllerStorage', () => {
         username: 'AA:BB:CC:00:01:02',
         what: 'a controller restored before the restoring one',
       },
-    ])('restores every controller after $what removed inside a restore, and marks nothing for purge', async ({ removed, remover, username }) => {
-      const accessory = new Accessory('Test', uuid.generate(`controller-storage-removed-inside-${remover}`))
-      const controllers = new Map<string, HookedController>()
+    ]) {
+      it(`restores every controller after ${titleValue(what)} removed inside a restore, and marks nothing for purge`, async () => {
+        const accessory = new Accessory('Test', uuid.generate(`controller-storage-removed-inside-${remover}`))
+        const controllers = new Map<string, HookedController>()
 
-      for (const id of ['a', 'b', 'c', 'd']) {
-        controllers.set(id, new HookedController(id, () => {
-          if (id === remover) {
-            accessory.removeController(controllers.get(removed)!)
-          }
-        }))
-        accessory.configureController(controllers.get(id)!)
-      }
+        for (const id of ['a', 'b', 'c', 'd']) {
+          controllers.set(id, new HookedController(id, () => {
+            if (id === remover) {
+              accessory.removeController(controllers.get(removed)!)
+            }
+          }))
+          accessory.configureController(controllers.get(id)!)
+        }
 
-      await published(accessory, username, ['a', 'b', 'c', 'd'])
+        await published(accessory, username, ['a', 'b', 'c', 'd'])
 
-      // The removed controller reads the state its removal's reset left, and every other the state its restore took.
-      expect(['a', 'b', 'c', 'd'].map(id => controllers.get(id)!.state.first)).toEqual(['a', 'b', 'c', 'd'].map(id => (id === removed)
-        ? undefined
-        : id))
-      // @ts-expect-error: private access
-      expect(accessory.controllerStorage.trackedControllers).toEqual([])
-      // @ts-expect-error: private access
-      expect(accessory.controllerStorage.controllerData).toEqual(Object.fromEntries(['a', 'b', 'c', 'd'].filter(id => id !== removed).map(id => [
-        id,
-        {
-          data: { first: id },
-        },
-      ])))
-    })
+        // The removed controller reads the state its removal's reset left, and every other the state its restore took.
+        assert.deepEqual(['a', 'b', 'c', 'd'].map(id => controllers.get(id)!.state.first), ['a', 'b', 'c', 'd'].map(id => (id === removed)
+          ? undefined
+          : id))
+        // @ts-expect-error: private access
+        assert.deepEqual(accessory.controllerStorage.trackedControllers, [])
+        // @ts-expect-error: private access
+        assert.deepEqual(accessory.controllerStorage.controllerData, Object.fromEntries(['a', 'b', 'c', 'd'].filter(id => id !== removed).map(id => [
+          id,
+          {
+            data: { first: id },
+          },
+        ])))
+      })
+    }
 
     it('restores at once a controller configured inside another\'s restore and counts it among the restored, its data unmarked', async () => {
       const accessory = new Accessory('Test', uuid.generate('controller-storage-configured-inside'))
@@ -551,11 +559,11 @@ describe('ControllerStorage', () => {
 
       await published(accessory, 'AA:BB:CC:00:01:03', ['a', 'b'])
 
-      expect(addedState).toEqual([
-        { first: 'b' },
+      assert.deepEqual(addedState, [
+        { first: 'b', second: undefined },
       ])
       // @ts-expect-error: private access
-      expect(accessory.controllerStorage.controllerData).toEqual({
+      assert.deepEqual(accessory.controllerStorage.controllerData, {
         a: {
           data: { first: 'a' },
         },
@@ -587,9 +595,9 @@ describe('ControllerStorage', () => {
       bridge.removeBridgedAccessory(accessory)
 
       // @ts-expect-error: private access
-      expect(bridge.controllerStorage.linkedAccessories).toEqual([])
+      assert.deepEqual(bridge.controllerStorage.linkedAccessories, [])
       // @ts-expect-error: private access
-      expect(accessory.controllerStorage.parent).toBeUndefined()
+      assert.equal(accessory.controllerStorage.parent, undefined)
     })
 
     it('a state change on the removed accessory does not schedule a save it cannot do', async () => {
@@ -606,7 +614,7 @@ describe('ControllerStorage', () => {
       // @ts-expect-error: private access
       accessory.controllerStorage.handleStateChange(controller)
       // @ts-expect-error: private access
-      expect(accessory.controllerStorage.changed).toBe(false)
+      assert.equal(accessory.controllerStorage.changed, false)
     })
 
     it('the same accessory can be bridged again after the bridge was published', () => {
@@ -616,9 +624,9 @@ describe('ControllerStorage', () => {
       bridge.addBridgedAccessory(accessory)
       bridge.removeBridgedAccessory(accessory)
 
-      expect(() => bridge.addBridgedAccessory(accessory)).not.toThrow()
+      assert.doesNotThrow(() => bridge.addBridgedAccessory(accessory))
       // @ts-expect-error: private access
-      expect(bridge.controllerStorage.linkedAccessories).toEqual([accessory.controllerStorage])
+      assert.deepEqual(bridge.controllerStorage.linkedAccessories, [accessory.controllerStorage])
     })
 
     it('the same accessory bridged again before the bridge was published does not break loading', () => {
@@ -628,7 +636,7 @@ describe('ControllerStorage', () => {
       bridge.removeBridgedAccessory(accessory)
       bridge.addBridgedAccessory(accessory)
 
-      expect(() => bridge.controllerStorage.load('AA:BB:CC:00:00:02')).not.toThrow()
+      assert.doesNotThrow(() => bridge.controllerStorage.load('AA:BB:CC:00:00:02'))
     })
 
     it('a replacement with the same UUID restores the stored controller data', () => {
@@ -647,7 +655,7 @@ describe('ControllerStorage', () => {
       bridge.addBridgedAccessory(replacement)
       bridge.controllerStorage.load(username)
 
-      expect(controller.state).toEqual({ first: 'a', second: 'b' })
+      assert.deepEqual(controller.state, { first: 'a', second: 'b' })
     })
   })
 
@@ -675,13 +683,13 @@ describe('ControllerStorage', () => {
     const controller = new SteppedController()
     accessory.controllerStorage.trackController(controller)
     bridge.addBridgedAccessory(accessory)
-    expect(controller.state).toEqual({ first: 'a', second: 'b' })
+    assert.deepEqual(controller.state, { first: 'a', second: 'b' })
 
     accessory.controllerStorage.purgeControllerData(controller) // e.g. the last pairing was removed
     await turnSaved()
 
-    expect(HAPStorage.storage().getItem(ControllerStorage.persistKey(username))).toBeUndefined()
-    expect(storedText(ControllerStorage.persistKey(username))).toBeUndefined()
+    assert.equal(HAPStorage.storage().getItem(ControllerStorage.persistKey(username)), undefined)
+    assert.equal(storedText(ControllerStorage.persistKey(username)), undefined)
   })
 
   it('restores the stored data again on a second load in the same process', () => {
@@ -708,10 +716,10 @@ describe('ControllerStorage', () => {
       accessory.controllerStorage.trackController(controller)
       accessory.controllerStorage.load(username)
 
-      expect(controller.state).toEqual({ first: 'a', second: 'b' })
+      assert.deepEqual(controller.state, { first: 'a', second: 'b' })
     }
 
-    expect(HAPStorage.storage().getItem(ControllerStorage.persistKey(username)).accessories[accessoryUUID]).toBeDefined()
+    assert.notEqual(HAPStorage.storage().getItem(ControllerStorage.persistKey(username)).accessories[accessoryUUID], undefined)
   })
 
   it('controller data cleared after it was saved once is not saved again', async () => {
@@ -740,13 +748,13 @@ describe('ControllerStorage', () => {
     bridge.addBridgedAccessory(accessory)
 
     await bridge.controllerStorage.save() // a save while the controller still has data
-    expect(HAPStorage.storage().getItem(ControllerStorage.persistKey(username)).accessories[accessoryUUID]).toBeDefined()
+    assert.notEqual(HAPStorage.storage().getItem(ControllerStorage.persistKey(username)).accessories[accessoryUUID], undefined)
 
     accessory.controllerStorage.purgeControllerData(controller)
     await turnSaved()
 
-    expect(HAPStorage.storage().getItem(ControllerStorage.persistKey(username))).toBeUndefined()
-    expect(storedText(ControllerStorage.persistKey(username))).toBeUndefined()
+    assert.equal(HAPStorage.storage().getItem(ControllerStorage.persistKey(username)), undefined)
+    assert.equal(storedText(ControllerStorage.persistKey(username)), undefined)
   })
 
   describe('the save at the end of the turn', () => {
@@ -768,7 +776,7 @@ describe('ControllerStorage', () => {
       accessory.controllerStorage.load(username)
       await turnSaved()
 
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const setItem = mock.method(HAPStorage.storage(), 'setItem')
 
       try {
         for (let change = 0; change < 5; change++) {
@@ -777,14 +785,14 @@ describe('ControllerStorage', () => {
           })
         }
 
-        expect(setItem).not.toHaveBeenCalled()
+        assert.equal(setItem.mock.callCount(), 0)
 
         await turnSaved()
 
-        expect(setItem.mock.calls.filter(([written]) => written === key)).toHaveLength(1)
-        expect(JSON.parse(storedText(key)!).accessories[accessory.UUID]).toEqual(entry('stepped', { first: '4' }))
+        assert.equal(callArguments(setItem).filter(([written]) => written === key).length, 1)
+        assert.deepEqual(JSON.parse(storedText(key)!).accessories[accessory.UUID], entry('stepped', { first: '4' }))
       } finally {
-        setItem.mockRestore()
+        setItem.mock.restore()
       }
     })
 
@@ -794,7 +802,7 @@ describe('ControllerStorage', () => {
       const bridge = new Bridge('Bridge', uuid.generate('controller-storage-load-bridge'))
       const bridged = new Accessory('Child', uuid.generate('controller-storage-load-child'))
       const unlinked = uuid.generate('controller-storage-load-unlinked')
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
 
       HAPStorage.storage().setItemSync(key, {
         accessories: {
@@ -813,14 +821,14 @@ describe('ControllerStorage', () => {
         bridge.controllerStorage.load(username)
         await turnSaved()
 
-        expect(warn).toHaveBeenCalledOnce()
-        expect(JSON.parse(storedText(key)!).accessories).toEqual({
+        assert.equal(warn.mock.callCount(), 1)
+        assert.deepEqual(JSON.parse(storedText(key)!).accessories, {
           [bridge.UUID]: entry('unreadable', {}),
           [bridged.UUID]: entry('stepped', { first: 'b' }),
           [unlinked]: entry('stepped', { first: 'c' }),
         })
       } finally {
-        warn.mockRestore()
+        warn.mock.restore()
       }
     })
 
@@ -845,7 +853,7 @@ describe('ControllerStorage', () => {
       accessory.controllerStorage.load(username)
       await turnSaved()
 
-      expect(JSON.parse(storedText(key)!).accessories[accessory.UUID]).toEqual([
+      assert.deepEqual(JSON.parse(storedText(key)!).accessories[accessory.UUID], [
         {
           type: 'stepped',
           controllerData: {
@@ -859,8 +867,8 @@ describe('ControllerStorage', () => {
       accessory.controllerStorage.trackController(later)
       await turnSaved()
 
-      expect(later.state.first).toBe('a')
-      expect(JSON.parse(storedText(key)!).accessories[accessory.UUID]).toEqual(entry('stepped', { first: 'a' }))
+      assert.equal(later.state.first, 'a')
+      assert.deepEqual(JSON.parse(storedText(key)!).accessories[accessory.UUID], entry('stepped', { first: 'a' }))
     })
 
     it('writes nothing back for a state change and a destroy in one turn', async () => {
@@ -875,8 +883,8 @@ describe('ControllerStorage', () => {
       accessory._accessoryInfo = AccessoryInfo.create(username)
       await turnSaved()
 
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
-      const writeFile = vi.spyOn(storage, 'writeFile')
+      const setItem = mock.method(HAPStorage.storage(), 'setItem')
+      const writeFile = mock.method(storage as unknown as { writeFile: () => Promise<void> }, 'writeFile')
 
       try {
         controller.change({ first: 'a' })
@@ -886,12 +894,12 @@ describe('ControllerStorage', () => {
         await turnSaved()
         await destroyed
 
-        expect(writeFile).not.toHaveBeenCalled()
-        expect(setItem.mock.calls.filter(([written]) => written === key)).toEqual([])
-        expect(storedText(key)).toBeUndefined()
+        assert.equal(writeFile.mock.callCount(), 0)
+        assert.deepEqual(callArguments(setItem).filter(([written]) => written === key), [])
+        assert.equal(storedText(key), undefined)
       } finally {
-        setItem.mockRestore()
-        writeFile.mockRestore()
+        setItem.mock.restore()
+        writeFile.mock.restore()
       }
     })
 
@@ -909,13 +917,13 @@ describe('ControllerStorage', () => {
       controller.change({ first: 'a', second: 'b' })
       await turnSaved()
 
-      expect(JSON.parse(storedText(key)!).accessories[bridged.UUID]).toEqual(entry('stepped', { first: 'a', second: 'b' }))
+      assert.deepEqual(JSON.parse(storedText(key)!).accessories[bridged.UUID], entry('stepped', { first: 'a', second: 'b' }))
 
       // The bridged accessory holds no record under a username of its own, and its bridge's file held its entry alone, which leaves no file once the entry
       // is off it.
       await bridged.destroy()
 
-      expect(storedText(key)).toBeUndefined()
+      assert.equal(storedText(key), undefined)
     })
 
     it('takes a state change of a storage that holds no username, throwing nothing and building and saving nothing', async () => {
@@ -932,19 +940,19 @@ describe('ControllerStorage', () => {
         initialized: true,
       })
 
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
-      const writeFile = vi.spyOn(storage, 'writeFile')
+      const setItem = mock.method(HAPStorage.storage(), 'setItem')
+      const writeFile = mock.method(storage as unknown as { writeFile: () => Promise<void> }, 'writeFile')
 
       try {
-        expect(() => controller.change({ first: 'a' })).not.toThrow()
+        assert.doesNotThrow(() => controller.change({ first: 'a' }))
 
         await turnSaved()
 
-        expect(writeFile).not.toHaveBeenCalled()
-        expect(setItem).not.toHaveBeenCalled()
+        assert.equal(writeFile.mock.callCount(), 0)
+        assert.equal(setItem.mock.callCount(), 0)
       } finally {
-        setItem.mockRestore()
-        writeFile.mockRestore()
+        setItem.mock.restore()
+        writeFile.mock.restore()
       }
     })
   })

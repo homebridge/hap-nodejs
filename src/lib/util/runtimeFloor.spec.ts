@@ -1,8 +1,11 @@
+import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+// The sources, whose text the live row reads. The suite runs from its compiled folder, which holds none.
+const SRC = new URL('../../../src/', import.meta.url)
 
 // The Node major that ships DisposableStack, AsyncDisposableStack and SuppressedError as globals, the floor at which the internal stacks retire.
 const NODE_STACK_GLOBALS_MAJOR = 24
@@ -76,27 +79,27 @@ function unimportedConstructions(source: string): string[] {
 describe('runtimeFloor', () => {
   describe('regime helpers', () => {
     it('reads ^22.20.0 || ^24 || ^26 as major 22, the compat regime', () => {
-      expect(floorMajor('^22.20.0 || ^24 || ^26')).toBe(22)
-      expect(regimeOf(22)).toBe('compat')
+      assert.equal(floorMajor('^22.20.0 || ^24 || ^26'), 22)
+      assert.equal(regimeOf(22), 'compat')
     })
 
     it('reads ^24 || ^26 as major 24, the sunset regime', () => {
-      expect(floorMajor('^24 || ^26')).toBe(24)
-      expect(regimeOf(24)).toBe('sunset')
+      assert.equal(floorMajor('^24 || ^26'), 24)
+      assert.equal(regimeOf(24), 'sunset')
     })
 
     it('reads >=24 as major 24, the sunset regime', () => {
-      expect(floorMajor('>=24')).toBe(24)
-      expect(regimeOf(floorMajor('>=24'))).toBe('sunset')
+      assert.equal(floorMajor('>=24'), 24)
+      assert.equal(regimeOf(floorMajor('>=24')), 'sunset')
     })
 
     it('refuses a range it cannot read, the empty range included', () => {
-      expect(() => floorMajor('not-a-version')).toThrow('Unable to parse the engines range "not-a-version".')
-      expect(() => floorMajor('')).toThrow('Unable to parse the engines range "".')
+      assert.throws(() => floorMajor('not-a-version'), (error: Error) => error.message.includes('Unable to parse the engines range "not-a-version".'))
+      assert.throws(() => floorMajor(''), (error: Error) => error.message.includes('Unable to parse the engines range "".'))
     })
 
     it('fails the sunset regime with the deletion checklist', () => {
-      expect(() => assertCompatFloor('^24 || ^26')).toThrow(SUNSET_CHECKLIST)
+      assert.throws(() => assertCompatFloor('^24 || ^26'), { message: SUNSET_CHECKLIST })
 
       for (const fragment of [
         'src/lib/util/disposableStack.ts',
@@ -106,17 +109,17 @@ describe('runtimeFloor', () => {
         'eslint.config.mjs',
         'delete this spec',
       ]) {
-        expect(SUNSET_CHECKLIST).toContain(fragment)
+        assert.ok(SUNSET_CHECKLIST.includes(fragment))
       }
     })
 
     it('catches a construction of each name without its import, passes one with it, and keeps the async stack from the sync detector', () => {
-      expect(unimportedConstructions('const stack = new DisposableStack()')).toEqual(['DisposableStack'])
-      expect(unimportedConstructions('import { DisposableStack } from \'../util/disposableStack.js\'\nconst stack = new DisposableStack()')).toEqual([])
-      expect(unimportedConstructions('const stack = new AsyncDisposableStack()')).toEqual(['AsyncDisposableStack'])
-      expect(unimportedConstructions('import { AsyncDisposableStack } from \'./asyncDisposableStack.js\'\nconst stack = new AsyncDisposableStack()')).toEqual([])
-      expect(unimportedConstructions('throw new SuppressedError(error, suppressed)')).toEqual(['SuppressedError'])
-      expect(unimportedConstructions('import {\n  DisposableStack,\n  SuppressedError,\n} from \'./disposableStack.js\'\nthrow new SuppressedError(a, b)')).toEqual([])
+      assert.deepEqual(unimportedConstructions('const stack = new DisposableStack()'), ['DisposableStack'])
+      assert.deepEqual(unimportedConstructions('import { DisposableStack } from \'../util/disposableStack.js\'\nconst stack = new DisposableStack()'), [])
+      assert.deepEqual(unimportedConstructions('const stack = new AsyncDisposableStack()'), ['AsyncDisposableStack'])
+      assert.deepEqual(unimportedConstructions('import { AsyncDisposableStack } from \'./asyncDisposableStack.js\'\nconst stack = new AsyncDisposableStack()'), [])
+      assert.deepEqual(unimportedConstructions('throw new SuppressedError(error, suppressed)'), ['SuppressedError'])
+      assert.deepEqual(unimportedConstructions('import {\n  DisposableStack,\n  SuppressedError,\n} from \'./disposableStack.js\'\nthrow new SuppressedError(a, b)'), [])
     })
   })
 
@@ -133,14 +136,14 @@ describe('runtimeFloor', () => {
         'asyncDisposableStack.ts',
         'asyncDisposableStack.spec.ts',
         'runtimeFloor.spec.ts',
-      ].map(name => fileURLToPath(new URL(name, import.meta.url))))
-      const files = (await readdir(fileURLToPath(new URL('../../', import.meta.url)), { recursive: true, withFileTypes: true }))
+      ].map(name => fileURLToPath(new URL(`lib/util/${name}`, SRC))))
+      const files = (await readdir(fileURLToPath(SRC), { recursive: true, withFileTypes: true }))
         .filter(entry => entry.isFile() && entry.name.endsWith('.ts'))
         .map(entry => join(entry.parentPath, entry.name))
         .filter(path => !excluded.has(path))
 
       // A walk scoped wrong would read almost nothing and pass for want of files, which is why it must read the tree.
-      expect(files.length).toBeGreaterThanOrEqual(100)
+      assert.ok(files.length >= 100)
 
       const offenders: string[] = []
       for (const path of files) {
@@ -149,7 +152,7 @@ describe('runtimeFloor', () => {
         }
       }
 
-      expect(offenders).toEqual([])
+      assert.deepEqual(offenders, [])
     })
   })
 })

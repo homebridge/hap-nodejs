@@ -1,6 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import { TIER_STREAM_PARAMETER_SETS } from '../../../test-utils/mp4Fixtures.js'
 import { nalUnit, RTP_VECTORS, tierFrameData, vectorFrameData } from '../../../test-utils/rtpVectors.js'
@@ -55,12 +55,12 @@ describe('frameCutter', () => {
       for (const [index, frame] of hevc.frames.entries()) {
         const packets = cutAll(cutter, vectorFrameData(frame))
 
-        expect({
+        assert.deepEqual({
           size,
           index,
           payloads: payloads(packets),
-        }).toEqual({ size, index, payloads: frame.cuts[size] })
-        expect(markers(packets)).toEqual(lastMarked(packets.length))
+        }, { size, index, payloads: frame.cuts[size] })
+        assert.deepEqual(markers(packets), lastMarked(packets.length))
       }
     }
   })
@@ -70,10 +70,10 @@ describe('frameCutter', () => {
     const whole = nalUnit(HEADER, SMALL_PAYLOAD)
     const longer = nalUnit(HEADER, SMALL_PAYLOAD + 1)
 
-    expect(payloads(cutAll(cutter, tierFrameData([whole])))).toEqual([
+    assert.deepEqual(payloads(cutAll(cutter, tierFrameData([whole]))), [
       whole.toString('hex'),
     ])
-    expect(cutAll(cutter, tierFrameData([longer])).map(typeOf)).toEqual([49, 49])
+    assert.deepEqual(cutAll(cutter, tierFrameData([longer])).map(typeOf), [49, 49])
 
     // The aggregation header and each unit's length of two octets leave the rest of the payload to the units.
     const first = nalUnit(HEADER, 40)
@@ -84,9 +84,9 @@ describe('frameCutter', () => {
       nalUnit(HEADER, filling.length + 1),
     ]))
 
-    expect(exact.map(packet => packet.length - 12)).toEqual([SMALL_PAYLOAD])
-    expect(exact.map(typeOf)).toEqual([48])
-    expect(payloads(over)).toEqual([
+    assert.deepEqual(exact.map(packet => packet.length - 12), [SMALL_PAYLOAD])
+    assert.deepEqual(exact.map(typeOf), [48])
+    assert.deepEqual(payloads(over), [
       first.toString('hex'),
       nalUnit(HEADER, filling.length + 1).toString('hex'),
     ])
@@ -98,19 +98,19 @@ describe('frameCutter', () => {
     const keyframe = cutAll(cutter, vectorFrameData(hevc.frames[0]), 0x100000000 + 3000)
     const next = cutAll(cutter, vectorFrameData(hevc.frames[1]), 0x100000000 + 6000)
 
-    expect(keyframe.map(packet => packet.readUInt32BE(4))).toEqual(Array.from({ length: 6 }).fill(3000))
-    expect(next.map(packet => packet.readUInt32BE(4))).toEqual([6000])
+    assert.deepEqual(keyframe.map(packet => packet.readUInt32BE(4)), Array.from({ length: 6 }).fill(3000))
+    assert.deepEqual(next.map(packet => packet.readUInt32BE(4)), [6000])
 
     for (const packet of [
       ...keyframe,
       ...next,
     ]) {
-      expect([
+      assert.deepEqual([
         packet[0],
         packet[1] & 0x7F,
         packet.readUInt16BE(2),
         packet.readUInt32BE(8),
-      ]).toEqual([0x80, 0, 0, 0])
+      ], [0x80, 0, 0, 0])
     }
   })
 
@@ -123,7 +123,7 @@ describe('frameCutter', () => {
     // A unit exactly its header long, as HEVC's end of bitstream is.
     const headerOnly = Buffer.from('4a01', 'hex')
 
-    expect({
+    assert.deepEqual({
       whole: wellFormedFrame('video', tierFrameData([
         nalUnit(HEADER, 10),
         nalUnit(HEADER, 300),
@@ -142,7 +142,7 @@ describe('frameCutter', () => {
         HEADER.subarray(0, HEADER.length - 1),
       ])),
       empty: wellFormedFrame('video', Buffer.alloc(0)),
-    }).toEqual({
+    }, {
       whole: true,
       headerOnly: true,
       pastEnd: false,
@@ -158,22 +158,22 @@ describe('frameCutter', () => {
     const opening = cutAll(cutter, opus, 48000, true)
     const following = cutAll(cutter, opus, 48960, false)
 
-    expect(payloads([
+    assert.deepEqual(payloads([
       ...opening,
       ...following,
-    ])).toEqual([
+    ]), [
       opus.toString('hex'),
       opus.toString('hex'),
     ])
-    expect(markers([
+    assert.deepEqual(markers([
       ...opening,
       ...following,
-    ])).toEqual([true, false])
-    expect([
+    ]), [true, false])
+    assert.deepEqual([
       wellFormedFrame('audio', Buffer.alloc(0)),
       cutter.cut(Buffer.alloc(SMALL_PAYLOAD), 49920, false),
       cutter.cut(Buffer.alloc(SMALL_PAYLOAD + 1), 50880, false),
-    ]).toEqual([false, true, false])
+    ], [false, true, false])
   })
 
   it('aggregates HEVC units of temporal identifier fields 2 and 1 under 1, and carries a fragmented unit\'s field of 2 in every fragment', () => {
@@ -186,8 +186,8 @@ describe('frameCutter', () => {
       nalUnit(Buffer.from([0x02, 0x02]), 600),
     ]))
 
-    expect(aggregation.subarray(12, 14).toString('hex')).toBe('6001')
-    expect(fragments.map(packet => packet.subarray(12, 15).toString('hex'))).toEqual(['620281', '620201', '620201', '620241'])
+    assert.equal(aggregation.subarray(12, 14).toString('hex'), '6001')
+    assert.deepEqual(fragments.map(packet => packet.subarray(12, 15).toString('hex')), ['620281', '620201', '620201', '620241'])
 
     // The lowest identifier last and first alike: units of 1 then 2 aggregate under 1 too.
     const [ascending] = cutAll(cutter, tierFrameData([
@@ -195,7 +195,7 @@ describe('frameCutter', () => {
       nalUnit(Buffer.from([0x02, 0x02]), 20),
     ]))
 
-    expect(ascending.subarray(12, 14).toString('hex')).toBe('6001')
+    assert.equal(ascending.subarray(12, 14).toString('hex'), '6001')
   })
 
   it('aggregates HEVC units under their joined F bits and lowest layer identifier, and carries a fragmented unit\'s F bit and layer in every fragment', () => {
@@ -211,8 +211,8 @@ describe('frameCutter', () => {
       nalUnit(Buffer.from([0x83, 0x09]), 600),
     ]))
 
-    expect(aggregation.subarray(12, 14).toString('hex')).toBe('e109')
-    expect(fragments.map(packet => packet.subarray(12, 15).toString('hex'))).toEqual(['e30981', 'e30901', 'e30901', 'e30941'])
+    assert.equal(aggregation.subarray(12, 14).toString('hex'), 'e109')
+    assert.deepEqual(fragments.map(packet => packet.subarray(12, 15).toString('hex')), ['e30981', 'e30901', 'e30901', 'e30941'])
   })
 })
 
@@ -229,13 +229,13 @@ describe('decodable', () => {
   }
 
   it('reads a keyframe as decodable where its units and its track\'s description hold every HEVC parameter set between them, and nowhere else', () => {
-    expect({
+    assert.deepEqual({
       describedAlone: read([], [VPS, SPS, PPS]),
       inBandAlone: read([VPS, SPS, PPS], []),
       neither: read([], []),
       sequenceAndPictureDescribed: read([], [SPS, PPS]),
       videoDescribedOthersInBand: read([SPS, PPS], [VPS]),
-    }).toEqual({
+    }, {
       describedAlone: true,
       inBandAlone: true,
       neither: false,

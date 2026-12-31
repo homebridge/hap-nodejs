@@ -12,18 +12,20 @@ import type { IdentifyCallback } from './HAPServer.js'
 import type { PairingInformation } from './model/AccessoryInfo.js'
 import type { HAPConnection, HAPEncryption } from './util/eventedhttp.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import net from 'node:net'
-
-import tweetnacl from 'tweetnacl'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
+import { fakeTime } from '../test-utils/clock/fakeTime.js'
 import { captureDebug } from '../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../test-utils/HAPHTTPClient.js'
 import { PairSetupClient } from '../test-utils/PairSetupClient.js'
 import { PairVerifyClient } from '../test-utils/PairVerifyClient.js'
+import { afterRow } from '../test-utils/runner/afterRow.js'
+import { thrownBy } from '../test-utils/thrownBy.js'
 import {
   ResourceRequestType,
 } from '../types.js'
@@ -42,7 +44,7 @@ import { AccessoryInfo, PermissionTypes } from './model/AccessoryInfo.js'
 import { Service } from './Service.js'
 import { EventedHTTPServerEvent } from './util/eventedhttp.js'
 import * as hapCrypto from './util/hapCrypto.js'
-import { awaitEventOnce, PromiseTimeout } from './util/promise-utils.js'
+import { awaitEventOnce } from './util/promise-utils.js'
 import * as tlv from './util/tlv.js'
 
 describe('HAPServer', () => {
@@ -103,7 +105,7 @@ describe('HAPServer', () => {
     accessoryInfoPaired.pincode = ' 031-45-154'
     serverInfoPaired.publicKey = Buffer.from(accessoryInfoPaired.signPk)
 
-    const clientKeyPair = tweetnacl.sign.keyPair()
+    const clientKeyPair = hapCrypto.generateEd25519KeyPair()
     clientInfo.privateKey = Buffer.from(clientKeyPair.secretKey)
     clientInfo.publicKey = Buffer.from(clientKeyPair.publicKey)
     accessoryInfoPaired.addPairedClient(clientUsername, clientInfo.publicKey, PermissionTypes.ADMIN)
@@ -134,16 +136,12 @@ describe('HAPServer', () => {
       const tcpServer: net.Server = server.httpServer.tcpServer
       const emit = tcpServer.emit.bind(tcpServer)
       const thrown = new Promise<unknown>((resolve) => {
-        vi.spyOn(tcpServer, 'emit').mockImplementation((event: string | symbol, ...args: unknown[]) => {
+        mock.method(tcpServer, 'emit', (event: string | symbol, ...args: unknown[]) => {
           if (event !== 'error') {
             return emit(event, ...args)
           }
-          try {
-            emit(event, ...args)
-            resolve(undefined) // nothing was thrown: the error was swallowed
-          } catch (error) {
-            resolve(error)
-          }
+          // An answer of undefined means nothing was thrown: the error was swallowed.
+          resolve(thrownBy(() => emit(event, ...args)))
           return true
         })
       })
@@ -151,14 +149,14 @@ describe('HAPServer', () => {
       server.listen(port, 'localhost')
 
       const error = await thrown as Error & { code?: string, syscall?: string, port?: number }
-      expect(error).toBeInstanceOf(Error)
-      expect(error.message).toMatch(new RegExp(`^\\[Test Bridge ${serverUsername}\\] The HAP server could not start on port ${port}: .*EADDRINUSE`))
-      expect((error.cause as Error).message).toContain('EADDRINUSE')
-      expect(error.code).toBe('EADDRINUSE')
-      expect(error.syscall).toBe('listen')
-      expect(error.port).toBe(port)
+      assert.ok(error instanceof Error)
+      assert.match(error.message, new RegExp(`^\\[Test Bridge ${serverUsername}\\] The HAP server could not start on port ${port}: .*EADDRINUSE`))
+      assert.ok((error.cause as Error).message.includes('EADDRINUSE'))
+      assert.equal(error.code, 'EADDRINUSE')
+      assert.equal(error.syscall, 'listen')
+      assert.equal(error.port, port)
     } finally {
-      vi.restoreAllMocks()
+      mock.reset()
       await new Promise(resolve => blocker.close(resolve))
     }
   })
@@ -178,8 +176,8 @@ describe('HAPServer', () => {
     callback() // signal successful identify!
 
     const response = await client.readHTTPResponse()
-    expect(response.statusCode).toBe(HAPHTTPCode.NO_CONTENT)
-    expect(response.body.length).toBe(0)
+    assert.equal(response.statusCode, HAPHTTPCode.NO_CONTENT)
+    assert.equal(response.body.length, 0)
   })
 
   it('reject unpaired identify on paired server', async () => {
@@ -189,8 +187,8 @@ describe('HAPServer', () => {
     const client = await connectClient(port)
 
     const response = await client.writeHTTPRequest('POST', '/identify')
-    expect(response.statusCode).toBe(HAPPairingHTTPCode.BAD_REQUEST)
-    expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INSUFFICIENT_PRIVILEGES })
+    assert.equal(response.statusCode, HAPPairingHTTPCode.BAD_REQUEST)
+    assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.INSUFFICIENT_PRIVILEGES })
   })
 
   it('test-utils successful /pair-setup', async () => {
@@ -198,8 +196,8 @@ describe('HAPServer', () => {
     const [port] = await bindServer(server)
 
     server.on(HAPServerEventTypes.PAIR, (username, clientLTPK, callback) => {
-      expect(username).toEqual(clientUsername)
-      expect(clientLTPK).toEqual(clientInfo.publicKey)
+      assert.deepEqual(username, clientUsername)
+      assert.deepEqual(clientLTPK, clientInfo.publicKey)
       callback()
     })
 
@@ -207,8 +205,8 @@ describe('HAPServer', () => {
 
     const M6 = await pairSetup.sendPairSetup(accessoryInfoPaired.pincode, clientInfo)
 
-    expect(M6.accessoryIdentifier).toEqual(serverUsername)
-    expect(M6.accessoryLTPK).toEqual(accessoryInfoUnpaired.signPk)
+    assert.deepEqual(M6.accessoryIdentifier, serverUsername)
+    assert.deepEqual(M6.accessoryLTPK, accessoryInfoUnpaired.signPk)
   })
 
   it('reject pair-setup after already paired', async () => {
@@ -218,10 +216,10 @@ describe('HAPServer', () => {
     const pairSetup = new PairSetupClient(await connectClient(port))
 
     const response = await pairSetup.sendM1()
-    expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+    assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
     const objectsM2 = tlv.decode(response.body)
-    expect(objectsM2[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-    expect(objectsM2[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNAVAILABLE)
+    assert.deepEqual(objectsM2[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+    assert.deepEqual(objectsM2[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNAVAILABLE)
   })
 
   it('reject pair-setup with state M3', async () => {
@@ -236,11 +234,11 @@ describe('HAPServer', () => {
     }, accessoryInfoUnpaired.pincode)
 
     const response = await pairSetup.sendM3(M3)
-    expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+    assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
 
     const objectsM4 = tlv.decode(response.body)
-    expect(objectsM4[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M4)
-    expect(objectsM4[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+    assert.deepEqual(objectsM4[TLVValues.STATE].readUInt8(0), PairingStates.M4)
+    assert.deepEqual(objectsM4[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
   })
 
   it('reject pair-setup with state M5', async () => {
@@ -254,11 +252,11 @@ describe('HAPServer', () => {
     }, clientInfo)
 
     const response = await pairSetup.sendM5(M5)
-    expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+    assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
 
     const objectsM4 = tlv.decode(response.body)
-    expect(objectsM4[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M6)
-    expect(objectsM4[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+    assert.deepEqual(objectsM4[TLVValues.STATE].readUInt8(0), PairingStates.M6)
+    assert.deepEqual(objectsM4[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
   })
 
   describe('the srp session of a pair-setup', () => {
@@ -284,21 +282,21 @@ describe('HAPServer', () => {
 
       await pairSetup.sendPairSetup(accessoryInfoUnpaired.pincode, clientInfo)
 
-      expect(connection().srpServer).toBeUndefined()
-      expect(connection()._pairSetupState).toBeUndefined()
+      assert.equal(connection().srpServer, undefined)
+      assert.equal(connection()._pairSetupState, undefined)
     })
 
     it('is dropped from the connection after a wrong setup code', async () => {
       const [pairSetup, connection] = await startPairSetup()
 
       const M2 = pairSetup.parseM2((await pairSetup.sendM1()).body)
-      expect(connection().srpServer).toBeDefined()
+      assert.notEqual(connection().srpServer, undefined)
 
       const response = await pairSetup.sendM3(await pairSetup.prepareM3(M2, '111-22-333'))
-      expect(tlv.decode(response.body)[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.AUTHENTICATION)
+      assert.deepEqual(tlv.decode(response.body)[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.AUTHENTICATION)
 
-      expect(connection().srpServer).toBeUndefined()
-      expect(connection()._pairSetupState).toBeUndefined()
+      assert.equal(connection().srpServer, undefined)
+      assert.equal(connection()._pairSetupState, undefined)
     })
   })
 
@@ -307,7 +305,7 @@ describe('HAPServer', () => {
     const [port] = await bindServer(server)
 
     const pairVerify = new PairVerifyClient(await connectClient(port))
-    await expect(pairVerify.sendPairVerify(serverInfoPaired, clientInfo)).resolves.not.toThrow()
+    await assert.doesNotReject(pairVerify.sendPairVerify(serverInfoPaired, clientInfo))
   })
 
   it('/pair-verify with not being paired', async () => {
@@ -326,11 +324,11 @@ describe('HAPServer', () => {
     const M3 = pairVerify.prepareM3(M2, clientInfo)
 
     const responseM3 = await pairVerify.sendM3(M3)
-    expect(responseM3.statusCode).toBe(HAPPairingHTTPCode.OK)
+    assert.equal(responseM3.statusCode, HAPPairingHTTPCode.OK)
     const objectsM4 = tlv.decode(responseM3.body)
 
-    expect(objectsM4[TLVValues.STATE].readUInt8(0)).toBe(PairingStates.M4)
-    expect(objectsM4[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.AUTHENTICATION)
+    assert.equal(objectsM4[TLVValues.STATE].readUInt8(0), PairingStates.M4)
+    assert.deepEqual(objectsM4[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.AUTHENTICATION)
   })
 
   describe('encrypted data length validation', () => {
@@ -355,11 +353,11 @@ describe('HAPServer', () => {
         tlv.encode(TLVValues.STATE, PairingStates.M5),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
 
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M6) // an error in answer to M5 is an M6
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.AUTHENTICATION)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M6) // an error in answer to M5 is an M6
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.AUTHENTICATION)
     })
 
     it('/pair-setup M5 should reject when ENCRYPTED_DATA is shorter than the auth tag (16 bytes)', async () => {
@@ -384,11 +382,11 @@ describe('HAPServer', () => {
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
 
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M6) // an error in answer to M5 is an M6
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.AUTHENTICATION)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M6) // an error in answer to M5 is an M6
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.AUTHENTICATION)
     })
 
     it('/pair-verify M3 should reject when ENCRYPTED_DATA is missing', async () => {
@@ -407,11 +405,11 @@ describe('HAPServer', () => {
         tlv.encode(TLVValues.STATE, PairingStates.M3),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
 
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M4)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.AUTHENTICATION)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M4)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.AUTHENTICATION)
     })
 
     it('/pair-verify M3 should reject when ENCRYPTED_DATA is shorter than the auth tag (16 bytes)', async () => {
@@ -432,11 +430,11 @@ describe('HAPServer', () => {
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
 
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M4)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.AUTHENTICATION)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M4)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.AUTHENTICATION)
     })
   })
 
@@ -457,8 +455,8 @@ describe('HAPServer', () => {
           ],
         })),
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
-      expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INSUFFICIENT_PRIVILEGES })
+      assert.equal(response.statusCode, HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
+      assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.INSUFFICIENT_PRIVILEGES })
     })
 
     it('PUT /characteristics with wrong-length authorization should not crash timingSafeEqual', async () => {
@@ -483,7 +481,7 @@ describe('HAPServer', () => {
           headers: { authorization: 'short' },
         },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
     })
 
     it('PUT /characteristics with same-length wrong pincode should be rejected', async () => {
@@ -517,7 +515,7 @@ describe('HAPServer', () => {
           headers: { authorization: wrongPincode },
         },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
     })
 
     it('PUT /characteristics with correct pincode should be authorized', async () => {
@@ -555,8 +553,8 @@ describe('HAPServer', () => {
         },
       )
       // a successful insecure PUT returns 204 NO_CONTENT (or 200 if there's a response body)
-      expect(response.statusCode).toBeGreaterThanOrEqual(200)
-      expect(response.statusCode).toBeLessThan(300)
+      assert.ok(response.statusCode >= 200)
+      assert.ok(response.statusCode < 300)
     })
 
     it('POST /resource with wrong-length authorization should not crash timingSafeEqual', async () => {
@@ -574,21 +572,21 @@ describe('HAPServer', () => {
           headers: { authorization: 'short' },
         },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
-      expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INSUFFICIENT_PRIVILEGES })
+      assert.equal(response.statusCode, HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
+      assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.INSUFFICIENT_PRIVILEGES })
     })
   })
 
   describe('pairing requests with a missing or malformed key', () => {
-    function expectPairingError(response: { statusCode: number, headers: Record<string, string>, body: Buffer }, state: PairingStates): void {
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
-      expect(response.headers['Content-Type']).toEqual(HAPMimeTypes.PAIRING_TLV8)
+    function assertPairingError(response: { statusCode: number, headers: Record<string, string>, body: Buffer }, state: PairingStates): void {
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
+      assert.deepEqual(response.headers['Content-Type'], HAPMimeTypes.PAIRING_TLV8)
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(state)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), state)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
     }
 
-    it.each([
+    for (const [fault, body] of [
       [
         'no public key',
         tlv.encode(TLVValues.STATE, PairingStates.M1),
@@ -597,18 +595,20 @@ describe('HAPServer', () => {
         'a public key of 5 bytes',
         tlv.encode(TLVValues.STATE, PairingStates.M1, TLVValues.PUBLIC_KEY, Buffer.alloc(5, 1)),
       ],
-    ])('/pair-verify M1 with %s should be answered with a pairing error', async (_name, body) => {
-      server = new HAPServer(accessoryInfoPaired)
-      const [port] = await bindServer(server)
-      const client = await connectClient(port)
+    ] as [string, Buffer][]) {
+      it(`/pair-verify M1 with ${fault} should be answered with a pairing error`, async () => {
+        server = new HAPServer(accessoryInfoPaired)
+        const [port] = await bindServer(server)
+        const client = await connectClient(port)
 
-      const response = await client.writeHTTPRequest('POST', '/pair-verify', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+        const response = await client.writeHTTPRequest('POST', '/pair-verify', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
 
-      expect(response.statusCode).not.toBe(HAPHTTPCode.INTERNAL_SERVER_ERROR)
-      expectPairingError(response, PairingStates.M2)
-    })
+        assert.notEqual(response.statusCode, HAPHTTPCode.INTERNAL_SERVER_ERROR)
+        assertPairingError(response, PairingStates.M2)
+      })
+    }
 
-    it.each([
+    for (const [fault, body] of [
       [
         'no public key',
         tlv.encode(TLVValues.STATE, PairingStates.M3, TLVValues.PASSWORD_PROOF, Buffer.alloc(64, 1)),
@@ -628,40 +628,44 @@ describe('HAPServer', () => {
           Buffer.alloc(64, 1),
         ),
       ],
-    ])('/pair-setup M3 with %s should be answered with a pairing error', async (_name, body) => {
-      server = new HAPServer(accessoryInfoUnpaired)
-      const [port] = await bindServer(server)
-      const client = await connectClient(port)
-      await new PairSetupClient(client).sendM1()
+    ] as [string, Buffer][]) {
+      it(`/pair-setup M3 with ${fault} should be answered with a pairing error`, async () => {
+        server = new HAPServer(accessoryInfoUnpaired)
+        const [port] = await bindServer(server)
+        const client = await connectClient(port)
+        await new PairSetupClient(client).sendM1()
 
-      const response = await client.writeHTTPRequest('POST', '/pair-setup', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+        const response = await client.writeHTTPRequest('POST', '/pair-setup', body, { contentType: HAPMimeTypes.PAIRING_TLV8 })
 
-      expectPairingError(response, PairingStates.M4)
-      // @ts-expect-error: private access
-      expect(server.unsuccessfulPairAttempts).toBe(0) // only a wrong pincode counts as an attempt
-    })
+        assertPairingError(response, PairingStates.M4)
+        // @ts-expect-error: private access
+        assert.equal(server.unsuccessfulPairAttempts, 0) // only a wrong pincode counts as an attempt
+      })
+    }
   })
 
   describe('prepare write pid', () => {
-    it.each([
+    for (const [pid, httpCode, status] of [
       [0, HAPHTTPCode.OK, HAPStatus.SUCCESS],
       [11122333, HAPHTTPCode.OK, HAPStatus.SUCCESS],
       ['11122333', HAPHTTPCode.BAD_REQUEST, HAPStatus.INVALID_VALUE_IN_REQUEST],
-    ])('PUT /prepare with pid %j should be answered with %d', async (pid, httpCode, status) => {
-      server = new HAPServer(accessoryInfoUnpaired)
-      server.allowInsecureRequest = true
-      const [port] = await bindServer(server)
-      const client = await connectClient(port)
+    ] as [number | string, HAPHTTPCode, HAPStatus][]) {
+      it(`PUT /prepare with pid ${JSON.stringify(pid)} should be answered with ${httpCode}`, async () => {
+        server = new HAPServer(accessoryInfoUnpaired)
+        server.allowInsecureRequest = true
+        const [port] = await bindServer(server)
+        const client = await connectClient(port)
 
-      const response = await client.writeHTTPRequest('PUT', '/prepare', Buffer.from(JSON.stringify({ ttl: 1000, pid })))
+        const response = await client.writeHTTPRequest('PUT', '/prepare', Buffer.from(JSON.stringify({ ttl: 1000, pid })))
 
-      expect(response.statusCode).toBe(httpCode)
-      expect(JSON.parse(response.body.toString())).toEqual({ status })
-    })
+        assert.equal(response.statusCode, httpCode)
+        assert.deepEqual(JSON.parse(response.body.toString()), { status })
+      })
+    }
   })
 
   describe('malformed JSON bodies', () => {
-    it.each([
+    for (const [method, route, body] of [
       ['PUT', '/prepare', '{'],
       ['PUT', '/prepare', 'null'],
       ['PUT', '/prepare', '[]'],
@@ -670,24 +674,26 @@ describe('HAPServer', () => {
       ['PUT', '/characteristics', '{"characteristics":'],
       ['PUT', '/characteristics', '{}'],
       ['PUT', '/characteristics', '{"characteristics":{}}'],
-    ] as const)('%s %s with body %s should be answered with an invalid value status', async (method, route, body) => {
-      // a pincode without the leading whitespace of the fixture, which can't be sent in a header
-      const info = AccessoryInfo.create(serverUsername)
-      info.displayName = 'Outlet'
-      info.category = 7
-      info.pincode = '031-45-154'
-      server = new HAPServer(info)
-      server.allowInsecureRequest = true
-      const [port] = await bindServer(server)
-      const client = await connectClient(port)
+    ] as const) {
+      it(`${method} ${route} with body ${body} should be answered with an invalid value status`, async () => {
+        // a pincode without the leading whitespace of the fixture, which can't be sent in a header
+        const info = AccessoryInfo.create(serverUsername)
+        info.displayName = 'Outlet'
+        info.category = 7
+        info.pincode = '031-45-154'
+        server = new HAPServer(info)
+        server.allowInsecureRequest = true
+        const [port] = await bindServer(server)
+        const client = await connectClient(port)
 
-      const response = await client.writeHTTPRequest(method, route, Buffer.from(body), {
-        headers: { authorization: info.pincode },
+        const response = await client.writeHTTPRequest(method, route, Buffer.from(body), {
+          headers: { authorization: info.pincode },
+        })
+
+        assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
+        assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.INVALID_VALUE_IN_REQUEST })
       })
-
-      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
-      expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INVALID_VALUE_IN_REQUEST })
-    })
+    }
   })
 
   describe('error argument in pairing debug logs', () => {
@@ -731,15 +737,14 @@ describe('HAPServer', () => {
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
 
       // One sentence holds the username, the line's text and the message of the error the check raised.
       const lines = captured.filter(line => line.includes(`[${accessoryInfoUnpaired.username}] Error while decrypting and verifying M5 subTlv: `))
 
-      expect(refusal).not.toBe('')
-      expect(lines).toEqual([
-        expect.stringContaining(refusal),
-      ])
+      assert.notEqual(refusal, '')
+      assert.equal(lines.length, 1)
+      assert.ok(lines[0].includes(refusal))
     })
 
     it('pair-verify M3 decrypt failure should pass the error to the debug logger', async () => {
@@ -762,14 +767,13 @@ describe('HAPServer', () => {
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
 
       const lines = captured.filter(line => line.includes(`[${accessoryInfoPaired.username}] M3: Failed to decrypt and/or verify: `))
 
-      expect(refusal).not.toBe('')
-      expect(lines).toEqual([
-        expect.stringContaining(refusal),
-      ])
+      assert.notEqual(refusal, '')
+      assert.equal(lines.length, 1)
+      assert.ok(lines[0].includes(refusal))
     })
   })
 
@@ -783,17 +787,17 @@ describe('HAPServer', () => {
       // first M1 succeeds → connection state advances to M2
       const firstResponse = await pairSetup.sendM1()
       const firstObjects = tlv.decode(firstResponse.body)
-      expect(firstObjects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-      expect(firstObjects[TLVValues.ERROR_CODE]).toBeUndefined()
+      assert.deepEqual(firstObjects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+      assert.equal(firstObjects[TLVValues.ERROR_CODE], undefined)
 
       // second M1 on the same connection — without the guard this would
       // restart pair-setup and overwrite the in-progress SRP server
       const secondResponse = await pairSetup.sendM1()
-      expect(secondResponse.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+      assert.equal(secondResponse.statusCode, HAPHTTPCode.BAD_REQUEST)
       const objects = tlv.decode(secondResponse.body)
       // sequence + 1 = M2; UNKNOWN error
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
     })
 
     it('/pair-setup should still accept M1 on a fresh connection after a previous setup completed', async () => {
@@ -810,8 +814,8 @@ describe('HAPServer', () => {
       const secondClient = new PairSetupClient(await connectClient(port))
       const response = await secondClient.sendM1()
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-      expect(objects[TLVValues.ERROR_CODE]).toBeUndefined()
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+      assert.equal(objects[TLVValues.ERROR_CODE], undefined)
     })
   })
 
@@ -830,10 +834,10 @@ describe('HAPServer', () => {
         tlv.encode(TLVValues.METHOD, PairMethods.PAIR_SETUP),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+      assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
     })
 
     it('/pair-verify should reject when SEQUENCE_NUM TLV is missing', async () => {
@@ -848,10 +852,10 @@ describe('HAPServer', () => {
         tlv.encode(TLVValues.PUBLIC_KEY, Buffer.alloc(32)),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+      assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
     })
 
     it('/pair-setup should reject an empty SEQUENCE_NUM TLV as it rejects a missing one', async () => {
@@ -866,10 +870,10 @@ describe('HAPServer', () => {
         tlv.encode(TLVValues.METHOD, PairMethods.PAIR_SETUP, TLVValues.SEQUENCE_NUM, Buffer.alloc(0)),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+      assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
     })
 
     it('/pair-verify should reject an empty SEQUENCE_NUM TLV as it rejects a missing one', async () => {
@@ -884,10 +888,10 @@ describe('HAPServer', () => {
         tlv.encode(TLVValues.SEQUENCE_NUM, Buffer.alloc(0), TLVValues.PUBLIC_KEY, Buffer.alloc(32)),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+      assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
     })
   })
 
@@ -931,11 +935,11 @@ describe('HAPServer', () => {
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
 
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M6) // an error in answer to M5 is an M6
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M6) // an error in answer to M5 is an M6
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
     })
 
     it('/pair-verify M3 should reject when decrypted payload is missing PROOF', async () => {
@@ -965,11 +969,11 @@ describe('HAPServer', () => {
         ),
         { contentType: HAPMimeTypes.PAIRING_TLV8 },
       )
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.OK)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.OK)
 
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M4)
-      expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+      assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M4)
+      assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
     })
   })
 
@@ -1002,24 +1006,24 @@ describe('HAPServer', () => {
         TLVValues.PUBLIC_KEY,
         Buffer.from(hapCrypto.generateCurve25519KeyPair().publicKey),
       ), { contentType: HAPMimeTypes.PAIRING_TLV8 })
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.BAD_REQUEST)
+      assert.equal(response.statusCode, HAPPairingHTTPCode.BAD_REQUEST)
       const objects = tlv.decode(response.body)
-      expect(objects[TLVValues.STATE]).toEqual(Buffer.from([PairingStates.M2]))
-      expect(objects[TLVValues.ERROR_CODE]).toEqual(Buffer.from([TLVErrorCode.UNKNOWN]))
+      assert.deepEqual(objects[TLVValues.STATE], Buffer.from([PairingStates.M2]))
+      assert.deepEqual(objects[TLVValues.ERROR_CODE], Buffer.from([TLVErrorCode.UNKNOWN]))
 
       // the session still uses its keys
       server.on(HAPServerEventTypes.ACCESSORIES, (_connection, callback) => callback(undefined, { accessories: [] }))
-      await expect(client.sendAccessoriesRequest()).resolves.toEqual({ accessories: [] })
+      assert.deepEqual(await client.sendAccessoriesRequest(), { accessories: [] })
     })
 
     it('/pairings ADD_PAIRING', async () => {
       const exampleKey = crypto.randomBytes(32)
 
       server.on(HAPServerEventTypes.ADD_PAIRING, (connection, username, publicKey, permission, callback) => {
-        expect(connection.encryption).toBeDefined()
-        expect(username).toEqual(thirdUsername)
-        expect(publicKey).toEqual(exampleKey)
-        expect(permission).toEqual(PermissionTypes.ADMIN)
+        assert.notEqual(connection.encryption, undefined)
+        assert.deepEqual(username, thirdUsername)
+        assert.deepEqual(publicKey, exampleKey)
+        assert.deepEqual(permission, PermissionTypes.ADMIN)
         callback(0)
       })
 
@@ -1028,8 +1032,8 @@ describe('HAPServer', () => {
 
     it('/pairings REMOVE_PAIRING', async () => {
       server.on(HAPServerEventTypes.REMOVE_PAIRING, (connection, username, callback) => {
-        expect(connection.encryption).toBeDefined()
-        expect(username).toEqual(thirdUsername)
+        assert.notEqual(connection.encryption, undefined)
+        assert.deepEqual(username, thirdUsername)
         callback(0)
       })
 
@@ -1051,34 +1055,34 @@ describe('HAPServer', () => {
       ]
 
       server.on(HAPServerEventTypes.LIST_PAIRINGS, (connection, callback) => {
-        expect(connection.encryption).toBeDefined()
+        assert.notEqual(connection.encryption, undefined)
         callback(0, list)
       })
 
       const response = await client.sendListPairingsRequest()
-      expect(response).toEqual(list)
+      assert.deepEqual(response, list)
     })
 
     describe('/pairings required TLV fields', () => {
       it('should reject when METHOD is missing', async () => {
         const malformed = tlv.encode(TLVValues.STATE, PairingStates.M1)
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
-        expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
+        assert.deepEqual(httpResponse.statusCode, HAPPairingHTTPCode.OK)
         const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+        assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+        assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
       })
 
       it('should reject when STATE is missing', async () => {
         const malformed = tlv.encode(TLVValues.METHOD, PairMethods.LIST_PAIRINGS)
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
-        expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
+        assert.deepEqual(httpResponse.statusCode, HAPPairingHTTPCode.OK)
         const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+        assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+        assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
       })
 
-      it.each([
+      for (const [field, malformed] of [
         [
           'METHOD',
           tlv.encode(TLVValues.METHOD, Buffer.alloc(0), TLVValues.STATE, PairingStates.M1),
@@ -1087,25 +1091,29 @@ describe('HAPServer', () => {
           'STATE',
           tlv.encode(TLVValues.METHOD, PairMethods.LIST_PAIRINGS, TLVValues.STATE, Buffer.alloc(0)),
         ],
-      ])('should reject an empty %s as it rejects a missing one', async (_field, malformed) => {
-        const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
-        expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
-        const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
-      })
+      ] as [string, Buffer][]) {
+        it(`should reject an empty ${field} as it rejects a missing one`, async () => {
+          const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+          assert.deepEqual(httpResponse.statusCode, HAPPairingHTTPCode.OK)
+          const objects = tlv.decode(httpResponse.body)
+          assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+          assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
+        })
+      }
 
-      it.each([
+      for (const [fault, method, state] of [
         ['an unexpected STATE', PairMethods.LIST_PAIRINGS, PairingStates.M3],
         ['an unsupported METHOD', PairMethods.PAIR_VERIFY, PairingStates.M1],
-      ])('should reject %s instead of never answering', async (_, method, state) => {
-        const request = tlv.encode(TLVValues.METHOD, method, TLVValues.STATE, state)
-        const httpResponse = await client.writeHTTPRequest('POST', '/pairings', request, { contentType: HAPMimeTypes.PAIRING_TLV8 })
-        expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
-        const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
-      })
+      ] as [string, PairMethods, PairingStates][]) {
+        it(`should reject ${fault} instead of never answering`, async () => {
+          const request = tlv.encode(TLVValues.METHOD, method, TLVValues.STATE, state)
+          const httpResponse = await client.writeHTTPRequest('POST', '/pairings', request, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+          assert.deepEqual(httpResponse.statusCode, HAPPairingHTTPCode.OK)
+          const objects = tlv.decode(httpResponse.body)
+          assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+          assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
+        })
+      }
 
       it('ADD_PAIRING should reject when IDENTIFIER is missing', async () => {
         const malformed = tlv.encode(
@@ -1116,8 +1124,8 @@ describe('HAPServer', () => {
         )
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
         const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+        assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+        assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
       })
 
       it('ADD_PAIRING should reject when PUBLIC_KEY is missing', async () => {
@@ -1129,11 +1137,11 @@ describe('HAPServer', () => {
         )
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
         const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+        assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+        assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
       })
 
-      it.each([
+      for (const [fault, publicKey, permissions] of [
         [
           'an empty PERMISSIONS value',
           crypto.randomBytes(32),
@@ -1159,22 +1167,24 @@ describe('HAPServer', () => {
           crypto.randomBytes(31),
           Buffer.from([PermissionTypes.ADMIN]),
         ],
-      ])('ADD_PAIRING should reject %s', async (_title, publicKey, permissions) => {
-        const listener = vi.fn()
-        server.on(HAPServerEventTypes.ADD_PAIRING, listener)
-        const malformed = tlv.encode(
-          TLVValues.METHOD, PairMethods.ADD_PAIRING,
-          TLVValues.STATE, PairingStates.M1,
-          TLVValues.IDENTIFIER, thirdUsername,
-          TLVValues.PUBLIC_KEY, publicKey,
-          TLVValues.PERMISSIONS, permissions,
-        )
-        const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
-        const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
-        expect(listener).not.toHaveBeenCalled()
-      })
+      ] as [string, Buffer, Buffer][]) {
+        it(`ADD_PAIRING should reject ${fault}`, async () => {
+          const listener = mock.fn()
+          server.on(HAPServerEventTypes.ADD_PAIRING, listener)
+          const malformed = tlv.encode(
+            TLVValues.METHOD, PairMethods.ADD_PAIRING,
+            TLVValues.STATE, PairingStates.M1,
+            TLVValues.IDENTIFIER, thirdUsername,
+            TLVValues.PUBLIC_KEY, publicKey,
+            TLVValues.PERMISSIONS, permissions,
+          )
+          const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
+          const objects = tlv.decode(httpResponse.body)
+          assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+          assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
+          assert.equal(listener.mock.callCount(), 0)
+        })
+      }
 
       it('REMOVE_PAIRING should reject when IDENTIFIER is missing', async () => {
         const malformed = tlv.encode(
@@ -1183,13 +1193,13 @@ describe('HAPServer', () => {
         )
         const httpResponse = await client.writeHTTPRequest('POST', '/pairings', malformed, { contentType: HAPMimeTypes.PAIRING_TLV8 })
         const objects = tlv.decode(httpResponse.body)
-        expect(objects[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
-        expect(objects[TLVValues.ERROR_CODE].readUInt8(0)).toEqual(TLVErrorCode.UNKNOWN)
+        assert.deepEqual(objects[TLVValues.STATE].readUInt8(0), PairingStates.M2)
+        assert.deepEqual(objects[TLVValues.ERROR_CODE].readUInt8(0), TLVErrorCode.UNKNOWN)
       })
     })
 
     describe('GET /characteristics aid.iid format validation', () => {
-      it.each([
+      for (const [label, idValue] of [
         ['non-numeric aid', 'abc.5'],
         ['non-numeric iid', '1.xyz'],
         ['missing dot', '1'],
@@ -1198,18 +1208,20 @@ describe('HAPServer', () => {
         ['empty aid', '.5'],
         ['empty iid', '1.'],
         ['whitespace', '1. 5'],
-      ])('should reject id=%s (%s) with INVALID_VALUE_IN_REQUEST', async (_label, idValue) => {
-        const httpResponse = await client.writeHTTPRequest('GET', `/characteristics?id=${encodeURIComponent(idValue)}`)
-        expect(httpResponse.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
-        const body = JSON.parse(httpResponse.body.toString())
-        expect(body.status).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      })
+      ]) {
+        it(`should reject id=${label} (${idValue}) with INVALID_VALUE_IN_REQUEST`, async () => {
+          const httpResponse = await client.writeHTTPRequest('GET', `/characteristics?id=${encodeURIComponent(idValue)}`)
+          assert.equal(httpResponse.statusCode, HAPHTTPCode.BAD_REQUEST)
+          const body = JSON.parse(httpResponse.body.toString())
+          assert.equal(body.status, HAPStatus.INVALID_VALUE_IN_REQUEST)
+        })
+      }
 
       it('should reject when one entry in a comma-separated list is malformed', async () => {
         const httpResponse = await client.writeHTTPRequest('GET', '/characteristics?id=1.5,abc.def')
-        expect(httpResponse.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
+        assert.equal(httpResponse.statusCode, HAPHTTPCode.BAD_REQUEST)
         const body = JSON.parse(httpResponse.body.toString())
-        expect(body.status).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        assert.equal(body.status, HAPStatus.INVALID_VALUE_IN_REQUEST)
       })
     })
 
@@ -1238,12 +1250,12 @@ describe('HAPServer', () => {
       }
 
       server.on(HAPServerEventTypes.ACCESSORIES, (connection, callback) => {
-        expect(connection.encryption).toBeDefined()
+        assert.notEqual(connection.encryption, undefined)
         callback(undefined, accessoryResponse)
       })
 
       const accessories = await client.sendAccessoriesRequest()
-      expect(accessories).toEqual(accessoryResponse)
+      assert.deepEqual(accessories, accessoryResponse)
     })
 
     it('successful GET /characteristics', async () => {
@@ -1267,18 +1279,18 @@ describe('HAPServer', () => {
       ]
 
       server.on(HAPServerEventTypes.GET_CHARACTERISTICS, (connection, request, callback) => {
-        expect(connection.encryption).toBeDefined()
-        expect(request.ids).toEqual(ids)
-        expect(request.includeMeta).toBeFalsy()
-        expect(request.includePerms).toBeFalsy()
-        expect(request.includeType).toBeTruthy()
-        expect(request.includeEvent).toBeTruthy()
+        assert.notEqual(connection.encryption, undefined)
+        assert.deepEqual(request.ids, ids)
+        assert.ok(!request.includeMeta)
+        assert.ok(!request.includePerms)
+        assert.ok(request.includeType)
+        assert.ok(request.includeEvent)
         callback(undefined, { characteristics: readData })
       })
 
       const httpResponse = await client.sendCharacteristicRead(ids, false, false, true, true)
-      expect(httpResponse.statusCode).toEqual(HAPHTTPCode.OK)
-      expect(httpResponse.body).toEqual({ characteristics: readData })
+      assert.deepEqual(httpResponse.statusCode, HAPHTTPCode.OK)
+      assert.deepEqual(httpResponse.body, { characteristics: readData })
     })
 
     it('GET /characteristics with errors', async () => {
@@ -1298,18 +1310,18 @@ describe('HAPServer', () => {
       ]
 
       server.on(HAPServerEventTypes.GET_CHARACTERISTICS, (connection, request, callback) => {
-        expect(connection.encryption).toBeDefined()
-        expect(request.ids).toEqual(ids)
-        expect(request.includeMeta).toBeFalsy()
-        expect(request.includePerms).toBeFalsy()
-        expect(request.includeType).toBeFalsy()
-        expect(request.includeEvent).toBeFalsy()
+        assert.notEqual(connection.encryption, undefined)
+        assert.deepEqual(request.ids, ids)
+        assert.ok(!request.includeMeta)
+        assert.ok(!request.includePerms)
+        assert.ok(!request.includeType)
+        assert.ok(!request.includeEvent)
         callback(undefined, { characteristics: readData })
       })
 
       const httpResponse = await client.sendCharacteristicRead(ids)
-      expect(httpResponse.statusCode).toEqual(HAPHTTPCode.MULTI_STATUS)
-      expect(httpResponse.body).toEqual({
+      assert.deepEqual(httpResponse.statusCode, HAPHTTPCode.MULTI_STATUS)
+      assert.deepEqual(httpResponse.body, {
         characteristics: [
           {
             ...readData[0],
@@ -1352,13 +1364,13 @@ describe('HAPServer', () => {
       }
 
       server.on(HAPServerEventTypes.SET_CHARACTERISTICS, (connection, request, callback) => {
-        expect(connection.encryption).toBeDefined()
-        expect(request).toEqual(writeRequest)
+        assert.notEqual(connection.encryption, undefined)
+        assert.deepEqual(request, writeRequest)
         callback(undefined, hapResponse)
       })
 
       const httpResponse = await client.sendCharacteristicWrite(writeRequest)
-      expect(httpResponse.statusCode).toEqual(HAPHTTPCode.NO_CONTENT)
+      assert.deepEqual(httpResponse.statusCode, HAPHTTPCode.NO_CONTENT)
     })
 
     it('accepts a request body above the unauthenticated limit once pair-verified', async () => {
@@ -1373,7 +1385,7 @@ describe('HAPServer', () => {
       }
 
       server.on(HAPServerEventTypes.SET_CHARACTERISTICS, (_connection, request, callback) => {
-        expect(request).toEqual(writeRequest)
+        assert.deepEqual(request, writeRequest)
         callback(undefined, {
           characteristics: [
             { aid: 1, iid: 9, status: HAPStatus.SUCCESS },
@@ -1382,7 +1394,7 @@ describe('HAPServer', () => {
       })
 
       const httpResponse = await client.sendCharacteristicWrite(writeRequest)
-      expect(httpResponse.statusCode).toEqual(HAPHTTPCode.NO_CONTENT)
+      assert.deepEqual(httpResponse.statusCode, HAPHTTPCode.NO_CONTENT)
     })
 
     it('PUT /characteristics value with MULTI_STATUS', async () => {
@@ -1419,13 +1431,13 @@ describe('HAPServer', () => {
       }
 
       server.on(HAPServerEventTypes.SET_CHARACTERISTICS, (connection, request, callback) => {
-        expect(connection.encryption).toBeDefined()
-        expect(request).toEqual(writeRequest)
+        assert.notEqual(connection.encryption, undefined)
+        assert.deepEqual(request, writeRequest)
         callback(undefined, hapResponse)
       })
 
       const httpResponse = await client.sendCharacteristicWrite(writeRequest)
-      expect(httpResponse.statusCode).toEqual(HAPHTTPCode.MULTI_STATUS)
+      assert.deepEqual(httpResponse.statusCode, HAPHTTPCode.MULTI_STATUS)
     })
 
     it('PUT /characteristics value with write response', async () => {
@@ -1452,22 +1464,28 @@ describe('HAPServer', () => {
       }
 
       server.on(HAPServerEventTypes.SET_CHARACTERISTICS, (connection, request, callback) => {
-        expect(connection.encryption).toBeDefined()
-        expect(request).toEqual(writeRequest)
+        assert.notEqual(connection.encryption, undefined)
+        assert.deepEqual(request, writeRequest)
         callback(undefined, hapResponse)
       })
 
       const httpResponse = await client.sendCharacteristicWrite(writeRequest)
-      expect(httpResponse.statusCode).toEqual(HAPHTTPCode.MULTI_STATUS)
+      assert.deepEqual(httpResponse.statusCode, HAPHTTPCode.MULTI_STATUS)
     })
 
     it('prepare write request', async () => {
+      // Each prepared write runs out on a clock the row moves, however long the machine takes to answer a request.
+      fakeTime.install({
+        fake: ['setTimeout'],
+      })
+      afterRow(() => fakeTime.uninstall())
+
       await client.sendPrepareWrite({
         pid: 1337,
         ttl: 1000,
       })
 
-      await PromiseTimeout(50)
+      await fakeTime.advanceAsync(50)
 
       // testing that pid is overwritten!
       await client.sendPrepareWrite({
@@ -1483,19 +1501,21 @@ describe('HAPServer', () => {
       })
       await client.sendAccessoriesRequest()
 
-      expect(hapConnection.timedWriteTimeout).toBeDefined()
-      expect(hapConnection.timedWritePid).toBe(13337)
+      assert.notEqual(hapConnection.timedWriteTimeout, undefined)
+      assert.equal(hapConnection.timedWritePid, 13337)
 
-      await PromiseTimeout(120)
+      await fakeTime.advanceAsync(100)
 
-      expect(hapConnection.timedWriteTimeout).toBeUndefined()
-      expect(hapConnection.timedWritePid).toBeUndefined()
+      assert.equal(hapConnection.timedWriteTimeout, undefined)
+      assert.equal(hapConnection.timedWritePid, undefined)
     })
 
-    it.each([0, -1, 2 ** 32, '1000'])('rejects a prepare write request with the ttl %s', async (ttl) => {
-      // @ts-expect-error: a string ttl is the wrong type on purpose
-      await expect(client.sendPrepareWrite({ pid: 1337, ttl })).rejects.toThrow()
-    })
+    for (const ttl of [0, -1, 2 ** 32, '1000']) {
+      it(`rejects a prepare write request with the ttl ${ttl}`, async () => {
+        // @ts-expect-error: a string ttl is the wrong type on purpose
+        await assert.rejects(client.sendPrepareWrite({ pid: 1337, ttl }))
+      })
+    }
 
     async function prepareTimedWrite(): Promise<HAPConnection> {
       await client.sendPrepareWrite({ pid: 1337, ttl: 60_000 })
@@ -1512,18 +1532,18 @@ describe('HAPServer', () => {
 
     it('does not keep the process alive for a pending timed write', async () => {
       const hapConnection = await prepareTimedWrite()
-      expect(hapConnection.timedWriteTimeout!.hasRef()).toBe(false)
+      assert.equal(hapConnection.timedWriteTimeout!.hasRef(), false)
     })
 
     it('clears a pending timed write when the connection closes', async () => {
       const hapConnection = await prepareTimedWrite()
-      expect(hapConnection.timedWriteTimeout).toBeDefined()
+      assert.notEqual(hapConnection.timedWriteTimeout, undefined)
 
       const closed = awaitEventOnce(server, HAPServerEventTypes.CONNECTION_CLOSED)
       client.destroy()
       await closed
-      expect(hapConnection.timedWriteTimeout).toBeUndefined()
-      expect(hapConnection.timedWritePid).toBeUndefined()
+      assert.equal(hapConnection.timedWriteTimeout, undefined)
+      assert.equal(hapConnection.timedWritePid, undefined)
     })
 
     it('resource request', async () => {
@@ -1541,7 +1561,7 @@ describe('HAPServer', () => {
         callback(undefined, { accessories: [] })
       })
       server.on(HAPServerEventTypes.REQUEST_RESOURCE, (resource, callback, connection) => {
-        expect(resource).toEqual(request)
+        assert.deepEqual(resource, request)
         connections.push(connection)
         callback(undefined, image)
       })
@@ -1549,53 +1569,51 @@ describe('HAPServer', () => {
       await client.sendAccessoriesRequest()
 
       const result = await client.sendResourceRequest(request)
-      expect(result).toEqual(image)
+      assert.deepEqual(result, image)
 
       // The listener is handed the connection the request arrived on, the one the client's earlier request reached.
-      expect(connections).toHaveLength(2)
-      expect(connections[1]).toBe(connections[0])
+      assert.equal(connections.length, 2)
+      assert.equal(connections[1], connections[0])
     })
   })
 
-  it.each([
+  for (const route of [
     'pairings',
     'accessories',
     'characteristics',
     'prepare',
     'resource',
-  ])(
-    'request to "/%s" should be rejected in unpaired and unverified state',
-    async (route: string) => {
+  ]) {
+    it(`request to "/${route}" should be rejected in unpaired and unverified state`, async () => {
       server = new HAPServer(accessoryInfoUnpaired)
       const [port] = await bindServer(server)
 
       const client = await connectClient(port)
 
       const response = await client.writeHTTPRequest('POST', `/${route}`)
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
-      expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INSUFFICIENT_PRIVILEGES })
-    },
-  )
+      assert.equal(response.statusCode, HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
+      assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.INSUFFICIENT_PRIVILEGES })
+    })
+  }
 
-  it.each([
+  for (const route of [
     'pairings',
     'accessories',
     'characteristics',
     'prepare',
     'resource',
-  ])(
-    'request to "/%s" should be rejected in paired and unverified state',
-    async (route: string) => {
+  ]) {
+    it(`request to "/${route}" should be rejected in paired and unverified state`, async () => {
       server = new HAPServer(accessoryInfoPaired)
       const [port] = await bindServer(server)
 
       const client = await connectClient(port)
 
       const response = await client.writeHTTPRequest('POST', `/${route}`)
-      expect(response.statusCode).toBe(HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
-      expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INSUFFICIENT_PRIVILEGES })
-    },
-  )
+      assert.equal(response.statusCode, HAPPairingHTTPCode.CONNECTION_AUTHORIZATION_REQUIRED)
+      assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.INSUFFICIENT_PRIVILEGES })
+    })
+  }
 
   it('non-existence resource', async () => {
     server = new HAPServer(accessoryInfoUnpaired)
@@ -1604,8 +1622,8 @@ describe('HAPServer', () => {
     const client = await connectClient(port)
 
     const response = await client.writeHTTPRequest('POST', '/non-existent')
-    expect(response.statusCode).toBe(HAPHTTPCode.NOT_FOUND)
-    expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.RESOURCE_DOES_NOT_EXIST })
+    assert.equal(response.statusCode, HAPHTTPCode.NOT_FOUND)
+    assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.RESOURCE_DOES_NOT_EXIST })
   })
 
   it('rejects an oversized request body on an unauthenticated connection and closes it', async () => {
@@ -1615,21 +1633,23 @@ describe('HAPServer', () => {
     const client = await connectClient(port)
 
     const response = await client.writeHTTPRequest('POST', '/pair-setup', Buffer.alloc(64 * 1024 + 1, 0x41), { contentType: HAPMimeTypes.PAIRING_TLV8 })
-    expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
-    expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.OUT_OF_RESOURCE })
+    assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
+    assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.OUT_OF_RESOURCE })
     await client.waitForClose()
   })
 
-  it.each(['//[', '//a:99999'])('answers the unparseable url %s with 400 instead of crashing', async (route) => {
-    server = new HAPServer(accessoryInfoUnpaired)
-    const [port] = await bindServer(server)
+  for (const route of ['//[', '//a:99999']) {
+    it(`answers the unparseable url ${route} with 400 instead of crashing`, async () => {
+      server = new HAPServer(accessoryInfoUnpaired)
+      const [port] = await bindServer(server)
 
-    const client = await connectClient(port)
+      const client = await connectClient(port)
 
-    const response = await client.writeHTTPRequest('GET', route)
-    expect(response.statusCode).toBe(HAPHTTPCode.BAD_REQUEST)
-    expect(JSON.parse(response.body.toString())).toEqual({ status: HAPStatus.INVALID_VALUE_IN_REQUEST })
-  })
+      const response = await client.writeHTTPRequest('GET', route)
+      assert.equal(response.statusCode, HAPHTTPCode.BAD_REQUEST)
+      assert.deepEqual(JSON.parse(response.body.toString()), { status: HAPStatus.INVALID_VALUE_IN_REQUEST })
+    })
+  }
 })
 
 describe('isKnownHAPStatusError', () => {
@@ -1639,23 +1659,23 @@ describe('isKnownHAPStatusError', () => {
       .filter(error => error !== 0) // filter out HAPStatus.SUCCESS
 
     for (const error of errorValues) {
-      expect(IsKnownHAPStatusError(error), `error code ${error}`).toBe(true)
+      assert.equal(IsKnownHAPStatusError(error), true, `error code ${error}`)
     }
   })
 
   it('should reject non defined error codes', () => {
-    expect(IsKnownHAPStatusError(23 as HAPStatus)).toBe(false)
-    expect(IsKnownHAPStatusError(-3 as HAPStatus)).toBe(false)
-    expect(IsKnownHAPStatusError(-72037 as HAPStatus)).toBe(false)
-    expect(IsKnownHAPStatusError(HAPStatus.SUCCESS as HAPStatus)).toBe(false)
+    assert.equal(IsKnownHAPStatusError(23 as HAPStatus), false)
+    assert.equal(IsKnownHAPStatusError(-3 as HAPStatus), false)
+    assert.equal(IsKnownHAPStatusError(-72037 as HAPStatus), false)
+    assert.equal(IsKnownHAPStatusError(HAPStatus.SUCCESS as HAPStatus), false)
   })
 
   it('should reject invalid user input', () => {
     // @ts-expect-error: deliberate illegal input
-    expect(IsKnownHAPStatusError('aaaa')).toBe(false)
+    assert.equal(IsKnownHAPStatusError('aaaa'), false)
     // @ts-expect-error: deliberate illegal input
-    expect(IsKnownHAPStatusError({ key: 'value' })).toBe(false)
+    assert.equal(IsKnownHAPStatusError({ key: 'value' }), false)
     // @ts-expect-error: deliberate illegal input
-    expect(IsKnownHAPStatusError([])).toBe(false)
+    assert.equal(IsKnownHAPStatusError([]), false)
   })
 })

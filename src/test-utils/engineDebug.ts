@@ -4,9 +4,8 @@ import type { DebugEvent } from '../lib/util/debug.js'
 
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 
-import { onTestFinished } from 'vitest'
-
 import { DEBUG_NAMES } from '../lib/util/debug.js'
+import { afterRow } from './runner/afterRow.js'
 
 // The one debug name every module of the engine writes under.
 const ENGINE_DEBUG_NAME = 'HAP-NodeJS:Camera:WebRTC:engine'
@@ -51,7 +50,7 @@ function capture<Entry>(names: readonly string[], entry: (event: DebugEvent) => 
   }
 
   captures.set(entries, end)
-  onTestFinished(end)
+  afterRow(end)
 
   return entries
 }

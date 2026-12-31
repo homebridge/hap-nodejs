@@ -1,8 +1,8 @@
 import type { WebRTCReceiveKeysUpdate } from '../../WebRTCStreamManagement.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import { RECEIVE_KEY_LIMIT, ReceiveKeys } from './ReceiveKeys.js'
 
@@ -29,15 +29,15 @@ describe('receiveKeys', () => {
     const first = key(1)
     const second = key(2)
 
-    expect(store.update(update([
+    assert.deepEqual(store.update(update([
       [0x8001n, first],
       [0x8002n, second],
-    ]))).toEqual([])
-    expect(store.get(0x8001n)).toBe(first)
-    expect(store.get(0x8002n)).toBe(second)
-    expect(store.get(0x8003n)).toBeUndefined()
-    expect(store.size).toBe(2)
-    expect(first.equals(key(1))).toBe(true)
+    ])), [])
+    assert.equal(store.get(0x8001n), first)
+    assert.equal(store.get(0x8002n), second)
+    assert.equal(store.get(0x8003n), undefined)
+    assert.equal(store.size, 2)
+    assert.equal(first.equals(key(1)), true)
   })
 
   it('zeroes and drops the key a removal names, answering its key ID, and answers nothing for a removal of a key ID it does not hold', () => {
@@ -50,12 +50,12 @@ describe('receiveKeys', () => {
       [0x8002n, kept],
     ]))
 
-    expect(store.update(update([], [0x8001n, 0x8009n]))).toEqual([0x8001n])
-    expect(zeroed(removed)).toBe(true)
-    expect(store.get(0x8001n)).toBeUndefined()
-    expect(store.get(0x8002n)).toBe(kept)
-    expect(kept.equals(key(2))).toBe(true)
-    expect(store.size).toBe(1)
+    assert.deepEqual(store.update(update([], [0x8001n, 0x8009n])), [0x8001n])
+    assert.equal(zeroed(removed), true)
+    assert.equal(store.get(0x8001n), undefined)
+    assert.equal(store.get(0x8002n), kept)
+    assert.equal(kept.equals(key(2)), true)
+    assert.equal(store.size, 1)
   })
 
   it('zeroes the key an addition replaces under its key ID, answering that ID and holding the key added', () => {
@@ -67,12 +67,12 @@ describe('receiveKeys', () => {
       [0x8001n, replaced],
     ]))
 
-    expect(store.update(update([
+    assert.deepEqual(store.update(update([
       [0x8001n, added],
-    ]))).toEqual([0x8001n])
-    expect(zeroed(replaced)).toBe(true)
-    expect(store.get(0x8001n)).toBe(added)
-    expect(added.equals(key(2))).toBe(true)
+    ])), [0x8001n])
+    assert.equal(zeroed(replaced), true)
+    assert.equal(store.get(0x8001n), added)
+    assert.equal(added.equals(key(2)), true)
   })
 
   it('applies an update\'s removals before its additions, which is why one that removes and adds one key ID holds the key added, intact', () => {
@@ -84,13 +84,13 @@ describe('receiveKeys', () => {
       [0x8001n, held],
     ]))
 
-    expect(store.update(update([
+    assert.deepEqual(store.update(update([
       [0x8001n, added],
-    ], [0x8001n]))).toEqual([0x8001n])
-    expect(zeroed(held)).toBe(true)
-    expect(store.get(0x8001n)).toBe(added)
-    expect(added.equals(key(2))).toBe(true)
-    expect(store.size).toBe(1)
+    ], [0x8001n])), [0x8001n])
+    assert.equal(zeroed(held), true)
+    assert.equal(store.get(0x8001n), added)
+    assert.equal(added.equals(key(2)), true)
+    assert.equal(store.size, 1)
   })
 
   it('zeroes and drops every key it holds at its disposal', () => {
@@ -107,8 +107,8 @@ describe('receiveKeys', () => {
     ])))
     store[Symbol.dispose]()
 
-    expect(keys.map(zeroed)).toEqual([true, true, true])
-    expect(store.size).toBe(0)
+    assert.deepEqual(keys.map(zeroed), [true, true, true])
+    assert.equal(store.size, 0)
   })
 
   it('answers nothing and changes nothing for an update with no key and no key ID', () => {
@@ -119,9 +119,9 @@ describe('receiveKeys', () => {
       [0x8001n, held],
     ]))
 
-    expect(store.update(update([]))).toEqual([])
-    expect(store.get(0x8001n)).toBe(held)
-    expect(held.equals(key(1))).toBe(true)
+    assert.deepEqual(store.update(update([])), [])
+    assert.equal(store.get(0x8001n), held)
+    assert.equal(held.equals(key(1)), true)
   })
 
   it('zeroes and drops the key written longest ago for an addition past its bound, answering its key ID, a replaced key counting as written anew', () => {
@@ -130,7 +130,7 @@ describe('receiveKeys', () => {
     const rewritten = key(0xA0)
     const added = key(0xA1)
 
-    expect(RECEIVE_KEY_LIMIT).toBe(64)
+    assert.equal(RECEIVE_KEY_LIMIT, 64)
 
     store.update(update(keys.map((each, index) => [
       BigInt(index + 1),
@@ -140,15 +140,15 @@ describe('receiveKeys', () => {
       [1n, rewritten],
     ]))
 
-    expect(store.size).toBe(RECEIVE_KEY_LIMIT)
-    expect(store.update(update([
+    assert.equal(store.size, RECEIVE_KEY_LIMIT)
+    assert.deepEqual(store.update(update([
       [1000n, added],
-    ]))).toEqual([2n])
-    expect(zeroed(keys[1])).toBe(true)
-    expect(store.get(2n)).toBeUndefined()
-    expect(store.get(1n)).toBe(rewritten)
-    expect(store.get(1000n)).toBe(added)
-    expect(store.size).toBe(RECEIVE_KEY_LIMIT)
-    expect(keys.slice(2).some(zeroed)).toBe(false)
+    ])), [2n])
+    assert.equal(zeroed(keys[1]), true)
+    assert.equal(store.get(2n), undefined)
+    assert.equal(store.get(1n), rewritten)
+    assert.equal(store.get(1000n), added)
+    assert.equal(store.size, RECEIVE_KEY_LIMIT)
+    assert.equal(keys.slice(2).some(zeroed), false)
   })
 })

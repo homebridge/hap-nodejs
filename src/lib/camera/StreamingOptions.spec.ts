@@ -1,8 +1,12 @@
 import type { CameraBufferRecordingOptions, CameraCapabilitiesOptions, CameraControllerOptions } from '../controller/index.js'
 import type { CameraTierUse, CameraVideoSensor, CameraVideoTier, CameraVideoTierOptions, MultiTierStreamingOptions } from './StreamingOptions.js'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import { afterEach, describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   capabilitiesCameraOptions,
   idleStreaming,
@@ -13,6 +17,8 @@ import {
   videoSensor,
 } from '../../test-utils/cameraFixtures.js'
 import { captureDebug, captureDebugEvents } from '../../test-utils/engineDebug.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
+import { thrownBy } from '../../test-utils/thrownBy.js'
 import { Characteristic } from '../Characteristic.js'
 import { CameraController, DoorbellController } from '../controller/index.js'
 import * as uuid from '../util/uuid.js'
@@ -34,6 +40,10 @@ import '../definitions/index.js'
 
 const SENSOR_A = videoSensor('a1b2c3d4-0000-4000-8000-000000000001')
 const SENSOR_B = videoSensor('b0000002-0000-4000-8000-000000000002')
+
+// What the stream tier codec throws at a frame rate of 300, which is Node's own error for a number past the one byte the codec writes it in. It is taken from
+// Node, because a release of Node may word it another way.
+const PAST_ONE_BYTE = thrownBy(() => Buffer.alloc(1).writeUInt8(300)) as Error
 
 function withCapabilities(videoSensors: CameraVideoSensor[], streaming: MultiTierStreamingOptions = idleStreaming(), strict?: boolean): CameraControllerOptions {
   return capabilitiesCameraOptions({
@@ -298,25 +308,22 @@ interface MinimumOutcome {
 // What a minimum does to a construction by default and then under strict: the lines it adds to the row's one capture of the camera controller's debug
 // name, the warnings it prints and the error it throws under strict, which a minimum writes as one debug line, warns of never and throws as a TypeError.
 function minimumOutcome(lines: string[], sensor: CameraVideoSensor, streaming: MultiTierStreamingOptions = idleStreaming()): MinimumOutcome {
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  const warn = mock.method(console, 'warn', () => undefined)
   const written = lines.length
-  const warned = warn.mock.calls.length
   const construct = (strict?: boolean): CameraController => new CameraController(withCapabilities([sensor], streaming, strict))
-  const outcome = (strict: unknown): MinimumOutcome => ({
-    debug: lines.slice(written),
-    strict,
-    warnings: warn.mock.calls.slice(warned),
-  })
 
   construct()
 
-  try {
-    construct(true)
-  } catch (error) {
-    return outcome(error)
-  }
+  const thrown = thrownBy(() => construct(true))
+  const warnings = callArguments(warn)
 
-  return outcome(undefined)
+  warn.mock.restore()
+
+  return {
+    debug: lines.slice(written),
+    strict: thrown,
+    warnings,
+  }
 }
 
 function minimum(sentence: string): MinimumOutcome {
@@ -335,22 +342,22 @@ function capabilitiesOf(camera: CameraController): ReturnType<typeof decodeCamer
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('multi-tier streaming options', () => {
   it('constructs a camera with the fixture streaming and warns nothing', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
 
-    expect(() => new CameraController(withCapabilities([SENSOR_A, SENSOR_B]))).not.toThrow()
-    expect(warn).not.toHaveBeenCalled()
+    assert.doesNotThrow(() => new CameraController(withCapabilities([SENSOR_A, SENSOR_B])))
+    assert.equal(warn.mock.callCount(), 0)
   })
 
   it('refuses a block without video sensors', () => {
     const construct = (): CameraController => new CameraController(withCapabilities([]))
 
-    expect(construct).toThrow(TypeError)
-    expect(construct).toThrow('The camera capabilities block lists no video sensors, but it needs at least one.')
+    assert.throws(construct, TypeError)
+    assert.throws(construct, (error: Error) => error.message.includes('The camera capabilities block lists no video sensors, but it needs at least one.'))
   })
 
   it('refuses a videoSensors that is no array, a streaming that is no object, a streaming delegate without tierDemandStarted and an entry that is no '
@@ -373,7 +380,7 @@ describe('multi-tier streaming options', () => {
       { videoSensors: SENSOR_A },
       { streaming: undefined, videoSensors: 'sensors' },
     ]) {
-      expect(construct(members)).toThrow(videoSensors)
+      assert.throws(construct(members), (thrown: unknown) => isDeepStrictEqual(thrown, videoSensors))
     }
 
     for (const members of [
@@ -384,7 +391,7 @@ describe('multi-tier streaming options', () => {
         videoSensors: [null],
       },
     ]) {
-      expect(construct(members)).toThrow(streaming)
+      assert.throws(construct(members), (thrown: unknown) => isDeepStrictEqual(thrown, streaming))
     }
 
     for (const delegate of [
@@ -392,27 +399,27 @@ describe('multi-tier streaming options', () => {
       {},
       { tierDemandStarted: 'start' },
     ]) {
-      expect(construct({
+      assert.throws(construct({
         streaming: { delegate },
-      })).toThrow(tierDemandStarted)
+      }), (thrown: unknown) => isDeepStrictEqual(thrown, tierDemandStarted))
     }
 
-    expect(construct({
+    assert.throws(construct({
       streaming: { delegate: {} },
       videoSensors: [null],
-    })).toThrow(tierDemandStarted)
-    expect(construct({
+    }), (thrown: unknown) => isDeepStrictEqual(thrown, tierDemandStarted))
+    assert.throws(construct({
       videoSensors: [null],
-    })).toThrow(new TypeError('The video sensor at index 0 is not an object.'))
-    expect(construct({
+    }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError('The video sensor at index 0 is not an object.')))
+    assert.throws(construct({
       videoSensors: [SENSOR_A, 7],
-    })).toThrow(new TypeError('The video sensor at index 1 is not an object.'))
-    expect(construct({
+    }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError('The video sensor at index 1 is not an object.')))
+    assert.throws(construct({
       videoSensors: [
         { ...SENSOR_A, uuid: 'not a UUID' },
         null,
       ],
-    })).toThrow(new TypeError('The video sensor at index 1 is not an object.'))
+    }), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError('The video sensor at index 1 is not an object.')))
   })
 
   it('refuses two video tiers sharing an identifier', () => {
@@ -422,8 +429,8 @@ describe('multi-tier streaming options', () => {
     })))
     const construct = (): CameraController => new CameraController(withCapabilities([sensor]))
 
-    expect(construct).toThrow(TypeError)
-    expect(construct).toThrow('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" has two tiers with the id 2.')
+    assert.throws(construct, TypeError)
+    assert.throws(construct, (error: Error) => error.message.includes('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" has two tiers with the id 2.'))
   })
 
   it('refuses a video sensor whose intent is not a sensor intent, and accepts it once its intent is one', () => {
@@ -431,11 +438,13 @@ describe('multi-tier streaming options', () => {
       { ...SENSOR_A, intent },
     ]))
 
-    expect(() => construct(7 as CameraSensorIntent))
-      .toThrow(new TypeError('The intent of the video sensor "a1b2c3d4-0000-4000-8000-000000000001", 7, is not a sensor intent.'))
+    assert.throws(() => construct(7 as CameraSensorIntent), (thrown: unknown) => isDeepStrictEqual(
+      thrown,
+      new TypeError('The intent of the video sensor "a1b2c3d4-0000-4000-8000-000000000001", 7, is not a sensor intent.'),
+    ))
 
     for (const intent of Object.values(CameraSensorIntent)) {
-      expect(() => construct(intent)).not.toThrow()
+      assert.doesNotThrow(() => construct(intent))
     }
   })
 
@@ -446,9 +455,11 @@ describe('multi-tier streaming options', () => {
         : tier)),
     ]))
 
-    expect(() => construct(7 as CameraVideoQuality))
-      .toThrow(new TypeError('The quality of the tier 2 of the video sensor "a1b2c3d4-0000-4000-8000-000000000001", 7, is not a video quality.'))
-    expect(() => construct(CameraVideoQuality.MEDIUM)).not.toThrow()
+    assert.throws(() => construct(7 as CameraVideoQuality), (thrown: unknown) => isDeepStrictEqual(
+      thrown,
+      new TypeError('The quality of the tier 2 of the video sensor "a1b2c3d4-0000-4000-8000-000000000001", 7, is not a video quality.'),
+    ))
+    assert.doesNotThrow(() => construct(CameraVideoQuality.MEDIUM))
   })
 
   it('refuses stream tiers the stream tier codec cannot encode, carrying the codec\'s error', () => {
@@ -458,11 +469,12 @@ describe('multi-tier streaming options', () => {
     })))
     const construct = (): CameraController => new CameraController(withCapabilities([sensor]))
 
-    expect(construct).toThrow(TypeError)
-    expect(construct).toThrow('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" has tiers the stream tier codec cannot encode.')
-    expect(construct).toThrow(expect.objectContaining({
-      cause: expect.any(RangeError),
-    }))
+    assert.throws(construct, TypeError)
+    assert.throws(
+      construct,
+      (error: Error) => error.message.includes('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" has tiers the stream tier codec cannot encode.'),
+    )
+    assert.throws(construct, (error: Error) => error.cause instanceof RangeError)
   })
 
   it('refuses a tier whose use is \'record\' the stream tier codec cannot encode on a camera that records nothing, as it refuses any tier', () => {
@@ -478,10 +490,11 @@ describe('multi-tier streaming options', () => {
     }
     const construct = (): ReturnType<typeof validateVideoSensors> => validateVideoSensors([sensor], idleStreaming(), false, false)
 
-    expect(construct).toThrow(new TypeError('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" has tiers the stream tier codec cannot encode.'))
-    expect(construct).toThrow(expect.objectContaining({
-      cause: expect.any(RangeError),
-    }))
+    assert.throws(construct, (thrown: unknown) => isDeepStrictEqual(
+      thrown,
+      new TypeError('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" has tiers the stream tier codec cannot encode.', { cause: PAST_ONE_BYTE }),
+    ))
+    assert.throws(construct, (error: Error) => error.cause instanceof RangeError)
   })
 
   it('advertises each entry in the plugin\'s order, the first Primary and the rest Generic, with one capability for each tier and the values only the '
@@ -496,7 +509,7 @@ describe('multi-tier streaming options', () => {
         ? { ...tier, peakBitrate: 900 }
         : tier),
     })
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    mock.method(console, 'warn', () => undefined)
     const camera = new CameraController(withCapabilities([packageSensor, mainSensor]))
     const map = savedMapOf(camera)
     const capabilityOf = (sensor: CameraVideoSensor, tier: CameraVideoTier, peakBitRate: number): object => ({
@@ -509,7 +522,7 @@ describe('multi-tier streaming options', () => {
       peakBitRate,
     })
 
-    expect(capabilitiesOf(camera)).toEqual({
+    assert.deepEqual(capabilitiesOf(camera), {
       version: 1,
       cameraSensors: [
         {
@@ -543,7 +556,7 @@ describe('multi-tier streaming options', () => {
     ] as const) {
       const service = map[MultiTierStreamManagement.serviceKey(sensor.uuid)]!
 
-      expect(decodeSupportedVideoStreamTiers(service.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value as string)).toEqual({
+      assert.deepEqual(decodeSupportedVideoStreamTiers(service.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value as string), {
         codec: TieredVideoCodecType.H265,
         payloadType: 99,
         tiers: sensor.tiers.map(tier => ({
@@ -555,7 +568,7 @@ describe('multi-tier streaming options', () => {
           frameRate: tier.frameRate,
         })),
       })
-      expect(decodeSupportedAudioStreamTiers(service.getCharacteristic(Characteristic.SupportedAudioStreamTiers).value as string)).toEqual({
+      assert.deepEqual(decodeSupportedAudioStreamTiers(service.getCharacteristic(Characteristic.SupportedAudioStreamTiers).value as string), {
         codec: TieredAudioCodecType.OPUS,
         payloadType: 110,
         tiers: [
@@ -573,20 +586,22 @@ describe('multi-tier streaming options', () => {
   })
 
   it('advertises a capability and a stream tier for each tier a viewer is offered, in the sensor\'s order, and none for a tier whose use is \'record\'', () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    mock.method(console, 'warn', () => undefined)
     const sensor = formExample()
     const camera = new CameraController(withCapabilities([sensor]))
     const service = savedMapOf(camera)[MultiTierStreamManagement.serviceKey(sensor.uuid)]!
     const offered = [1, 2, 3]
 
-    expect(capabilitiesOf(camera).cameraSensors[0].videoStreamCapabilities.map(({ identifier }) => identifier))
-      .toEqual(offered.map(id => uuid.generate(`${sensor.uuid}:${id}`)))
-    expect(decodeSupportedVideoStreamTiers(service.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value as string).tiers
-      .map(({ identifier }) => identifier)).toEqual(offered)
+    assert.deepEqual(
+      capabilitiesOf(camera).cameraSensors[0].videoStreamCapabilities.map(({ identifier }) => identifier),
+      offered.map(id => uuid.generate(`${sensor.uuid}:${id}`)),
+    )
+    assert.deepEqual(decodeSupportedVideoStreamTiers(service.getCharacteristic(Characteristic.SupportedVideoStreamTiers).value as string).tiers
+      .map(({ identifier }) => identifier), offered)
   })
 
   it('advertises each tier\'s peak as given, or as its class\'s maximum where its bitrate is at or under it, or as its bitrate otherwise', () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    mock.method(console, 'warn', () => undefined)
     const peaksOf = (change: Partial<CameraVideoTierOptions>): number[] => {
       const sensor = tiersWith(tiers => tiers.map(candidate => candidate.id === 1
         ? {
@@ -598,17 +613,17 @@ describe('multi-tier streaming options', () => {
       return capabilitiesOf(new CameraController(withCapabilities([sensor]))).cameraSensors[0].videoStreamCapabilities.map(({ peakBitRate }) => peakBitRate)
     }
 
-    expect(peaksOf({})[0]).toBe(1800)
-    expect(peaksOf({ bitrate: 2000 })[0]).toBe(2000)
-    expect(peaksOf({ bitrate: 900, height: 500, width: 1000 })[0]).toBe(900)
-    expect(peaksOf({ peakBitrate: 2500 })[0]).toBe(2500)
+    assert.equal(peaksOf({})[0], 1800)
+    assert.equal(peaksOf({ bitrate: 2000 })[0], 2000)
+    assert.equal(peaksOf({ bitrate: 900, height: 500, width: 1000 })[0], 900)
+    assert.equal(peaksOf({ peakBitrate: 2500 })[0], 2500)
   })
 
   it('refuses each entry the boundary cannot state with a TypeError naming its member, warning nothing, a UUID that is no UUID ahead of every other', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     const a = 'a1b2c3d4-0000-4000-8000-000000000001'
     const unencodable = tiersWith(tiers => tiers.map(tier => ({ ...tier, frameRate: 300 })))
-    const cases: [CameraVideoSensor[], string][] = [
+    const cases: [CameraVideoSensor[], string, Error?][] = [
       [
         [
           { ...SENSOR_A, tiers: undefined as unknown as CameraVideoTier[] },
@@ -754,6 +769,7 @@ describe('multi-tier streaming options', () => {
       [
         [unencodable],
         `The video sensor "${a}" has tiers the stream tier codec cannot encode.`,
+        PAST_ONE_BYTE,
       ],
       [
         [
@@ -764,14 +780,15 @@ describe('multi-tier streaming options', () => {
       ],
     ]
 
-    for (const [sensors, sentence] of cases) {
-      expect(() => new CameraController(withCapabilities(sensors))).toThrow(new TypeError(sentence))
+    for (const [sensors, sentence, cause] of cases) {
+      assert.throws(
+        () => new CameraController(withCapabilities(sensors)),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(sentence, cause && { cause })),
+      )
     }
 
-    expect(() => new CameraController(withCapabilities([unencodable]))).toThrow(expect.objectContaining({
-      cause: expect.any(RangeError),
-    }))
-    expect(warn).not.toHaveBeenCalled()
+    assert.throws(() => new CameraController(withCapabilities([unencodable])), (error: Error) => error.cause instanceof RangeError)
+    assert.equal(warn.mock.callCount(), 0)
   })
 
   it('reads nothing of a recorded member a JavaScript plugin gives its tiers, two marked true and one marked 1, and records every tier of a sensor that '
@@ -790,8 +807,8 @@ describe('multi-tier streaming options', () => {
 
     const { recorded, tierSets } = validateVideoSensors(sensors, idleStreaming(), false)
 
-    expect(() => new CameraController(withCapabilities(sensors))).not.toThrow()
-    expect(recorded).toEqual([
+    assert.doesNotThrow(() => new CameraController(withCapabilities(sensors)))
+    assert.deepEqual(recorded, [
       {
         ...supplied(0, [
           [1, 0],
@@ -803,7 +820,7 @@ describe('multi-tier streaming options', () => {
         tierIds: [1, 2, 3],
       },
     ])
-    expect(tierSets.map(({ tiers }) => Array.from(tiers.values(), ({ recordOnDemand, use }) => [use, recordOnDemand]))).toEqual([
+    assert.deepEqual(tierSets.map(({ tiers }) => Array.from(tiers.values(), ({ recordOnDemand, use }) => [use, recordOnDemand])), [
       [
         ['both', true],
         ['both', true],
@@ -823,7 +840,7 @@ describe('multi-tier streaming options', () => {
     const settled = (sensors: CameraVideoSensor[], recording?: CameraBufferRecordingOptions): unknown => validateVideoSensors(sensors, idleStreaming(), false,
       recording).recorded
 
-    expect([
+    assert.deepEqual([
       settled([
         SENSOR_A,
         viewedAlone(SMALLEST_FIRST),
@@ -840,7 +857,7 @@ describe('multi-tier streaming options', () => {
         viewedAlone(SENSOR_A),
         withUses(SMALLEST_FIRST, { 3: 'view' }),
       ]),
-    ]).toEqual([
+    ], [
       [
         {
           ...supplied(0, [
@@ -902,12 +919,12 @@ describe('multi-tier streaming options', () => {
       return [recorded[0].served, tierSets[0].soundTierId]
     }
 
-    expect([
+    assert.deepEqual([
       servedOf([1, 2, 3], [1], true),
       servedOf([1, 3], [1], 2000),
       servedOf([1, 2, 3], [1, 2, 3], true),
       servedOf([2, 3], []),
-    ]).toEqual([
+    ], [
       [2, 2],
       [3, 3],
       [1, 1],
@@ -920,7 +937,7 @@ describe('multi-tier streaming options', () => {
     const uses = (sensors: CameraVideoSensor[], recording?: CameraBufferRecordingOptions): [CameraTierUse, boolean][][] => validateVideoSensors(sensors,
       idleStreaming(), false, recording).tierSets.map(({ tiers }) => Array.from(tiers.values(), ({ recordOnDemand, use }) => [use, recordOnDemand]))
 
-    expect([
+    assert.deepEqual([
       uses([
         SENSOR_A,
         viewedAlone(SENSOR_B),
@@ -937,7 +954,7 @@ describe('multi-tier streaming options', () => {
         recordingOf([1, 2], [2]),
         viewedAlone(SENSOR_B),
       ], { prebuffer: true }),
-    ]).toEqual([
+    ], [
       [
         [
           ['both', false],
@@ -1002,7 +1019,7 @@ describe('multi-tier streaming options', () => {
       sourced(RECORDED_ALONE_ONLY, 'shared'),
     ], idleStreaming(), false)
 
-    expect([example.recorded, example.tierSets[0].soundTierId]).toEqual([
+    assert.deepEqual([example.recorded, example.tierSets[0].soundTierId], [
       [
         {
           ...supplied(5000, [
@@ -1017,7 +1034,7 @@ describe('multi-tier streaming options', () => {
       ],
       1,
     ])
-    expect(onDemand.recorded).toEqual([
+    assert.deepEqual(onDemand.recorded, [
       {
         ...supplied(5000, [
           [2, 5000],
@@ -1029,7 +1046,7 @@ describe('multi-tier streaming options', () => {
         tierIds: [2, 3, 4],
       },
     ])
-    expect([alone.recorded, alone.tierSets[0].soundTierId]).toEqual([
+    assert.deepEqual([alone.recorded, alone.tierSets[0].soundTierId], [
       [
         {
           ...supplied(0, [
@@ -1052,18 +1069,18 @@ describe('multi-tier streaming options', () => {
       viewedAlone(SENSOR_B),
     ])
 
-    expect(settledOf([
+    assert.deepEqual(settledOf([
       withUses(SENSOR_A, { 1: 'both', 2: 'both', 3: 'both' }),
       withUses(SENSOR_B, { 1: 'view', 2: 'view', 3: 'view' }),
-    ])).toEqual(unmarked)
-    expect(settledOf([
+    ]), unmarked)
+    assert.deepEqual(settledOf([
       withUses(SENSOR_A, { 2: 'view' }),
       viewedAlone(SENSOR_B),
-    ]).recorded[0].tierIds).toEqual([1, 3])
-    expect(Array.from(settledOf([
+    ]).recorded[0].tierIds, [1, 3])
+    assert.deepEqual(Array.from(settledOf([
       withUses(SENSOR_A, { 2: 'view' }),
       viewedAlone(SENSOR_B),
-    ]).tierSets[0].tiers.values(), ({ use }) => use)).toEqual(['both', 'view', 'both'])
+    ]).tierSets[0].tiers.values(), ({ use }) => use), ['both', 'view', 'both'])
   })
 
   it('records every sensor that has a tier whose use is \'both\' or \'record\', one entry each in the sensors\' order, a tier that states no use reading '
@@ -1082,18 +1099,18 @@ describe('multi-tier streaming options', () => {
       tierIds: [1, 2, 3],
     })
 
-    expect(both.recorded).toEqual([
+    assert.deepEqual(both.recorded, [
       entry(SENSOR_A.uuid),
       entry(SENSOR_B.uuid),
     ])
-    expect(both.tierSets.map(({ tiers }) => Array.from(tiers.values(), ({ use }) => use))).toEqual([
+    assert.deepEqual(both.tierSets.map(({ tiers }) => Array.from(tiers.values(), ({ use }) => use)), [
       ['both', 'both', 'both'],
       ['both', 'both', 'both'],
     ])
-    expect(settledOf([
+    assert.deepEqual(settledOf([
       viewedAlone(SENSOR_A),
       SENSOR_B,
-    ]).recorded).toEqual([
+    ]).recorded, [
       entry(SENSOR_B.uuid),
     ])
   })
@@ -1108,13 +1125,16 @@ describe('multi-tier streaming options', () => {
       ],
     }
 
-    expect(validateVideoSensors([SENSOR_A, SENSOR_B], idleStreaming(), false).recorded.map(({ tierIds }) => tierIds)).toEqual([
+    assert.deepEqual(validateVideoSensors([SENSOR_A, SENSOR_B], idleStreaming(), false).recorded.map(({ tierIds }) => tierIds), [
       [1, 2, 3],
       [1, 2, 3],
     ])
-    expect(() => validateVideoSensors([SENSOR_A, second], idleStreaming(), false)).toThrow(new TypeError(`The video sensor "${SENSOR_B.uuid}" records the `
-      + 'tiers 1 and 4, which share the quality CameraVideoQuality.HIGH, but a camera records no two tiers of one quality: give the use \'view\' to a tier '
-      + 'it need not record, or drop one.'))
+    assert.throws(() => validateVideoSensors([SENSOR_A, second], idleStreaming(), false), (thrown: unknown) => isDeepStrictEqual(
+      thrown,
+      new TypeError(`The video sensor "${SENSOR_B.uuid}" records the `
+        + 'tiers 1 and 4, which share the quality CameraVideoQuality.HIGH, but a camera records no two tiers of one quality: give the use \'view\' to a tier '
+        + 'it need not record, or drop one.'),
+    ))
   })
 
   it('takes a shared sound on each recorded sensor from that sensor\'s own served tier', () => {
@@ -1126,11 +1146,11 @@ describe('multi-tier streaming options', () => {
       }, 'shared'),
     ], idleStreaming(), false)
 
-    expect([
+    assert.deepEqual([
       recorded.map(({ served }) => served),
       tierSets.map(({ soundTierId }) => soundTierId),
       tierSets.map(({ tiers }) => Array.from(tiers.values()).filter(({ sound }) => sound).map(({ id }) => id)),
-    ]).toEqual([
+    ], [
       [2, 3],
       [2, 3],
       [
@@ -1151,8 +1171,8 @@ describe('multi-tier streaming options', () => {
     }
     const { configurations, recorded, tierSets, unused } = validateVideoSensors([sensor, SENSOR_B], idleStreaming(), false, false)
 
-    expect(recorded).toEqual([])
-    expect(tierSets.map(({ tiers }) => Array.from(tiers.values(), ({ recordOnDemand, use }) => [use, recordOnDemand]))).toEqual([
+    assert.deepEqual(recorded, [])
+    assert.deepEqual(tierSets.map(({ tiers }) => Array.from(tiers.values(), ({ recordOnDemand, use }) => [use, recordOnDemand])), [
       [
         ['view', false],
         ['view', false],
@@ -1164,11 +1184,11 @@ describe('multi-tier streaming options', () => {
         ['view', false],
       ],
     ])
-    expect(tierSets.map(({ encodings, tiers, videoStreamTiers }) => [
+    assert.deepEqual(tierSets.map(({ encodings, tiers, videoStreamTiers }) => [
       Array.from(tiers.keys()),
       Array.from(encodings.keys()),
       videoStreamTiers.tiers.map(({ identifier }) => identifier),
-    ])).toEqual([
+    ]), [
       [
         [1, 2, 3],
         [1, 2, 3],
@@ -1180,57 +1200,61 @@ describe('multi-tier streaming options', () => {
         [1, 2, 3],
       ],
     ])
-    expect(unused).toEqual([
+    assert.deepEqual(unused, [
       {
         sensorUUID: SENSOR_A.uuid,
         tierId: 4,
       },
     ])
-    expect(configurations.map(({ videoStreamCapabilities }) => videoStreamCapabilities.length)).toEqual([3, 3])
+    assert.deepEqual(configurations.map(({ videoStreamCapabilities }) => videoStreamCapabilities.length), [3, 3])
     // @ts-expect-error The types refuse a recording option of true, which an untyped caller can still give.
-    expect(() => validateVideoSensors([SENSOR_A], idleStreaming(), false, true)).toThrow(new TypeError(
-      'The recording option of the camera capabilities block is not an object.',
+    assert.throws(() => validateVideoSensors([SENSOR_A], idleStreaming(), false, true), (thrown: unknown) => isDeepStrictEqual(
+      thrown,
+      new TypeError('The recording option of the camera capabilities block is not an object.'),
     ))
   })
 
-  it.each(SOUND_CASES)('settles on its tier set the source and the sound tier of a sensor that $name', ({ audioSource, read, recording, sensors, soundTierId }) => {
-    const { tierSets } = validateVideoSensors(sensors, idleStreaming(), false, recording)
+  for (const { name, audioSource, read, recording, sensors, soundTierId } of SOUND_CASES) {
+    it(`settles on its tier set the source and the sound tier of a sensor that ${titleValue(name)}`, () => {
+      const { tierSets } = validateVideoSensors(sensors, idleStreaming(), false, recording)
 
-    expect({ audioSource: tierSets[read].audioSource, soundTierId: tierSets[read].soundTierId }).toEqual({ audioSource, soundTierId })
-  })
+      assert.deepEqual({ audioSource: tierSets[read].audioSource, soundTierId: tierSets[read].soundTierId }, { audioSource, soundTierId })
+    })
+  }
 
-  it.each(SOUND_CASES)('freezes on each settled entry of a sensor that $name whether its stream must carry the sensor\'s sound', ({
-    read,
-    recording,
-    sensors,
-    sounding,
-  }) => {
-    const { tiers } = validateVideoSensors(sensors, idleStreaming(), false, recording).tierSets[read]
-    const entries = Array.from(tiers.values(), entry => ({
-      frozen: Object.isFrozen(entry),
-      sound: entry.sound,
-      tierId: entry.id,
-    }))
+  for (const { name, read, recording, sensors, sounding } of SOUND_CASES) {
+    it(`freezes on each settled entry of a sensor that ${titleValue(name)} whether its stream must carry the sensor's sound`, () => {
+      const { tiers } = validateVideoSensors(sensors, idleStreaming(), false, recording).tierSets[read]
+      const entries = Array.from(tiers.values(), entry => ({
+        frozen: Object.isFrozen(entry),
+        sound: entry.sound,
+        tierId: entry.id,
+      }))
 
-    expect(entries).toEqual(Array.from(tiers.keys(), tierId => ({
-      frozen: true,
-      sound: sounding.includes(tierId),
-      tierId,
-    })))
-  })
+      assert.deepEqual(entries, Array.from(tiers.keys(), tierId => ({
+        frozen: true,
+        sound: sounding.includes(tierId),
+        tierId,
+      })))
+    })
+  }
 
   it('writes a debug line and no warning for fewer than three video tiers, and throws it under strict', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
 
-    expect(minimumOutcome(lines, tiersWith(tiers => tiers.slice(0, 2))))
-      .toEqual(minimum('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers 2 video stream tiers, but the specification requires at least three.'))
+    assert.deepEqual(
+      minimumOutcome(lines, tiersWith(tiers => tiers.slice(0, 2))),
+      minimum('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers 2 video stream tiers, but the specification requires at least three.'),
+    )
   })
 
   it('names a single video tier in the singular in its minimum', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
 
-    expect(minimumOutcome(lines, tiersWith(tiers => tiers.slice(0, 1))))
-      .toEqual(minimum('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers 1 video stream tier, but the specification requires at least three.'))
+    assert.deepEqual(
+      minimumOutcome(lines, tiersWith(tiers => tiers.slice(0, 1))),
+      minimum('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers 1 video stream tier, but the specification requires at least three.'),
+    )
   })
 
   it('counts the tiers a viewer is offered toward the minimum of three, a tier whose use is \'record\' beside three of them writing no minimum and beside '
@@ -1244,17 +1268,19 @@ describe('multi-tier streaming options', () => {
       ],
     })
 
-    expect(minimumOutcome(lines, beside(recordingUses([2, 3])))).toEqual({ debug: [], strict: undefined, warnings: [] })
-    expect(minimumOutcome(lines, beside(recordingUses([2, 3]).slice(1))))
-      .toEqual(minimum('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers 2 video stream tiers, but the specification requires at least three.'))
+    assert.deepEqual(minimumOutcome(lines, beside(recordingUses([2, 3]))), { debug: [], strict: undefined, warnings: [] })
+    assert.deepEqual(
+      minimumOutcome(lines, beside(recordingUses([2, 3]).slice(1))),
+      minimum('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers 2 video stream tiers, but the specification requires at least three.'),
+    )
   })
 
   it('publishes a minimum as a below-minimum debug event carrying no accessory UUID, since the camera holds no accessory while it is built', () => {
     const events = captureDebugEvents('HAP-NodeJS:Camera:Controller')
     const sensor = tiersWith(tiers => tiers.slice(0, 2))
 
-    expect(() => new CameraController(withCapabilities([sensor]))).not.toThrow()
-    expect(events).toStrictEqual([
+    assert.doesNotThrow(() => new CameraController(withCapabilities([sensor])))
+    assert.deepEqual(events, [
       {
         kind: 'below-minimum',
         sentence: 'The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers 2 video stream tiers, but the specification requires at least three.',
@@ -1287,9 +1313,9 @@ describe('multi-tier streaming options', () => {
       }
       const offers = `The video sensor "${SENSOR_A.uuid}" offers 2 video stream tiers, but the specification requires at least three.`
 
-      expect(construct(false)).not.toThrow()
-      expect(construct(true)).toThrow(new TypeError(offers))
-      expect(events).toStrictEqual([
+      assert.doesNotThrow(construct(false))
+      assert.throws(construct(true), (thrown: unknown) => isDeepStrictEqual(thrown, new TypeError(offers)))
+      assert.deepEqual(events, [
         unused,
         {
           kind: 'below-minimum',
@@ -1303,16 +1329,16 @@ describe('multi-tier streaming options', () => {
     + 'and throws it under strict', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
 
-    expect(minimumOutcome(lines, {
+    assert.deepEqual(minimumOutcome(lines, {
       ...SENSOR_A,
       audio: { bitrate: 24, packetTime: 40 },
-    })).toEqual(minimum(`The audio stream tier 1 of the video sensor "${SENSOR_A.uuid}" is not at 48 kHz with a 20 ms packet time and one channel.`))
+    }), minimum(`The audio stream tier 1 of the video sensor "${SENSOR_A.uuid}" is not at 48 kHz with a 20 ms packet time and one channel.`))
   })
 
   it('writes a debug line and no warning for a highest tier without both a 4K and a 2K tier, and throws it under strict', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
 
-    expect(minimumOutcome(lines, tiersWith(tiers => [
+    assert.deepEqual(minimumOutcome(lines, tiersWith(tiers => [
       {
         bitrate: 4500,
         frameRate: 30,
@@ -1322,23 +1348,22 @@ describe('multi-tier streaming options', () => {
         width: 3840,
       },
       ...tiers,
-    ]))).toEqual(minimum('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers a Highest video stream tier without both a 4K and a 2K tier.'))
+    ])), minimum('The video sensor "a1b2c3d4-0000-4000-8000-000000000001" offers a Highest video stream tier without both a 4K and a 2K tier.'))
   })
 
   it('writes a debug line and no warning for a video tier above its resolution\'s maximum bitrate, and throws it under strict', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
 
-    expect(minimumOutcome(lines, tiersWith(tiers => tiers.map(tier => tier.id === 1
+    assert.deepEqual(minimumOutcome(lines, tiersWith(tiers => tiers.map(tier => tier.id === 1
       ? { ...tier, bitrate: 1900 }
-      : tier))))
-      .toEqual(minimum(`The video stream tier 1 of the video sensor "${SENSOR_A.uuid}" targets 1900 kbps, above the specification's maximum of 1800 kbps.`))
+      : tier))), minimum(`The video stream tier 1 of the video sensor "${SENSOR_A.uuid}" targets 1900 kbps, above the specification's maximum of 1800 kbps.`))
   })
 
   it('writes a debug line and no warning for a tier no viewer is offered above its resolution\'s maximum bitrate, saying so, and throws it under strict',
     () => {
       const lines = captureDebug('HAP-NodeJS:Camera:Controller')
 
-      expect(minimumOutcome(lines, {
+      assert.deepEqual(minimumOutcome(lines, {
         ...SENSOR_A,
         tiers: [
           ...recordingUses([2, 3]),
@@ -1347,7 +1372,7 @@ describe('multi-tier streaming options', () => {
             bitrate: 5200,
           },
         ],
-      })).toEqual(minimum(`The video tier 4 of the video sensor "${SENSOR_A.uuid}", which no viewer is offered, targets 5200 kbps, above the `
+      }), minimum(`The video tier 4 of the video sensor "${SENSOR_A.uuid}", which no viewer is offered, targets 5200 kbps, above the `
         + 'specification\'s maximum of 5000 kbps.'))
     })
 
@@ -1372,7 +1397,7 @@ describe('multi-tier streaming options', () => {
       use: 'both',
     }
 
-    expect([
+    assert.deepEqual([
       keptRecording,
       viewedOnDemand,
       widenedKept,
@@ -1380,7 +1405,7 @@ describe('multi-tier streaming options', () => {
       widened,
       unmarked,
       both,
-    ].map(({ id }) => id)).toEqual([1, 1, 1, 1, 1, 1, 1])
+    ].map(({ id }) => id), [1, 1, 1, 1, 1, 1, 1])
   })
 
   it('refuses a maxSessions that is not a positive integer whatever the switch', () => {
@@ -1390,8 +1415,11 @@ describe('multi-tier streaming options', () => {
         maxSessions,
       }, strict))
 
-      expect(() => construct()).toThrow(new TypeError(`The multi-tier streaming takes a maxSessions that is a positive integer, but ${maxSessions} is not one.`))
-      expect(() => construct(true)).toThrow(TypeError)
+      assert.throws(() => construct(), (thrown: unknown) => isDeepStrictEqual(
+        thrown,
+        new TypeError(`The multi-tier streaming takes a maxSessions that is a positive integer, but ${maxSessions} is not one.`),
+      ))
+      assert.throws(() => construct(true), TypeError)
     }
   })
 
@@ -1399,32 +1427,30 @@ describe('multi-tier streaming options', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
     const neither = { debug: [], strict: undefined, warnings: [] }
 
-    expect(minimumOutcome(lines, SENSOR_A, {
+    assert.deepEqual(minimumOutcome(lines, SENSOR_A, {
       ...idleStreaming(),
       maxSessions: 5,
-    })).toEqual(neither)
-    expect(minimumOutcome(lines, SENSOR_A)).toEqual(neither)
-    expect(minimumOutcome(lines, SENSOR_A, {
+    }), neither)
+    assert.deepEqual(minimumOutcome(lines, SENSOR_A), neither)
+    assert.deepEqual(minimumOutcome(lines, SENSOR_A, {
       ...idleStreaming(),
       maxSessions: 4,
-    }))
-      .toEqual(minimum('The multi-tier streaming holds at most 4 sessions per video sensor, but the specification requires at least five.'))
+    }), minimum('The multi-tier streaming holds at most 4 sessions per video sensor, but the specification requires at least five.'))
   })
 
   it('names a maxSessions of one in the singular in its minimum', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
 
-    expect(minimumOutcome(lines, SENSOR_A, {
+    assert.deepEqual(minimumOutcome(lines, SENSOR_A, {
       ...idleStreaming(),
       maxSessions: 1,
-    }))
-      .toEqual(minimum('The multi-tier streaming holds at most 1 session per video sensor, but the specification requires at least five.'))
+    }), minimum('The multi-tier streaming holds at most 1 session per video sensor, but the specification requires at least five.'))
   })
 
   it('reads the minimums once every refusal has passed, which is why a camera below one with a bad prebuffer throws the prebuffer\'s refusal, under strict too, '
     + 'and writes no minimum', () => {
     const lines = captureDebug('HAP-NodeJS:Camera:Controller')
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     const construct = (strict: boolean, prebuffer: number | null = -1) => (): CameraController => new CameraController(capabilitiesCameraOptions({
       // An untyped caller alone can state a prebuffer of null.
       recording: { prebuffer: prebuffer as number },
@@ -1439,12 +1465,12 @@ describe('multi-tier streaming options', () => {
     const nullRefusal = new TypeError('The prebuffer of the camera capabilities block\'s recording option, null, is neither a boolean nor a whole number of '
       + 'milliseconds from 0 to 30000.')
 
-    expect(construct(false)).toThrow(refusal)
-    expect(construct(true)).toThrow(refusal)
-    expect(construct(false, null)).toThrow(nullRefusal)
-    expect(construct(true, null)).toThrow(nullRefusal)
-    expect(lines).toEqual([])
-    expect(warn).not.toHaveBeenCalled()
+    assert.throws(construct(false), (thrown: unknown) => isDeepStrictEqual(thrown, refusal))
+    assert.throws(construct(true), (thrown: unknown) => isDeepStrictEqual(thrown, refusal))
+    assert.throws(construct(false, null), (thrown: unknown) => isDeepStrictEqual(thrown, nullRefusal))
+    assert.throws(construct(true, null), (thrown: unknown) => isDeepStrictEqual(thrown, nullRefusal))
+    assert.deepEqual(lines, [])
+    assert.equal(warn.mock.callCount(), 0)
   })
 
   it('throws the registry\'s sentence before validating the streaming options', () => {
@@ -1453,14 +1479,14 @@ describe('multi-tier streaming options', () => {
       videoSensor('front door'),
     ]))
 
-    expect(construct).toThrow(TypeError)
-    expect(construct).toThrow('The video sensor at index 1 has the sensor UUID "front door", which is not a UUID.')
+    assert.throws(construct, TypeError)
+    assert.throws(construct, (error: Error) => error.message.includes('The video sensor at index 1 has the sensor UUID "front door", which is not a UUID.'))
   })
 
   it('validates the streaming options from the doorbell constructor', () => {
     const construct = (): DoorbellController => new DoorbellController(withCapabilities([]))
 
-    expect(construct).toThrow(TypeError)
-    expect(construct).toThrow('The camera capabilities block lists no video sensors, but it needs at least one.')
+    assert.throws(construct, TypeError)
+    assert.throws(construct, (error: Error) => error.message.includes('The camera capabilities block lists no video sensors, but it needs at least one.'))
   })
 })

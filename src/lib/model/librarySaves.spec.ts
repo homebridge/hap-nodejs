@@ -1,9 +1,9 @@
 import type { SerializableController } from '../controller/index.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { performance } from 'node:perf_hooks'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import { slowDrive, storedText, watchFileCalls } from '../../test-utils/storeFixtures.js'
 import { Accessory } from '../Accessory.js'
@@ -23,6 +23,9 @@ const CAMERA_KEY = {
 // The interval of the stand-in for a camera's frame pacer, and how late a tick of it may come while the library saves.
 const PACER_INTERVAL = 10
 const LATENESS_LIMIT = 50
+
+// How often a row that reads the pacer tries before it fails.
+const TRIES = 3
 
 // Every record the library saves under one username, and a controller's state change, which its storage saves at the end of the turn.
 interface Records {
@@ -75,8 +78,7 @@ async function created(username: string): Promise<Records> {
 }
 
 /* Makes a row's saves on a slowed drive under a stand-in for a camera's frame pacer, and answers how late each tick came. The store's idle, which waits
- * for every slowed write, is awaited inside the pacer's window. A row that reads it is tried again after a failed try, as often as its retry option
- * states, and fails only where every try fails: a save that blocks the calling thread makes every try late, and a busy machine does not.
+ * for every slowed write, is awaited inside the pacer's window.
  */
 async function pacerLateness(saves: () => Promise<void> | void): Promise<number[]> {
   const lateness: number[] = []
@@ -105,6 +107,23 @@ async function pacerLateness(saves: () => Promise<void> | void): Promise<number[
   return lateness
 }
 
+/* Runs a row's whole body again after a failed try, and fails with what the last of its tries threw. A row that reads the pacer fails only where every try
+ * fails: a save that blocks the calling thread makes every try late, and a busy machine does not.
+ */
+function tried(body: () => Promise<void>): () => Promise<void> {
+  return async () => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await body()
+      } catch (error) {
+        if (attempt === TRIES) {
+          throw error
+        }
+      }
+    }
+  }
+}
+
 describe('the library\'s saves', () => {
   it('make no synchronous file call on the calling thread, each through its real path to the disk', async () => {
     const { cache, change, info, username } = await created('0E:AE:FC:45:7B:A1')
@@ -131,11 +150,11 @@ describe('the library\'s saves', () => {
     }
 
     // Every call went to Node's file threads, and the watch reached the store's own calls.
-    expect(calls.filter(name => !name.startsWith('promises.'))).toEqual([])
-    expect(calls).toEqual(expect.arrayContaining(['promises.open', 'promises.rename']))
+    assert.deepEqual(calls.filter(name => !name.startsWith('promises.')), [])
+    assert.ok(['promises.open', 'promises.rename'].every(name => calls.includes(name)))
   })
 
-  it('keep a 10 ms pacer within 50 ms of each tick through a burst of every library save on a drive slowed to 100 ms a call', { retry: 2, timeout: 60000 }, async () => {
+  it('keep a 10 ms pacer within 50 ms of each tick through a burst of every library save on a drive slowed to 100 ms a call', { timeout: 60000 }, tried(async () => {
     const { cache, change, info, username } = await created('0E:AE:FC:45:7B:A2')
 
     // The burst is made in one turn, the controller's change saving at the end of it.
@@ -150,9 +169,9 @@ describe('the library\'s saves', () => {
       await Promise.resolve()
     })
 
-    expect(lateness.length).toBeGreaterThan(LATENESS_LIMIT / PACER_INTERVAL)
-    expect(Math.max(...lateness)).toBeLessThan(LATENESS_LIMIT)
-  })
+    assert.ok(lateness.length > (LATENESS_LIMIT / PACER_INTERVAL))
+    assert.ok(Math.max(...lateness) < LATENESS_LIMIT)
+  }))
 
   it('make no synchronous file call on the calling thread at the removal of the pairing record, the identifier cache and the provisioning record, each '
     + 'through its real path to the disk', async () => {
@@ -178,13 +197,13 @@ describe('the library\'s saves', () => {
     }
 
     // Every call went to Node's file threads, and each record's file is gone.
-    expect(calls.filter(name => !name.startsWith('promises.'))).toEqual([])
-    expect(calls).toContain('promises.rm')
-    expect(keys.map(key => storedText(key))).toEqual([undefined, undefined, undefined])
+    assert.deepEqual(calls.filter(name => !name.startsWith('promises.')), [])
+    assert.ok(calls.includes('promises.rm'))
+    assert.deepEqual(keys.map(key => storedText(key)), [undefined, undefined, undefined])
   })
 
   it('keep a 10 ms pacer within 50 ms of each tick through the removal of the pairing record, the identifier cache and the provisioning record on a drive '
-    + 'slowed to 100 ms a call', { retry: 2, timeout: 60000 }, async () => {
+    + 'slowed to 100 ms a call', { timeout: 60000 }, tried(async () => {
     const { username } = await created('0E:AE:FC:45:7B:A4')
 
     // The removals are made in one turn.
@@ -194,7 +213,7 @@ describe('the library\'s saves', () => {
       void RecordingProvisioning.remove(username)
     })
 
-    expect(lateness.length).toBeGreaterThan(LATENESS_LIMIT / PACER_INTERVAL)
-    expect(Math.max(...lateness)).toBeLessThan(LATENESS_LIMIT)
-  })
+    assert.ok(lateness.length > (LATENESS_LIMIT / PACER_INTERVAL))
+    assert.ok(Math.max(...lateness) < LATENESS_LIMIT)
+  }))
 })

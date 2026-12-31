@@ -83,7 +83,7 @@ export function generateCurve25519SharedSecKey(priKey: Uint8Array, pubKey: Uint8
       publicKey: publicKeyObject(X25519_SPKI_PREFIX, pubKey),
     })
   } catch (error) {
-    // OpenSSL refuses a public key of small order, whose shared secret is all zeros; tweetnacl returned the zeros.
+    // OpenSSL refuses a public key of small order, whose shared secret is all zeros, and this function answers those zeros.
     // A paired peer can still complete pair verify by signing with its long-term key, but the resulting
     // session keys are derived from a publicly known zero secret; authentication does not preserve secrecy here.
     if ((error as NodeJS.ErrnoException).code === 'ERR_OSSL_FAILED_DURING_DERIVATION') {

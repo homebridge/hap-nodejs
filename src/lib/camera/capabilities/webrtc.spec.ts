@@ -10,9 +10,9 @@ import type {
   WebRTCUpdateSessionRequest,
 } from './webrtc.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import {
   decodeWebRTCProvideAnswerRequest,
@@ -136,87 +136,86 @@ describe('webrtc', () => {
   it('encodes and decodes a solicit offer request', () => {
     const value = Buffer.from(SOLICIT_OFFER_REQUEST_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCSolicitOfferRequest(SOLICIT_OFFER_REQUEST), 'base64').toString('hex')).toBe(SOLICIT_OFFER_REQUEST_HEX)
-    expect(decodeWebRTCSolicitOfferRequest(value)).toEqual(SOLICIT_OFFER_REQUEST)
+    assert.equal(Buffer.from(encodeWebRTCSolicitOfferRequest(SOLICIT_OFFER_REQUEST), 'base64').toString('hex'), SOLICIT_OFFER_REQUEST_HEX)
+    assert.deepEqual(decodeWebRTCSolicitOfferRequest(value), SOLICIT_OFFER_REQUEST)
   })
 
   it('encodes and decodes a solicit offer response, its sdp offer item fragmenting', () => {
     const value = Buffer.from(SOLICIT_OFFER_RESPONSE_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCSolicitOfferResponse(SOLICIT_OFFER_RESPONSE), 'base64').toString('hex')).toBe(SOLICIT_OFFER_RESPONSE_HEX)
-    expect(decodeWebRTCSolicitOfferResponse(value)).toEqual(SOLICIT_OFFER_RESPONSE)
+    assert.equal(Buffer.from(encodeWebRTCSolicitOfferResponse(SOLICIT_OFFER_RESPONSE), 'base64').toString('hex'), SOLICIT_OFFER_RESPONSE_HEX)
+    assert.deepEqual(decodeWebRTCSolicitOfferResponse(value), SOLICIT_OFFER_RESPONSE)
   })
 
   it('encodes and decodes a solicit offer response with privacy mode active', () => {
     const value = Buffer.from(SOLICIT_OFFER_RESPONSE_PRIVACY_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCSolicitOfferResponse(SOLICIT_OFFER_RESPONSE_PRIVACY), 'base64').toString('hex'))
-      .toBe(SOLICIT_OFFER_RESPONSE_PRIVACY_HEX)
-    expect(decodeWebRTCSolicitOfferResponse(value)).toEqual(SOLICIT_OFFER_RESPONSE_PRIVACY)
+    assert.equal(Buffer.from(encodeWebRTCSolicitOfferResponse(SOLICIT_OFFER_RESPONSE_PRIVACY), 'base64').toString('hex'), SOLICIT_OFFER_RESPONSE_PRIVACY_HEX)
+    assert.deepEqual(decodeWebRTCSolicitOfferResponse(value), SOLICIT_OFFER_RESPONSE_PRIVACY)
   })
 
   it('encodes and decodes a provide answer request', () => {
     const value = Buffer.from(PROVIDE_ANSWER_REQUEST_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCProvideAnswerRequest(PROVIDE_ANSWER_REQUEST), 'base64').toString('hex')).toBe(PROVIDE_ANSWER_REQUEST_HEX)
-    expect(decodeWebRTCProvideAnswerRequest(value)).toEqual(PROVIDE_ANSWER_REQUEST)
+    assert.equal(Buffer.from(encodeWebRTCProvideAnswerRequest(PROVIDE_ANSWER_REQUEST), 'base64').toString('hex'), PROVIDE_ANSWER_REQUEST_HEX)
+    assert.deepEqual(decodeWebRTCProvideAnswerRequest(value), PROVIDE_ANSWER_REQUEST)
   })
 
   it('encodes and decodes a session status response', () => {
     const value = Buffer.from(SESSION_STATUS_RESPONSE_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCSessionStatusResponse(SESSION_STATUS_RESPONSE), 'base64').toString('hex')).toBe(SESSION_STATUS_RESPONSE_HEX)
-    expect(decodeWebRTCSessionStatusResponse(value)).toEqual(SESSION_STATUS_RESPONSE)
+    assert.equal(Buffer.from(encodeWebRTCSessionStatusResponse(SESSION_STATUS_RESPONSE), 'base64').toString('hex'), SESSION_STATUS_RESPONSE_HEX)
+    assert.deepEqual(decodeWebRTCSessionStatusResponse(value), SESSION_STATUS_RESPONSE)
   })
 
   it('encodes and decodes a streaming control request', () => {
     const value = Buffer.from(STREAMING_CONTROL_REQUEST_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCStreamingControlRequest(STREAMING_CONTROL_REQUEST), 'base64').toString('hex')).toBe(STREAMING_CONTROL_REQUEST_HEX)
-    expect(decodeWebRTCStreamingControlRequest(value)).toEqual(STREAMING_CONTROL_REQUEST)
+    assert.equal(Buffer.from(encodeWebRTCStreamingControlRequest(STREAMING_CONTROL_REQUEST), 'base64').toString('hex'), STREAMING_CONTROL_REQUEST_HEX)
+    assert.deepEqual(decodeWebRTCStreamingControlRequest(value), STREAMING_CONTROL_REQUEST)
   })
 
   it('encodes and decodes a reoffer request', () => {
     const value = Buffer.from(REOFFER_REQUEST_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCReofferRequest(REOFFER_REQUEST), 'base64').toString('hex')).toBe(REOFFER_REQUEST_HEX)
-    expect(decodeWebRTCReofferRequest(value)).toEqual(REOFFER_REQUEST)
+    assert.equal(Buffer.from(encodeWebRTCReofferRequest(REOFFER_REQUEST), 'base64').toString('hex'), REOFFER_REQUEST_HEX)
+    assert.deepEqual(decodeWebRTCReofferRequest(value), REOFFER_REQUEST)
   })
 
   it('encodes and decodes a reoffer response', () => {
     const value = Buffer.from(REOFFER_RESPONSE_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCReofferResponse(REOFFER_RESPONSE), 'base64').toString('hex')).toBe(REOFFER_RESPONSE_HEX)
-    expect(decodeWebRTCReofferResponse(value)).toEqual(REOFFER_RESPONSE)
+    assert.equal(Buffer.from(encodeWebRTCReofferResponse(REOFFER_RESPONSE), 'base64').toString('hex'), REOFFER_RESPONSE_HEX)
+    assert.deepEqual(decodeWebRTCReofferResponse(value), REOFFER_RESPONSE)
   })
 
   it('encodes and decodes a busy reoffer response', () => {
     const value = Buffer.from(REOFFER_RESPONSE_BUSY_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCReofferResponse(REOFFER_RESPONSE_BUSY), 'base64').toString('hex')).toBe(REOFFER_RESPONSE_BUSY_HEX)
-    expect(decodeWebRTCReofferResponse(value)).toEqual(REOFFER_RESPONSE_BUSY)
+    assert.equal(Buffer.from(encodeWebRTCReofferResponse(REOFFER_RESPONSE_BUSY), 'base64').toString('hex'), REOFFER_RESPONSE_BUSY_HEX)
+    assert.deepEqual(decodeWebRTCReofferResponse(value), REOFFER_RESPONSE_BUSY)
   })
 
   it('encodes and decodes an update session request', () => {
     const value = Buffer.from(UPDATE_SESSION_REQUEST_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeWebRTCUpdateSessionRequest(UPDATE_SESSION_REQUEST), 'base64').toString('hex')).toBe(UPDATE_SESSION_REQUEST_HEX)
-    expect(decodeWebRTCUpdateSessionRequest(value)).toEqual(UPDATE_SESSION_REQUEST)
+    assert.equal(Buffer.from(encodeWebRTCUpdateSessionRequest(UPDATE_SESSION_REQUEST), 'base64').toString('hex'), UPDATE_SESSION_REQUEST_HEX)
+    assert.deepEqual(decodeWebRTCUpdateSessionRequest(value), UPDATE_SESSION_REQUEST)
   })
 
   it('ignores an unknown tag', () => {
     const value = Buffer.from(`${SOLICIT_OFFER_REQUEST_HEX}ff0100`, 'hex').toString('base64')
 
-    expect(decodeWebRTCSolicitOfferRequest(value)).toEqual(SOLICIT_OFFER_REQUEST)
+    assert.deepEqual(decodeWebRTCSolicitOfferRequest(value), SOLICIT_OFFER_REQUEST)
   })
 
   it('decodes a solicit offer request without its options, the empty value among them, as not requesting sframe', () => {
     const unknownTagAlone = Buffer.from('ff0100', 'hex').toString('base64')
 
-    expect(decodeWebRTCSolicitOfferRequest('')).toEqual({
+    assert.deepEqual(decodeWebRTCSolicitOfferRequest(''), {
       options: { sframeEnabled: false },
     })
-    expect(decodeWebRTCSolicitOfferRequest(unknownTagAlone)).toEqual({
+    assert.deepEqual(decodeWebRTCSolicitOfferRequest(unknownTagAlone), {
       options: { sframeEnabled: false },
     })
   })
@@ -224,13 +223,13 @@ describe('webrtc', () => {
   it('refuses a solicit offer request whose options are empty, naming the sframe enabled field', () => {
     const value = Buffer.from(SOLICIT_OFFER_REQUEST_HEX.replace(/^0103010101/, '0100'), 'hex').toString('base64')
 
-    expect(() => decodeWebRTCSolicitOfferRequest(value)).toThrow('The SFrame Enabled field is missing.')
+    assert.throws(() => decodeWebRTCSolicitOfferRequest(value), (error: Error) => error.message.includes('The SFrame Enabled field is missing.'))
   })
 
   it('decodes a reoffer request without its options as not requesting sframe', () => {
     const value = Buffer.from(REOFFER_REQUEST_HEX.replace(/0303010100$/, ''), 'hex').toString('base64')
 
-    expect(decodeWebRTCReofferRequest(value)).toEqual({
+    assert.deepEqual(decodeWebRTCReofferRequest(value), {
       ...REOFFER_REQUEST,
       options: { sframeEnabled: false },
     })
@@ -241,21 +240,21 @@ describe('webrtc', () => {
     const withoutSDPOffer = Buffer.from(REOFFER_REQUEST_HEX.replace(`0229${Buffer.from(SDP_ANSWER).toString('hex')}`, ''), 'hex').toString('base64')
     const withEmptyOptions = Buffer.from(REOFFER_REQUEST_HEX.replace(/0303010100$/, '0300'), 'hex').toString('base64')
 
-    expect(() => decodeWebRTCReofferRequest(withoutSessionIdentifier)).toThrow('The Session Identifier field is missing.')
-    expect(() => decodeWebRTCReofferRequest(withoutSDPOffer)).toThrow('The SDP Offer field is missing.')
-    expect(() => decodeWebRTCReofferRequest(withEmptyOptions)).toThrow('The SFrame Enabled field is missing.')
+    assert.throws(() => decodeWebRTCReofferRequest(withoutSessionIdentifier), (error: Error) => error.message.includes('The Session Identifier field is missing.'))
+    assert.throws(() => decodeWebRTCReofferRequest(withoutSDPOffer), (error: Error) => error.message.includes('The SDP Offer field is missing.'))
+    assert.throws(() => decodeWebRTCReofferRequest(withEmptyOptions), (error: Error) => error.message.includes('The SFrame Enabled field is missing.'))
   })
 
   it('decodes a provide answer request whose sdp mline index is one byte long', () => {
     const value = Buffer.from(ONE_BYTE_SDP_MLINE_INDEX_PROVIDE_ANSWER_HEX, 'hex').toString('base64')
 
-    expect(decodeWebRTCProvideAnswerRequest(value)).toEqual(PROVIDE_ANSWER_REQUEST)
+    assert.deepEqual(decodeWebRTCProvideAnswerRequest(value), PROVIDE_ANSWER_REQUEST)
   })
 
   it('refuses an sdp mline index three bytes long, naming the field', () => {
     const value = Buffer.from(PROVIDE_ANSWER_REQUEST_HEX.replace('0341', '0342').replace(/03020000$/, '0303000000'), 'hex').toString('base64')
 
-    expect(() => decodeWebRTCProvideAnswerRequest(value)).toThrow(RangeError)
-    expect(() => decodeWebRTCProvideAnswerRequest(value)).toThrow('The SDP MLine Index field is 3 bytes long, but its format takes at most 2 bytes.')
+    assert.throws(() => decodeWebRTCProvideAnswerRequest(value), RangeError)
+    assert.throws(() => decodeWebRTCProvideAnswerRequest(value), { message: 'The SDP MLine Index field is 3 bytes long, but its format takes at most 2 bytes.' })
   })
 })

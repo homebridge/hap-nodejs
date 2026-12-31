@@ -1,5 +1,5 @@
 // The camera fixtures every camera spec shares, in a module of their own. No spec imports another and each spec's rows run once.
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { SerializedAccessory } from '../lib/Accessory.js'
 import type {
@@ -34,8 +34,7 @@ import type { Deferred } from './settle.js'
 
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
-
-import { onTestFinished, vi } from 'vitest'
+import { mock } from 'node:test'
 
 import { Accessory, Categories, MDNSAdvertiser } from '../lib/Accessory.js'
 import { encodeSetupEndpointsRequest } from '../lib/camera/capabilities/setupEndpoints.js'
@@ -57,7 +56,10 @@ import { validateVideoSensors } from '../lib/camera/StreamingOptions.js'
 import { IdentifierCache } from '../lib/model/IdentifierCache.js'
 import { Service } from '../lib/Service.js'
 import * as uuid from '../lib/util/uuid.js'
+import { callArguments } from './callArguments.js'
+import { fakeTime } from './clock/fakeTime.js'
 import { prft, soundSample, TIER_STREAM_PICTURE, tierPicture, tierStreamFragment, writeTierFrame } from './mp4Fixtures.js'
+import { afterRow } from './runner/afterRow.js'
 import { deferred } from './settle.js'
 
 export { buildEmitterConnection } from './connectionFixtures.js'
@@ -65,15 +67,26 @@ export { openingStamp } from './openingStamp.js'
 
 /**
  * A multi-tier streaming delegate whose methods are mocks. A row reads each demand the library raised, writes the stream it handed out and reads the
- * demand's end. A start the row does not script registers a fresh disposable bound to the stream it was handed, at its first line, whose disposal the
+ * demand's end. A start the row does not script registers a fresh disposable bound to the stream it was handed, before it returns, whose disposal the
  * delegate keeps by that stream, hears its signal, whose abort the delegate keeps by that stream too, and answers nothing. Each start's signal is the
  * second argument its call recorded. A demand's end is read from the disposal alone, which the library makes once at every end, a withdrawal's among them.
  */
 export interface ScriptedTierDelegate {
   readonly aborts: Map<TierStream, Mock<() => void>>
+  // Each start, abort of a start's signal and end of a demand, named 'start', 'abort' and 'end', in the order the calls began, which lets a row read that
+  // order. A call whose answer the row gives is not in the list, unless the row's own script adds it.
+  readonly calls: StreamCall[]
   readonly disposals: Map<TierStream, Mock<() => Promise<void>>>
   readonly talkbackStarted: Mock<Required<MultiTierStreamingDelegate>['talkbackStarted']>
   readonly tierDemandStarted: Mock<MultiTierStreamingDelegate['tierDemandStarted']>
+}
+
+/**
+ * A call in the scripted delegate's list: its name, and the stream it was made for.
+ */
+export interface StreamCall {
+  readonly name: string
+  readonly stream: TierStream
 }
 
 /**
@@ -252,7 +265,7 @@ export function createCameraControllerOptions(
 
 // A block's snapshot function that answers every snapshot with the mock picture at once, a mock, which lets a row read each call it was made.
 export function snapshotFunction(): Mock<CameraCapabilitiesOptions['snapshot']> {
-  return vi.fn<CameraCapabilitiesOptions['snapshot']>().mockResolvedValue(MOCK_IMAGE)
+  return mock.fn<CameraCapabilitiesOptions['snapshot']>(async () => MOCK_IMAGE)
 }
 
 /* The whole options of a camera with the camera capabilities block given, its snapshot function a fresh snapshotFunction() where the block gives none,
@@ -337,31 +350,44 @@ export function idleStreaming(): MultiTierStreamingOptions {
   }
 }
 
-// A disposable bound to a stream, whose disposal the delegate keeps by that stream: what a scripted start registers, and what a row's own script registers.
-export function disposableFor(delegate: Pick<ScriptedTierDelegate, 'disposals'>, stream: TierStream): AsyncDisposable {
-  const dispose = vi.fn<() => Promise<void>>(async () => undefined)
+// A disposable bound to a stream, whose disposal the delegate keeps by that stream and lists as the stream's end: what a scripted start registers, and what
+// a row's own script registers.
+export function disposableFor(delegate: Pick<ScriptedTierDelegate, 'calls' | 'disposals'>, stream: TierStream): AsyncDisposable {
+  const dispose = mock.fn<() => Promise<void>>(async () => {
+    delegate.calls.push({ name: 'end', stream })
+  })
 
   delegate.disposals.set(stream, dispose)
 
   return { [Symbol.asyncDispose]: dispose }
 }
 
-// Hears a start's signal in the start's call, and a row reads the moment a withdrawal aborted it.
+// Hears a start's signal in the start's call, and a row reads whether a withdrawal aborted it and where that abort stands among the delegate's calls.
 function hear(delegate: ScriptedTierDelegate, stream: TierStream, signal: AbortSignal): void {
-  const aborted = vi.fn<() => void>()
+  const aborted = mock.fn<() => void>(() => {
+    delegate.calls.push({ name: 'abort', stream })
+  })
 
   delegate.aborts.set(stream, aborted)
   signal.addEventListener('abort', aborted, { once: true })
 }
 
+// What a start does where its row scripts nothing else, which a row's own script calls for each start it runs as an unscripted one: it lists its call,
+// registers a disposable bound to its stream and hears its signal.
+export function unscriptedStart(delegate: ScriptedTierDelegate, stream: TierStream, signal: AbortSignal): void {
+  delegate.calls.push({ name: 'start', stream })
+  stream.use(disposableFor(delegate, stream))
+  hear(delegate, stream, signal)
+}
+
 export function scriptedTierDelegate(): ScriptedTierDelegate {
   const delegate: ScriptedTierDelegate = {
     aborts: new Map(),
+    calls: [],
     disposals: new Map(),
-    talkbackStarted: vi.fn<Required<MultiTierStreamingDelegate>['talkbackStarted']>(() => undefined),
-    tierDemandStarted: vi.fn<MultiTierStreamingDelegate['tierDemandStarted']>(async (stream, signal) => {
-      stream.use(disposableFor(delegate, stream))
-      hear(delegate, stream, signal)
+    talkbackStarted: mock.fn<Required<MultiTierStreamingDelegate>['talkbackStarted']>(() => undefined),
+    tierDemandStarted: mock.fn<MultiTierStreamingDelegate['tierDemandStarted']>(async (stream, signal) => {
+      unscriptedStart(delegate, stream, signal)
     }),
   }
 
@@ -370,25 +396,24 @@ export function scriptedTierDelegate(): ScriptedTierDelegate {
 
 // The streams the delegate's starts were handed, in the order of the starts, those of one video tier where a row names it.
 export function streamsOf(delegate: Pick<ScriptedTierDelegate, 'tierDemandStarted'>, tierId?: number): TierStream[] {
-  return delegate.tierDemandStarted.mock.calls.map(([stream]) => stream).filter(stream => (tierId === undefined) || (stream.tier.id === tierId))
+  return callArguments(delegate.tierDemandStarted).map(([stream]) => stream).filter(stream => (tierId === undefined) || (stream.tier.id === tierId))
 }
 
 // The signal a stream's start was handed.
 export function signalOf(delegate: Pick<ScriptedTierDelegate, 'tierDemandStarted'>, stream: TierStream): AbortSignal {
-  return delegate.tierDemandStarted.mock.calls.find(([started]) => started === stream)![1]
+  return callArguments(delegate.tierDemandStarted).find(([started]) => started === stream)![1]
 }
 
 // How many times the library released the disposable a stream's start registered.
 export function disposedOf(delegate: Pick<ScriptedTierDelegate, 'disposals'>, stream: TierStream): number {
-  return delegate.disposals.get(stream)?.mock.calls.length ?? 0
+  return delegate.disposals.get(stream)?.mock.callCount() ?? 0
 }
 
-// Scripts the delegate's next start to register a disposable bound to its stream at its first line, and then to wait until the row resolves or rejects the
-// deferred it answers, answering nothing.
+// Scripts the delegate's next start to do what an unscripted one does, and then to wait until the row resolves or rejects the deferred it answers, answering
+// nothing.
 export function pendingStart(delegate: ScriptedTierDelegate, pending: Deferred = deferred()): Deferred {
-  delegate.tierDemandStarted.mockImplementationOnce(async (stream, signal) => {
-    stream.use(disposableFor(delegate, stream))
-    hear(delegate, stream, signal)
+  delegate.tierDemandStarted.mock.mockImplementationOnce(async (stream, signal) => {
+    unscriptedStart(delegate, stream, signal)
     await pending.promise
   })
 
@@ -396,10 +421,8 @@ export function pendingStart(delegate: ScriptedTierDelegate, pending: Deferred =
 }
 
 // The streams whose demands the library ended, in the order it ended them: each release of the disposable a stream's start registered.
-export function endedOf(delegate: Pick<ScriptedTierDelegate, 'disposals'>): TierStream[] {
-  const moments = [...delegate.disposals].flatMap(([stream, end]) => end.mock.invocationCallOrder.map(order => [order, stream] as const))
-
-  return moments.sort(([first], [second]) => first - second).map(([, stream]) => stream)
+export function endedOf(delegate: Pick<ScriptedTierDelegate, 'calls'>): TierStream[] {
+  return delegate.calls.filter(({ name }) => name === 'end').map(({ stream }) => stream)
 }
 
 /* How many times the library ended the demands of a video tier, or of every tier where a row names none: each release of the disposable a stream's start
@@ -558,7 +581,7 @@ export function bufferCamera(recording?: CameraBufferRecordingOptions): BufferCa
         ],
       },
     },
-    stream: () => delegate.tierDemandStarted.mock.calls.at(-1)![0],
+    stream: () => delegate.tierDemandStarted.mock.calls.at(-1)!.arguments[0],
   }
 }
 
@@ -633,7 +656,7 @@ export function frames(stream: TierStream, from: number, to: number, options: Fr
 
 // The fake clock's asynchronous advance, which runs each due timer's reactions before the next timer is due, for a row that keeps a stream through it.
 export async function advanceAsync(step: number): Promise<void> {
-  await vi.advanceTimersByTimeAsync(step)
+  await fakeTime.advanceAsync(step)
 }
 
 /**
@@ -664,7 +687,7 @@ export function keepStreaming(streams: readonly TierStream[], time: number, opti
 Promise<void>
 export function keepStreaming(streams: readonly TierStream[], time: number, options?: KeptStreamOptions): void
 export function keepStreaming(streams: readonly TierStream[], time: number, options: KeptStreamOptions = {}): Promise<void> | void {
-  const { advance = (step: number): unknown => vi.advanceTimersByTime(step), from = 0 } = options
+  const { advance = (step: number): unknown => fakeTime.advance(step), from = 0 } = options
   const { data } = tierPicture()
   const run = (elapsed: number): Promise<void> | void => {
     let moved = elapsed
@@ -691,19 +714,19 @@ export function keepStreaming(streams: readonly TierStream[], time: number, opti
 
 // A sensor's motionZones function that applies every call at once, a mock, which lets a row read each call it was made.
 export function motionZonesFunction(): Mock<NonNullable<CameraVideoSensor['motionZones']>> {
-  return vi.fn<NonNullable<CameraVideoSensor['motionZones']>>().mockResolvedValue(undefined)
+  return mock.fn<NonNullable<CameraVideoSensor['motionZones']>>(async () => undefined)
 }
 
 export function buildMockConnection(): HAPConnection {
   return {
     localAddress: '127.0.0.1',
-    getLocalAddress: vi.fn().mockReturnValue('127.0.0.1'),
-    setMaxListeners: vi.fn(),
-    getMaxListeners: vi.fn().mockReturnValue(10),
-    isAlive: vi.fn().mockReturnValue(true),
-    isAuthenticated: vi.fn().mockReturnValue(true),
-    on: vi.fn(),
-    removeListener: vi.fn(),
+    getLocalAddress: mock.fn(() => '127.0.0.1'),
+    setMaxListeners: mock.fn(),
+    getMaxListeners: mock.fn(() => 10),
+    isAlive: mock.fn(() => true),
+    isAuthenticated: mock.fn(() => true),
+    on: mock.fn(),
+    removeListener: mock.fn(),
   } as unknown as HAPConnection
 }
 
@@ -795,7 +818,7 @@ export function restartHarness(): RestartHarness {
   const cameras: CameraController[] = []
   let saved: SerializedAccessory | undefined
 
-  onTestFinished(() => {
+  afterRow(() => {
     for (const camera of cameras) {
       camera.handleControllerRemoved()
     }

@@ -1,15 +1,15 @@
 import type { AccessoryJsonObject, CharacteristicJsonObject } from '../../types.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 
-import { AssertionError } from 'node:assert'
+import assert, { AssertionError } from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
+import { beforeEach, describe, it, mock } from 'node:test'
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import { storeDirectory, storedText } from '../../test-utils/storeFixtures.js'
 import { Categories } from '../Accessory.js'
@@ -21,7 +21,7 @@ import { HAPStorage } from './HAPStorage.js'
 
 describe('AccessoryInfo', () => {
   it('should not read package.json again for every firmware version check', () => {
-    const readFileSync = vi.spyOn(fs, 'readFileSync')
+    const readFileSync = mock.method(fs, 'readFileSync')
     // The spy is made visible to the named import of the library's one version reader.
     syncBuiltinESMExports()
     try {
@@ -29,13 +29,13 @@ describe('AccessoryInfo', () => {
       info.checkForCurrentConfigurationNumberIncrement([], true)
       info.checkForCurrentConfigurationNumberIncrement([], true)
 
-      const reads = readFileSync.mock.calls.filter(([file]) => String(file).endsWith('package.json'))
+      const reads = callArguments(readFileSync).filter(([file]) => String(file).endsWith('package.json'))
       // The version reader read the package file once, as its module loaded, before the spy stood.
-      expect(reads).toHaveLength(0)
+      assert.equal(reads.length, 0)
       // @ts-expect-error: private access
-      expect(info.lastFirmwareVersion).toMatch(/^\d+\.\d+\.\d+/)
+      assert.match(info.lastFirmwareVersion, /^\d+\.\d+\.\d+/)
     } finally {
-      readFileSync.mockRestore()
+      readFileSync.mock.restore()
       syncBuiltinESMExports()
     }
   })
@@ -47,16 +47,16 @@ describe('AccessoryInfo', () => {
     info.addPairedClient('admin', key, PermissionTypes.ADMIN)
     info.addPairedClient('admin', key, PermissionTypes.ADMIN)
     info.addPairedClient('user', key, PermissionTypes.USER)
-    expect(info.pairedAdminClients).toBe(1)
+    assert.equal(info.pairedAdminClients, 1)
 
-    const destroyConnections = vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+    const destroyConnections = mock.method(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair', () => undefined)
     try {
       info.removePairedClient({} as HAPConnection, 'admin')
     } finally {
-      destroyConnections.mockRestore()
+      destroyConnections.mock.restore()
     }
 
-    expect(info.listPairings()).toEqual([]) // the last admin left, which removes all users as well
+    assert.deepEqual(info.listPairings(), []) // the last admin left, which removes all users as well
   })
 
   describe('#load()', () => {
@@ -72,9 +72,9 @@ describe('AccessoryInfo', () => {
       })
 
       const info = AccessoryInfo.load(username)
-      expect(info).not.toBeNull()
-      expect(info!.category).toBe(Categories.OTHER)
-      expect(typeof info!.category).toBe('number')
+      assert.notEqual(info, null)
+      assert.equal(info!.category, Categories.OTHER)
+      assert.equal(typeof info!.category, 'number')
     })
 
     const keys = generateEd25519KeyPair()
@@ -83,7 +83,7 @@ describe('AccessoryInfo', () => {
     // A username of its own for each row, which keeps every row's record apart from the others in the test file's store.
     const freshUsername = (): string => crypto.randomBytes(6).toString('hex').toUpperCase().match(/../g)!.join(':')
 
-    it.each([
+    for (const [fault, value] of [
       [
         'lacks its secret key',
         {
@@ -101,51 +101,49 @@ describe('AccessoryInfo', () => {
       ],
       ['is an array', []],
       ['is a string', 'x'],
-    ])('should warn once naming the file and read as absent a stored value that parses and %s, setting it aside before the new identity is saved', async (
-      _,
-      value,
-    ) => {
-      const username = freshUsername()
-      const key = AccessoryInfo.persistKey(username)
-      const store = HAPStorage.storage()
-      await store.setItem(key, value)
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      let warnings: string[]
-      let created: AccessoryInfo
+    ]) {
+      it(`should warn once naming the file and read as absent a stored value that parses and ${fault}, setting it aside before the new identity is saved`, async () => {
+        const username = freshUsername()
+        const key = AccessoryInfo.persistKey(username)
+        const store = HAPStorage.storage()
+        await store.setItem(key, value)
+        const warn = mock.method(console, 'warn', () => undefined)
+        let warnings: string[]
+        let created: AccessoryInfo
 
-      try {
-        expect(AccessoryInfo.load(username)).toBeNull()
-        expect(warn).toHaveBeenCalledOnce()
+        try {
+          assert.equal(AccessoryInfo.load(username), null)
+          assert.equal(warn.mock.callCount(), 1)
 
-        // the second read finds the key read as missing, and the warning already printed stands for the file
-        expect(AccessoryInfo.load(username)).toBeNull()
-        expect(store.getItem(key)).toBeUndefined()
-        expect(warn).toHaveBeenCalledOnce()
+          // the second read finds the key read as missing, and the warning already printed stands for the file
+          assert.equal(AccessoryInfo.load(username), null)
+          assert.equal(store.getItem(key), undefined)
+          assert.equal(warn.mock.callCount(), 1)
 
-        created = AccessoryInfo.create(username)
-        created.save()
-        await store.idle()
-      } finally {
-        warnings = warn.mock.calls.map(([message]) => String(message))
-        warn.mockRestore()
-      }
+          created = AccessoryInfo.create(username)
+          created.save()
+          await store.idle()
+        } finally {
+          warnings = callArguments(warn).map(([message]) => String(message))
+          warn.mock.restore()
+        }
 
-      const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
-      expect(asideNames).toHaveLength(1)
-      expect(storedText(asideNames[0])).toBe(JSON.stringify(value))
-      expect(JSON.parse(storedText(key)!)).toMatchObject({
-        signPk: hex(created.signPk),
-        signSk: hex(created.signSk),
+        const asideNames = fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.corrupt-`))
+        assert.equal(asideNames.length, 1)
+        assert.equal(storedText(asideNames[0]), JSON.stringify(value))
+        assert.partialDeepStrictEqual(JSON.parse(storedText(key)!), {
+          signPk: hex(created.signPk),
+          signSk: hex(created.signSk),
+        })
+
+        // the warning at the load names the file and prints nothing it holds, and the set-aside names the copy it kept
+        assert.equal(warnings.length, 2)
+        assert.ok(warnings[0].includes(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`))
+        assert.ok(warnings[1].includes(`which holds no record HAP-NodeJS can use, was kept as '${path.join(storeDirectory(), asideNames[0])}'.`))
+        assert.ok(!warnings.join(' ').includes('valid JSON'))
+        assert.ok(!warnings.join(' ').includes(hex(keys.publicKey).slice(2)))
       })
-
-      // the warning at the load names the file and prints nothing it holds, and the set-aside names the copy it kept
-      expect(warnings).toEqual([
-        expect.stringContaining(`'${path.join(storeDirectory(), key)}' holds no record HAP-NodeJS can use and was ignored.`),
-        expect.stringContaining(`which holds no record HAP-NodeJS can use, was kept as '${path.join(storeDirectory(), asideNames[0])}'.`),
-      ])
-      expect(warnings.join(' ')).not.toContain('valid JSON')
-      expect(warnings.join(' ')).not.toContain(hex(keys.publicKey).slice(2))
-    })
+    }
 
     describe('in the shape each release saved it', () => {
       const controllers = [
@@ -170,7 +168,7 @@ describe('AccessoryInfo', () => {
         configHash: 'd565436eb68211c1e8dbaf7556c74052d7babbab',
       }
 
-      it.each([
+      for (const [release, record] of [
         ['v0.0.7', v007],
         [
           'v0.5.0',
@@ -192,30 +190,34 @@ describe('AccessoryInfo', () => {
             lastFirmwareVersion: '2.3.1',
           },
         ],
-      ])('should load a record %s saved as paired, its pairings admins, with no warning and nothing set aside', async (_, record) => {
-        const username = freshUsername()
-        const key = AccessoryInfo.persistKey(username)
-        await HAPStorage.storage().setItem(key, record)
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        let info: AccessoryInfo | null
+      ]) {
+        it(`should load a record ${release} saved as paired, its pairings admins, with no warning and nothing set aside`, async () => {
+          const username = freshUsername()
+          const key = AccessoryInfo.persistKey(username)
+          await HAPStorage.storage().setItem(key, record)
+          const warn = mock.method(console, 'warn', () => undefined)
+          let info: AccessoryInfo | null
 
-        try {
-          info = AccessoryInfo.load(username)
-          expect(warn).not.toHaveBeenCalled()
-        } finally {
-          warn.mockRestore()
-        }
+          try {
+            info = AccessoryInfo.load(username)
+            assert.equal(warn.mock.callCount(), 0)
+          } finally {
+            warn.mock.restore()
+          }
 
-        expect(info).not.toBeNull()
-        expect(info!.paired()).toBe(true)
-        expect(info!.listPairings().map(({ permission, username }) => [username, permission]))
-          .toEqual(Object.keys(pairedClients).map(username => [username, PermissionTypes.ADMIN]))
-        expect(info!.pairedAdminClients).toBe(controllers.length)
-        expect(hex(info!.signSk)).toBe(hex(keys.secretKey))
-        expect(hex(info!.signPk)).toBe(hex(keys.publicKey))
-        expect(HAPStorage.storage().getItem(key)).toEqual(record)
-        expect(fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.`))).toEqual([])
-      })
+          assert.notEqual(info, null)
+          assert.equal(info!.paired(), true)
+          assert.deepEqual(
+            info!.listPairings().map(({ permission, username }) => [username, permission]),
+            Object.keys(pairedClients).map(username => [username, PermissionTypes.ADMIN]),
+          )
+          assert.equal(info!.pairedAdminClients, controllers.length)
+          assert.equal(hex(info!.signSk), hex(keys.secretKey))
+          assert.equal(hex(info!.signPk), hex(keys.publicKey))
+          assert.deepEqual(HAPStorage.storage().getItem(key), record)
+          assert.deepEqual(fs.readdirSync(storeDirectory()).filter(name => name.startsWith(`.${key}.`)), [])
+        })
+      }
     })
   })
 
@@ -257,34 +259,34 @@ describe('AccessoryInfo', () => {
     })
 
     it('should increment the configuration number when the configuration changes', () => {
-      expect(info.checkForCurrentConfigurationNumberIncrement([
+      assert.equal(info.checkForCurrentConfigurationNumberIncrement([
         accessory(1, [
           characteristic(2, [Perms.PAIRED_READ]),
         ]),
-      ])).toBe(true)
+      ]), true)
       const version = info.getConfigVersion()
 
       // same configuration again: no increment
-      expect(info.checkForCurrentConfigurationNumberIncrement([
+      assert.equal(info.checkForCurrentConfigurationNumberIncrement([
         accessory(1, [
           characteristic(2, [Perms.PAIRED_READ]),
         ]),
-      ])).toBe(false)
-      expect(info.getConfigVersion()).toBe(version)
+      ]), false)
+      assert.equal(info.getConfigVersion(), version)
 
       // a real change: increment
-      expect(info.checkForCurrentConfigurationNumberIncrement([
+      assert.equal(info.checkForCurrentConfigurationNumberIncrement([
         accessory(1, [
           characteristic(2, [Perms.PAIRED_READ, Perms.NOTIFY]),
         ]),
-      ])).toBe(true)
-      expect(info.getConfigVersion()).toBe(version + 1)
+      ]), true)
+      assert.equal(info.getConfigVersion(), version + 1)
     })
 
     it('should not increment when only the order of order-independent arrays differs', () => {
       // two accessories, two characteristics, shuffled perms and valid-values: the same configuration,
       // presented in a different order - as plugins are free to do on any restart
-      expect(info.checkForCurrentConfigurationNumberIncrement([
+      assert.equal(info.checkForCurrentConfigurationNumberIncrement([
         accessory(1, [
           characteristic(2, [Perms.PAIRED_READ, Perms.NOTIFY], [0, 1, 2]),
           characteristic(3, [Perms.PAIRED_WRITE]),
@@ -292,10 +294,10 @@ describe('AccessoryInfo', () => {
         accessory(2, [
           characteristic(2, [Perms.PAIRED_READ]),
         ]),
-      ])).toBe(true)
+      ]), true)
       const version = info.getConfigVersion()
 
-      expect(info.checkForCurrentConfigurationNumberIncrement([
+      assert.equal(info.checkForCurrentConfigurationNumberIncrement([
         accessory(2, [
           characteristic(2, [Perms.PAIRED_READ]),
         ]),
@@ -303,8 +305,8 @@ describe('AccessoryInfo', () => {
           characteristic(3, [Perms.PAIRED_WRITE]),
           characteristic(2, [Perms.NOTIFY, Perms.PAIRED_READ], [2, 0, 1]),
         ]),
-      ])).toBe(false)
-      expect(info.getConfigVersion()).toBe(version)
+      ]), false)
+      assert.equal(info.getConfigVersion(), version)
     })
 
     describe('with the library version checked, as a publish checks it', () => {
@@ -329,36 +331,36 @@ describe('AccessoryInfo', () => {
         const version = info.getConfigVersion()
         // @ts-expect-error: private access
         info.lastFirmwareVersion = '0.0.1'
-        const save = vi.spyOn(info, 'save')
+        const save = mock.method(info, 'save')
 
-        expect(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ]), true)).toBe(true)
+        assert.equal(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ]), true), true)
 
-        expect(info.getConfigVersion()).toBe(version + 1)
-        expect(save).toHaveBeenCalledOnce()
-        expect(stored()).toMatchObject({ configVersion: version + 1, lastFirmwareVersion: running })
+        assert.equal(info.getConfigVersion(), version + 1)
+        assert.equal(save.mock.callCount(), 1)
+        assert.partialDeepStrictEqual(stored(), { configVersion: version + 1, lastFirmwareVersion: running })
       })
 
       it('should raise the configuration number once when the library version and the configuration both differ', () => {
         const version = info.getConfigVersion()
         // @ts-expect-error: private access
         info.lastFirmwareVersion = '99.0.0'
-        const save = vi.spyOn(info, 'save')
+        const save = mock.method(info, 'save')
 
-        expect(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ, Perms.NOTIFY]), true)).toBe(true)
+        assert.equal(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ, Perms.NOTIFY]), true), true)
 
-        expect(info.getConfigVersion()).toBe(version + 1)
-        expect(save).toHaveBeenCalledOnce()
-        expect(stored()).toMatchObject({ configVersion: version + 1, lastFirmwareVersion: running })
+        assert.equal(info.getConfigVersion(), version + 1)
+        assert.equal(save.mock.callCount(), 1)
+        assert.partialDeepStrictEqual(stored(), { configVersion: version + 1, lastFirmwareVersion: running })
       })
 
       it('should answer false and save nothing when neither differs', () => {
         const version = info.getConfigVersion()
-        const save = vi.spyOn(info, 'save')
+        const save = mock.method(info, 'save')
 
-        expect(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ]), true)).toBe(false)
+        assert.equal(info.checkForCurrentConfigurationNumberIncrement(configuration([Perms.PAIRED_READ]), true), false)
 
-        expect(info.getConfigVersion()).toBe(version)
-        expect(save).not.toHaveBeenCalled()
+        assert.equal(info.getConfigVersion(), version)
+        assert.equal(save.mock.callCount(), 0)
       })
     })
 
@@ -372,35 +374,35 @@ describe('AccessoryInfo', () => {
       ])
 
       const version = info.getConfigVersion()
-      expect(messages.some(message => message.includes(`Configuration number incremented to ${version}`))).toBe(true)
+      assert.equal(messages.some(message => message.includes(`Configuration number incremented to ${version}`)), true)
     })
   })
 
   describe('#assertValidUsername()', () => {
     it('should verify correct device id', () => {
       const VALUE = '0E:AE:FC:45:7B:91'
-      expect(() => AccessoryInfo.assertValidUsername(VALUE)).not.toThrow(AssertionError)
+      assert.doesNotThrow(() => AccessoryInfo.assertValidUsername(VALUE))
     })
 
     it('should fail to verify too long device id', () => {
       const VALUE = '00:2c:44:f9:30:8f:d1:2e'
-      expect(() => AccessoryInfo.assertValidUsername(VALUE)).toThrow(AssertionError)
+      assert.throws(() => AccessoryInfo.assertValidUsername(VALUE), AssertionError)
     })
 
     it('should fail to verify too short device id', () => {
       const VALUE = '00:2c:d1:2e'
-      expect(() => AccessoryInfo.assertValidUsername(VALUE)).toThrow(AssertionError)
+      assert.throws(() => AccessoryInfo.assertValidUsername(VALUE), AssertionError)
     })
 
     it('should fail to verify device id containing invalid characters', () => {
       const VALUE = '0E:AG:FC:45:7B:91'
-      expect(() => AccessoryInfo.assertValidUsername(VALUE)).toThrow(AssertionError)
+      assert.throws(() => AccessoryInfo.assertValidUsername(VALUE), AssertionError)
     })
 
     it('should fail to verify undefined device id', () => {
       const VALUE = undefined
       // @ts-expect-error: deliberately test illegal value
-      expect(() => AccessoryInfo.assertValidUsername(VALUE)).toThrow(AssertionError)
+      assert.throws(() => AccessoryInfo.assertValidUsername(VALUE), AssertionError)
     })
   })
 })

@@ -1,12 +1,13 @@
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { TalkbackSink, Talker } from '../StreamingOptions.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, describe, it, mock } from 'node:test'
 
 import { detachedReporter } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
 import { keepingSink } from '../../../test-utils/talkbackSink.js'
 import { DisposableStack } from '../../util/disposableStack.js'
@@ -39,7 +40,7 @@ interface Harness {
 function harness(answer: (ending: { begun: boolean }, talker: Talker) => TalkbackSink | undefined): Harness {
   const ending = { begun: false }
   const stack = new DisposableStack()
-  const start = vi.fn((talker: Talker) => answer(ending, talker))
+  const start = mock.fn((talker: Talker) => answer(ending, talker))
 
   return {
     ending,
@@ -66,7 +67,7 @@ function packet(seed: number): Buffer {
 function errorLines(): string[] {
   const lines: string[] = []
 
-  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+  mock.method(console, 'error', (...args: unknown[]) => {
     lines.push(args.map(String).join(' '))
   })
 
@@ -74,7 +75,7 @@ function errorLines(): string[] {
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('sessionTalkback', () => {
@@ -87,17 +88,17 @@ describe('sessionTalkback', () => {
       packet(3),
     ]
 
-    expect(talkback.closed).toBe(false)
-    expect(start).not.toHaveBeenCalled()
+    assert.equal(talkback.closed, false)
+    assert.equal(start.mock.callCount(), 0)
 
     for (const each of written) {
       talkback.write(each)
     }
 
-    expect(start).toHaveBeenCalledOnce()
-    expect(packets).toHaveLength(written.length)
-    expect(packets.every((each, index) => each === written[index])).toBe(true)
-    expect(talkback.closed).toBe(false)
+    assert.equal(start.mock.callCount(), 1)
+    assert.equal(packets.length, written.length)
+    assert.equal(packets.every((each, index) => each === written[index]), true)
+    assert.equal(talkback.closed, false)
   })
 
   it('declines talkback for an answer of undefined, a promise, a throw and a then that throws, asking once and logging a promise once in the session\'s '
@@ -125,19 +126,21 @@ describe('sessionTalkback', () => {
       talkback.write(packet(2))
       stack.dispose()
 
-      expect(start).toHaveBeenCalledOnce()
-      expect(talkback.closed).toBe(true)
+      assert.equal(start.mock.callCount(), 1)
+      assert.equal(talkback.closed, true)
     }
 
     await settle()
 
-    expect(promised.sink.write).not.toHaveBeenCalled()
-    expect(thenThrows.sink.write).not.toHaveBeenCalled()
-    expect(lines).toEqual([
+    assert.equal(promised.sink.write.mock.callCount(), 0)
+    assert.equal(thenThrows.sink.write.mock.callCount(), 0)
+    assert.deepEqual(lines, [
       `MultiTierStreamingDelegate answered talkbackStarted with a promise rather than a sink, and talkback is declined for ${SESSION}.`,
-      expect.stringContaining('MultiTierStreamingDelegate failed to start talkback: Error: The plugin failed to start talkback.'),
-      expect.stringContaining('MultiTierStreamingDelegate failed to start talkback: Error: The answer\'s then cannot be read.'),
+      lines[1],
+      lines[2],
     ])
+    assert.ok(lines[1].includes('MultiTierStreamingDelegate failed to start talkback: Error: The plugin failed to start talkback.'))
+    assert.ok(lines[2].includes('MultiTierStreamingDelegate failed to start talkback: Error: The answer\'s then cannot be read.'))
   })
 
   it('logs the first write that throws or rejects as it happens and counts the rest in the one closing line, writing on after each', async () => {
@@ -145,11 +148,13 @@ describe('sessionTalkback', () => {
     const { packets, sink } = keepingSink()
     const { talkback } = harness(() => sink)
 
-    sink.write.mockImplementationOnce(() => {
+    sink.write.mock.mockImplementationOnce(() => {
       throw new Error('The sink failed to write.')
-    }).mockImplementationOnce(async () => Promise.reject(new Error('The sink failed to write later.'))).mockImplementationOnce(() => {
+    }, sink.write.mock.callCount())
+    sink.write.mock.mockImplementationOnce(async () => Promise.reject(new Error('The sink failed to write later.')), sink.write.mock.callCount() + 1)
+    sink.write.mock.mockImplementationOnce(() => {
       throw new Error('The sink failed to write again.')
-    })
+    }, sink.write.mock.callCount() + 2)
 
     for (const seed of [1, 2, 3, 4]) {
       talkback.write(packet(seed))
@@ -158,14 +163,15 @@ describe('sessionTalkback', () => {
     await settle()
     talkback.logFailedWrites()
 
-    expect(sink.write).toHaveBeenCalledTimes(4)
-    expect(packets).toEqual([
+    assert.equal(sink.write.mock.callCount(), 4)
+    assert.deepEqual(packets, [
       packet(4),
     ])
-    expect(lines).toEqual([
-      expect.stringContaining('TalkbackSink failed to write a packet: Error: The sink failed to write.'),
+    assert.deepEqual(lines, [
+      lines[0],
       `TalkbackSink failed 2 more writes before ${SESSION} ended.`,
     ])
+    assert.ok(lines[0].includes('TalkbackSink failed to write a packet: Error: The sink failed to write.'))
   })
 
   it('ends the sink once at the session\'s end, ahead of what the stack held before the start, and starts and writes nothing after', () => {
@@ -174,20 +180,20 @@ describe('sessionTalkback', () => {
     const released: string[] = []
 
     stack.defer(() => released.push('registered before the start'))
-    kept.release.mockImplementation(() => {
+    kept.release.mock.mockImplementation(() => {
       released.push('the talker\'s release')
     })
     talkback.write(packet(1))
     stack.dispose()
 
-    expect(released).toEqual(['the talker\'s release', 'registered before the start'])
-    expect(talkback.closed).toBe(true)
+    assert.deepEqual(released, ['the talker\'s release', 'registered before the start'])
+    assert.equal(talkback.closed, true)
 
     talkback.write(packet(2))
 
-    expect(start).toHaveBeenCalledOnce()
-    expect(kept.release).toHaveBeenCalledOnce()
-    expect(kept.packets).toEqual([
+    assert.equal(start.mock.callCount(), 1)
+    assert.equal(kept.release.mock.callCount(), 1)
+    assert.deepEqual(kept.packets, [
       packet(1),
     ])
   })
@@ -199,16 +205,16 @@ describe('sessionTalkback', () => {
     talkback.write(packet(1))
     talkback.end()
 
-    expect(kept.release).toHaveBeenCalledOnce()
-    expect(talkback.closed).toBe(true)
+    assert.equal(kept.release.mock.callCount(), 1)
+    assert.equal(talkback.closed, true)
 
     talkback.end()
     stack.dispose()
     talkback.write(packet(2))
 
-    expect(kept.release).toHaveBeenCalledOnce()
-    expect(start).toHaveBeenCalledOnce()
-    expect(kept.packets).toEqual([
+    assert.equal(kept.release.mock.callCount(), 1)
+    assert.equal(start.mock.callCount(), 1)
+    assert.deepEqual(kept.packets, [
       packet(1),
     ])
   })
@@ -219,14 +225,14 @@ describe('sessionTalkback', () => {
 
     talkback.end()
 
-    expect(talkback.closed).toBe(true)
-    expect(talkback.write(packet(1))).toBe(false)
+    assert.equal(talkback.closed, true)
+    assert.equal(talkback.write(packet(1)), false)
 
     stack.dispose()
 
-    expect(start).not.toHaveBeenCalled()
-    expect(kept.sink.write).not.toHaveBeenCalled()
-    expect(kept.release).not.toHaveBeenCalled()
+    assert.equal(start.mock.callCount(), 0)
+    assert.equal(kept.sink.write.mock.callCount(), 0)
+    assert.equal(kept.release.mock.callCount(), 0)
   })
 
   it('answers whether each write reached a sink: one whose write throws or rejects among them, and neither a closed talkback\'s nor the declined one\'s', async () => {
@@ -236,21 +242,22 @@ describe('sessionTalkback', () => {
     const { talkback } = harness(() => sink)
     const declined = harness(() => undefined).talkback
 
-    sink.write.mockImplementationOnce(() => {
+    sink.write.mock.mockImplementationOnce(() => {
       throw new Error('The sink failed to write.')
-    }).mockImplementationOnce(async () => Promise.reject(new Error('The sink failed to write later.')))
+    }, sink.write.mock.callCount())
+    sink.write.mock.mockImplementationOnce(async () => Promise.reject(new Error('The sink failed to write later.')), sink.write.mock.callCount() + 1)
 
-    expect([1, 2, 3].map(seed => talkback.write(packet(seed)))).toEqual([true, true, true])
+    assert.deepEqual([1, 2, 3].map(seed => talkback.write(packet(seed))), [true, true, true])
 
     talkback.end()
 
-    expect(talkback.write(packet(4))).toBe(false)
-    expect([5, 6].map(seed => declined.write(packet(seed)))).toEqual([false, false])
+    assert.equal(talkback.write(packet(4)), false)
+    assert.deepEqual([5, 6].map(seed => declined.write(packet(seed))), [false, false])
 
     await settle()
 
-    expect(sink.write).toHaveBeenCalledTimes(3)
-    expect(packets).toEqual([
+    assert.equal(sink.write.mock.callCount(), 3)
+    assert.deepEqual(packets, [
       packet(3),
     ])
   })
@@ -262,16 +269,16 @@ describe('sessionTalkback', () => {
 
       return kept.start(talker)
     })
-    const defer = vi.spyOn(stack, 'defer')
+    const defer = mock.method(stack, 'defer')
 
     talkback.write(packet(1))
     talkback.write(packet(2))
 
-    expect(start).toHaveBeenCalledOnce()
-    expect(kept.release).toHaveBeenCalledOnce()
-    expect(kept.sink.write).not.toHaveBeenCalled()
-    expect(defer).not.toHaveBeenCalled()
-    expect(talkback.closed).toBe(true)
+    assert.equal(start.mock.callCount(), 1)
+    assert.equal(kept.release.mock.callCount(), 1)
+    assert.equal(kept.sink.write.mock.callCount(), 0)
+    assert.equal(defer.mock.callCount(), 0)
+    assert.equal(talkback.closed, true)
   })
 
   it('joins a rejection that settles after the closing line to no line, and logs one that is the session\'s first failure then', async () => {
@@ -283,28 +290,27 @@ describe('sessionTalkback', () => {
     const countedTalkback = harness(() => counted.sink).talkback
     const firstTalkback = harness(() => first.sink).talkback
 
-    counted.sink.write.mockImplementationOnce(() => {
+    counted.sink.write.mock.mockImplementationOnce(() => {
       throw new Error('The sink failed to write.')
-    }).mockImplementationOnce(async () => late.promise)
-    first.sink.write.mockImplementationOnce(async () => firstLate.promise)
+    }, counted.sink.write.mock.callCount())
+    counted.sink.write.mock.mockImplementationOnce(async () => late.promise, counted.sink.write.mock.callCount() + 1)
+    first.sink.write.mock.mockImplementationOnce(async () => firstLate.promise)
     countedTalkback.write(packet(1))
     countedTalkback.write(packet(2))
     firstTalkback.write(packet(3))
     countedTalkback.logFailedWrites()
     firstTalkback.logFailedWrites()
 
-    expect(lines).toEqual([
-      expect.stringContaining('TalkbackSink failed to write a packet: Error: The sink failed to write.'),
-    ])
+    assert.equal(lines.length, 1)
+    assert.ok(lines[0].includes('TalkbackSink failed to write a packet: Error: The sink failed to write.'))
 
     late.reject(new Error('The sink failed after the closing line.'))
     firstLate.reject(new Error('The sink failed first, after the closing line.'))
     await settle()
 
-    expect(lines).toEqual([
-      expect.stringContaining('TalkbackSink failed to write a packet: Error: The sink failed to write.'),
-      expect.stringContaining('TalkbackSink failed to write a packet: Error: The sink failed first, after the closing line.'),
-    ])
+    assert.equal(lines.length, 2)
+    assert.ok(lines[0].includes('TalkbackSink failed to write a packet: Error: The sink failed to write.'))
+    assert.ok(lines[1].includes('TalkbackSink failed to write a packet: Error: The sink failed first, after the closing line.'))
   })
 
   it('declines an answer of nothing, undefined and null among them, with no line, releasing what the call registered before the write returns', () => {
@@ -313,25 +319,25 @@ describe('sessionTalkback', () => {
     const answers = [undefined, null, false, 0, ''] as unknown as (TalkbackSink | undefined)[]
 
     for (const answer of answers) {
-      const release = vi.fn<() => void>()
+      const release = mock.fn<() => void>()
       const { stack, start, talkback } = harness((_, talker) => {
         talker.defer(release)
 
         return answer
       })
 
-      expect(talkback.write(packet(1))).toBe(false)
-      expect(release).toHaveBeenCalledOnce()
-      expect(talkback.closed).toBe(true)
+      assert.equal(talkback.write(packet(1)), false)
+      assert.equal(release.mock.callCount(), 1)
+      assert.equal(talkback.closed, true)
 
       talkback.write(packet(2))
       stack.dispose()
 
-      expect(start).toHaveBeenCalledOnce()
-      expect(release).toHaveBeenCalledOnce()
+      assert.equal(start.mock.callCount(), 1)
+      assert.equal(release.mock.callCount(), 1)
     }
 
-    expect(lines).toEqual([])
+    assert.deepEqual(lines, [])
   })
 
   it('declines a call that throws and an answer whose then throws when read, logging each as the call\'s failure, and releases what the call registered '
@@ -348,7 +354,7 @@ describe('sessionTalkback', () => {
         },
       }),
     ]
-    const releases = answers.map(() => vi.fn<() => void>())
+    const releases = answers.map(() => mock.fn<() => void>())
 
     for (const [index, answer] of answers.entries()) {
       const { start, talkback } = harness((_, talker) => {
@@ -357,35 +363,34 @@ describe('sessionTalkback', () => {
         return answer()
       })
 
-      expect(talkback.write(packet(1))).toBe(false)
-      expect(talkback.write(packet(2))).toBe(false)
-      expect(start).toHaveBeenCalledOnce()
-      expect(talkback.closed).toBe(true)
+      assert.equal(talkback.write(packet(1)), false)
+      assert.equal(talkback.write(packet(2)), false)
+      assert.equal(start.mock.callCount(), 1)
+      assert.equal(talkback.closed, true)
     }
 
-    expect(releases.map(release => release.mock.calls.length)).toEqual([1, 1])
-    expect(sink.write).not.toHaveBeenCalled()
-    expect(lines).toEqual([
-      expect.stringContaining('MultiTierStreamingDelegate failed to start talkback: Error: The plugin failed to start talkback.'),
-      expect.stringContaining('MultiTierStreamingDelegate failed to start talkback: Error: The answer\'s then cannot be read.'),
-    ])
+    assert.deepEqual(releases.map(release => release.mock.callCount()), [1, 1])
+    assert.equal(sink.write.mock.callCount(), 0)
+    assert.equal(lines.length, 2)
+    assert.ok(lines[0].includes('MultiTierStreamingDelegate failed to start talkback: Error: The plugin failed to start talkback.'))
+    assert.ok(lines[1].includes('MultiTierStreamingDelegate failed to start talkback: Error: The answer\'s then cannot be read.'))
   })
 
   it('declines a promise with one line, writing nothing it resolves to, releases what its function registered in the call at once and what it registers '
     + 'after the decline in a microtask of its own, and logs a rejected promise, leaving no rejection unhandled', async () => {
     const lines = errorLines()
-    const unhandled = vi.fn<(reason: unknown) => void>()
+    const unhandled = mock.fn<(reason: unknown) => void>()
 
     process.on('unhandledRejection', unhandled)
-    onTestFinished(() => {
+    afterRow(() => {
       process.off('unhandledRejection', unhandled)
     })
 
     const { sink } = keepingSink()
     const opened = deferred<void>()
     const order: string[] = []
-    const early = vi.fn<() => void>()
-    const late = vi.fn<() => void>(() => {
+    const early = mock.fn<() => void>()
+    const late = mock.fn<() => void>(() => {
       order.push('the late release')
     })
     // An async talkbackStarted answers a promise the contract's types refuse, which is why each answer is cast past them.
@@ -398,38 +403,39 @@ describe('sessionTalkback', () => {
       return sink
     })()) as unknown as (ending: { begun: boolean }, talker: Talker) => TalkbackSink)
 
-    expect(resolving.talkback.write(packet(1))).toBe(false)
-    expect(early).toHaveBeenCalledOnce()
-    expect(late).not.toHaveBeenCalled()
-    expect(resolving.talkback.closed).toBe(true)
+    assert.equal(resolving.talkback.write(packet(1)), false)
+    assert.equal(early.mock.callCount(), 1)
+    assert.equal(late.mock.callCount(), 0)
+    assert.equal(resolving.talkback.closed, true)
 
     opened.resolve()
     await settle()
 
-    expect(order).toEqual(['the line after the late registration', 'the late release'])
+    assert.deepEqual(order, ['the line after the late registration', 'the late release'])
 
     const rejecting = harness((async () => Promise.reject(new Error('The decoder would not start.'))) as unknown as () => TalkbackSink)
 
-    expect(rejecting.talkback.write(packet(2))).toBe(false)
+    assert.equal(rejecting.talkback.write(packet(2)), false)
 
     await settle()
     resolving.talkback.write(packet(3))
     resolving.stack.dispose()
     rejecting.stack.dispose()
 
-    expect([
-      early.mock.calls.length,
-      late.mock.calls.length,
-      resolving.start.mock.calls.length,
-      rejecting.start.mock.calls.length,
-      sink.write.mock.calls.length,
-      unhandled.mock.calls.length,
-    ]).toEqual([1, 1, 1, 1, 0, 0])
-    expect(lines).toEqual([
+    assert.deepEqual([
+      early.mock.callCount(),
+      late.mock.callCount(),
+      resolving.start.mock.callCount(),
+      rejecting.start.mock.callCount(),
+      sink.write.mock.callCount(),
+      unhandled.mock.callCount(),
+    ], [1, 1, 1, 1, 0, 0])
+    assert.deepEqual(lines, [
       DECLINED,
       DECLINED,
-      expect.stringContaining('MultiTierStreamingDelegate failed to start talkback: Error: The decoder would not start.'),
+      lines[2],
     ])
+    assert.ok(lines[2].includes('MultiTierStreamingDelegate failed to start talkback: Error: The decoder would not start.'))
   })
 
   it('writes a sink with write alone each packet, logging nothing at its start or its end and throwing nothing', async () => {
@@ -445,14 +451,14 @@ describe('sessionTalkback', () => {
     talkback.write(packet(1))
     talkback.write(packet(2))
 
-    expect(() => {
+    assert.doesNotThrow(() => {
       talkback.end()
       stack.dispose()
-    }).not.toThrow()
+    })
 
     await settle()
 
-    expect([written, lines]).toEqual([
+    assert.deepEqual([written, lines], [
       [
         packet(1),
         packet(2),
@@ -464,9 +470,9 @@ describe('sessionTalkback', () => {
   it('never disposes a sink that carries a dispose method and is not registered on its talker, logging nothing', async () => {
     const lines = errorLines()
     const sink = {
-      [Symbol.asyncDispose]: vi.fn<() => Promise<void>>(async () => undefined),
-      [Symbol.dispose]: vi.fn<() => void>(),
-      write: vi.fn<TalkbackSink['write']>(),
+      [Symbol.asyncDispose]: mock.fn<() => Promise<void>>(async () => undefined),
+      [Symbol.dispose]: mock.fn<() => void>(),
+      write: mock.fn<TalkbackSink['write']>(),
     }
     const { stack, talkback } = harness(() => sink)
 
@@ -475,12 +481,12 @@ describe('sessionTalkback', () => {
     stack.dispose()
     await settle()
 
-    expect([
-      sink.write.mock.calls.length,
-      sink[Symbol.asyncDispose].mock.calls.length,
-      sink[Symbol.dispose].mock.calls.length,
+    assert.deepEqual([
+      sink.write.mock.callCount(),
+      sink[Symbol.asyncDispose].mock.callCount(),
+      sink[Symbol.dispose].mock.callCount(),
       lines,
-    ]).toEqual([1, 0, 0, []])
+    ], [1, 0, 0, []])
   })
 
   it('declines an answer with no write function, logging the line once for each, and releases what the call registered', () => {
@@ -491,7 +497,7 @@ describe('sessionTalkback', () => {
       { write: 'a decoder' },
       7,
     ] as unknown as TalkbackSink[]
-    const releases = answers.map(() => vi.fn<() => void>())
+    const releases = answers.map(() => mock.fn<() => void>())
 
     for (const [index, answer] of answers.entries()) {
       const { stack, start, talkback } = harness((_, talker) => {
@@ -500,17 +506,17 @@ describe('sessionTalkback', () => {
         return answer
       })
 
-      expect(talkback.write(packet(1))).toBe(false)
-      expect(talkback.write(packet(2))).toBe(false)
+      assert.equal(talkback.write(packet(1)), false)
+      assert.equal(talkback.write(packet(2)), false)
 
       stack.dispose()
 
-      expect(start).toHaveBeenCalledOnce()
-      expect(talkback.closed).toBe(true)
+      assert.equal(start.mock.callCount(), 1)
+      assert.equal(talkback.closed, true)
     }
 
-    expect(releases.map(release => release.mock.calls.length)).toEqual([1, 1, 1])
-    expect(lines).toEqual([NO_WRITE, NO_WRITE, NO_WRITE])
+    assert.deepEqual(releases.map(release => release.mock.callCount()), [1, 1, 1])
+    assert.deepEqual(lines, [NO_WRITE, NO_WRITE, NO_WRITE])
   })
 
   it('hands each start a frozen talker of its own, whose own keys are defer, sensorUUID and use alone, sensorUUID the sensor\'s, use answering its value', () => {
@@ -527,15 +533,15 @@ describe('sessionTalkback', () => {
 
     const [talker, other] = talkers
     const disposable = {
-      [Symbol.dispose]: vi.fn<() => void>(),
+      [Symbol.dispose]: mock.fn<() => void>(),
     }
 
-    expect(talkers).toHaveLength(2)
-    expect(other).not.toBe(talker)
-    expect(Object.isFrozen(talker)).toBe(true)
-    expect(Reflect.ownKeys(talker)).toEqual(['defer', 'sensorUUID', 'use'])
-    expect(talker.sensorUUID).toBe(SENSOR_UUID)
-    expect(talker.use(disposable)).toBe(disposable)
+    assert.equal(talkers.length, 2)
+    assert.notEqual(other, talker)
+    assert.equal(Object.isFrozen(talker), true)
+    assert.deepEqual(Reflect.ownKeys(talker), ['defer', 'sensorUUID', 'use'])
+    assert.equal(talker.sensorUUID, SENSOR_UUID)
+    assert.equal(talker.use(disposable), disposable)
   })
 
   it('logs a talker\'s cleanup that throws and one that rejects once each under the talker\'s sentence, calling every other cleanup', async () => {
@@ -560,10 +566,9 @@ describe('sessionTalkback', () => {
     stack.dispose()
     await settle()
 
-    expect(called).toEqual(['the oldest cleanup'])
-    expect(lines).toEqual([
-      expect.stringContaining(`${TALKER_FAILURE}: Error: The decoder would not stop.`),
-      expect.stringContaining(`${TALKER_FAILURE}: Error: The decoder would not close.`),
-    ])
+    assert.deepEqual(called, ['the oldest cleanup'])
+    assert.equal(lines.length, 2)
+    assert.ok(lines[0].includes(`${TALKER_FAILURE}: Error: The decoder would not stop.`))
+    assert.ok(lines[1].includes(`${TALKER_FAILURE}: Error: The decoder would not close.`))
   })
 })

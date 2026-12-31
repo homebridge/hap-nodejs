@@ -2,11 +2,13 @@ import type { ControllerAccessoryContext } from '../../controller/Controller.js'
 import type { CameraProblemReport, DebugBody } from './CameraReporter.js'
 import type { CameraProblem } from './problems.js'
 
+import assert from 'node:assert/strict'
 import { channel, subscribe, unsubscribe } from 'node:diagnostics_channel'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-
+import { callArguments } from '../../../test-utils/callArguments.js'
 import { detachedReporter, namedReporter, problemsOf, reporterContext } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
 import { settle } from '../../../test-utils/settle.js'
 import { DEBUG_NAMES, LINE_KIND } from '../../util/debug.js'
 import * as uuid from '../../util/uuid.js'
@@ -47,7 +49,7 @@ function heardOn<Message>(name: string): Message[] {
   }
 
   subscribe(name, hear)
-  onTestFinished(() => {
+  afterRow(() => {
     unsubscribe(name, hear)
   })
 
@@ -55,13 +57,13 @@ function heardOn<Message>(name: string): Message[] {
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('cameraReporter', () => {
   it('prints a problem\'s bare sentence at its level and publishes nothing while it reads no context, and publishes once it reads one', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const heard = heardOn<CameraProblem>(cameraProblemsChannel(CAMERA))
     let context: ControllerAccessoryContext | undefined
     const reporter = new CameraReporter(() => context)
@@ -69,44 +71,55 @@ describe('cameraReporter', () => {
     reporter.problem(STALLED)
     reporter.problem(REFUSED)
 
-    expect(warn).toHaveBeenCalledExactlyOnceWith(STALLED.sentence)
-    expect(error).toHaveBeenCalledExactlyOnceWith(REFUSED.sentence)
-    expect(heard).toEqual([])
-    expect(reporter.name).toBeUndefined()
+    assert.deepEqual(callArguments(warn), [
+      [STALLED.sentence],
+    ])
+    assert.deepEqual(callArguments(error), [
+      [REFUSED.sentence],
+    ])
+    assert.deepEqual(heard, [])
+    assert.equal(reporter.name, undefined)
 
     context = reporterContext('Camera', CAMERA)
     reporter.problem(STALLED)
 
-    expect(heard).toEqual([
+    assert.deepEqual(heard, [
       { ...STALLED, accessoryUUID: CAMERA },
     ])
-    expect([warn.mock.calls.length, error.mock.calls.length]).toEqual([1, 1])
+    assert.deepEqual([
+      warn.mock.callCount(),
+      error.mock.callCount(),
+    ], [1, 1])
   })
 
   it('prints a problem opened by its camera\'s Name at its level where the camera\'s channel has no subscriber', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const reporter = namedReporter('Front Door', CAMERA)
 
     reporter.problem(STALLED)
     reporter.problem(REFUSED)
 
-    expect(warn).toHaveBeenCalledExactlyOnceWith(`[Front Door] ${STALLED.sentence}`)
-    expect(error).toHaveBeenCalledExactlyOnceWith(`[Front Door] ${REFUSED.sentence}`)
-    expect(reporter.name).toBe('Front Door')
+    assert.deepEqual(callArguments(warn), [
+      [`[Front Door] ${STALLED.sentence}`],
+    ])
+    assert.deepEqual(callArguments(error), [
+      [`[Front Door] ${REFUSED.sentence}`],
+    ])
+    assert.equal(reporter.name, 'Front Door')
   })
 
   it('publishes a problem as one frozen object carrying its camera\'s accessory UUID where the camera\'s channel has a subscriber, and prints nothing', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     const { problems, reporter } = problemsOf(CAMERA)
 
     reporter.problem(STALLED)
 
-    expect(problems).toEqual([
+    assert.deepEqual(problems, [
       { ...STALLED, accessoryUUID: CAMERA },
     ])
-    expect(Object.isFrozen(problems[0])).toBe(true)
-    expect(warn).not.toHaveBeenCalled()
+    assert.equal(Object.isFrozen(problems[0]), true)
+    assert.equal(warn.mock.callCount(), 0)
   })
 
   it('reports a failure at the level error, its sentence the failure\'s followed by the thrown value as it renders, the value and the fields kept', () => {
@@ -116,7 +129,7 @@ describe('cameraReporter', () => {
     reporter.failure('library-failure', FAILURE, thrown, { sensorUUID: SENSOR, tierId: 2 })
     reporter.failure('plugin-failure', FAILURE, 'A synthetic reason.')
 
-    expect(problems).toEqual([
+    assert.deepEqual(problems, [
       {
         accessoryUUID: CAMERA,
         error: thrown,
@@ -138,7 +151,7 @@ describe('cameraReporter', () => {
 
   it('reports a guarded call\'s throw and its rejection and a rejection it is handed as failures of their kinds with their fields, writing no console '
     + 'line, and nothing for a rejection that settles while its signal reads aborted', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const { problems, reporter } = problemsOf(CAMERA)
     const thrown = new Error('The synthetic call threw.')
     const rejected = new Error('The synthetic call rejected.')
@@ -156,31 +169,30 @@ describe('cameraReporter', () => {
     controller.abort()
     await settle()
 
-    expect(problems.map(problem => [problem.kind, problem.sentence, 'error' in problem && problem.error])).toEqual([
+    assert.deepEqual(problems.map(problem => [problem.kind, problem.sentence, 'error' in problem && problem.error]), [
       ['plugin-failure', `${FAILURE}: ${thrown.stack}`, thrown],
       ['library-failure', `${FAILURE}: ${rejected.stack}`, rejected],
       ['plugin-failure', `${FAILURE}: ${handed.stack}`, handed],
     ])
-    expect(problems.map(({ sensorUUID, sessionIdentifier, tierId }: Partial<Record<string, unknown>>) => ({ sensorUUID, sessionIdentifier, tierId })))
-      .toEqual([
-        { sensorUUID: SENSOR, sessionIdentifier: undefined, tierId: undefined },
-        { sensorUUID: undefined, sessionIdentifier: 'synthetic-session', tierId: undefined },
-        { sensorUUID: undefined, sessionIdentifier: undefined, tierId: 3 },
-      ])
-    expect(error).not.toHaveBeenCalled()
+    assert.deepEqual(problems.map(({ sensorUUID, sessionIdentifier, tierId }: Partial<Record<string, unknown>>) => ({ sensorUUID, sessionIdentifier, tierId })), [
+      { sensorUUID: SENSOR, sessionIdentifier: undefined, tierId: undefined },
+      { sensorUUID: undefined, sessionIdentifier: 'synthetic-session', tierId: undefined },
+      { sensorUUID: undefined, sessionIdentifier: undefined, tierId: 3 },
+    ])
+    assert.equal(error.mock.callCount(), 0)
   })
 
   it('builds no debug event while its channel has no subscriber, and publishes a frozen one carrying its camera\'s accessory UUID otherwise, and none '
     + 'for a camera that holds no context, its writer alike', () => {
     const debugChannel = channel(SPEC_CHANNEL)
-    const build = vi.fn<() => DebugBody>(() => ({ sentence: 'The synthetic tier ran past its peak.', tierId: 4 }))
+    const build = mock.fn<() => DebugBody>(() => ({ sentence: 'The synthetic tier ran past its peak.', tierId: 4 }))
     const reporter = namedReporter('Camera', CAMERA)
 
     reporter.debug(debugChannel, 'peak-passed', build)
     reporter.writer(debugChannel)('peak-passed', build)
 
-    expect(DEBUG_NAMES).not.toContain(SPEC_CHANNEL)
-    expect(build).not.toHaveBeenCalled()
+    assert.ok(!(DEBUG_NAMES as readonly string[]).includes(SPEC_CHANNEL))
+    assert.equal(build.mock.callCount(), 0)
 
     const heard = heardOn<Record<string, unknown>>(SPEC_CHANNEL)
 
@@ -190,19 +202,19 @@ describe('cameraReporter', () => {
 
     const event = { kind: 'peak-passed', sentence: 'The synthetic tier ran past its peak.', tierId: 4 }
 
-    expect(heard).toEqual([
+    assert.deepEqual(heard, [
       { ...event, accessoryUUID: CAMERA },
       { ...event, accessoryUUID: CAMERA },
       event,
     ])
-    expect(heard.map(published => Object.isFrozen(published))).toEqual([true, true, true])
-    expect('accessoryUUID' in heard[2]).toBe(false)
-    expect(build).toHaveBeenCalledTimes(3)
+    assert.deepEqual(heard.map(published => Object.isFrozen(published)), [true, true, true])
+    assert.equal('accessoryUUID' in heard[2], false)
+    assert.equal(build.mock.callCount(), 3)
   })
 
   it('takes no event of the kind reserved for a plain line, which the types refuse of the reporter and of its writer', () => {
     const debugChannel = channel(SPEC_CHANNEL)
-    const build = vi.fn<() => DebugBody>(() => ({ sentence: 'The synthetic tier ran past its peak.' }))
+    const build = mock.fn<() => DebugBody>(() => ({ sentence: 'The synthetic tier ran past its peak.' }))
     const reporter = namedReporter('Camera', CAMERA)
 
     // @ts-expect-error: the kind is reserved for a plain line
@@ -210,11 +222,11 @@ describe('cameraReporter', () => {
     // @ts-expect-error: the kind is reserved for a plain line
     reporter.writer(debugChannel)(LINE_KIND, build)
 
-    expect(LINE_KIND).toBe('line')
+    assert.equal(LINE_KIND, 'line')
   })
 
   it('keeps the context its reader answered at its retirement for every later report and its Name, whatever the reader answers after', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     const heard = heardOn<CameraProblem>(cameraProblemsChannel(CAMERA))
     let context: ControllerAccessoryContext | undefined = reporterContext('Camera', CAMERA)
     const reporter = new CameraReporter(() => context)
@@ -225,19 +237,19 @@ describe('cameraReporter', () => {
     context = reporterContext('Other Camera', OTHER_CAMERA)
     reporter.problem(STALLED)
 
-    expect(heard).toEqual([
+    assert.deepEqual(heard, [
       { ...STALLED, accessoryUUID: CAMERA },
       { ...STALLED, accessoryUUID: CAMERA },
     ])
-    expect(reporter.name).toBe('Camera')
-    expect(warn).not.toHaveBeenCalled()
+    assert.equal(reporter.name, 'Camera')
+    assert.equal(warn.mock.callCount(), 0)
   })
 
   describe('a restore\'s problems', () => {
     it('holds each problem while it reads no context, publishing and printing none, reports them in their order at its release through the context it '
       + 'reads then, and holds and prints nothing after, at the end of the step among them', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const heard = heardOn<CameraProblem>(cameraProblemsChannel(CAMERA))
       let context: ControllerAccessoryContext | undefined
       const reporter = new CameraReporter(() => context)
@@ -246,7 +258,11 @@ describe('cameraReporter', () => {
       reporter.problem(STALLED)
       reporter.problem(REFUSED)
 
-      const before = [heard.length, warn.mock.calls.length, error.mock.calls.length]
+      const before = [
+        heard.length,
+        warn.mock.callCount(),
+        error.mock.callCount(),
+      ]
 
       context = reporterContext('Camera', CAMERA)
       reporter.releaseProblems()
@@ -256,39 +272,53 @@ describe('cameraReporter', () => {
       context = undefined
       await settle()
 
-      expect(before).toEqual([0, 0, 0])
-      expect(released).toEqual([
+      assert.deepEqual(before, [0, 0, 0])
+      assert.deepEqual(released, [
         { ...STALLED, accessoryUUID: CAMERA },
         { ...REFUSED, accessoryUUID: CAMERA },
       ])
-      expect([heard.length, warn.mock.calls.length, error.mock.calls.length]).toEqual([2, 0, 0])
+      assert.deepEqual([
+        heard.length,
+        warn.mock.callCount(),
+        error.mock.callCount(),
+      ], [2, 0, 0])
     })
 
     it('prints each held problem\'s bare sentence once at the end of the step where no context arrives', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const reporter = detachedReporter()
 
       reporter.holdProblems()
       reporter.problem(STALLED)
       reporter.problem(REFUSED)
 
-      const before = [warn.mock.calls.length, error.mock.calls.length]
+      const before = [
+        warn.mock.callCount(),
+        error.mock.callCount(),
+      ]
 
       await settle()
 
-      const atEnd = [warn.mock.calls.length, error.mock.calls.length]
+      const atEnd = [
+        warn.mock.callCount(),
+        error.mock.callCount(),
+      ]
 
       // The step's end released the hold, and a later release finds nothing held and prints nothing more.
       reporter.releaseProblems()
       await settle()
 
-      expect([before, atEnd]).toEqual([
+      assert.deepEqual([before, atEnd], [
         [0, 0],
         [1, 1],
       ])
-      expect(warn).toHaveBeenCalledExactlyOnceWith(STALLED.sentence)
-      expect(error).toHaveBeenCalledExactlyOnceWith(REFUSED.sentence)
+      assert.deepEqual(callArguments(warn), [
+        [STALLED.sentence],
+      ])
+      assert.deepEqual(callArguments(error), [
+        [REFUSED.sentence],
+      ])
     })
   })
 })

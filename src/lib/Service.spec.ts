@@ -1,11 +1,16 @@
-import type { MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { CharacteristicWarning } from './Accessory.js'
 import type { SerializedService } from './Service.js'
 import type { HAPConnection } from './util/eventedhttp.js'
 
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import assert from 'node:assert/strict'
+import { describe, it, mock } from 'node:test'
 
+import { callArguments } from '../test-utils/callArguments.js'
+import { fakeTime } from '../test-utils/clock/fakeTime.js'
+import { onlyArgument } from '../test-utils/onlyArgument.js'
+import { afterRow } from '../test-utils/runner/afterRow.js'
 import { CharacteristicWarningType } from './Accessory.js'
 import { Characteristic, CharacteristicEventTypes, Formats, Perms } from './Characteristic.js'
 import { Service, ServiceEventTypes } from './Service.js'
@@ -19,11 +24,11 @@ describe('Service', () => {
   describe('#constructor()', () => {
     it('should set the name characteristic to the display name', () => {
       const service = createService()
-      expect(service.getCharacteristic(Characteristic.Name)!.value).toEqual('Test')
+      assert.deepEqual(service.getCharacteristic(Characteristic.Name)!.value, 'Test')
     })
 
     it('should fail to load with no UUID', () => {
-      expect(() => new Service('Test', '', 'subtype')).toThrow('valid UUID')
+      assert.throws(() => new Service('Test', '', 'subtype'), (error: Error) => error.message.includes('valid UUID'))
     })
   })
 
@@ -31,108 +36,109 @@ describe('Service', () => {
     it('leaves no listener of the service on the characteristic it removes, whose later change reaches no listener of the service', () => {
       const service = createService()
       const characteristic = service.addCharacteristic(Characteristic.Brightness)
-      const changed = vi.fn()
+      const changed = mock.fn()
       service.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, changed)
 
       service.removeCharacteristic(characteristic)
       characteristic.updateValue(40)
 
-      expect(characteristic.eventNames()).toEqual([])
-      expect(changed).not.toHaveBeenCalled()
+      assert.deepEqual(characteristic.eventNames(), [])
+      assert.equal(changed.mock.callCount(), 0)
     })
 
     it('keeps a listener a plugin added on the characteristic it removes', () => {
       const service = createService()
       const characteristic = service.addCharacteristic(Characteristic.Brightness)
-      const heard = vi.fn()
+      const heard = mock.fn()
       characteristic.on(CharacteristicEventTypes.CHANGE, heard)
 
       service.removeCharacteristic(characteristic)
       characteristic.updateValue(40)
 
-      expect(heard).toHaveBeenCalledOnce()
+      assert.equal(heard.mock.callCount(), 1)
     })
 
     it('tells of one change, not two, on a characteristic removed and added back', () => {
       const service = createService()
       const characteristic = service.addCharacteristic(Characteristic.Brightness)
-      const changed = vi.fn()
+      const changed = mock.fn()
       service.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, changed)
 
       service.removeCharacteristic(characteristic)
       service.addCharacteristic(characteristic)
       characteristic.updateValue(40)
 
-      expect(changed).toHaveBeenCalledOnce()
+      assert.equal(changed.mock.callCount(), 1)
     })
   })
 
   describe('#setPrimaryService() and #setHiddenService()', () => {
-    it.each([
+    for (const [setter, flag] of [
       ['setPrimaryService', 'isPrimaryService'],
       ['setHiddenService', 'isHiddenService'],
-    ] as const)('reports a configuration change once where %s sets the flag and once where it clears it, and none where the flag already holds the value '
-      + 'given', (setter, flag) => {
-      const service = createService()
-      const reported = vi.fn()
-      service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, reported)
+    ] as const) {
+      it(`reports a configuration change once where ${setter} sets the flag and once where it clears it, and none where the flag already holds the value given`, () => {
+        const service = createService()
+        const reported = mock.fn()
+        service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, reported)
 
-      service[setter](false)
-      expect(reported).not.toHaveBeenCalled()
+        service[setter](false)
+        assert.equal(reported.mock.callCount(), 0)
 
-      service[setter]()
-      expect(reported).toHaveBeenCalledTimes(1)
-      expect(service[flag]).toBe(true)
+        service[setter]()
+        assert.equal(reported.mock.callCount(), 1)
+        assert.equal(service[flag], true)
 
-      service[setter]()
-      expect(reported).toHaveBeenCalledTimes(1)
-      expect(service[flag]).toBe(true)
+        service[setter]()
+        assert.equal(reported.mock.callCount(), 1)
+        assert.equal(service[flag], true)
 
-      service[setter](false)
-      expect(reported).toHaveBeenCalledTimes(2)
-      expect(service[flag]).toBe(false)
+        service[setter](false)
+        assert.equal(reported.mock.callCount(), 2)
+        assert.equal(service[flag], false)
 
-      service[setter](false)
-      expect(reported).toHaveBeenCalledTimes(2)
-    })
+        service[setter](false)
+        assert.equal(reported.mock.callCount(), 2)
+      })
+    }
   })
 
   describe('#addLinkedService() and #removeLinkedService()', () => {
     it('reports a configuration change once for a first link and once for a held link\'s removal, and none for a repeated link or an unlinked removal', () => {
       const service = createService()
       const linked = new Service('Linked', uuid.generate('Bar'), 'linked')
-      const reported = vi.fn()
+      const reported = mock.fn()
       service.on(ServiceEventTypes.SERVICE_CONFIGURATION_CHANGE, reported)
 
       service.removeLinkedService(linked)
-      expect(reported).not.toHaveBeenCalled()
+      assert.equal(reported.mock.callCount(), 0)
 
       service.addLinkedService(linked)
-      expect(reported).toHaveBeenCalledTimes(1)
-      expect(service.linkedServices).toEqual([linked])
+      assert.equal(reported.mock.callCount(), 1)
+      assert.deepEqual(service.linkedServices, [linked])
 
       service.addLinkedService(linked)
-      expect(reported).toHaveBeenCalledTimes(1)
-      expect(service.linkedServices).toEqual([linked])
+      assert.equal(reported.mock.callCount(), 1)
+      assert.deepEqual(service.linkedServices, [linked])
 
       service.removeLinkedService(linked)
-      expect(reported).toHaveBeenCalledTimes(2)
-      expect(service.linkedServices).toEqual([])
+      assert.equal(reported.mock.callCount(), 2)
+      assert.deepEqual(service.linkedServices, [])
 
       service.removeLinkedService(linked)
-      expect(reported).toHaveBeenCalledTimes(2)
+      assert.equal(reported.mock.callCount(), 2)
     })
   })
 
   describe('a characteristic\'s warning', () => {
     // The console's warning and error lines, each spied on and quiet until the row finishes.
-    function spiedConsole(): { error: MockInstance<typeof console.error>, warn: MockInstance<typeof console.warn> } {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    function spiedConsole(): { error: Mock<typeof console.error>, warn: Mock<typeof console.warn> } {
+      const error = mock.method(console, 'error', () => {})
+      const warn = mock.method(console, 'warn', () => {})
 
-      onTestFinished(() => {
-        error.mockRestore()
-        warn.mockRestore()
+      afterRow(() => {
+        error.mock.restore()
+        warn.mock.restore()
       })
 
       return { error, warn }
@@ -151,11 +157,13 @@ describe('Service', () => {
         perms: [null, Perms.NOTIFY] as unknown as Perms[],
       })
 
-      expect(told).toHaveLength(1)
-      expect(told[0].message).toMatch(/^characteristic contains invalid permissions/)
-      expect(told[0].stack).toMatch(/\n\s+at /)
-      expect(warn).toHaveBeenCalledExactlyOnceWith(`HAP-NodeJS WARNING: [${characteristic.displayName} (${characteristic.UUID})] ${told[0].message}\nThrown at: `
-        + `${told[0].stack}`)
+      assert.equal(told.length, 1)
+      assert.match(told[0].message, /^characteristic contains invalid permissions/)
+      assert.match(told[0].stack!, /\n\s+at /)
+      assert.deepEqual(callArguments(warn), [
+        [`HAP-NodeJS WARNING: [${characteristic.displayName} (${characteristic.UUID})] ${told[0].message}\nThrown at: `
+          + `${told[0].stack}`],
+      ])
     })
 
     it('prints no warning quoting a value of a characteristic on a service on no accessory', () => {
@@ -173,10 +181,10 @@ describe('Service', () => {
 
       characteristic.updateValue('a synthetic secret')
 
-      expect(told).toHaveLength(1)
-      expect(told[0]).toContain('a synthetic secret')
-      expect(warn).not.toHaveBeenCalled()
-      expect(error).not.toHaveBeenCalled()
+      assert.equal(told.length, 1)
+      assert.ok(told[0].includes('a synthetic secret'))
+      assert.equal(warn.mock.callCount(), 0)
+      assert.equal(error.mock.callCount(), 0)
     })
 
     it('prints no declaration warning of a characteristic on a service someone listens to, and hands the listener the warning', () => {
@@ -192,15 +200,13 @@ describe('Service', () => {
         perms: [null, Perms.NOTIFY] as unknown as Perms[],
       })
 
-      expect(warn).not.toHaveBeenCalled()
-      expect(heard).toHaveLength(1)
-      expect(heard[0].characteristic).toBe(characteristic)
-      expect(heard[0]).toMatchObject({
-        message: expect.stringMatching(/^characteristic contains invalid permissions/),
-        originatorChain: ['Test', 'Brightness'],
-        stack: expect.stringMatching(/\n\s+at /),
-        type: CharacteristicWarningType.ERROR_MESSAGE,
-      })
+      assert.equal(warn.mock.callCount(), 0)
+      assert.equal(heard.length, 1)
+      assert.equal(heard[0].characteristic, characteristic)
+      assert.match(heard[0].message, /^characteristic contains invalid permissions/)
+      assert.deepEqual(heard[0].originatorChain, ['Test', 'Brightness'])
+      assert.match(heard[0].stack!, /\n\s+at /)
+      assert.equal(heard[0].type, CharacteristicWarningType.ERROR_MESSAGE)
     })
 
     it('prints the warning of a characteristic the service does not list as one console line with its stack, once, on a service on no accessory', () => {
@@ -208,9 +214,11 @@ describe('Service', () => {
       const service = createService()
       const characteristic = service.getCharacteristic(Characteristic.Brightness)
 
-      expect(service.getCharacteristic(Characteristic.Brightness)).toBe(characteristic)
-      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(new RegExp(`^HAP-NodeJS WARNING: \\[Brightness \\(${characteristic.UUID}\\)\\] `
-        + 'Characteristic not in required or optional characteristic section for service Service\\. Adding anyway\\.\\nThrown at: Error.*\\n\\s+at ')))
+      assert.equal(service.getCharacteristic(Characteristic.Brightness), characteristic)
+
+      const line = onlyArgument(warn)
+      assert.match(line, new RegExp(`^HAP-NodeJS WARNING: \\[Brightness \\(${characteristic.UUID}\\)\\] `
+        + 'Characteristic not in required or optional characteristic section for service Service\\. Adding anyway\\.\\nThrown at: Error.*\\n\\s+at '))
     })
 
     it('hands the warning of a characteristic the service does not list to its listener with the stack, and prints nothing', () => {
@@ -222,16 +230,20 @@ describe('Service', () => {
       })
       const characteristic = service.getCharacteristic(Characteristic.Brightness)
 
-      expect(warn).not.toHaveBeenCalled()
-      expect(heard).toEqual([
+      assert.equal(warn.mock.callCount(), 0)
+
+      const { stack } = heard[0]
+
+      assert.deepEqual(heard, [
         {
           characteristic,
           message: 'Characteristic not in required or optional characteristic section for service Service. Adding anyway.',
           originatorChain: ['Test', 'Brightness'],
-          stack: expect.stringMatching(/\n\s+at /),
+          stack,
           type: CharacteristicWarningType.WARN_MESSAGE,
         },
       ])
+      assert.match(stack!, /\n\s+at /)
     })
   })
 
@@ -242,24 +254,24 @@ describe('Service', () => {
       service.isPrimaryService = true
 
       const json = Service.serialize(service)
-      expect(json.displayName).toEqual(service.displayName)
-      expect(json.UUID).toEqual(service.UUID)
-      expect(json.subtype).toEqual(service.subtype)
-      expect(json.hiddenService).toEqual(service.isHiddenService)
-      expect(json.primaryService).toEqual(service.isPrimaryService)
+      assert.deepEqual(json.displayName, service.displayName)
+      assert.deepEqual(json.UUID, service.UUID)
+      assert.deepEqual(json.subtype, service.subtype)
+      assert.deepEqual(json.hiddenService, service.isHiddenService)
+      assert.deepEqual(json.primaryService, service.isPrimaryService)
 
       // just count the elements. If those characteristics are serialized correctly is tested in the Characteristic.spec
-      expect(service.characteristics).toBeDefined()
-      expect(json.characteristics.length).toEqual(service.characteristics.length)
-      expect(service.optionalCharacteristics).toBeDefined()
-      expect(json.optionalCharacteristics!.length).toEqual(service.optionalCharacteristics.length)
+      assert.notEqual(service.characteristics, undefined)
+      assert.deepEqual(json.characteristics.length, service.characteristics.length)
+      assert.notEqual(service.optionalCharacteristics, undefined)
+      assert.deepEqual(json.optionalCharacteristics!.length, service.optionalCharacteristics.length)
     })
 
     it('should serialize service with proper constructor name', () => {
       const service = new Service.Speaker('Speaker Name')
 
       const json = Service.serialize(service)
-      expect(json.constructorName).toBe('Speaker')
+      assert.equal(json.constructorName, 'Speaker')
     })
   })
 
@@ -272,14 +284,13 @@ describe('Service', () => {
         }
       }
       const json = JSON.parse(JSON.stringify(Service.serialize(new Switch('Custom Switch'))))
-      expect(json.constructorName).toEqual('Switch')
+      assert.deepEqual(json.constructorName, 'Switch')
 
       const restored = Service.deserialize(json)
 
-      expect(restored.UUID).toEqual(customUUID)
-      expect(restored).not.toBeInstanceOf(Service.Switch)
-      expect(Service.deserialize(JSON.parse(JSON.stringify(Service.serialize(new Service.Switch('Real Switch'))))))
-        .toBeInstanceOf(Service.Switch)
+      assert.deepEqual(restored.UUID, customUUID)
+      assert.ok(!(restored instanceof Service.Switch))
+      assert.ok(Service.deserialize(JSON.parse(JSON.stringify(Service.serialize(new Service.Switch('Real Switch'))))) instanceof Service.Switch)
     })
 
     it('should deserialize legacy json from homebridge', () => {
@@ -292,17 +303,17 @@ describe('Service', () => {
         + '"value":false,"eventOnlyCharacteristic":false}]}')
       const service = Service.deserialize(json)
 
-      expect(service.displayName).toEqual(json.displayName)
-      expect(service.UUID).toEqual(json.UUID)
-      expect(service.subtype).toBeUndefined()
-      expect(service.isHiddenService).toEqual(false)
-      expect(service.isPrimaryService).toEqual(false)
+      assert.deepEqual(service.displayName, json.displayName)
+      assert.deepEqual(service.UUID, json.UUID)
+      assert.equal(service.subtype, undefined)
+      assert.deepEqual(service.isHiddenService, false)
+      assert.deepEqual(service.isPrimaryService, false)
 
       // just count the elements. If those characteristics are serialized correctly is tested in the Characteristic.spec
-      expect(service.characteristics).toBeDefined()
-      expect(service.characteristics.length).toEqual(2)
-      expect(service.optionalCharacteristics).toBeDefined()
-      expect(service.optionalCharacteristics!.length).toEqual(0) // homebridge didn't save those
+      assert.notEqual(service.characteristics, undefined)
+      assert.deepEqual(service.characteristics.length, 2)
+      assert.notEqual(service.optionalCharacteristics, undefined)
+      assert.deepEqual(service.optionalCharacteristics!.length, 0) // homebridge didn't save those
     })
 
     it('should deserialize complete json', () => {
@@ -333,17 +344,17 @@ describe('Service', () => {
 
       const service = Service.deserialize(json)
 
-      expect(service.displayName).toEqual(json.displayName)
-      expect(service.UUID).toEqual(json.UUID)
-      expect(service.subtype).toEqual(json.subtype)
-      expect(service.isHiddenService).toEqual(true)
-      expect(service.isPrimaryService).toEqual(true)
+      assert.deepEqual(service.displayName, json.displayName)
+      assert.deepEqual(service.UUID, json.UUID)
+      assert.deepEqual(service.subtype, json.subtype)
+      assert.deepEqual(service.isHiddenService, true)
+      assert.deepEqual(service.isPrimaryService, true)
 
       // just count the elements. If those characteristics are serialized correctly is tested in the Characteristic.spec
-      expect(service.characteristics).toBeDefined()
-      expect(service.characteristics.length).toEqual(2) // On, Name
-      expect(service.optionalCharacteristics).toBeDefined()
-      expect(service.optionalCharacteristics!.length).toEqual(5) // as defined in the Lightbulb service
+      assert.notEqual(service.characteristics, undefined)
+      assert.deepEqual(service.characteristics.length, 2) // On, Name
+      assert.notEqual(service.optionalCharacteristics, undefined)
+      assert.deepEqual(service.optionalCharacteristics!.length, 5) // as defined in the Lightbulb service
     })
 
     it('should deserialize from json with constructor name', () => {
@@ -361,7 +372,7 @@ describe('Service', () => {
 
       const service = Service.deserialize(json)
 
-      expect(service instanceof Service.Speaker).toBeTruthy()
+      assert.ok(service instanceof Service.Speaker)
     })
   })
 
@@ -378,11 +389,11 @@ describe('Service', () => {
         characteristic.iid = iid++
       }
 
-      await expect(service.toHAP({} as HAPConnection, false)).rejects.toThrow('not a valid UUID')
+      await assert.rejects(service.toHAP({} as HAPConnection, false), (error: Error) => error.message.includes('not a valid UUID'))
     })
 
     it('should reject, not throw from its timer, when a characteristic which timed out cannot be represented', async () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       try {
         const service = new Service.Switch('Slow')
         service.iid = 8
@@ -396,20 +407,20 @@ describe('Service', () => {
 
         const response = service.toHAP({} as HAPConnection)
         const settled = response.then(() => 'resolved', (error: Error) => error.message)
-        vi.spyOn(on, 'internalHAPRepresentation').mockImplementation(() => {
+        mock.method(on, 'internalHAPRepresentation', () => {
           throw new Error('cannot be represented')
         })
 
-        await vi.advanceTimersByTimeAsync(9000)
-        await expect(settled).resolves.toBe('cannot be represented')
+        await fakeTime.advanceAsync(9000)
+        assert.equal(await settled, 'cannot be represented')
       } finally {
-        vi.useRealTimers()
+        fakeTime.uninstall()
       }
     })
 
     it('should not keep the process alive while it waits for a slow read handler', async () => {
-      vi.useFakeTimers()
-      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+      fakeTime.install()
+      const setTimeoutSpy = mock.method(globalThis, 'setTimeout')
       try {
         const service = new Service.Switch('Slow')
         service.iid = 8
@@ -421,18 +432,18 @@ describe('Service', () => {
         service.getCharacteristic(Characteristic.On).on(CharacteristicEventTypes.GET, () => undefined) // never answers
 
         const response = service.toHAP({} as HAPConnection)
-        expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
-        expect(setTimeoutSpy.mock.results[0].value.hasRef()).toBe(false) // the slow warning
+        assert.equal(setTimeoutSpy.mock.callCount(), 1)
+        assert.equal(setTimeoutSpy.mock.calls[0].result!.hasRef(), false) // the slow warning
 
-        await vi.advanceTimersByTimeAsync(3000)
-        expect(setTimeoutSpy).toHaveBeenCalledTimes(2)
-        expect(setTimeoutSpy.mock.results[1].value.hasRef()).toBe(false) // the timeout
+        await fakeTime.advanceAsync(3000)
+        assert.equal(setTimeoutSpy.mock.callCount(), 2)
+        assert.equal(setTimeoutSpy.mock.calls[1].result!.hasRef(), false) // the timeout
 
-        await vi.advanceTimersByTimeAsync(6000)
-        await expect(response).resolves.toMatchObject({ iid: 8 })
+        await fakeTime.advanceAsync(6000)
+        assert.partialDeepStrictEqual(await response, { iid: 8 })
       } finally {
-        setTimeoutSpy.mockRestore()
-        vi.useRealTimers()
+        setTimeoutSpy.mock.restore()
+        fakeTime.uninstall()
       }
     })
   })

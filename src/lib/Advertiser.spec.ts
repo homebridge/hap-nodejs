@@ -1,40 +1,37 @@
 import type { MessageBus } from 'dbus-native'
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
+import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
 import dbus, { DBusError } from 'dbus-native'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { callArguments } from '../test-utils/callArguments.js'
 import { AvahiAdvertiser, BonjourHAPAdvertiser, CiaoAdvertiser, DBusInvokeError, PairingFeatureFlag, ResolvedAdvertiser, StatusFlag } from './Advertiser.js'
 import { AccessoryInfo } from './model/AccessoryInfo.js'
 
 /* The ciao rows here hold what the real library does, advertisers sharing one responder and a destroyed service reading destroyed, and none of them
- * advertises, which is why this file takes the real library over the mock every other suite gets. The suite's setup file imports the definitions, whose
- * graph evaluates the advertisers over the mock before this file's unmock is in place. The module registry is reset first, which is why this file's import
- * evaluates them over the real library. The reset also gives this file a store of its own with no temporary directory, which is why no row here saves a
- * record.
+ * advertises, which is why the table in src/test-utils/runner/replacements.ts leaves this file the real library and gives every other spec its fake.
  */
-vi.hoisted(() => vi.resetModules())
-vi.unmock('@homebridge/ciao')
 
 type InvokeHandler = (msg: any) => unknown
 
-const buses: { connection: EventEmitter, invoke: Mock }[] = []
+const buses: { connection: EventEmitter, invoke: Mock<(...args: any[]) => any> }[] = []
 let invokeHandler: InvokeHandler = () => undefined
 
 // Advertiser.ts calls systemBus() through dbus-native's default export, so a spy there catches every bus it opens
 function fakeSystemBus(): MessageBus {
   const connection = Object.assign(new EventEmitter(), {
     stream: {
-      destroy: vi.fn(),
+      destroy: mock.fn(),
     },
   })
   process.nextTick(() => connection.emit('connect'))
 
   const bus = {
     connection,
-    invoke: vi.fn(async (msg: any) => invokeHandler(msg)),
+    invoke: mock.fn(async (msg: any) => invokeHandler(msg)),
   }
   buses.push(bus)
   return bus as unknown as MessageBus
@@ -49,27 +46,27 @@ function dbusError(dbusName: string, message: string): DBusError {
 describe('CiaoAdvertiser', () => {
   describe('ff and sf', () => {
     it('should correctly format pairing feature flags', () => {
-      expect(CiaoAdvertiser.ff()).toEqual(0)
-      expect(CiaoAdvertiser.ff(PairingFeatureFlag.SUPPORTS_HARDWARE_AUTHENTICATION)).toEqual(1)
-      expect(CiaoAdvertiser.ff(PairingFeatureFlag.SUPPORTS_SOFTWARE_AUTHENTICATION)).toEqual(2)
-      expect(CiaoAdvertiser.ff(
+      assert.deepEqual(CiaoAdvertiser.ff(), 0)
+      assert.deepEqual(CiaoAdvertiser.ff(PairingFeatureFlag.SUPPORTS_HARDWARE_AUTHENTICATION), 1)
+      assert.deepEqual(CiaoAdvertiser.ff(PairingFeatureFlag.SUPPORTS_SOFTWARE_AUTHENTICATION), 2)
+      assert.deepEqual(CiaoAdvertiser.ff(
         PairingFeatureFlag.SUPPORTS_HARDWARE_AUTHENTICATION,
         PairingFeatureFlag.SUPPORTS_SOFTWARE_AUTHENTICATION,
-      )).toEqual(3)
+      ), 3)
     })
 
     it('should correctly format status flags', () => {
-      expect(CiaoAdvertiser.sf()).toEqual(0)
+      assert.deepEqual(CiaoAdvertiser.sf(), 0)
 
-      expect(CiaoAdvertiser.sf(StatusFlag.NOT_PAIRED)).toEqual(1)
-      expect(CiaoAdvertiser.sf(StatusFlag.NOT_JOINED_WIFI)).toEqual(2)
-      expect(CiaoAdvertiser.sf(StatusFlag.PROBLEM_DETECTED)).toEqual(4)
+      assert.deepEqual(CiaoAdvertiser.sf(StatusFlag.NOT_PAIRED), 1)
+      assert.deepEqual(CiaoAdvertiser.sf(StatusFlag.NOT_JOINED_WIFI), 2)
+      assert.deepEqual(CiaoAdvertiser.sf(StatusFlag.PROBLEM_DETECTED), 4)
 
-      expect(CiaoAdvertiser.sf(StatusFlag.NOT_PAIRED, StatusFlag.NOT_JOINED_WIFI)).toEqual(3)
-      expect(CiaoAdvertiser.sf(StatusFlag.NOT_PAIRED, StatusFlag.PROBLEM_DETECTED)).toEqual(5)
-      expect(CiaoAdvertiser.sf(StatusFlag.NOT_JOINED_WIFI, StatusFlag.PROBLEM_DETECTED)).toEqual(6)
+      assert.deepEqual(CiaoAdvertiser.sf(StatusFlag.NOT_PAIRED, StatusFlag.NOT_JOINED_WIFI), 3)
+      assert.deepEqual(CiaoAdvertiser.sf(StatusFlag.NOT_PAIRED, StatusFlag.PROBLEM_DETECTED), 5)
+      assert.deepEqual(CiaoAdvertiser.sf(StatusFlag.NOT_JOINED_WIFI, StatusFlag.PROBLEM_DETECTED), 6)
 
-      expect(CiaoAdvertiser.sf(StatusFlag.NOT_PAIRED, StatusFlag.NOT_JOINED_WIFI, StatusFlag.PROBLEM_DETECTED)).toEqual(7)
+      assert.deepEqual(CiaoAdvertiser.sf(StatusFlag.NOT_PAIRED, StatusFlag.NOT_JOINED_WIFI, StatusFlag.PROBLEM_DETECTED), 7)
     })
   })
 })
@@ -89,15 +86,15 @@ describe('CiaoAdvertiser destroy', () => {
     const second = new CiaoAdvertiser(accessoryInfo('AA:BB:CC:DD:EE:02', 'Destroy Test Two'))
     const responder = (first as any).responder
     const service = (first as any).advertisedService
-    const destroyService = vi.spyOn(service, 'destroy')
+    const destroyService = mock.method(service, 'destroy')
 
     try {
-      expect((second as any).responder).toBe(responder) // the reason shutdown() alone is not enough
+      assert.equal((second as any).responder, responder) // the reason shutdown() alone is not enough
 
       await first.destroy()
 
-      expect(destroyService).toHaveBeenCalledTimes(1)
-      expect(service.destroyed).toBe(true)
+      assert.equal(destroyService.mock.callCount(), 1)
+      assert.equal(service.destroyed, true)
     } finally {
       await first.destroy()
       await second.destroy()
@@ -106,8 +103,8 @@ describe('CiaoAdvertiser destroy', () => {
 
   it('should only destroy the service once when destroy is called again', async () => {
     const advertiser = new CiaoAdvertiser(accessoryInfo('AA:BB:CC:DD:EE:03', 'Destroy Test Three'))
-    const destroyService = vi.spyOn((advertiser as any).advertisedService, 'destroy')
-    const shutdown = vi.spyOn((advertiser as any).responder, 'shutdown')
+    const destroyService = mock.method((advertiser as any).advertisedService, 'destroy')
+    const shutdown = mock.method((advertiser as any).responder, 'shutdown')
 
     await Promise.all([
       advertiser.destroy(),
@@ -115,28 +112,30 @@ describe('CiaoAdvertiser destroy', () => {
     ])
     await advertiser.destroy()
 
-    expect(destroyService).toHaveBeenCalledTimes(1)
-    expect(shutdown).toHaveBeenCalledTimes(1)
+    assert.equal(destroyService.mock.callCount(), 1)
+    assert.equal(shutdown.mock.callCount(), 1)
   })
 
   it('should release the shared responder when the destroy of its service rejects, and reject its own destroy with that failure', async () => {
     const advertiser = new CiaoAdvertiser(accessoryInfo('AA:BB:CC:DD:EE:04', 'Destroy Test Four'))
     const service = (advertiser as any).advertisedService
     const failure = new Error('The service could not send its goodbye.')
-    const destroyService = vi.spyOn(service, 'destroy').mockRejectedValue(failure)
-    const shutdown = vi.spyOn((advertiser as any).responder, 'shutdown')
+    const destroyService = mock.method(service, 'destroy', async () => {
+      throw failure
+    })
+    const shutdown = mock.method((advertiser as any).responder, 'shutdown')
 
     try {
-      await expect(advertiser.destroy()).rejects.toBe(failure)
+      await assert.rejects(advertiser.destroy(), (reason: unknown) => reason === failure)
 
-      expect(shutdown).toHaveBeenCalledTimes(1)
+      assert.equal(shutdown.mock.callCount(), 1)
 
-      await expect(advertiser.destroy()).rejects.toBe(failure)
+      await assert.rejects(advertiser.destroy(), (reason: unknown) => reason === failure)
 
-      expect(destroyService).toHaveBeenCalledTimes(1)
-      expect(shutdown).toHaveBeenCalledTimes(1)
+      assert.equal(destroyService.mock.callCount(), 1)
+      assert.equal(shutdown.mock.callCount(), 1)
     } finally {
-      destroyService.mockRestore()
+      destroyService.mock.restore()
       await service.destroy()
     }
   })
@@ -152,11 +151,11 @@ describe('BonjourHAPAdvertiser', () => {
   }
 
   it('should warn about a name with a dot, and only then', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     try {
       const plain = advertiser()
       await plain.startAdvertising()
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(warn.mock.callCount(), 0)
 
       const info = AccessoryInfo.create('AA:BB:CC:DD:EE:05')
       info.displayName = 'Bridge 1.2'
@@ -164,15 +163,15 @@ describe('BonjourHAPAdvertiser', () => {
       dotted.initPort(51826)
       await dotted.startAdvertising()
 
-      expect(warn).toHaveBeenCalledTimes(1)
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('[Bridge 1.2] The name contains a dot'))
+      assert.equal(warn.mock.callCount(), 1)
+      assert.ok(callArguments(warn).some(([line, ...rest]) => (typeof line === 'string') && line.includes('[Bridge 1.2] The name contains a dot') && (rest.length === 0)))
 
       // the ciao advertiser handles a dot itself, so it stays quiet
       const ciaoAdvertiser = new CiaoAdvertiser(info)
       await ciaoAdvertiser.destroy()
-      expect(warn).toHaveBeenCalledTimes(1)
+      assert.equal(warn.mock.callCount(), 1)
     } finally {
-      warn.mockRestore()
+      warn.mock.restore()
     }
   })
 
@@ -186,15 +185,20 @@ describe('BonjourHAPAdvertiser', () => {
     const second = (instance as any).advertisement
     await new Promise(resolve => setTimeout(resolve, 10)) // long enough for a late stop callback
 
-    expect(second).not.toBe(first)
-    expect(first.stop).toHaveBeenCalledTimes(1)
-    expect(first.destroy).toHaveBeenCalledTimes(1)
-    expect(second.stop).not.toHaveBeenCalled()
-    expect(second.destroy).not.toHaveBeenCalled()
-    expect(bonjour.destroy).not.toHaveBeenCalled()
-    expect((instance as any).advertisement).toBe(second)
-    // the old advertisement was stopped before the new one was published
-    expect(first.stop.mock.invocationCallOrder[0]).toBeLessThan(bonjour.publish.mock.invocationCallOrder[1])
+    assert.notEqual(second, first)
+    assert.equal(first.stop.mock.callCount(), 1)
+    assert.equal(first.destroy.mock.callCount(), 1)
+    assert.equal(second.stop.mock.callCount(), 0)
+    assert.equal(second.destroy.mock.callCount(), 0)
+    assert.equal(bonjour.destroy.mock.callCount(), 0)
+    assert.equal((instance as any).advertisement, second)
+    // the first advertisement's goodbye was out before the second was published
+    assert.deepEqual(bonjour.calls, [
+      'publish',
+      'stop',
+      'stopped',
+      'publish',
+    ])
   })
 
   it('should resolve destroy only after the goodbye was sent', async () => {
@@ -204,23 +208,24 @@ describe('BonjourHAPAdvertiser', () => {
     const advertisement = (instance as any).advertisement
 
     const destroyed = instance.destroy()
-    expect(destroyed).toBeInstanceOf(Promise)
-    expect(bonjour.destroy).not.toHaveBeenCalled() // the goodbye is still on its way
+    assert.ok(destroyed instanceof Promise)
+    // the goodbye is still on its way
+    assert.equal(bonjour.destroy.mock.callCount(), 0)
 
     await destroyed
-    expect(advertisement.stop).toHaveBeenCalledTimes(1)
-    expect(advertisement.destroy).toHaveBeenCalledTimes(1)
-    expect(bonjour.destroy).toHaveBeenCalledTimes(1)
+    assert.equal(advertisement.stop.mock.callCount(), 1)
+    assert.equal(advertisement.destroy.mock.callCount(), 1)
+    assert.equal(bonjour.destroy.mock.callCount(), 1)
 
     await instance.destroy()
-    expect(bonjour.destroy).toHaveBeenCalledTimes(1)
+    assert.equal(bonjour.destroy.mock.callCount(), 1)
   })
 
   it('should refuse to advertise once it was destroyed', async () => {
     const instance = advertiser()
     await instance.destroy()
 
-    expect(() => instance.startAdvertising()).toThrow('destroyed bonjour instance')
+    assert.throws(() => instance.startAdvertising(), (error: Error) => error.message.includes('destroyed bonjour instance'))
   })
 })
 
@@ -228,8 +233,8 @@ describe('DBusInvokeError', () => {
   it('should take the D-Bus error name from a dbus-native DBusError', () => {
     const error = new DBusInvokeError(dbusError('org.freedesktop.DBus.Error.AccessDenied', 'Access denied'))
 
-    expect(error.errorName).toEqual('org.freedesktop.DBus.Error.AccessDenied')
-    expect(error.message).toEqual('Access denied')
+    assert.deepEqual(error.errorName, 'org.freedesktop.DBus.Error.AccessDenied')
+    assert.deepEqual(error.message, 'Access denied')
   })
 })
 
@@ -237,58 +242,58 @@ describe('D-Bus advertisers', () => {
   beforeEach(() => {
     buses.length = 0
     invokeHandler = () => undefined
-    vi.spyOn(dbus, 'systemBus').mockImplementation(fakeSystemBus)
+    mock.method(dbus, 'systemBus', fakeSystemBus)
   })
 
   afterEach(() => {
-    vi.restoreAllMocks()
+    mock.reset()
   })
 
   it('should listen for handlerError on every system bus it opens', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     try {
-      expect(new AvahiAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF'))).toBeInstanceOf(AvahiAdvertiser)
-      expect(new ResolvedAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF'))).toBeInstanceOf(ResolvedAdvertiser)
+      assert.ok(new AvahiAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF')) instanceof AvahiAdvertiser)
+      assert.ok(new ResolvedAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF')) instanceof ResolvedAdvertiser)
 
-      expect(buses).toHaveLength(2)
+      assert.equal(buses.length, 2)
       for (const bus of buses) {
-        expect(bus.connection.listenerCount('handlerError')).toEqual(1)
+        assert.deepEqual(bus.connection.listenerCount('handlerError'), 1)
         bus.connection.emit('handlerError', new Error('Rejected send message'))
       }
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Rejected send message'))
+      assert.ok(callArguments(warn).some(([line, ...rest]) => (typeof line === 'string') && line.includes('Rejected send message') && (rest.length === 0)))
     } finally {
-      warn.mockRestore()
+      warn.mock.restore()
     }
   })
 
   it('should warn about a connection error on every system bus it opens instead of crashing', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     try {
-      expect(new AvahiAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF'))).toBeInstanceOf(AvahiAdvertiser)
-      expect(new ResolvedAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF'))).toBeInstanceOf(ResolvedAdvertiser)
+      assert.ok(new AvahiAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF')) instanceof AvahiAdvertiser)
+      assert.ok(new ResolvedAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF')) instanceof ResolvedAdvertiser)
       await new Promise(resolve => process.nextTick(resolve)) // the fake buses connect on the next tick
 
-      expect(buses).toHaveLength(2)
+      assert.equal(buses.length, 2)
       for (const bus of buses) {
-        expect(() => bus.connection.emit('error', new Error('read ECONNRESET'))).not.toThrow()
+        assert.doesNotThrow(() => bus.connection.emit('error', new Error('read ECONNRESET')))
       }
-      expect(warn).toHaveBeenCalledTimes(2)
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('read ECONNRESET'))
+      assert.equal(warn.mock.callCount(), 2)
+      assert.ok(callArguments(warn).some(([line, ...rest]) => (typeof line === 'string') && line.includes('read ECONNRESET') && (rest.length === 0)))
     } finally {
-      warn.mockRestore()
+      warn.mock.restore()
     }
   })
 
   it('should not warn when the system bus cannot be reached while checking availability', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
     try {
       const available = AvahiAdvertiser.isAvailable()
       // fails before the fake bus connects on the next tick
       buses[0].connection.emit('error', new Error('connect ENOENT /var/run/dbus/system_bus_socket'))
-      await expect(available).resolves.toBe(false)
-      expect(warn).not.toHaveBeenCalled()
+      assert.equal(await available, false)
+      assert.equal(warn.mock.callCount(), 0)
     } finally {
-      warn.mockRestore()
+      warn.mock.restore()
     }
   })
 
@@ -296,16 +301,16 @@ describe('D-Bus advertisers', () => {
     invokeHandler = msg => msg.member === 'Get'
       ? 'yes'
       : undefined
-    await expect(ResolvedAdvertiser.isAvailable()).resolves.toBe(true)
+    assert.equal(await ResolvedAdvertiser.isAvailable(), true)
 
     invokeHandler = msg => msg.member === 'Get'
       ? 'no'
       : undefined
-    await expect(ResolvedAdvertiser.isAvailable()).resolves.toBe(false)
+    assert.equal(await ResolvedAdvertiser.isAvailable(), false)
   })
 
   it('should log a failed systemd-resolved update instead of rejecting', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     try {
       invokeHandler = () => '/org/freedesktop/resolve1/dnssd/1'
       const advertiser = new ResolvedAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF'))
@@ -317,11 +322,12 @@ describe('D-Bus advertisers', () => {
         throw dbusError('org.freedesktop.DBus.Error.ServiceUnknown', 'The name is not activatable')
       }
 
-      await expect(advertiser.updateAdvertisement()).resolves.toBeUndefined()
-      expect(error).toHaveBeenCalledWith(expect.stringContaining('Failed to update systemd-resolved advertisement'))
-      expect(error).toHaveBeenCalledWith(expect.stringContaining('The name is not activatable'))
+      assert.equal(await advertiser.updateAdvertisement(), undefined)
+      assert.ok(callArguments(error).some(([line, ...rest]) => (typeof line === 'string')
+        && line.includes('Failed to update systemd-resolved advertisement') && (rest.length === 0)))
+      assert.ok(callArguments(error).some(([line, ...rest]) => (typeof line === 'string') && line.includes('The name is not activatable') && (rest.length === 0)))
     } finally {
-      error.mockRestore()
+      error.mock.restore()
     }
   })
 
@@ -332,7 +338,7 @@ describe('D-Bus advertisers', () => {
     beforeEach(() => {
       calls = []
       groups = 0
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined) // the fake bus has no StateChanged signal
+      mock.method(console, 'warn', () => undefined) // the fake bus has no StateChanged signal
     })
 
     function avahi(failAddService = false): AvahiAdvertiser {
@@ -359,7 +365,7 @@ describe('D-Bus advertisers', () => {
       ;(advertiser as any).handleStateChangedEvent(2) // AvahiServerState.RUNNING
       await new Promise(resolve => setTimeout(resolve, 5))
 
-      expect(calls).toEqual([
+      assert.deepEqual(calls, [
         'new /group1',
         'AddService /group1',
         'Commit /group1',
@@ -368,20 +374,20 @@ describe('D-Bus advertisers', () => {
         'AddService /group2',
         'Commit /group2',
       ])
-      expect((advertiser as any).path).toEqual('/group2')
+      assert.deepEqual((advertiser as any).path, '/group2')
     })
 
     it('should not keep an entry group the service could not be added to', async () => {
       const advertiser = avahi(true)
 
-      await expect(advertiser.startAdvertising()).rejects.toThrow('Local name collision')
+      await assert.rejects(advertiser.startAdvertising(), (error: Error) => error.message.includes('Local name collision'))
 
-      expect(calls).toEqual(['new /group1', 'AddService /group1', 'Free /group1'])
-      expect((advertiser as any).path).toBeUndefined()
+      assert.deepEqual(calls, ['new /group1', 'AddService /group1', 'Free /group1'])
+      assert.equal((advertiser as any).path, undefined)
 
       // a later txt update has no group to go to, so it does not touch the bus
       await advertiser.updateAdvertisement()
-      expect(calls).toHaveLength(3)
+      assert.equal(calls.length, 3)
     })
   })
 
@@ -411,7 +417,7 @@ describe('D-Bus advertisers', () => {
     await Promise.all([started, ...updates, destroyed])
 
     // every service that was registered is unregistered again before the next one, and at the end
-    expect(calls).toEqual([
+    assert.deepEqual(calls, [
       'register p1',
       'unregister p1',
       'register p2',
@@ -428,9 +434,9 @@ describe('D-Bus advertisers', () => {
     advertiser.initPort(51826)
     await advertiser.startAdvertising()
 
-    const body = buses[0].invoke.mock.calls[0][0].body
-    expect(body[0]).toEqual('AA_BB_CC_DD_EE_FF') // the id has to be a valid file name
-    expect(body[1]).toEqual('TV/AVR 50%% Light') // "%" starts a specifier in the name template
+    const body = buses[0].invoke.mock.calls[0].arguments[0].body
+    assert.deepEqual(body[0], 'AA_BB_CC_DD_EE_FF') // the id has to be a valid file name
+    assert.deepEqual(body[1], 'TV/AVR 50%% Light') // "%" starts a specifier in the name template
   })
 
   it('should point at the mDNS wiki when systemd-resolved refuses permission', async () => {
@@ -440,6 +446,6 @@ describe('D-Bus advertisers', () => {
     const advertiser = new ResolvedAdvertiser(AccessoryInfo.create('AA:BB:CC:DD:EE:FF'))
     advertiser.initPort(51826)
 
-    await expect(advertiser.startAdvertising()).rejects.toThrow('Permissions issue')
+    await assert.rejects(advertiser.startAdvertising(), (error: Error) => error.message.includes('Permissions issue'))
   })
 })

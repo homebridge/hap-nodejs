@@ -29,6 +29,9 @@ import { generatorSpans } from './generator-spans.js'
 
 import './CharacteristicDefinitions.js'
 
+// The folder of the sources the generator writes the definitions into. The generator runs from the compiled suite's folder, which stands beside src.
+const DEFINITIONS = path.resolve(import.meta.dirname, '../../../src/lib/definitions')
+
 const USAGE = `Usage: npm run generate-definitions -- -s <path> [-m <path>] [-f]
 
   -s, --simulator <path>  The path to the HomeKit Accessory Simulator app. Required.
@@ -677,12 +680,12 @@ for (const generated of Object.values(generatedServices)
 
 // Every generated file renders before the first is written: a throw while rendering any file leaves each one as it was.
 const outputs = new Map<string, string>()
-  .set(path.join(import.meta.dirname, 'CharacteristicDefinitions.ts'), characteristicOutput)
+  .set(path.join(DEFINITIONS, 'CharacteristicDefinitions.ts'), characteristicOutput)
   .set(classFile('Characteristic'), rewriteProperties('Characteristic', staticProperties(generatedCharacteristics)))
-  .set(path.resolve(import.meta.dirname, './CharacteristicDefinitions.spec.ts'), renderCharacteristicTestFile())
-  .set(path.join(import.meta.dirname, 'ServiceDefinitions.ts'), serviceOutput)
+  .set(path.resolve(DEFINITIONS, './CharacteristicDefinitions.spec.ts'), renderCharacteristicTestFile())
+  .set(path.join(DEFINITIONS, 'ServiceDefinitions.ts'), serviceOutput)
   .set(classFile('Service'), rewriteProperties('Service', staticProperties(generatedServices)))
-  .set(path.resolve(import.meta.dirname, './ServiceDefinitions.spec.ts'), renderServicesTestFile())
+  .set(path.resolve(DEFINITIONS, './ServiceDefinitions.spec.ts'), renderServicesTestFile())
 for (const [filePath, content] of outputs) {
   fs.writeFileSync(filePath, content, { encoding: 'utf8' })
 }
@@ -785,7 +788,7 @@ function arrayLiteral(items: string[], indent: string): string {
 }
 
 function checkWrittenVersion(filePath: string, parsingVersion: number): boolean {
-  filePath = path.resolve(import.meta.dirname, filePath)
+  filePath = path.resolve(DEFINITIONS, filePath)
 
   const content = fs.readFileSync(filePath, { encoding: 'utf8' }).split('\n', 3)
   const v = content[1]
@@ -935,7 +938,7 @@ function staticProperties(records: Record<string, GeneratedCharacteristic | Gene
 }
 
 function classFile(className: string): string {
-  return path.resolve(import.meta.dirname, `../${className}.ts`)
+  return path.resolve(DEFINITIONS, `../${className}.ts`)
 }
 
 function rewriteProperties(className: string, properties: [key: string, value: GeneratedCharacteristic | GeneratedService][]): string {
@@ -999,7 +1002,8 @@ function renderCharacteristicTestFile(): string {
 
   let testOutput = ''
   testOutput += '// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n'
-  testOutput += 'import { describe, expect, it } from \'vitest\'\n\n'
+  testOutput += 'import assert from \'node:assert/strict\'\n'
+  testOutput += 'import { describe, it } from \'node:test\'\n\n'
   testOutput += 'import { Characteristic } from \'../Characteristic.js\'\n\n'
   testOutput += 'import \'./index.js\'\n\n'
   testOutput += 'describe(\'CharacteristicDefinitions\', () => {'
@@ -1010,10 +1014,10 @@ function renderCharacteristicTestFile(): string {
 
     // first test is just calling the constructor
     testOutput += '    it(\'should be able to construct\', () => {\n'
-    testOutput += `      expect(() => new Characteristic.${generated.className}()).not.toThrow()\n`
+    testOutput += `      assert.doesNotThrow(() => new Characteristic.${generated.className}())\n`
     if (generated.deprecatedClassName) {
       testOutput += '      // noinspection JSDeprecatedSymbols\n'
-      testOutput += `      expect(() => new Characteristic.${generated.deprecatedClassName}()).not.toThrow()\n`
+      testOutput += `      assert.doesNotThrow(() => new Characteristic.${generated.deprecatedClassName}())\n`
     }
     testOutput += '    })\n'
 
@@ -1029,7 +1033,8 @@ function renderServicesTestFile(): string {
 
   let testOutput = ''
   testOutput += '// THIS FILE IS AUTO-GENERATED - DO NOT MODIFY\n'
-  testOutput += 'import { describe, expect, it } from \'vitest\'\n\n'
+  testOutput += 'import assert from \'node:assert/strict\'\n'
+  testOutput += 'import { describe, it } from \'node:test\'\n\n'
   testOutput += 'import { Characteristic } from \'../Characteristic.js\'\n'
   testOutput += 'import { Service } from \'../Service.js\'\n\n'
   testOutput += 'import \'./index.js\'\n\n'
@@ -1046,23 +1051,23 @@ function renderServicesTestFile(): string {
     testOutput += `      const service1 = new Service.${generated.className}('test name')\n`
     testOutput += `      const service2 = new Service.${generated.className}('test name', 'test sub type')\n\n`
 
-    testOutput += '      expect(service0.displayName).toBe(\'\')\n'
-    testOutput += `      expect(service0.testCharacteristic(Characteristic.Name)).toBe(${generated.requiredCharacteristics.includes('name')})\n`
-    testOutput += '      expect(service0.subtype).toBeUndefined()\n\n'
+    testOutput += '      assert.equal(service0.displayName, \'\')\n'
+    testOutput += `      assert.equal(service0.testCharacteristic(Characteristic.Name), ${generated.requiredCharacteristics.includes('name')})\n`
+    testOutput += '      assert.equal(service0.subtype, undefined)\n\n'
 
-    testOutput += '      expect(service1.displayName).toBe(\'test name\')\n'
-    testOutput += '      expect(service1.testCharacteristic(Characteristic.Name)).toBe(true)\n'
-    testOutput += '      expect(service1.getCharacteristic(Characteristic.Name).value).toBe(\'test name\')\n'
-    testOutput += '      expect(service1.subtype).toBeUndefined()\n\n'
+    testOutput += '      assert.equal(service1.displayName, \'test name\')\n'
+    testOutput += '      assert.equal(service1.testCharacteristic(Characteristic.Name), true)\n'
+    testOutput += '      assert.equal(service1.getCharacteristic(Characteristic.Name).value, \'test name\')\n'
+    testOutput += '      assert.equal(service1.subtype, undefined)\n\n'
 
-    testOutput += '      expect(service2.displayName).toBe(\'test name\')\n'
-    testOutput += '      expect(service2.testCharacteristic(Characteristic.Name)).toBe(true)\n'
-    testOutput += '      expect(service2.getCharacteristic(Characteristic.Name).value).toBe(\'test name\')\n'
-    testOutput += '      expect(service2.subtype).toBe(\'test sub type\')\n'
+    testOutput += '      assert.equal(service2.displayName, \'test name\')\n'
+    testOutput += '      assert.equal(service2.testCharacteristic(Characteristic.Name), true)\n'
+    testOutput += '      assert.equal(service2.getCharacteristic(Characteristic.Name).value, \'test name\')\n'
+    testOutput += '      assert.equal(service2.subtype, \'test sub type\')\n'
 
     if (generated.deprecatedClassName) {
       testOutput += '\n      // noinspection JSDeprecatedSymbols\n'
-      testOutput += `      expect(() => new Service.${generated.deprecatedClassName}()).not.toThrow()\n`
+      testOutput += `      assert.doesNotThrow(() => new Service.${generated.deprecatedClassName}())\n`
     }
 
     testOutput += '    })\n'

@@ -1,4 +1,4 @@
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { CharacteristicsWriteRequest } from '../../types.js'
 import type { CameraControllerLegacyOptions, CameraControllerOptions, CameraControllerServiceMap } from '../controller/index.js'
@@ -6,10 +6,11 @@ import type { CameraGlobalOperatingMode } from '../definitions/index.js'
 import type { HAPConnection } from '../util/eventedhttp.js'
 import type { OperatingModeState } from './OperatingModePolicy.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
+import { describe, it, mock } from 'node:test'
 
-import { describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   capabilitiesCameraOptions,
   createCameraControllerOptions,
@@ -89,9 +90,9 @@ describe('global operating mode', () => {
     const { map } = configured(withCapabilities())
     const global = globalOf(map)
 
-    expect(global.getCharacteristic(Characteristic.HomeKitCameraActive).value).toBe(Characteristic.HomeKitCameraActive.ON)
-    expect(global.getCharacteristic(Characteristic.StreamingEnabled).value).toBe(true)
-    expect(global.getCharacteristic(Characteristic.CameraOperatingModeIndicator).value).toBe(Characteristic.CameraOperatingModeIndicator.ENABLE)
+    assert.equal(global.getCharacteristic(Characteristic.HomeKitCameraActive).value, Characteristic.HomeKitCameraActive.ON)
+    assert.equal(global.getCharacteristic(Characteristic.StreamingEnabled).value, true)
+    assert.equal(global.getCharacteristic(Characteristic.CameraOperatingModeIndicator).value, Characteristic.CameraOperatingModeIndicator.ENABLE)
   })
 
   it('marks the camera state and the status light admin-only on both services and leaves night vision unmarked', () => {
@@ -99,22 +100,22 @@ describe('global operating mode', () => {
     const global = globalOf(map)
     const legacyIndicator = camera.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.CameraOperatingModeIndicator)
 
-    expect(global.getCharacteristic(Characteristic.HomeKitCameraActive).props.adminOnlyAccess).toEqual([Access.WRITE])
-    expect(global.getCharacteristic(Characteristic.CameraOperatingModeIndicator).props.adminOnlyAccess).toEqual([Access.WRITE])
-    expect(global.getCharacteristic(Characteristic.StreamingEnabled).props.adminOnlyAccess).toEqual([Access.WRITE])
-    expect(global.getCharacteristic(Characteristic.NightVision).props.adminOnlyAccess).toBeUndefined()
-    expect(legacyIndicator.props.adminOnlyAccess).toEqual([Access.WRITE])
+    assert.deepEqual(global.getCharacteristic(Characteristic.HomeKitCameraActive).props.adminOnlyAccess, [Access.WRITE])
+    assert.deepEqual(global.getCharacteristic(Characteristic.CameraOperatingModeIndicator).props.adminOnlyAccess, [Access.WRITE])
+    assert.deepEqual(global.getCharacteristic(Characteristic.StreamingEnabled).props.adminOnlyAccess, [Access.WRITE])
+    assert.equal(global.getCharacteristic(Characteristic.NightVision).props.adminOnlyAccess, undefined)
+    assert.deepEqual(legacyIndicator.props.adminOnlyAccess, [Access.WRITE])
   })
 
   it('marks the legacy operating-mode fields and recording audio admin-only on a recording camera', () => {
     const { camera } = configured(legacyOptions())
     const { operatingModeService, recordingManagementService } = camera.recordingManagement!
 
-    expect(operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).props.adminOnlyAccess).toEqual([Access.WRITE])
-    expect(operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).props.adminOnlyAccess).toEqual([Access.WRITE])
-    expect(operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).props.adminOnlyAccess).toEqual([Access.WRITE])
-    expect(recordingManagementService.getCharacteristic(Characteristic.Active).props.adminOnlyAccess).toEqual([Access.WRITE])
-    expect(recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).props.adminOnlyAccess).toEqual([Access.WRITE])
+    assert.deepEqual(operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).props.adminOnlyAccess, [Access.WRITE])
+    assert.deepEqual(operatingModeService.getCharacteristic(Characteristic.EventSnapshotsActive).props.adminOnlyAccess, [Access.WRITE])
+    assert.deepEqual(operatingModeService.getCharacteristic(Characteristic.PeriodicSnapshotsActive).props.adminOnlyAccess, [Access.WRITE])
+    assert.deepEqual(recordingManagementService.getCharacteristic(Characteristic.Active).props.adminOnlyAccess, [Access.WRITE])
+    assert.deepEqual(recordingManagementService.getCharacteristic(Characteristic.RecordingAudioActive).props.adminOnlyAccess, [Access.WRITE])
   })
 
   it('adopts a saved service with its cached values and reports no change', () => {
@@ -123,27 +124,27 @@ describe('global operating mode', () => {
     global.getCharacteristic(Characteristic.StreamingEnabled).value = false
     global.getCharacteristic(Characteristic.CameraOperatingModeIndicator).value = Characteristic.CameraOperatingModeIndicator.DISABLE
     const camera = new CameraController(withCapabilities())
-    const changes = vi.fn()
-    const saves = vi.fn()
+    const changes = mock.fn()
+    const saves = mock.fn()
     camera.on(CameraControllerEvents.OPERATING_MODE_CHANGED, changes)
     camera.setupStateChangeDelegate(saves)
 
-    expect(camera.initWithServices(saved)).toBeUndefined()
+    assert.equal(camera.initWithServices(saved), undefined)
 
     camera.configureServices()
 
-    expect(globalOf(saved)).toBe(global)
-    expect(camera.serialize()!.operatingMode).toMatchObject({
+    assert.equal(globalOf(saved), global)
+    assert.partialDeepStrictEqual(camera.serialize()!.operatingMode, {
       globalStreamingEnabled: false,
       operatingModeIndicator: false,
     })
-    expect(changes).not.toHaveBeenCalled()
-    expect(saves).not.toHaveBeenCalled()
+    assert.equal(changes.mock.callCount(), 0)
+    assert.equal(saves.mock.callCount(), 0)
   })
 
   it('constructs the global service under its prefixed key only for a camera with the capabilities block', () => {
-    expect(capabilityKeys(configured(withCapabilities()).map)).toContain(GLOBAL_OPERATING_MODE)
-    expect(capabilityKeys(configured(legacyOptions()).map)).toEqual([])
+    assert.ok(capabilityKeys(configured(withCapabilities()).map).includes(GLOBAL_OPERATING_MODE))
+    assert.deepEqual(capabilityKeys(configured(legacyOptions()).map), [])
   })
 
   it('deletes every prefixed key but Camera Capabilities\' a camera without the block restores, keeps every other key and reports the change', () => {
@@ -153,9 +154,9 @@ describe('global operating mode', () => {
 
     const restored = new CameraController(legacyOptions()).initWithServices(saved)
 
-    expect(restored).toBeDefined()
-    expect(capabilityKeys(restored!)).toEqual(['cameraCapabilities:cameraCapabilities'])
-    expect(Object.keys(restored!)).toEqual(expect.arrayContaining(kept))
+    assert.notEqual(restored, undefined)
+    assert.deepEqual(capabilityKeys(restored!), ['cameraCapabilities:cameraCapabilities'])
+    assert.ok(kept.every(key => Object.keys(restored!).includes(key)))
   })
 
   it('reconciles the prefixed keys of a doorbell', () => {
@@ -164,19 +165,19 @@ describe('global operating mode', () => {
 
     const restored = new DoorbellController(legacyOptions()).initWithServices(saved)
 
-    expect(capabilityKeys(constructed)).toContain(GLOBAL_OPERATING_MODE)
-    expect(capabilityKeys(restored!)).toEqual(['cameraCapabilities:cameraCapabilities'])
+    assert.ok(capabilityKeys(constructed).includes(GLOBAL_OPERATING_MODE))
+    assert.deepEqual(capabilityKeys(restored!), ['cameraCapabilities:cameraCapabilities'])
   })
 
   it('emits one operating-mode change per write on either projection and none for the refresh', async () => {
     const { camera, map } = configured(withCapabilities())
-    const changes = vi.fn()
+    const changes = mock.fn()
     camera.on(CameraControllerEvents.OPERATING_MODE_CHANGED, changes)
 
     await camera.recordingManagement!.operatingModeService.getCharacteristic(Characteristic.HomeKitCameraActive).handleSetRequest(0, HUB)
     await globalOf(map).getCharacteristic(Characteristic.HomeKitCameraActive).handleSetRequest(1, HUB)
 
-    expect(changes.mock.calls).toEqual([
+    assert.deepEqual(callArguments(changes), [
       [
         { field: 'homeKitCameraActive', value: false, reason: 'write' },
       ],
@@ -198,9 +199,9 @@ describe('global operating mode', () => {
     camera.handleFactoryReset()
     camera.handleFactoryReset()
 
-    expect(global.getCharacteristic(Characteristic.HomeKitCameraActive).value).toBe(Characteristic.HomeKitCameraActive.ON)
-    expect(global.getCharacteristic(Characteristic.StreamingEnabled).value).toBe(true)
-    expect(global.getCharacteristic(Characteristic.CameraOperatingModeIndicator).value).toBe(Characteristic.CameraOperatingModeIndicator.ENABLE)
+    assert.equal(global.getCharacteristic(Characteristic.HomeKitCameraActive).value, Characteristic.HomeKitCameraActive.ON)
+    assert.equal(global.getCharacteristic(Characteristic.StreamingEnabled).value, true)
+    assert.equal(global.getCharacteristic(Characteristic.CameraOperatingModeIndicator).value, Characteristic.CameraOperatingModeIndicator.ENABLE)
   })
 
   it('builds a new global service over the new policy when a removed instance is configured again', () => {
@@ -216,8 +217,8 @@ describe('global operating mode', () => {
     global.updateCharacteristic(Characteristic.StreamingEnabled, false)
     removed.updateCharacteristic(Characteristic.StreamingEnabled, true)
 
-    expect(global).not.toBe(removed)
-    expect(camera.serialize()!.operatingMode!.globalStreamingEnabled).toBe(false)
+    assert.notEqual(global, removed)
+    assert.equal(camera.serialize()!.operatingMode!.globalStreamingEnabled, false)
   })
 
   it('serves a stream on a camera with neither recording nor the block after it restores a recording camera with the camera off', async () => {
@@ -227,9 +228,10 @@ describe('global operating mode', () => {
 
     camera.deserialize(recordingCamera.serialize()!)
 
-    await expect(camera.streamManagements[0].service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest('AAAA', HUB))
-      .rejects
-      .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+    await assert.rejects(
+      camera.streamManagements[0].service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest('AAAA', HUB),
+      (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST,
+    )
   })
 
   it('carries the global fields a recording camera without the block restores until a factory reset', async () => {
@@ -240,14 +242,15 @@ describe('global operating mode', () => {
       operatingMode: GLOBAL_SLICE,
     })
 
-    await expect(camera.streamManagements[0].service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest('AAAA', HUB))
-      .rejects
-      .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-    expect(camera.serialize()!.operatingMode).toEqual(GLOBAL_SLICE)
+    await assert.rejects(
+      camera.streamManagements[0].service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest('AAAA', HUB),
+      (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST,
+    )
+    assert.deepEqual(camera.serialize()!.operatingMode, GLOBAL_SLICE)
 
     camera.handleFactoryReset()
 
-    expect(camera.serialize()!.operatingMode).toEqual(PERSISTED_SLICE)
+    assert.deepEqual(camera.serialize()!.operatingMode, PERSISTED_SLICE)
   })
 
   it('carries a slice with the global fields untouched through a camera with neither recording nor the block, and no other slice', () => {
@@ -258,14 +261,14 @@ describe('global operating mode', () => {
       operatingMode: GLOBAL_SLICE,
     })
 
-    expect(camera.serialize()!.operatingMode).toEqual(GLOBAL_SLICE)
+    assert.deepEqual(camera.serialize()!.operatingMode, GLOBAL_SLICE)
 
     camera.deserialize({
       streamManagements: [],
       operatingMode: PERSISTED_SLICE,
     })
 
-    expect(camera.serialize()!.operatingMode).toBeUndefined()
+    assert.equal(camera.serialize()!.operatingMode, undefined)
   })
 
   it('hands the policy a timed write of Manually Disabled on the global service, one operating-mode change with the written value', async () => {
@@ -273,17 +276,22 @@ describe('global operating mode', () => {
 
     connection.timedWritePid = 1337
 
-    await expect(write({
+    assert.deepEqual(await write({
       characteristics: [
         { aid, iid, value: 1 },
       ],
       pid: 1337,
-    })).resolves.toEqual({
+    }), {
       characteristics: [
-        { aid, iid, status: HAPStatus.SUCCESS },
+        {
+          aid,
+          iid,
+          status: HAPStatus.SUCCESS,
+          value: undefined,
+        },
       ],
     })
-    expect(changes.mock.calls).toEqual([
+    assert.deepEqual(callArguments(changes), [
       [
         { field: 'manuallyDisabled', value: true, reason: 'write' },
       ],
@@ -293,16 +301,16 @@ describe('global operating mode', () => {
   it('answers a plain write of Manually Disabled on the global service with an invalid value, the policy hearing no change', async () => {
     const { aid, changes, iid, write } = manuallyDisabledCamera()
 
-    await expect(write({
+    assert.deepEqual(await write({
       characteristics: [
         { aid, iid, value: 1 },
       ],
-    })).resolves.toEqual({
+    }), {
       characteristics: [
         { aid, iid, status: HAPStatus.INVALID_VALUE_IN_REQUEST },
       ],
     })
-    expect(changes).not.toHaveBeenCalled()
+    assert.equal(changes.mock.callCount(), 0)
   })
 })
 
@@ -312,7 +320,7 @@ describe('global operating mode', () => {
  */
 function manuallyDisabledCamera(): {
   aid: number
-  changes: Mock
+  changes: Mock<(...args: any[]) => any>
   connection: HAPConnection
   iid: number
   write: (request: CharacteristicsWriteRequest) => Promise<unknown>
@@ -322,7 +330,7 @@ function manuallyDisabledCamera(): {
   const accessory = numberedAccessory(camera, cache)
   const characteristic = accessory.getService(Service.CameraGlobalOperatingMode)!.addCharacteristic(Characteristic.ManuallyDisabled)
   const connection = { username: ADMIN } as HAPConnection
-  const changes = vi.fn()
+  const changes = mock.fn()
   const pairings = AccessoryInfo.create(NUMBERED_USERNAME)
 
   pairings.addPairedClient(ADMIN, Buffer.alloc(32, 1), PermissionTypes.ADMIN)

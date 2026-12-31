@@ -1,8 +1,10 @@
+import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { afterEach, describe, it, mock } from 'node:test'
 import { inspect } from 'node:util'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
+import { onlyArgument } from '../../test-utils/onlyArgument.js'
 import { deferred, settle } from '../../test-utils/settle.js'
 import { callDelegate, callListeners, logDelegateRejection, renderThrown } from './promise-utils.js'
 
@@ -10,34 +12,38 @@ import { callDelegate, callListeners, logDelegateRejection, renderThrown } from 
 const FAILURE = 'ExampleDelegate failed to apply a change'
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('callDelegate', () => {
   it('logs an error the call throws in the calling turn, as the failure sentence and the error\'s stack', () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const thrown = new Error('The change could not be applied.')
 
     callDelegate(() => {
       throw thrown
     }, FAILURE)
 
-    expect(error).toHaveBeenCalledExactlyOnceWith(`${FAILURE}: ${thrown.stack}`)
+    assert.deepEqual(callArguments(error), [
+      [`${FAILURE}: ${thrown.stack}`],
+    ])
   })
 
   it('logs an error\'s own properties after its stack', () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const thrown = Object.assign(new Error('The change could not be applied.'), { code: 'E_APPLY' })
 
     callDelegate(() => {
       throw thrown
     }, FAILURE)
 
-    expect(error).toHaveBeenCalledExactlyOnceWith(`${FAILURE}: ${thrown.stack} {\n  code: 'E_APPLY'\n}`)
+    assert.deepEqual(callArguments(error), [
+      [`${FAILURE}: ${thrown.stack} {\n  code: 'E_APPLY'\n}`],
+    ])
   })
 
   it('logs a returned promise\'s rejection with a string once it rejects, as the failure sentence and the string', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const reason = 'The change could not be applied.'
     const held = deferred()
 
@@ -47,15 +53,17 @@ describe('callDelegate', () => {
     }, FAILURE)
     await settle()
 
-    expect(error).not.toHaveBeenCalled()
+    assert.equal(error.mock.callCount(), 0)
 
     held.resolve()
     await settle()
 
-    expect(error).toHaveBeenCalledExactlyOnceWith(`${FAILURE}: ${reason}`)
+    assert.deepEqual(callArguments(error), [
+      [`${FAILURE}: ${reason}`],
+    ])
   })
 
-  it.each([
+  for (const { kind, value } of [
     {
       kind: 'object with no prototype',
       value: Object.create(null) as object,
@@ -84,17 +92,21 @@ describe('callDelegate', () => {
         },
       },
     },
-  ])('logs a thrown $kind under the failure sentence without throwing itself', ({ value }) => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  ]) {
+    it(`logs a thrown ${kind} under the failure sentence without throwing itself`, () => {
+      const error = mock.method(console, 'error', () => undefined)
 
-    expect(() => callDelegate(() => {
-      throw value
-    }, FAILURE)).not.toThrow()
-    expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(`^${FAILURE}:`))
-  })
+      assert.doesNotThrow(() => callDelegate(() => {
+        throw value
+      }, FAILURE))
+
+      const line = onlyArgument(error)
+      assert.match(line, new RegExp(`^${FAILURE}:`))
+    })
+  }
 
   it('logs a constant text for a thrown value inspect cannot render, without throwing itself', () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
 
     // Inspect reads a set's size through the value itself once the set holds an entry, and this getter's throw escapes inspect with its custom hook off.
     class UnrenderableSet extends Set<number> {
@@ -103,15 +115,17 @@ describe('callDelegate', () => {
       }
     }
 
-    expect(() => callDelegate(() => {
+    assert.doesNotThrow(() => callDelegate(() => {
       throw new UnrenderableSet([1])
-    }, FAILURE)).not.toThrow()
-    expect(error).toHaveBeenCalledExactlyOnceWith(`${FAILURE}: a value that could not be rendered`)
+    }, FAILURE))
+    assert.deepEqual(callArguments(error), [
+      [`${FAILURE}: a value that could not be rendered`],
+    ])
   })
 
   it('reports a thrown value and a returned promise\'s rejection through the report it is handed, in place of the console line', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    const report = vi.fn<(failure: string, error: unknown) => void>()
+    const error = mock.method(console, 'error', () => undefined)
+    const report = mock.fn<(failure: string, error: unknown) => void>()
     const thrown = new Error('The change could not be applied.')
     const reason = 'The change was refused.'
 
@@ -123,17 +137,17 @@ describe('callDelegate', () => {
     }, FAILURE, report)
     await settle()
 
-    expect(report.mock.calls).toEqual([
+    assert.deepEqual(callArguments(report), [
       [FAILURE, thrown],
       [FAILURE, reason],
     ])
-    expect(error).not.toHaveBeenCalled()
+    assert.equal(error.mock.callCount(), 0)
   })
 })
 
 describe('callListeners', () => {
   it('calls every listener in turn and answers true for a synchronous throw and false for a rejection or none, as callDelegate answers', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const error = mock.method(console, 'error', () => undefined)
     const heard: string[] = []
     const throwing = new EventEmitter()
     const rejecting = new EventEmitter()
@@ -148,13 +162,13 @@ describe('callListeners', () => {
       throw new Error('The listener rejected.')
     })
 
-    expect([
+    assert.deepEqual([
       callListeners(throwing, 'change', [1], FAILURE),
       callListeners(throwing, 'change', [2], FAILURE),
       callListeners(rejecting, 'change', [], FAILURE),
       callListeners(new EventEmitter(), 'change', [], FAILURE),
-    ]).toEqual([true, true, false, false])
-    expect(heard).toEqual([
+    ], [true, true, false, false])
+    assert.deepEqual(heard, [
       'first 1',
       'throwing',
       'once 1',
@@ -162,7 +176,7 @@ describe('callListeners', () => {
       'throwing',
     ])
 
-    expect([
+    assert.deepEqual([
       callDelegate(() => {
         throw new Error('The change could not be applied.')
       }, FAILURE),
@@ -170,10 +184,10 @@ describe('callListeners', () => {
         throw new Error('The change was refused.')
       }, FAILURE),
       callDelegate(() => undefined, FAILURE),
-    ]).toEqual([true, false, false])
+    ], [true, false, false])
     await settle()
 
-    expect(error.mock.calls.map(([line]) => String(line).split('\n')[0])).toEqual([
+    assert.deepEqual(callArguments(error).map(([line]) => String(line).split('\n')[0]), [
       `${FAILURE}: Error: The listener failed.`,
       `${FAILURE}: Error: The listener failed.`,
       `${FAILURE}: Error: The change could not be applied.`,
@@ -185,8 +199,8 @@ describe('callListeners', () => {
 
 describe('logDelegateRejection', () => {
   it('reports a rejection through the report it is handed, in place of the console line, and none that settles while its signal reads aborted', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    const report = vi.fn<(failure: string, error: unknown) => void>()
+    const error = mock.method(console, 'error', () => undefined)
+    const report = mock.fn<(failure: string, error: unknown) => void>()
     const controller = new AbortController()
     const reason = new Error('The change was refused.')
     const held = deferred()
@@ -197,8 +211,10 @@ describe('logDelegateRejection', () => {
     held.reject(new Error('The change was cut.'))
     await settle()
 
-    expect(report).toHaveBeenCalledExactlyOnceWith(FAILURE, reason)
-    expect(error).not.toHaveBeenCalled()
+    assert.deepEqual(callArguments(report), [
+      [FAILURE, reason],
+    ])
+    assert.equal(error.mock.callCount(), 0)
   })
 })
 
@@ -219,12 +235,12 @@ describe('renderThrown', () => {
       }
     }
 
-    expect([
+    assert.deepEqual([
       renderThrown('The change could not be applied.'),
       renderThrown(thrown),
       renderThrown(unconvertible),
       renderThrown(new UnrenderableSet([1])),
-    ]).toEqual([
+    ], [
       'The change could not be applied.',
       `${thrown.stack} {\n  code: 'E_APPLY'\n}`,
       '{ toString: [Function: toString] }',

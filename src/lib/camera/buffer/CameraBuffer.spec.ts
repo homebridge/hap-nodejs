@@ -3,10 +3,11 @@ import type { CameraReporter } from '../diagnostics/CameraReporter.js'
 import type { StreamTierMedium } from '../StreamingOptions.js'
 import type { BufferedSample } from './CameraBuffer.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../../test-utils/callArguments.js'
 import {
   prft,
   sampleFragment,
@@ -220,7 +221,7 @@ function hearing(buffer: TierBuffer): string[] {
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
+  mock.reset()
 })
 
 describe('cameraBuffer', () => {
@@ -241,11 +242,11 @@ describe('cameraBuffer', () => {
           })
         }
 
-        expect({
+        assert.deepEqual({
           span,
           pictures: times(buffer, 'video'),
           sound: times(buffer, 'audio'),
-        }).toEqual({
+        }, {
           span,
           pictures: halves(from, 6),
           sound: halves(from, 6),
@@ -277,7 +278,7 @@ describe('cameraBuffer', () => {
       write(soundFirst(1), 1000)
       at(1.5, { sound: true })
 
-      expect(delivered(buffer)).toEqual([
+      assert.deepEqual(delivered(buffer), [
         'audio 1',
         'video 1',
         'video 1.5',
@@ -287,7 +288,7 @@ describe('cameraBuffer', () => {
       // The head moves to a later keyframe whose fragment delivers its sound first.
       write(soundFirst(2), 2000)
 
-      expect(delivered(buffer)).toEqual(['audio 2', 'video 2'])
+      assert.deepEqual(delivered(buffer), ['audio 2', 'video 2'])
     })
 
     it('takes a sample\'s duration from its track\'s next decode time once that arrives, whatever the stream states, its run\'s newest keeping its stated '
@@ -299,16 +300,16 @@ describe('cameraBuffer', () => {
       // A run's first sample that states none has no sample before it to take a duration from.
       at(0, { keyframe: true, untimed: true })
 
-      expect(durations(buffer.samples)).toEqual([undefined])
+      assert.deepEqual(durations(buffer.samples), [undefined])
 
       // The newest stating 0, and then none, takes the duration of the sample before it.
       at(0.5, { duration: 0 })
 
-      expect(durations(buffer.samples)).toEqual(ticks(0.5, 0.5))
+      assert.deepEqual(durations(buffer.samples), ticks(0.5, 0.5))
 
       at(1.25, { untimed: true })
 
-      expect(durations(buffer.samples)).toEqual(ticks(0.5, 0.75, 0.75))
+      assert.deepEqual(durations(buffer.samples), ticks(0.5, 0.75, 0.75))
 
       // Each picture from here states its frame's duration, which stands while it is the newest and gives way to the next decode time.
       at(1.5)
@@ -316,7 +317,7 @@ describe('cameraBuffer', () => {
 
       const run = [...buffer.samples]
 
-      expect(durations(run)).toEqual([
+      assert.deepEqual(durations(run), [
         ...ticks(0.5, 0.75, 0.25, 0.5),
         3000,
       ])
@@ -325,17 +326,17 @@ describe('cameraBuffer', () => {
       at(3, { keyframe: true })
 
       // The run's newest keeps its stated duration at the run's end, and the next run starts on its own.
-      expect(durations(run)).toEqual([
+      assert.deepEqual(durations(run), [
         ...ticks(0.5, 0.75, 0.25, 0.5),
         3000,
       ])
-      expect(durations(buffer.samples)).toEqual([3000])
+      assert.deepEqual(durations(buffer.samples), [3000])
     })
   })
 
   describe('the ceilings', () => {
     it('answers how far back a buffer may reach as its span and the keyframe allowance, over a span of nothing and a prebuffer', () => {
-      expect([0, 5000].map(span => longestReach(span))).toEqual([10000, 15000])
+      assert.deepEqual([0, 5000].map(span => longestReach(span)), [10000, 15000])
     })
 
     it('drops to its next keyframe once it reaches back past its span and the keyframe allowance, telling its places once an episode, and holds nothing '
@@ -348,8 +349,8 @@ describe('cameraBuffer', () => {
         })
       }
 
-      expect(times(buffer, 'video')).toEqual([12, 13, 14, 15, 16])
-      expect(trims).toEqual([
+      assert.deepEqual(times(buffer, 'video'), [12, 13, 14, 15, 16])
+      assert.deepEqual(trims, [
         `The camera buffer of the video tier 1 of the video sensor "${SENSOR_UUID}" reached back more than its prebuffer and the 10-second keyframe `
         + 'allowance between the stream\'s keyframes: it dropped its oldest samples up to a later keyframe, or every sample without one, and holds less '
         + 'than its prebuffer.',
@@ -360,8 +361,8 @@ describe('cameraBuffer', () => {
         at(seconds, { keyframe: seconds === 24 })
       }
 
-      expect(times(buffer, 'video')).toEqual([24, 25, 26, 27, 28])
-      expect(trims).toHaveLength(2)
+      assert.deepEqual(times(buffer, 'video'), [24, 25, 26, 27, 28])
+      assert.equal(trims.length, 2)
 
       const short = rig(0)
 
@@ -369,11 +370,11 @@ describe('cameraBuffer', () => {
         short.at(seconds, { keyframe: seconds === 0 })
       }
 
-      expect([short.buffer.samples, short.trims.length]).toEqual([[], 1])
+      assert.deepEqual([short.buffer.samples, short.trims.length], [[], 1])
 
       short.at(13, { keyframe: true })
 
-      expect(times(short.buffer, 'video')).toEqual([13])
+      assert.deepEqual(times(short.buffer, 'video'), [13])
     })
 
     it('keeps its head keyframe with its newest picture exactly its span and the keyframe allowance from it, and drops to its next keyframe at a picture '
@@ -386,7 +387,7 @@ describe('cameraBuffer', () => {
         })
       }
 
-      expect([times(buffer, 'video')[0], trims.length]).toEqual([0, 0])
+      assert.deepEqual([times(buffer, 'video')[0], trims.length], [0, 0])
 
       // A picture one tick past the newest, written at a picture time of its own where the rig's pictures stand whole seconds apart.
       write(tierStreamFragment({
@@ -398,7 +399,7 @@ describe('cameraBuffer', () => {
         soundTime: BigInt(15 * SOUND_RATE),
       }), 15000)
 
-      expect([times(buffer, 'video')[0], trims.length]).toEqual([12, 1])
+      assert.deepEqual([times(buffer, 'video')[0], trims.length], [12, 1])
     })
 
     it('drops to its next keyframe once its octets pass its reach at the segment rate, telling its places once for an episode of several drops, and holds '
@@ -411,15 +412,15 @@ describe('cameraBuffer', () => {
         at(quarter / 4, { keyframe: quarter % 4 === 0, octets: large })
       }
 
-      expect([
+      assert.deepEqual([
         times(buffer, 'video'),
         trims.length,
-      ]).toEqual([
+      ], [
         [3, 3.25, 3.5, 3.75],
         1,
       ])
-      expect(trims[0]).toBe(`The camera buffer of the video tier 1 of the video sensor "${SENSOR_UUID}" held more than its ceiling of 30000000 octets: it `
-        + 'dropped its oldest samples up to a later keyframe, or every sample without one, and holds less than its prebuffer.')
+      assert.equal(trims[0], `The camera buffer of the video tier 1 of the video sensor "${SENSOR_UUID}" held more than its ceiling of 30000000 octets: it `
+      + 'dropped its oldest samples up to a later keyframe, or every sample without one, and holds less than its prebuffer.')
 
       // Small pictures let it hold its span again at five seconds, and large ones then pass the ceiling at seven, an episode of its own.
       for (let quarter = 16; quarter <= 28; quarter++) {
@@ -431,14 +432,14 @@ describe('cameraBuffer', () => {
         })
       }
 
-      expect([
+      assert.deepEqual([
         times(buffer, 'video'),
         trims.length,
-      ]).toEqual([
+      ], [
         [6, 6.25, 6.5, 6.75, 7],
         2,
       ])
-      expect(buffer.octets).toBe(5 * large)
+      assert.equal(buffer.octets, 5 * large)
 
       const short = rig(0)
 
@@ -446,7 +447,11 @@ describe('cameraBuffer', () => {
         short.at(quarter / 4, { keyframe: quarter === 0, octets: large })
       }
 
-      expect([short.buffer.samples, short.buffer.octets, short.trims.length]).toEqual([[], 0, 1])
+      assert.deepEqual([
+        delivered(short.buffer),
+        short.buffer.octets,
+        short.trims.length,
+      ], [[], 0, 1])
     })
 
     it('tells its places of the first trim a later demand brings, the episode an earlier demand opened ending as that demand leaves', () => {
@@ -459,7 +464,7 @@ describe('cameraBuffer', () => {
         at(quarter / 4, { keyframe: quarter % 4 === 0, octets: large })
       }
 
-      expect(trims).toHaveLength(1)
+      assert.equal(trims.length, 1)
 
       buffer.empty()
 
@@ -470,7 +475,7 @@ describe('cameraBuffer', () => {
         at(quarter / 4, { keyframe: quarter % 4 === 0, octets: large })
       }
 
-      expect(trims).toHaveLength(2)
+      assert.equal(trims.length, 2)
     })
   })
 
@@ -483,28 +488,28 @@ describe('cameraBuffer', () => {
       discontinuity()
       at(1, { sound: true })
 
-      expect(buffer.samples).toEqual([])
+      assert.deepEqual(buffer.samples, [])
 
       // The mark ends the run at the picture, the first sample after it, and the sound after that picture empties nothing more.
       at(1.5, { keyframe: true, sound: true })
       discontinuity()
       at(2, { keyframe: true, sound: true })
 
-      expect(delivered(buffer)).toEqual(['video 2', 'audio 2'])
+      assert.deepEqual(delivered(buffer), ['video 2', 'audio 2'])
 
       write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }), 2100)
 
-      expect(buffer.samples).toEqual([])
+      assert.deepEqual(buffer.samples, [])
 
       at(2.5)
       at(3, { keyframe: true })
 
-      expect(times(buffer, 'video')).toEqual([3])
+      assert.deepEqual(times(buffer, 'video'), [3])
 
       // The tier empties its buffer as its demand leaves it.
       buffer.empty()
 
-      expect(buffer.samples).toEqual([])
+      assert.deepEqual(buffer.samples, [])
     })
 
     it('empties at a jump of more than a second in a track\'s times with no mark, ahead of the time since the sample before, and keeps a source that '
@@ -515,13 +520,13 @@ describe('cameraBuffer', () => {
       at(0.5)
       at(5, { moment: 600 })
 
-      expect(buffer.samples).toEqual([])
+      assert.deepEqual(buffer.samples, [])
 
       at(5.5, { keyframe: true, moment: 700 })
       at(6, { moment: 1200 })
       at(14, { moment: 9200 })
 
-      expect(times(buffer, 'video')).toEqual([5.5, 6, 14])
+      assert.deepEqual(times(buffer, 'video'), [5.5, 6, 14])
     })
   })
 
@@ -538,8 +543,8 @@ describe('cameraBuffer', () => {
       at(1, { keyframe: true })
       sound(1)
 
-      expect(told).toEqual(['end', 'video 1', 'audio 1'])
-      expect(delivered(buffer)).toEqual(['video 1', 'audio 1'])
+      assert.deepEqual(told, ['end', 'video 1', 'audio 1'])
+      assert.deepEqual(delivered(buffer), ['video 1', 'audio 1'])
     })
 
     it('ends the run at a sound that opens the restart where it holds no run of sound, and keeps the restart\'s keyframe after it', () => {
@@ -554,8 +559,8 @@ describe('cameraBuffer', () => {
       sound(1)
       at(1, { keyframe: true })
 
-      expect(told).toEqual(['end', 'audio 1', 'video 1'])
-      expect(delivered(buffer)).toEqual(['video 1'])
+      assert.deepEqual(told, ['end', 'audio 1', 'video 1'])
+      assert.deepEqual(delivered(buffer), ['video 1'])
     })
 
     it('ends the run at a sound that opens a second restart after a first restart of pictures alone', () => {
@@ -572,7 +577,7 @@ describe('cameraBuffer', () => {
       sound(2)
       at(2, { keyframe: true })
 
-      expect(told).toEqual([
+      assert.deepEqual(told, [
         'end',
         'video 1',
         'video 1.5',
@@ -580,7 +585,7 @@ describe('cameraBuffer', () => {
         'audio 2',
         'video 2',
       ])
-      expect(delivered(buffer)).toEqual(['video 2'])
+      assert.deepEqual(delivered(buffer), ['video 2'])
     })
 
     it('ends nothing at a mark made while it holds a run of no track, the mark spent at the first sample after it', () => {
@@ -591,8 +596,8 @@ describe('cameraBuffer', () => {
       at(0, { keyframe: true, sound: true })
       at(0.5)
 
-      expect(told).toEqual(['video 0', 'audio 0', 'video 0.5'])
-      expect(delivered(buffer)).toEqual(['video 0', 'audio 0', 'video 0.5'])
+      assert.deepEqual(told, ['video 0', 'audio 0', 'video 0.5'])
+      assert.deepEqual(delivered(buffer), ['video 0', 'audio 0', 'video 0.5'])
     })
 
     it('ends the run once at a mark and the initialization segment after it, at the segment', () => {
@@ -606,7 +611,7 @@ describe('cameraBuffer', () => {
       write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS }), 500)
       at(1, { keyframe: true, sound: true })
 
-      expect(told).toEqual(['end', 'video 1', 'audio 1'])
+      assert.deepEqual(told, ['end', 'video 1', 'audio 1'])
     })
 
     it('ends the run once at a mark and its demand\'s leave after it, at the leave', () => {
@@ -620,7 +625,7 @@ describe('cameraBuffer', () => {
       buffer.empty()
       at(1, { keyframe: true, sound: true })
 
-      expect(told).toEqual(['end', 'video 1', 'audio 1'])
+      assert.deepEqual(told, ['end', 'video 1', 'audio 1'])
     })
 
     it('ends the run at the next sample after a mark made once a fragment\'s end left it holding no sample', () => {
@@ -629,14 +634,14 @@ describe('cameraBuffer', () => {
       // A picture that is no keyframe, passed over, and its sound, dropped as its fragment ends.
       at(0, { sound: true })
 
-      expect(buffer.samples).toEqual([])
+      assert.deepEqual(buffer.samples, [])
 
       const told = hearing(buffer)
 
       discontinuity()
       at(0.5, { keyframe: true })
 
-      expect(told).toEqual(['end', 'video 0.5'])
+      assert.deepEqual(told, ['end', 'video 0.5'])
     })
 
     it('ends the run once at a sample after a mark that also leaps more than a second ahead', () => {
@@ -650,8 +655,8 @@ describe('cameraBuffer', () => {
       discontinuity()
       at(5, { keyframe: true, moment: 600 })
 
-      expect(told).toEqual(['end', 'video 5'])
-      expect(delivered(buffer)).toEqual(['video 5'])
+      assert.deepEqual(told, ['end', 'video 5'])
+      assert.deepEqual(delivered(buffer), ['video 5'])
     })
   })
 
@@ -672,19 +677,19 @@ describe('cameraBuffer', () => {
         })
       }
 
-      expect(keyframeTimes(buffer)).toEqual([1, 3, 5])
+      assert.deepEqual(keyframeTimes(buffer), [1, 3, 5])
 
       buffer.givePlaceUp(earlier)
 
-      expect(keyframeTimes(buffer)).toEqual([3, 5])
+      assert.deepEqual(keyframeTimes(buffer), [3, 5])
 
       // The rig's own place, which holds no keyframe, stays and holds nothing.
       buffer.givePlaceUp(later)
 
-      expect([
+      assert.deepEqual([
         keyframeTimes(buffer),
         times(buffer, 'video'),
-      ]).toEqual([
+      ], [
         [5],
         [5, 5.5, 6],
       ])
@@ -703,12 +708,12 @@ describe('cameraBuffer', () => {
         })
       }
 
-      expect(keyframeTimes(buffer)).toEqual([1, 3, 5])
+      assert.deepEqual(keyframeTimes(buffer), [1, 3, 5])
     })
 
     it('takes a place whose call throws off, logs it once and tells it it is displaced once the step has finished, the other places and the write '
       + 'carrying on', () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { at, buffer } = rig(0)
       const log: string[] = []
 
@@ -716,35 +721,35 @@ describe('cameraBuffer', () => {
       buffer.takePlace(scriptedPlace(log, 'failing', { standsAt: 1, throwsAt: 2 }))
       buffer.takePlace(scriptedPlace(log, 'after'))
 
-      expect(() => {
+      assert.doesNotThrow(() => {
         for (const seconds of halves(1, 3)) {
           at(seconds, {
             keyframe: [1, 3].includes(seconds),
           })
         }
-      }).not.toThrow()
+      })
 
-      expect(log.filter(line => line.startsWith('failing'))).toEqual([
+      assert.deepEqual(log.filter(line => line.startsWith('failing')), [
         'failing: video 1',
         'failing: video 1.5',
         'failing: video 2',
         'failing: displaced',
       ])
-      expect(log.slice(log.indexOf('failing: video 2'), log.indexOf('failing: displaced') + 1)).toEqual([
+      assert.deepEqual(log.slice(log.indexOf('failing: video 2'), log.indexOf('failing: displaced') + 1), [
         'failing: video 2',
         'after: video 2',
         'failing: displaced',
       ])
-      expect(['before', 'after'].map(name => log.filter(line => line.startsWith(name)).length)).toEqual([5, 5])
-      expect(keyframeTimes(buffer)).toEqual([3])
-      expect(error.mock.calls.map(([line]) => String(line).split(': ')[0])).toEqual([
+      assert.deepEqual(['before', 'after'].map(name => log.filter(line => line.startsWith(name)).length), [5, 5])
+      assert.deepEqual(keyframeTimes(buffer), [3])
+      assert.deepEqual(callArguments(error).map(([line]) => String(line).split(': ')[0]), [
         `A reader of the camera buffer of the video tier 1 of the video sensor "${SENSOR_UUID}" failed to take the buffer's step, and its place is taken off`,
       ])
     })
 
     it('reports a reader\'s throw from its step and the throw of its displacement each as a library failure of its tier on its camera\'s channel, printing '
       + 'nothing', () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { problems, reporter } = problemsOf()
       const { at, buffer } = rig(0, { reporter })
       const stepFailure = new Error('The reader failed to take a step.')
@@ -761,7 +766,7 @@ describe('cameraBuffer', () => {
       })
       at(1, { keyframe: true })
 
-      expect(problems.map(problem => ({ ...problem, sentence: problem.sentence.split('\n')[0] }))).toEqual([
+      assert.deepEqual(problems.map(problem => ({ ...problem, sentence: problem.sentence.split('\n')[0] })), [
         {
           accessoryUUID: REPORTER_ACCESSORY_UUID,
           error: stepFailure,
@@ -781,7 +786,7 @@ describe('cameraBuffer', () => {
           tierId: 1,
         },
       ])
-      expect(error).not.toHaveBeenCalled()
+      assert.equal(error.mock.callCount(), 0)
     })
 
     it('tells a place a ceiling\'s trim passes that it is displaced once the step has finished, after the other places hear of the trim and the sample', () => {
@@ -795,7 +800,7 @@ describe('cameraBuffer', () => {
         at(seconds, { keyframe: seconds === 0 })
       }
 
-      expect(log.slice(log.indexOf('standing: video 10') + 1)).toEqual([
+      assert.deepEqual(log.slice(log.indexOf('standing: video 10') + 1), [
         'other: video 10',
         'other: trimmed',
         'other: video 11',
@@ -860,8 +865,8 @@ describe('cameraBuffer', () => {
 
       // The head moved to the keyframe at a second, which the place holds back: the pictures before it stay apart from the buffer's samples, three
       // pictures of 100 octets and three sounds of 40 kept from the head on, and the sound before the head goes.
-      expect(reading(held)).toEqual(reading(plain))
-      expect(reading(held)).toEqual({
+      assert.deepEqual(reading(held), reading(plain))
+      assert.deepEqual(reading(held), {
         head: 1,
         octets: 3 * 100 + 3 * 40,
         ready: true,
@@ -874,21 +879,21 @@ describe('cameraBuffer', () => {
           'audio 2',
         ],
       })
-      expect([
+      assert.deepEqual([
         earliest.time,
         buffer.keeps(earliest),
         beforeHead(buffer),
         plain.buffer.keyframeBefore(plain.buffer.head!.order),
-      ]).toEqual([
+      ], [
         0,
         true,
         [0, 0.5],
         undefined,
       ])
-      expect([
+      assert.deepEqual([
         media(walked.pictures),
         media(walked.sounds),
-      ]).toEqual([
+      ], [
         [
           'video 0',
           'video 0.5',
@@ -898,7 +903,7 @@ describe('cameraBuffer', () => {
         ],
         ['audio 1', 'audio 1.5', 'audio 2'],
       ])
-      expect(media(buffer.walk(buffer.head!).pictures)).toEqual(media(plain.buffer.walk(plain.buffer.head!).pictures))
+      assert.deepEqual(media(buffer.walk(buffer.head!).pictures), media(plain.buffer.walk(plain.buffer.head!).pictures))
     })
 
     it('lets every picture before the head go at the first fragment\'s end once no place holds the head\'s keyframe back, a sample\'s step asking '
@@ -927,11 +932,11 @@ describe('cameraBuffer', () => {
 
       sample.at(2, { sound: true })
 
-      expect([
+      assert.deepEqual([
         kept,
         beforeHead(sample.buffer),
         sampleLog.slice(asked),
-      ]).toEqual([
+      ], [
         [0, 0.5],
         [],
         ['holding: video 2', 'holding: audio 2', 'holding: asked'],
@@ -952,10 +957,10 @@ describe('cameraBuffer', () => {
         })
       }
 
-      expect([
+      assert.deepEqual([
         beforeHead(fragment.buffer),
         fragmentLog,
-      ]).toEqual([
+      ], [
         [],
         [
           'holding: video 0',
@@ -993,11 +998,11 @@ describe('cameraBuffer', () => {
       severalHold = 2
       several.at(3.5)
 
-      expect([
+      assert.deepEqual([
         everyOne,
         fromReleased,
         beforeHead(several.buffer),
-      ]).toEqual([
+      ], [
         [0, 0.5, 1, 1.5],
         [0, 0.5, 1, 1.5],
         [1, 1.5],
@@ -1007,7 +1012,7 @@ describe('cameraBuffer', () => {
     it('lets them go at the first fragment\'s end once the place holding them back is given up, keeps what the span\'s setter drops until that '
       + 'end too, lets them go at a new initialization segment, a marked restart, a jump and its tier\'s demand leaving, and at the end of the '
       + 'fragment in which a throw takes the place off', () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const written = (span: number, place?: ScriptedPlace): Rig => {
         const made = rig(span)
 
@@ -1036,10 +1041,10 @@ describe('cameraBuffer', () => {
 
       givenUp.at(2)
 
-      expect([
+      assert.deepEqual([
         afterGivingUp,
         beforeHead(givenUp.buffer),
-      ]).toEqual([
+      ], [
         [0, 0.5],
         [],
       ])
@@ -1053,10 +1058,10 @@ describe('cameraBuffer', () => {
 
       spanned.at(2)
 
-      expect([
+      assert.deepEqual([
         afterSetting,
         beforeHead(spanned.buffer),
-      ]).toEqual([
+      ], [
         [0, 0.5],
         [],
       ])
@@ -1080,13 +1085,13 @@ describe('cameraBuffer', () => {
 
         empty(made)
 
-        expect({
+        assert.deepEqual({
           emptying,
           kept: [
             made.buffer.keeps(earliest),
             beforeHead(made.buffer),
           ],
-        }).toEqual({
+        }, {
           emptying,
           kept: [false, []],
         })
@@ -1101,14 +1106,14 @@ describe('cameraBuffer', () => {
 
       thrown.at(2)
 
-      expect([
+      assert.deepEqual([
         beforeHead(thrown.buffer),
         log.slice(log.indexOf('holding: video 2')),
-      ]).toEqual([
+      ], [
         [],
         ['holding: video 2', 'holding: displaced'],
       ])
-      expect(error).toHaveBeenCalledOnce()
+      assert.equal(error.mock.callCount(), 1)
     })
 
     it('counts their octets toward its octet ceiling and lets them go first, telling no trim and taking no place off, its own first trim after it told, '
@@ -1147,15 +1152,15 @@ describe('cameraBuffer', () => {
 
       // Nothing was taken off or told of a trim as the pictures before the head went: the one trim and the one displacement are the buffer's own first
       // trim's, which drops every sample and takes off the place standing at the head.
-      expect(beforePassing).toEqual([0, 0.5])
-      expect(passed).toEqual([
+      assert.deepEqual(beforePassing, [0, 0.5])
+      assert.deepEqual(passed, [
         [],
         [1, 1.5],
         2 * large,
         [],
       ])
-      expect(octetsLog.filter(line => ['displaced', 'trimmed'].some(call => line.endsWith(call)))).toEqual(['holding: trimmed', 'standing: displaced'])
-      expect([octets.buffer.samples, octets.trims]).toEqual([
+      assert.deepEqual(octetsLog.filter(line => ['displaced', 'trimmed'].some(call => line.endsWith(call))), ['holding: trimmed', 'standing: displaced'])
+      assert.deepEqual([octets.buffer.samples, octets.trims], [
         [],
         [
           `The camera buffer of the video tier 1 of the video sensor "${SENSOR_UUID}" held more than its ceiling of 25000000 octets: it dropped its `
@@ -1204,18 +1209,18 @@ describe('cameraBuffer', () => {
       reach.at(11.5)
 
       // The trim drops the head to the keyframe at two seconds, the pictures before the head gone first, which leaves no keyframe kept before a gap.
-      expect(reaching).toEqual([
+      assert.deepEqual(reaching, [
         0,
         [0, 0.5],
         0,
       ])
-      expect([
+      assert.deepEqual([
         reach.buffer.keeps(earliest),
         keyframeTimes(reach.buffer),
         beforeHead(reach.buffer),
         reachLog.filter(line => ['displaced', 'trimmed'].some(call => line.endsWith(call))),
         reach.trims,
-      ]).toEqual([
+      ], [
         false,
         [2],
         [],
@@ -1261,23 +1266,23 @@ describe('cameraBuffer', () => {
       at(3, { octets: large })
       at(3.5, { octets: large })
 
-      expect([
+      assert.deepEqual([
         bothKept,
         earliestKept,
         letGo,
         buffer.keeps(earliest),
-      ]).toEqual([
+      ], [
         [0, 0.5, 1, 1.5],
         true,
         [1, 1.5],
         false,
       ])
-      expect([
+      assert.deepEqual([
         beforeHead(buffer),
         times(buffer, 'video'),
         buffer.octets,
         trims,
-      ]).toEqual([
+      ], [
         [1, 1.5],
         [2, 2.5, 3, 3.5],
         4 * large,
@@ -1303,8 +1308,8 @@ describe('cameraBuffer', () => {
       }
 
       // Each move of the head sets two pictures apart, and the end of that keyframe's fragment asks once and lets them go.
-      expect(kept).toEqual([[], [], [], [], [], []])
-      expect(log).toEqual([
+      assert.deepEqual(kept, [[], [], [], [], [], []])
+      assert.deepEqual(log, [
         'free: video 0',
         'free: video 0.5',
         'free: video 1',
@@ -1335,21 +1340,21 @@ describe('cameraBuffer', () => {
         at(0, { keyframe: true })
         at(0.5)
 
-        expect(() => {
+        assert.doesNotThrow(() => {
           at(1, { keyframe: true })
 
           if (ask === 2) {
             at(1.5)
             at(2, { keyframe: true })
           }
-        }).not.toThrow()
+        })
 
-        expect({
+        assert.deepEqual({
           ask,
           before: beforeHead(buffer),
           told: log.slice(log.indexOf('throwing: video 1')),
           problems: problems.map(problem => ({ ...problem, sentence: problem.sentence.split('\n')[0] })),
-        }).toEqual({
+        }, {
           ask,
           before: [],
           told: ask === 1
@@ -1384,7 +1389,7 @@ describe('cameraBuffer', () => {
       const told: BufferedSample[] = []
       let leadUp = true
 
-      vi.spyOn(buffer, 'take').mockImplementation((sample, moment) => take(sample, moment, leadUp))
+      mock.method(buffer, 'take').mock.mockImplementation((sample, moment) => take(sample, moment, leadUp))
       buffer.takePlace(scriptedPlace([], 'holding', {
         holds: from(1),
       }))
@@ -1401,11 +1406,11 @@ describe('cameraBuffer', () => {
 
       const [first] = told
 
-      expect([
+      assert.deepEqual([
         buffer.keeps(first),
         buffer.walk(first).pictures.map(({ leadUp: marked, time }) => [time / 1000000, marked === true]),
         buffer.keyframeBefore(buffer.head!.order),
-      ]).toEqual([
+      ], [
         true,
         [
           [0, true],
@@ -1434,13 +1439,13 @@ describe('cameraBuffer', () => {
 
       at(10, { keyframe: true, octets: heavy })
 
-      expect(atCeiling).toEqual([10 * heavy, 0])
-      expect([
+      assert.deepEqual(atCeiling, [10 * heavy, 0])
+      assert.deepEqual([
         beforeHead(buffer),
         times(buffer, 'video'),
         buffer.octets,
         trims,
-      ]).toEqual([
+      ], [
         [],
         [10],
         heavy,
@@ -1459,32 +1464,32 @@ describe('cameraBuffer', () => {
         readings.push(buffer.ready)
       }
 
-      expect(readings).toEqual([false, false, false, false, true])
+      assert.deepEqual(readings, [false, false, false, false, true])
 
       // Twelve seconds with no later keyframe pass the reach ceiling, which leaves nothing.
       for (let seconds = 3; seconds <= 13; seconds++) {
         at(seconds)
       }
 
-      expect([buffer.samples, buffer.ready]).toEqual([[], false])
+      assert.deepEqual([buffer.samples, buffer.ready], [[], false])
 
       at(14, { keyframe: true })
       at(15)
 
-      expect(buffer.ready).toBe(false)
+      assert.equal(buffer.ready, false)
 
       at(16)
 
-      expect(buffer.ready).toBe(true)
+      assert.equal(buffer.ready, true)
 
       discontinuity()
       at(17, { keyframe: true })
 
-      expect(buffer.ready).toBe(false)
+      assert.equal(buffer.ready, false)
 
       at(19)
 
-      expect(buffer.ready).toBe(true)
+      assert.equal(buffer.ready, true)
     })
 
     it('is never ready for a tier whose description and keyframes both lack parameter sets, and ready once a keyframe carries them in band', () => {
@@ -1493,11 +1498,11 @@ describe('cameraBuffer', () => {
       at(0, { keyframe: true })
       at(0.5)
 
-      expect([buffer.tracks!.video!.parameterSets.length, buffer.ready]).toEqual([0, false])
+      assert.deepEqual([buffer.tracks!.video!.parameterSets.length, buffer.ready], [0, false])
 
       at(1, { inBand: true, keyframe: true })
 
-      expect(buffer.ready).toBe(true)
+      assert.equal(buffer.ready, true)
     })
 
     it('is never ready for a tier whose description holds the sequence and picture parameter sets alone and whose keyframes carry none, and ready once '
@@ -1511,14 +1516,14 @@ describe('cameraBuffer', () => {
       at(1, { keyframe: true })
       at(1.5)
 
-      expect([buffer.tracks!.video!.parameterSets.length > 0, buffer.head?.time, buffer.ready]).toEqual([true, 1000000, false])
+      assert.deepEqual([buffer.tracks!.video!.parameterSets.length > 0, buffer.head?.time, buffer.ready], [true, 1000000, false])
 
       at(2, {
         inBand: [VPS],
         keyframe: true,
       })
 
-      expect([buffer.head?.time, buffer.ready]).toEqual([2000000, true])
+      assert.deepEqual([buffer.head?.time, buffer.ready], [2000000, true])
     })
   })
 
@@ -1541,16 +1546,16 @@ describe('cameraBuffer', () => {
 
       const [stated] = buffer.samples
 
-      expect([
+      assert.deepEqual([
         stated.duration,
         Object.hasOwn(stated, 'wallClock'),
-      ]).toEqual([4500, true])
+      ], [4500, true])
     })
 
     it('dates the keyframe of a run that states its wall clock as its stream states it, and a picture its stream states none for on the run\'s clock, '
       + 'its presentation time on from the keyframe\'s, never its arrival', () => {
-      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-12T00:00:10.000Z'))
-      vi.spyOn(performance, 'now').mockReturnValue(10000.6)
+      mock.method(Date, 'now', () => Date.parse('2026-11-12T00:00:10.000Z'))
+      mock.method(performance, 'now', () => 10000.6)
 
       const { buffer, write } = rig(0)
 
@@ -1573,11 +1578,11 @@ describe('cameraBuffer', () => {
 
       const [stated, unstated] = buffer.samples
 
-      expect([stated, unstated].map(sample => Object.hasOwn(sample, 'wallClock'))).toEqual([true, false])
-      expect([
+      assert.deepEqual([stated, unstated].map(sample => Object.hasOwn(sample, 'wallClock')), [true, false])
+      assert.deepEqual([
         buffer.takenAt(stated),
         buffer.takenAt(unstated),
-      ]).toEqual([
+      ], [
         Date.parse('2026-11-12T00:00:00.000Z'),
         Date.parse('2026-11-12T00:00:00.033Z'),
       ])
@@ -1630,8 +1635,8 @@ describe('cameraBuffer', () => {
 
       // The steady clock and the wall clock a row reads its dates at, which turns a moment of the steady clock into EPOCH that many milliseconds on.
       function steadyClock(): void {
-        vi.spyOn(Date, 'now').mockReturnValue(EPOCH + 100000)
-        vi.spyOn(performance, 'now').mockReturnValue(100000)
+        mock.method(Date, 'now', () => EPOCH + 100000)
+        mock.method(performance, 'now', () => 100000)
       }
 
       /* The pictures a buffer tells a place of from here on, in the order told, whatever it keeps, and the dates of those at the indices given as the buffer
@@ -1677,10 +1682,10 @@ describe('cameraBuffer', () => {
           write(timedPicture(index), index * 40)
         }
 
-        expect([
+        assert.deepEqual([
           late,
           dates(0, 25, 49, 74),
-        ]).toEqual([
+        ], [
           [2, 1002, 1962],
           [0, 1000, 1960, 2960],
         ])
@@ -1702,7 +1707,7 @@ describe('cameraBuffer', () => {
         }
 
         // The burst's last picture stood earliest against its time, 40 milliseconds ahead of its arrival at a second.
-        expect(dates(0, 24, 49)).toEqual([40, 1000, 2000])
+        assert.deepEqual(dates(0, 24, 49), [40, 1000, 2000])
       })
 
       it('dates a stream whose stated wall clock steps 500 milliseconds late for a second on its run\'s clock, moved later by no more than 2 milliseconds, '
@@ -1724,11 +1729,11 @@ describe('cameraBuffer', () => {
           write(timedPicture(index, { late: 0 }), index * 40)
         }
 
-        expect([
+        assert.deepEqual([
           [pictures[25].wallClock! - EPOCH, pictures[49].wallClock! - EPOCH],
           late,
           dates(0, 25, 49, 74),
-        ]).toEqual([
+        ], [
           [1500, 2460],
           [2, 1002, 1962],
           [0, 1000, 1960, 2960],
@@ -1752,12 +1757,12 @@ describe('cameraBuffer', () => {
 
         const offset = buffer.samples.find(({ compositionOffset }) => compositionOffset === 900)!
 
-        expect(buffer.samples.map(({ wallClock }) => wallClock !== undefined)).not.toContain(false)
-        expect([
+        assert.ok(!buffer.samples.map(({ wallClock }) => wallClock !== undefined).includes(false))
+        assert.deepEqual([
           buffer.samples.length,
           buffer.takenAt(offset) - EPOCH,
           buffer.samples.map(sample => buffer.takenAt(sample)),
-        ]).toEqual([
+        ], [
           60,
           343,
           buffer.samples.map(({ wallClock }) => wallClock),
@@ -1788,10 +1793,10 @@ describe('cameraBuffer', () => {
           write(timedPicture(index, { late: 0 }), 5000 + index * 40)
         }
 
-        expect([
+        assert.deepEqual([
           unstated,
           dates(...Array.from({ length: 15 }, (_, index) => index)),
-        ]).toEqual([
+        ], [
           [5000, 5040, 5080, 5120, 5160],
           Array.from({ length: 15 }, (_, index) => index * 40),
         ])
@@ -1846,7 +1851,7 @@ describe('cameraBuffer', () => {
         buffer.empty()
         write(timedPicture(101), 40000)
 
-        expect([
+        assert.deepEqual([
           trims.length,
           kept,
           ended,
@@ -1854,7 +1859,7 @@ describe('cameraBuffer', () => {
           restarted,
           leapt,
           dates(-1),
-        ]).toEqual([
+        ], [
           1,
           [40, 11040],
           [11040, 20000, 40, 30080],
@@ -1884,10 +1889,10 @@ describe('cameraBuffer', () => {
 
         const sound = buffer.samples.find(({ track }) => track.medium === 'audio')!
 
-        expect([
+        assert.deepEqual([
           dates(0, 24),
           buffer.takenAt(sound) - EPOCH,
-        ]).toEqual([
+        ], [
           [0, 960],
           2000,
         ])
@@ -1907,10 +1912,10 @@ describe('cameraBuffer', () => {
 
         write(timedPicture(25), 1300)
 
-        expect([
+        assert.deepEqual([
           times(buffer, 'video'),
           dates(-1),
-        ]).toEqual([
+        ], [
           [1],
           [1000],
         ])
@@ -1947,12 +1952,12 @@ describe('cameraBuffer', () => {
           write(timedPicture(index, { offset: PICTURE_RATE }), index * 40 + 300)
         }
 
-        expect([
+        assert.deepEqual([
           onTime,
           rising,
           steppedBack,
           dates(0, 37),
-        ]).toEqual([
+        ], [
           [0],
           [1],
           [1, 481],
@@ -1982,10 +1987,10 @@ describe('cameraBuffer', () => {
         write(timedPicture(100), 5180)
         write(timedPicture(101), 5320)
 
-        expect([
+        assert.deepEqual([
           restarted,
           dates(-2, -1),
-        ]).toEqual([
+        ], [
           [5000, 5040],
           [5180, 5220],
         ])
@@ -2066,13 +2071,13 @@ describe('cameraBuffer', () => {
       write(pictureAt(1, { stated: true }), 1000, false)
       write(pictureAt(1.5), 1500, false)
 
-      expect(buffer.samples.map(sample => [
+      assert.deepEqual(buffer.samples.map(sample => [
         sample.track.medium,
         Object.hasOwn(sample, 'leadUp')
           ? sample.leadUp
           : 'absent',
         Object.hasOwn(sample, 'wallClock'),
-      ])).toEqual([
+      ]), [
         ['video', true, true],
         ['audio', true, false],
         ['video', 'absent', true],
@@ -2093,11 +2098,11 @@ describe('cameraBuffer', () => {
 
       const live = buffer.keyframeBefore(Number.POSITIVE_INFINITY)
 
-      expect([
+      assert.deepEqual([
         during,
         live?.time,
         buffer.keyframeBefore(live!.order),
-      ]).toEqual([undefined, 3000000, undefined])
+      ], [undefined, 3000000, undefined])
     })
   })
 })

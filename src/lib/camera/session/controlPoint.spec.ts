@@ -1,10 +1,13 @@
+import type { Mock } from 'node:test'
+
 import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { DebugWriter } from '../diagnostics/CameraReporter.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
+import { beforeEach, describe, it, mock } from 'node:test'
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../../test-utils/callArguments.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { hubWrite, unreadableWriteSentence } from '../../../test-utils/hubWrite.js'
 import { deferred } from '../../../test-utils/settle.js'
@@ -44,8 +47,8 @@ function write(request: string): string {
 describe('wireControlPoint', () => {
   let characteristic: Characteristic
   let connection: HAPConnection
-  let decoder: ReturnType<typeof vi.fn<typeof decode>>
-  let handler: ReturnType<typeof vi.fn<(request: string, connection: HAPConnection) => Promise<Response>>>
+  let decoder: Mock<typeof decode>
+  let handler: Mock<(request: string, connection: HAPConnection) => Promise<Response>>
 
   beforeEach(() => {
     // A transient control point with Write Response, as the definitions declare each one the helper wires.
@@ -55,34 +58,39 @@ describe('wireControlPoint', () => {
       transient: true,
     })
     connection = buildEmitterConnection()
-    decoder = vi.fn(decode)
-    handler = vi.fn(async (request: string) => ({ request, status: 0 }))
-    wireControlPoint(characteristic, new CommandQueue(), vi.fn<DebugWriter>(), decoder, handler, encode)
+    decoder = mock.fn(decode)
+    handler = mock.fn(async (request: string) => ({ request, status: 0 }))
+    wireControlPoint(characteristic, new CommandQueue(), mock.fn<DebugWriter>(), decoder, handler, encode)
   })
 
   it('refuses a write without a connection as an invalid value, calling neither the decoder nor the handler', async () => {
-    await expect(characteristic.handleSetRequest(write('end'))).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-    expect(decoder).not.toHaveBeenCalled()
-    expect(handler).not.toHaveBeenCalled()
+    await assert.rejects(characteristic.handleSetRequest(write('end')), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+    assert.equal(decoder.mock.callCount(), 0)
+    assert.equal(handler.mock.callCount(), 0)
   })
 
   it('refuses a write the decoder refuses as an invalid value, calling no handler', async () => {
-    await expect(characteristic.handleSetRequest(MALFORMED, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-    expect(decoder).toHaveBeenCalledExactlyOnceWith(MALFORMED)
-    expect(handler).not.toHaveBeenCalled()
+    await assert.rejects(characteristic.handleSetRequest(MALFORMED, connection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+    assert.deepEqual(callArguments(decoder), [
+      [MALFORMED],
+    ])
+    assert.equal(handler.mock.callCount(), 0)
   })
 
   it('refuses a write the decoder refuses, written as a hub does to a control point on an accessory, as an invalid value with one warning of the '
     + 'library\'s', async () => {
     const accessory = new Accessory('Camera', uuid.generate('wireControlPoint accessory'))
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warn = mock.method(console, 'warn', () => undefined)
 
     accessory.addService(new Service('Control', uuid.generate('wireControlPoint service'))).addCharacteristic(characteristic)
 
     try {
-      expect(await hubWrite(accessory, characteristic, MALFORMED)).toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect([handler.mock.calls, warn.mock.calls]).toEqual([
-        [],
+      assert.equal(await hubWrite(accessory, characteristic, MALFORMED), HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.deepEqual([
+        handler.mock.callCount(),
+        callArguments(warn),
+      ], [
+        0,
         [
           [
             unreadableWriteSentence('Camera', 'Control Point'),
@@ -90,23 +98,25 @@ describe('wireControlPoint', () => {
         ],
       ])
     } finally {
-      warn.mockRestore()
+      warn.mock.restore()
     }
   })
 
   it('answers a decoded write with the encoded response as its write response and on its writer\'s next plain read', async () => {
     const answer = encode({ request: 'end', status: 0 })
 
-    await expect(characteristic.handleSetRequest(write('end'), connection)).resolves.toBe(answer)
-    expect(handler).toHaveBeenCalledExactlyOnceWith('end', connection)
-    await expect(characteristic.handleGetRequest(connection)).resolves.toBe(answer)
+    assert.equal(await characteristic.handleSetRequest(write('end'), connection), answer)
+    assert.deepEqual(callArguments(handler).map(([request, writer, ...rest]) => [request, writer === connection, ...rest]), [
+      ['end', true],
+    ])
+    assert.equal(await characteristic.handleGetRequest(connection), answer)
   })
 
   it('runs two writes one at a time, in the order they arrive', async () => {
     const order: string[] = []
     const firstStarted = deferred()
     const gate = deferred()
-    handler.mockImplementation(async (request: string) => {
+    handler.mock.mockImplementation(async (request: string) => {
       order.push(`${request}-start`)
 
       if (request === 'first') {
@@ -123,12 +133,12 @@ describe('wireControlPoint', () => {
     const second = characteristic.handleSetRequest(write('second'), connection)
     await firstStarted.promise
 
-    expect(order).toEqual(['first-start'])
+    assert.deepEqual(order, ['first-start'])
 
     gate.resolve()
     await Promise.all([first, second])
 
-    expect(order).toEqual([
+    assert.deepEqual(order, [
       'first-start',
       'first-end',
       'second-start',
@@ -153,7 +163,7 @@ describe('wireControlPoint', () => {
 
       return encode(response)
     }
-    const refusal = vi.fn(async (response: Response): Promise<Response> => {
+    const refusal = mock.fn(async (response: Response): Promise<Response> => {
       order.push('refusal-start')
       refusalStarted.resolve()
       await refusalGate.promise
@@ -161,7 +171,7 @@ describe('wireControlPoint', () => {
 
       return { request: response.request, status: 2 }
     })
-    handler.mockImplementation(async (request: string) => {
+    handler.mock.mockImplementation(async (request: string) => {
       order.push(`${request}-start`)
 
       if (request === 'second') {
@@ -176,7 +186,7 @@ describe('wireControlPoint', () => {
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
       transient: true,
     })
-    wireControlPoint(refusing, new CommandQueue(), vi.fn<DebugWriter>(), decoder, handler, refusingEncode, refusal)
+    wireControlPoint(refusing, new CommandQueue(), mock.fn<DebugWriter>(), decoder, handler, refusingEncode, refusal)
 
     const first = refusing.handleSetRequest(write('first'), connection)
     const second = refusing.handleSetRequest(write('second'), connection)
@@ -184,21 +194,26 @@ describe('wireControlPoint', () => {
     // The first write settles only after its refusal, and a write that settles before the refusal starts fails the row here rather than at its timeout.
     await Promise.race([refusalStarted.promise, first])
 
-    expect(order).toEqual([
+    assert.deepEqual(order, [
       'first-start',
       'refusal-start',
     ])
 
     refusalGate.resolve()
 
-    await expect(first).resolves.toBe(encode({ request: 'first', status: 2 }))
-    await expect(refusing.handleGetRequest(connection)).resolves.toBe(encode({ request: 'first', status: 2 }))
-    expect(refusal).toHaveBeenCalledExactlyOnceWith({ request: 'first', status: 0 }, failure)
+    assert.equal(await first, encode({ request: 'first', status: 2 }))
+    assert.equal(await refusing.handleGetRequest(connection), encode({ request: 'first', status: 2 }))
+    assert.deepEqual(callArguments(refusal), [
+      [
+        { request: 'first', status: 0 },
+        failure,
+      ],
+    ])
 
     secondGate.resolve()
 
-    await expect(second).resolves.toBe(encode({ request: 'second', status: 0 }))
-    expect(order).toEqual([
+    assert.equal(await second, encode({ request: 'second', status: 0 }))
+    assert.deepEqual(order, [
       'first-start',
       'refusal-start',
       'refusal-end',
@@ -211,10 +226,10 @@ describe('wireControlPoint', () => {
       perms: [Perms.PAIRED_READ, Perms.PAIRED_WRITE, Perms.WRITE_RESPONSE],
       transient: true,
     })
-    wireControlPoint(plain, new CommandQueue(), vi.fn<DebugWriter>(), decoder, handler, () => {
+    wireControlPoint(plain, new CommandQueue(), mock.fn<DebugWriter>(), decoder, handler, () => {
       throw failure
     })
 
-    await expect(plain.handleSetRequest(write('first'), connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    await assert.rejects(plain.handleSetRequest(write('first'), connection), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
   })
 })

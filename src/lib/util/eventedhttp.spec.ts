@@ -1,15 +1,21 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
 import os from 'node:os'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import { HAPHTTPClient } from '../../test-utils/HAPHTTPClient.js'
+import { hasIPv6Loopback } from '../../test-utils/publishOnLoopback.js'
+import { waitFor } from '../../test-utils/runner/waitFor.js'
+import { detectLoopback } from '../../test-utils/shims/netUtils.js'
 import { HAPHTTPCode } from '../HAPServer.js'
 import { EventedHTTPServer, EventedHTTPServerEvent, HAPConnection, HAPConnectionEvent, HAPConnectionState } from './eventedhttp.js'
 import { awaitEventOnce, PromiseTimeout } from './promise-utils.js'
@@ -24,16 +30,10 @@ describe('eventedhttp', () => {
   }
 
   // Creates a connected client and registers it for teardown. One client instance owns one TCP connection, which is
-  // exactly one server-side HAPConnection. The server binds the unspecified address, which is not a portable connect
-  // destination, so we dial the loopback address of the bound family instead.
+  // exactly one server-side HAPConnection.
   const connectClient = async (): Promise<HAPHTTPClient> => {
-    const address = server.address()
-    const host = ['0.0.0.0', '::'].includes(address.address)
-      ? ((address.family === 'IPv6')
-          ? '::1'
-          : '127.0.0.1')
-      : address.address
-    const client = new HAPHTTPClient(host, address.port)
+    const { address, port } = server.address()
+    const client = new HAPHTTPClient(address, port)
     await client.connect()
     clients.push(client)
     return client
@@ -46,7 +46,12 @@ describe('eventedhttp', () => {
     // @ts-expect-error: private access
     server.tcpServer.unref()
 
-    server.listen(0)
+    // The server listens on the loopback address alone. The system can hand a listen on every address a port another program holds on the loopback address,
+    // and a client then reaches that program. It is IPv6's address wherever the machine has IPv6, because the rows then notice a fault in how the library
+    // reads a connection's IPv6 address, and it stands as a number, because `localhost` names 127.0.0.1 alone on some machines.
+    server.listen(0, hasIPv6Loopback()
+      ? '::1'
+      : '127.0.0.1')
     await awaitEventOnce(server, EventedHTTPServerEvent.LISTENING)
   })
 
@@ -63,26 +68,26 @@ describe('eventedhttp', () => {
     const connectionClosed: Promise<HAPConnection> = awaitEventOnce(server, EventedHTTPServerEvent.CONNECTION_CLOSED)
 
     server.on(EventedHTTPServerEvent.REQUEST, (_connection, request, response) => {
-      expect(request.method).toBe('GET')
-      expect(request.url!.endsWith('/test?query=true')).toBeTruthy()
+      assert.equal(request.method, 'GET')
+      assert.ok(request.url!.endsWith('/test?query=true'))
       response.writeHead(HAPHTTPCode.OK, { 'Content-Type': 'plain/text' })
       response.end('Hello World', 'ascii')
     })
 
     const client = await connectClient()
     const result = await client.writeHTTPRequest('GET', '/test?query=true')
-    expect(result.statusCode).toBe(HAPHTTPCode.OK)
-    expect(result.body.toString()).toEqual('Hello World')
+    assert.equal(result.statusCode, HAPHTTPCode.OK)
+    assert.deepEqual(result.body.toString(), 'Hello World')
     const connection = await connectionOpened
 
     // we simulate the connection getting authenticated (e.g. through pair-verify)
     const username = 'XX:XX:XX:XX:XX'
     const authenticatedEvent: Promise<string> = awaitEventOnce(connection, HAPConnectionEvent.AUTHENTICATED)
     connection.connectionAuthenticated(username)
-    await expect(authenticatedEvent).resolves.toBe(username)
+    assert.equal(await authenticatedEvent, username)
 
-    expect(connection.getLocalAddress('ipv4')).toBe('127.0.0.1')
-    expect(connection.getLocalAddress('ipv6')).toBe('::1')
+    assert.equal(connection.getLocalAddress('ipv4'), '127.0.0.1')
+    assert.equal(connection.getLocalAddress('ipv6'), '::1')
 
     client.destroy() // disconnect HAPConnection
 
@@ -103,25 +108,25 @@ describe('eventedhttp', () => {
     const client0 = await connectClient()
     const connection0 = await connectionOpened0
     const result0 = await client0.writeHTTPRequest('GET', '/')
-    expect(result0.statusCode).toBe(HAPHTTPCode.OK)
-    expect(result0.body.toString()).toEqual('Hello World')
+    assert.equal(result0.statusCode, HAPHTTPCode.OK)
+    assert.deepEqual(result0.body.toString(), 'Hello World')
 
     server.once(EventedHTTPServerEvent.REQUEST, defaultRequestHandler)
     const connectionOpened1: Promise<HAPConnection> = awaitEventOnce(server, EventedHTTPServerEvent.CONNECTION_OPENED)
     const client1 = await connectClient()
     const connection1 = await connectionOpened1
     const result1 = await client1.writeHTTPRequest('GET', '/')
-    expect(result1.statusCode).toBe(HAPHTTPCode.OK)
-    expect(result1.body.toString()).toEqual('Hello World')
+    assert.equal(result1.statusCode, HAPHTTPCode.OK)
+    assert.deepEqual(result1.body.toString(), 'Hello World')
 
     // AUTHENTICATE CONNECTIONS
     const authenticatedEvent0: Promise<string> = awaitEventOnce(connection0, HAPConnectionEvent.AUTHENTICATED)
     connection0.connectionAuthenticated(username)
-    await expect(authenticatedEvent0).resolves.toBe(username)
+    assert.equal(await authenticatedEvent0, username)
 
     const authenticatedEvent1: Promise<string> = awaitEventOnce(connection1, HAPConnectionEvent.AUTHENTICATED)
     connection1.connectionAuthenticated(username)
-    await expect(authenticatedEvent1).resolves.toBe(username)
+    assert.equal(await authenticatedEvent1, username)
 
     // we make a request that we don't answer yet!
     const queuedRequestPromise: Promise<[HAPConnection, IncomingMessage, ServerResponse]> = awaitEventOnce(server, EventedHTTPServerEvent.REQUEST)
@@ -131,18 +136,18 @@ describe('eventedhttp', () => {
     // do the unpair!!
     const connectionClosed: Promise<HAPConnection> = awaitEventOnce(server, EventedHTTPServerEvent.CONNECTION_CLOSED)
     EventedHTTPServer.destroyExistingConnectionsAfterUnpair(connection0, username)
-    await expect(connectionClosed).resolves.toBe(connection1)
+    assert.equal(await connectionClosed, connection1)
 
     // the other connection's client side must observe the teardown, while the requesting connection stays open until
     // its response has been sent out
     await client1.waitForClose()
-    expect(client0.isClosed).toBe(false)
+    assert.equal(client0.isClosed, false)
 
     // now finish the http request from above!
     defaultRequestHandler(undefined, undefined, queuedResponse!) // just reuse the request handler from above!
     const pendingResponse = await client0.readHTTPResponse()
-    expect(pendingResponse.statusCode).toBe(HAPHTTPCode.OK)
-    expect(pendingResponse.body.toString()).toBe('Hello World')
+    assert.equal(pendingResponse.statusCode, HAPHTTPCode.OK)
+    assert.equal(pendingResponse.body.toString(), 'Hello World')
 
     // once the response is out the server tears the requesting connection down as well
     await client0.waitForClose()
@@ -156,16 +161,16 @@ describe('eventedhttp', () => {
     const connection = await connectionOpened
 
     const result = await client.writeHTTPRequest('GET', '/test?query=true')
-    expect(result.statusCode).toBe(HAPHTTPCode.OK)
-    expect(result.body.toString()).toEqual('Hello World')
+    assert.equal(result.statusCode, HAPHTTPCode.OK)
+    assert.deepEqual(result.body.toString(), 'Hello World')
 
     connection.enableEventNotifications(1, 1)
     // we implicitly test below that this event won't be delivered!
     connection.sendEvent(0, 0, 'string')
 
-    expect(connection.hasEventNotifications(1, 1)).toBeTruthy()
-    expect(connection.hasEventNotifications(0, 0)).toBeFalsy()
-    expect(connection.getRegisteredEvents()).toEqual(new Set(['1.1']))
+    assert.ok(connection.hasEventNotifications(1, 1))
+    assert.ok(!connection.hasEventNotifications(0, 0))
+    assert.deepEqual(connection.getRegisteredEvents(), new Set(['1.1']))
 
     connection.sendEvent(1, 1, 'Hello World!')
     connection.sendEvent(1, 1, 'Hello World!') // won't be sent (duplicate)
@@ -175,21 +180,21 @@ describe('eventedhttp', () => {
     // Regular events are coalesced: nothing may be delivered before the coalescing window elapses. We wait a fraction of
     // that window - comfortably less than it, since a timer never fires early - and assert nothing has arrived yet.
     await PromiseTimeout(HAPConnection.EVENT_COALESCING_DELAY / 5)
-    expect(client.receiveBufferCount).toBe(0)
+    assert.equal(client.receiveBufferCount, 0)
 
     // Once the coalescing timer fires the batched events flush as a single notification. We await the actual arrival
     // rather than a fixed delay so the assertion holds regardless of how the runtime schedules the round-trip.
     await client.waitForData(1)
-    expect(client.receiveBufferCount).toBe(1)
-    expect(client.popReceiveBuffer().toString()).toBe('EVENT/1.0 200 OK\r\n'
-      + 'Content-Type: application/hap+json\r\n'
-      + 'Content-Length: 143\r\n'
-      + '\r\n'
-      + '{"characteristics":['
-      + '{"aid":1,"iid":1,"value":"Hello World!"}'
-      + ',{"aid":1,"iid":1,"value":"Hello Mars!"},'
-      + '{"aid":1,"iid":1,"value":"Hello World!"}'
-      + ']}')
+    assert.equal(client.receiveBufferCount, 1)
+    assert.equal(client.popReceiveBuffer().toString(), 'EVENT/1.0 200 OK\r\n'
+    + 'Content-Type: application/hap+json\r\n'
+    + 'Content-Length: 143\r\n'
+    + '\r\n'
+    + '{"characteristics":['
+    + '{"aid":1,"iid":1,"value":"Hello World!"}'
+    + ',{"aid":1,"iid":1,"value":"Hello Mars!"},'
+    + '{"aid":1,"iid":1,"value":"Hello World!"}'
+    + ']}')
 
     server.broadcastEvent(1, 1, 'Hello Sun!', undefined, false)
     // An event flagged for immediate delivery flushes the currently queued events along with it. The wait is bounded well
@@ -197,18 +202,18 @@ describe('eventedhttp', () => {
     // same bytes.
     connection.sendEvent(1, 1, 'Hello Mars!', true)
     await client.waitForData(1, HAPConnection.EVENT_COALESCING_DELAY / 2)
-    expect(client.receiveBufferCount).toBe(1)
-    expect(client.popReceiveBuffer().toString()).toBe('EVENT/1.0 200 OK\r\n'
-      + 'Content-Type: application/hap+json\r\n'
-      + 'Content-Length: 100\r\n'
-      + '\r\n'
-      + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"},{"aid":1,"iid":1,"value":"Hello Sun!"}]}')
+    assert.equal(client.receiveBufferCount, 1)
+    assert.equal(client.popReceiveBuffer().toString(), 'EVENT/1.0 200 OK\r\n'
+    + 'Content-Type: application/hap+json\r\n'
+    + 'Content-Length: 100\r\n'
+    + '\r\n'
+    + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"},{"aid":1,"iid":1,"value":"Hello Sun!"}]}')
 
     // The originating connection is excluded from its own broadcast, so it must receive nothing. Exclusion is decided
     // synchronously when the broadcast is dispatched, so a brief settle is enough to confirm non-delivery.
     server.broadcastEvent(1, 1, 'Hello Sun!', connection, true)
     await PromiseTimeout(HAPConnection.EVENT_COALESCING_DELAY / 5)
-    expect(client.receiveBufferCount).toBe(0)
+    assert.equal(client.receiveBufferCount, 0)
 
     // NOW we test event delivery when there is ongoing request
     const testEventDelivery = async (sendEvents: () => Promise<void>, assertResult: () => Promise<void>) => {
@@ -237,11 +242,11 @@ describe('eventedhttp', () => {
         // bounded well below the coalescing window so an event that wrongly arrives on the coalescing timer fails loudly.
         const received = await client.readUntil('EVENT/1.0', HAPConnection.EVENT_COALESCING_DELAY / 2)
         const event = received.substring(received.indexOf('EVENT')) // splicing away the http response!
-        expect(event).toBe('EVENT/1.0 200 OK\r\n'
-          + 'Content-Type: application/hap+json\r\n'
-          + 'Content-Length: 102\r\n'
-          + '\r\n'
-          + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"},{"aid":1,"iid":1,"value":"Hello World!"}]}')
+        assert.equal(event, 'EVENT/1.0 200 OK\r\n'
+        + 'Content-Type: application/hap+json\r\n'
+        + 'Content-Length: 102\r\n'
+        + '\r\n'
+        + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"},{"aid":1,"iid":1,"value":"Hello World!"}]}')
       },
     )
 
@@ -253,20 +258,20 @@ describe('eventedhttp', () => {
       async () => {
         // These events are coalesced, so only the HTTP response returns with the request and it must not contain an EVENT.
         await client.waitForData(1)
-        expect(client.popReceiveBuffer().toString().includes('EVENT')).toBeFalsy()
+        assert.ok(!client.popReceiveBuffer().toString().includes('EVENT'))
 
         // Nothing further may arrive before the coalescing window elapses - a flush-with-response regression lands here
         // regardless of whether the runtime coalesced it into the response segment or sent it as its own.
         await PromiseTimeout(HAPConnection.EVENT_COALESCING_DELAY / 5)
-        expect(client.receiveBufferCount).toBe(0)
+        assert.equal(client.receiveBufferCount, 0)
 
         // After the coalescing window the batched event is flushed as its own notification.
         await client.waitForData(1)
-        expect(client.popReceiveBuffer().toString()).toBe('EVENT/1.0 200 OK\r\n'
-          + 'Content-Type: application/hap+json\r\n'
-          + 'Content-Length: 100\r\n'
-          + '\r\n'
-          + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Sun!"},{"aid":1,"iid":1,"value":"Hello Mars!"}]}')
+        assert.equal(client.popReceiveBuffer().toString(), 'EVENT/1.0 200 OK\r\n'
+        + 'Content-Type: application/hap+json\r\n'
+        + 'Content-Length: 100\r\n'
+        + '\r\n'
+        + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Sun!"},{"aid":1,"iid":1,"value":"Hello Mars!"}]}')
       },
     )
 
@@ -281,11 +286,11 @@ describe('eventedhttp', () => {
         // Response and coalesced event flush together and may or may not share a TCP segment, so read until the marker.
         const received = await client.readUntil('EVENT/1.0')
         const event = received.substring(received.indexOf('EVENT')) // splicing away the http response!
-        expect(event).toBe('EVENT/1.0 200 OK\r\n'
-          + 'Content-Type: application/hap+json\r\n'
-          + 'Content-Length: 61\r\n'
-          + '\r\n'
-          + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"}]}')
+        assert.equal(event, 'EVENT/1.0 200 OK\r\n'
+        + 'Content-Type: application/hap+json\r\n'
+        + 'Content-Length: 61\r\n'
+        + '\r\n'
+        + '{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"}]}')
       },
     )
   })
@@ -295,7 +300,7 @@ describe('eventedhttp', () => {
     const connectionOpened: Promise<HAPConnection> = awaitEventOnce(server, EventedHTTPServerEvent.CONNECTION_OPENED)
     const client = await connectClient()
     const connection = await connectionOpened
-    expect((await client.writeHTTPRequest('GET', '/')).statusCode).toBe(HAPHTTPCode.OK)
+    assert.equal((await client.writeHTTPRequest('GET', '/')).statusCode, HAPHTTPCode.OK)
 
     const lines = captureDebug('HAP-NodeJS:EventedHTTPServer:Connection')
 
@@ -303,8 +308,8 @@ describe('eventedhttp', () => {
     connection.sendEvent(1, 1, 'Hello World!')
     connection.sendEvent(1, 1, 'Hello Mars!', true)
 
-    expect(await client.readUntil(']}')).toContain('{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"},{"aid":1,"iid":1,"value":"Hello World!"}]}')
-    expect(lines).toEqual([
+    assert.ok((await client.readUntil(']}')).includes('{"characteristics":[{"aid":1,"iid":1,"value":"Hello Mars!"},{"aid":1,"iid":1,"value":"Hello World!"}]}'))
+    assert.deepEqual(lines, [
       `[${connection.remoteAddress}] Sending HAP event notifications [ { aid: 1, iid: 1, value: 'Hello World!' }, { aid: 1, iid: 1, value: 'Hello Mars!' } ]`,
     ])
   })
@@ -316,14 +321,14 @@ describe('eventedhttp', () => {
     const connectionOpened: Promise<HAPConnection> = awaitEventOnce(server, EventedHTTPServerEvent.CONNECTION_OPENED)
     const client = await connectClient()
     const connection = await connectionOpened
-    expect((await client.writeHTTPRequest('GET', '/')).statusCode).toBe(HAPHTTPCode.OK)
+    assert.equal((await client.writeHTTPRequest('GET', '/')).statusCode, HAPHTTPCode.OK)
 
     connection.enableEventNotifications(1, 1)
     connection.sendEvent(1, 1, 'Hello World!')
     connection.disableEventNotifications(1, 1)
 
     await PromiseTimeout(HAPConnection.EVENT_COALESCING_DELAY + 50)
-    expect(client.receiveBufferCount).toBe(0)
+    assert.equal(client.receiveBufferCount, 0)
   })
 
   it('should not write an event into the middle of a response larger than 64 KiB', async () => {
@@ -338,26 +343,21 @@ describe('eventedhttp', () => {
 
     const client = await connectClient()
     const response = await client.writeHTTPRequest('GET', '/accessories')
-    expect(response.statusCode).toBe(HAPHTTPCode.OK)
-    expect(response.body.toString()).toEqual(body)
+    assert.equal(response.statusCode, HAPHTTPCode.OK)
+    assert.deepEqual(response.body.toString(), body)
 
     // the event follows once the whole response went out
     const received = await client.readUntil('EVENT/1.0')
-    expect(received.startsWith('EVENT/1.0 200 OK')).toBeTruthy()
+    assert.ok(received.startsWith('EVENT/1.0 200 OK'))
   })
 
   describe('events and requests which do not come one at a time', () => {
     // a plain socket, to write bytes no well-behaved client would send
     function rawClient(): Promise<{ socket: net.Socket, received: () => string }> {
       return new Promise((resolve) => {
-        const address = server.address()
-        const host = ['0.0.0.0', '::'].includes(address.address)
-          ? (address.family === 'IPv6'
-              ? '::1'
-              : '127.0.0.1')
-          : address.address
+        const { address, port } = server.address()
         let data = ''
-        const socket = net.connect(address.port, host, () => resolve({
+        const socket = net.connect(port, address, () => resolve({
           socket,
           received: () => data,
         }))
@@ -376,13 +376,13 @@ describe('eventedhttp', () => {
       const { socket, received } = await rawClient()
       try {
         socket.write('GET /a HTTP/1.1\r\nHost: test\r\n\r\n')
-        await vi.waitFor(() => expect(received()).toContain('Hello World'))
+        await waitFor(() => assert.ok(received().includes('Hello World')))
 
         socket.write('\r\n') // the http parser skips an empty line: no request, so no response either
         await PromiseTimeout(50)
         connection!.sendEvent(1, 1, true, true)
 
-        await vi.waitFor(() => expect(received()).toContain('EVENT/1.0 200 OK'), { timeout: 3000 })
+        await waitFor(() => assert.ok(received().includes('EVENT/1.0 200 OK')), { timeout: 3000 })
       } finally {
         socket.destroy()
       }
@@ -403,12 +403,12 @@ describe('eventedhttp', () => {
       const { socket, received } = await rawClient()
       try {
         socket.write('GET /a HTTP/1.1\r\nHost: test\r\n\r\nGET /b HTTP/1.1\r\nHost: test\r\n\r\n')
-        await vi.waitFor(() => expect(received()).toContain('first'))
+        await waitFor(() => assert.ok(received().includes('first')))
         connection!.sendEvent(1, 1, true, true)
 
-        await vi.waitFor(() => expect(received()).toContain('EVENT/1.0 200 OK'), { timeout: 3000 })
-        expect(received().indexOf('second')).toBeGreaterThan(-1)
-        expect(received().indexOf('second')).toBeLessThan(received().indexOf('EVENT/1.0'))
+        await waitFor(() => assert.ok(received().includes('EVENT/1.0 200 OK')), { timeout: 3000 })
+        assert.ok(received().includes('second'))
+        assert.ok(received().indexOf('second') < received().indexOf('EVENT/1.0'))
       } finally {
         socket.destroy()
       }
@@ -427,7 +427,7 @@ describe('eventedhttp', () => {
       const { socket, received } = await rawClient()
       try {
         socket.write('GET /a HTTP/1.1\r\nHost: test\r\n\r\n')
-        await vi.waitFor(() => expect(received()).toContain('first'))
+        await waitFor(() => assert.ok(received().includes('first')))
 
         // a busy plugin blocks the event loop for 600 ms right after the second request arrived
         // @ts-expect-error: private access
@@ -439,9 +439,9 @@ describe('eventedhttp', () => {
         })
         socket.write('GET /b HTTP/1.1\r\nHost: test\r\n\r\n')
 
-        await vi.waitFor(() => expect(received()).toContain('second'), { timeout: 3000 })
-        await vi.waitFor(() => expect(received()).toContain('EVENT/1.0'), { timeout: 3000 })
-        expect(received().indexOf('second')).toBeLessThan(received().indexOf('EVENT/1.0'))
+        await waitFor(() => assert.ok(received().includes('second')), { timeout: 3000 })
+        await waitFor(() => assert.ok(received().includes('EVENT/1.0')), { timeout: 3000 })
+        assert.ok(received().indexOf('second') < received().indexOf('EVENT/1.0'))
       } finally {
         socket.destroy()
       }
@@ -455,9 +455,9 @@ describe('eventedhttp', () => {
       const connectionOpened: Promise<HAPConnection> = awaitEventOnce(server, EventedHTTPServerEvent.CONNECTION_OPENED)
       const client = await connectClient()
       const connection = await connectionOpened
-      expect((await client.writeHTTPRequest('GET', '/')).statusCode).toBe(HAPHTTPCode.OK)
+      assert.equal((await client.writeHTTPRequest('GET', '/')).statusCode, HAPHTTPCode.OK)
 
-      const requestHandler = vi.fn(defaultRequestHandler)
+      const requestHandler = mock.fn(defaultRequestHandler)
       server.on(EventedHTTPServerEvent.REQUEST, requestHandler)
 
       // @ts-expect-error: private access
@@ -474,13 +474,13 @@ describe('eventedhttp', () => {
       ])
       foreignSocket.destroy()
 
-      expect(wasClosed).toBe(true)
-      expect(requestHandler).not.toHaveBeenCalled()
-      expect(Buffer.concat(received).length).toBe(0)
+      assert.equal(wasClosed, true)
+      assert.equal(requestHandler.mock.callCount(), 0)
+      assert.equal(Buffer.concat(received).length, 0)
 
       // the real connection keeps working
-      expect((await client.writeHTTPRequest('GET', '/')).statusCode).toBe(HAPHTTPCode.OK)
-      expect(requestHandler).toHaveBeenCalledTimes(1)
+      assert.equal((await client.writeHTTPRequest('GET', '/')).statusCode, HAPHTTPCode.OK)
+      assert.equal(requestHandler.mock.callCount(), 1)
     })
 
     it('should reject a request from a socket which connected before the proxy socket was known', async () => {
@@ -488,38 +488,30 @@ describe('eventedhttp', () => {
       const connectionOpened: Promise<HAPConnection> = awaitEventOnce(server, EventedHTTPServerEvent.CONNECTION_OPENED)
       const client = await connectClient()
       const connection = await connectionOpened
-      expect((await client.writeHTTPRequest('GET', '/')).statusCode).toBe(HAPHTTPCode.OK)
+      assert.equal((await client.writeHTTPRequest('GET', '/')).statusCode, HAPHTTPCode.OK)
 
-      const requestHandler = vi.fn()
+      const requestHandler = mock.fn()
       server.on(EventedHTTPServerEvent.REQUEST, requestHandler)
 
       // such a socket got past the connection check, so it is only caught once it sends a request
       const foreignSocket = {
         remoteAddress: '127.0.0.1',
         remotePort: 1,
-        setNoDelay: vi.fn(),
-        destroy: vi.fn(),
+        setNoDelay: mock.fn(),
+        destroy: mock.fn(),
       }
       // @ts-expect-error: private access
       connection.handleHttpServerRequest({ socket: foreignSocket, url: '/accessories' }, {})
 
-      expect(foreignSocket.destroy).toHaveBeenCalled()
-      expect(requestHandler).not.toHaveBeenCalled()
+      assert.ok(foreignSocket.destroy.mock.callCount() > 0)
+      assert.equal(requestHandler.mock.callCount(), 0)
     })
 
     it('should listen on the IPv4 loopback address when no loopback interface was detected', async () => {
-      // the setup file already loaded this module graph, so a fresh copy is imported with net-utils mocked
-      vi.resetModules()
-      vi.doMock('./net-utils.js', async (importOriginal) => {
-        const original = await importOriginal<typeof import('./net-utils.js')>()
-        return {
-          ...original,
-          getOSLoopbackAddressIfAvailable: () => undefined,
-        }
-      })
+      // the server asks for the address at each connection it opens
+      detectLoopback(false)
 
-      const { EventedHTTPServer: FreshEventedHTTPServer } = await import('./eventedhttp.js')
-      const freshServer = new FreshEventedHTTPServer()
+      const freshServer = new EventedHTTPServer()
       try {
         freshServer.listen(0, '127.0.0.1')
         await awaitEventOnce(freshServer, EventedHTTPServerEvent.LISTENING)
@@ -530,16 +522,15 @@ describe('eventedhttp', () => {
         await client.connect()
         const connection = await connectionOpened
         freshServer.once(EventedHTTPServerEvent.REQUEST, defaultRequestHandler)
-        expect((await client.writeHTTPRequest('GET', '/')).statusCode).toBe(HAPHTTPCode.OK)
+        assert.equal((await client.writeHTTPRequest('GET', '/')).statusCode, HAPHTTPCode.OK)
 
         // without a detected loopback address, Node.js would otherwise listen on every interface
         // @ts-expect-error: private access
-        expect((connection.internalHttpServer.address() as AddressInfo).address).toBe('127.0.0.1')
+        assert.equal((connection.internalHttpServer.address() as AddressInfo).address, '127.0.0.1')
       } finally {
         freshServer.stop()
         freshServer.destroy()
-        vi.doUnmock('./net-utils.js')
-        vi.resetModules()
+        detectLoopback(true)
       }
     })
   })
@@ -548,7 +539,7 @@ describe('eventedhttp', () => {
 describe('EventedHTTPServer', () => {
   describe('idle connection timeout', () => {
     it('should schedule the next check for the connection which becomes idle first', () => {
-      vi.useFakeTimers()
+      fakeTime.install()
       const server = new EventedHTTPServer()
       try {
         // @ts-expect-error: private access
@@ -562,21 +553,21 @@ describe('EventedHTTPServer', () => {
             lastSocketOperation: i === 0
               ? now - hour + 60_000
               : now,
-            close: vi.fn(),
+            close: mock.fn(),
           })
         }
 
-        const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+        const setTimeoutSpy = mock.method(globalThis, 'setTimeout')
         // @ts-expect-error: private access
         server.scheduleNextConnectionIdleTimeout()
-        expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 60_000)
+        assert.ok(callArguments(setTimeoutSpy).some(([callback, delay, ...rest]) => typeof callback === 'function' && delay === 60_000 && rest.length === 0))
         // @ts-expect-error: private access
-        expect(server.connectionIdleTimeout.hasRef()).toBe(false) // must not keep the process alive
+        assert.equal(server.connectionIdleTimeout.hasRef(), false) // must not keep the process alive
       } finally {
         // @ts-expect-error: private access
         clearTimeout(server.connectionIdleTimeout)
-        vi.restoreAllMocks()
-        vi.useRealTimers()
+        mock.reset()
+        fakeTime.uninstall()
       }
     })
   })
@@ -584,47 +575,51 @@ describe('EventedHTTPServer', () => {
 
 describe('HAPConnection', () => {
   describe('listener registration debugging', () => {
-    it.each(['off', 'removeListener'] as const)('%s() should report the listener count from before the removal', (method) => {
-      const connection = Object.create(HAPConnection.prototype) as HAPConnection
-      EventEmitter.call(connection)
-      const debugListenerRegistration = vi.spyOn(connection as any, 'debugListenerRegistration').mockImplementation(() => undefined)
+    for (const method of ['off', 'removeListener'] as const) {
+      it(`${method}() should report the listener count from before the removal`, () => {
+        const connection = Object.create(HAPConnection.prototype) as HAPConnection
+        EventEmitter.call(connection)
+        const debugListenerRegistration = mock.method(connection as any, 'debugListenerRegistration', () => undefined)
 
-      const listener = (): void => undefined
-      connection.on(HAPConnectionEvent.CLOSED, listener)
-      connection[method](HAPConnectionEvent.CLOSED, listener)
+        const listener = (): void => undefined
+        connection.on(HAPConnectionEvent.CLOSED, listener)
+        connection[method](HAPConnectionEvent.CLOSED, listener)
 
-      expect(debugListenerRegistration).toHaveBeenLastCalledWith(HAPConnectionEvent.CLOSED, false, 1)
-    })
+        assert.deepEqual(debugListenerRegistration.mock.calls.at(-1)?.arguments, [HAPConnectionEvent.CLOSED, false, 1])
+      })
+    }
   })
 
   describe('listener registration debugging when the debug namespace is disabled', () => {
-    it.each([
+    for (const method of [
       'on',
       'addListener',
       'off',
       'removeListener',
-    ] as const)('%s() should not capture a stack trace', (method) => {
-      const connection = Object.create(HAPConnection.prototype) as HAPConnection
-      EventEmitter.call(connection)
+    ] as const) {
+      it(`${method}() should not capture a stack trace`, () => {
+        const connection = Object.create(HAPConnection.prototype) as HAPConnection
+        EventEmitter.call(connection)
 
-      // V8 calls this hook the first time the stack of an error is read
-      const prepareStackTrace = Error.prepareStackTrace
-      const prepare = vi.fn(() => '')
-      Error.prepareStackTrace = prepare
-      try {
-        connection[method](HAPConnectionEvent.CLOSED, () => undefined)
-      } finally {
-        Error.prepareStackTrace = prepareStackTrace
-      }
+        // V8 calls this hook the first time the stack of an error is read
+        const prepareStackTrace = Error.prepareStackTrace
+        const prepare = mock.fn(() => '')
+        Error.prepareStackTrace = prepare
+        try {
+          connection[method](HAPConnectionEvent.CLOSED, () => undefined)
+        } finally {
+          Error.prepareStackTrace = prepareStackTrace
+        }
 
-      expect(prepare).not.toHaveBeenCalled()
-    })
+        assert.equal(prepare.mock.callCount(), 0)
+      })
+    }
   })
 
   describe('getLocalNetworkInterface', () => {
     it('should warn only once about a local address it cannot match to an interface', () => {
       // Node.js leaves out an interface that is up but has no link, like an unused docker0 bridge (#1131)
-      const networkInterfaces = vi.spyOn(os, 'networkInterfaces').mockReturnValue({
+      const interfaces: ReturnType<typeof os.networkInterfaces> = {
         eth0: [
           {
             address: '192.168.1.5',
@@ -635,21 +630,22 @@ describe('HAPConnection', () => {
             cidr: '192.168.1.5/24',
           },
         ],
-      })
-      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      }
+      const networkInterfaces = mock.method(os, 'networkInterfaces', () => interfaces)
+      const log = mock.method(console, 'log', () => undefined)
 
       try {
         const socket = { localAddress: '::ffff:172.17.0.1', remoteAddress: '::ffff:192.168.1.5', remotePort: 51612 }
         for (let i = 0; i < 3; i++) {
           // @ts-expect-error: private access
-          expect(HAPConnection.getLocalNetworkInterface(socket)).toEqual('eth0')
+          assert.deepEqual(HAPConnection.getLocalNetworkInterface(socket), 'eth0')
         }
 
-        const warnings = log.mock.calls.filter(([message]) => String(message).includes('unable to determine which interface'))
-        expect(warnings).toHaveLength(1)
+        const warnings = callArguments(log).filter(([message]) => String(message).includes('unable to determine which interface'))
+        assert.equal(warnings.length, 1)
       } finally {
-        log.mockRestore()
-        networkInterfaces.mockRestore()
+        log.mock.restore()
+        networkInterfaces.mock.restore()
       }
     })
   })
@@ -657,34 +653,36 @@ describe('HAPConnection', () => {
   it('disableStaleEventNotifications removes only the registrations of characteristics which do not exist anymore', () => {
     const registeredEvents = new Set(['2.9', '2.10', '12.9', '1.9'])
     const connection = { registeredEvents } as unknown as HAPConnection
-    const exists = vi.fn((aid: number, iid: number) => !(aid === 2 && iid === 10) && aid !== 12)
+    const exists = mock.fn((aid: number, iid: number) => !(aid === 2 && iid === 10) && aid !== 12)
 
-    expect(HAPConnection.prototype.disableStaleEventNotifications.call(connection, exists)).toEqual(['2.10', '12.9'])
-    expect([...registeredEvents]).toEqual(['2.9', '1.9'])
-    expect(exists).toHaveBeenCalledWith(2, 10)
+    assert.deepEqual(HAPConnection.prototype.disableStaleEventNotifications.call(connection, exists), ['2.10', '12.9'])
+    assert.deepEqual([...registeredEvents], ['2.9', '1.9'])
+    assert.ok(callArguments(exists).some(given => isDeepStrictEqual(given, [2, 10])))
   })
 
   it('disableEventNotificationsForAccessory removes only the registrations of that accessory', () => {
     const registeredEvents = new Set(['2.9', '2.10', '12.9', '1.9'])
     const connection = { registeredEvents } as unknown as HAPConnection
 
-    expect(HAPConnection.prototype.disableEventNotificationsForAccessory.call(connection, 2)).toEqual([9, 10])
-    expect([...registeredEvents]).toEqual(['12.9', '1.9'])
+    assert.deepEqual(HAPConnection.prototype.disableEventNotificationsForAccessory.call(connection, 2), [9, 10])
+    assert.deepEqual([...registeredEvents], ['12.9', '1.9'])
   })
 
-  it.each([
+  for (const { alive, authenticated, state } of [
     { alive: true, authenticated: false, state: 'CONNECTING' as const },
     { alive: true, authenticated: false, state: 'FULLY_SET_UP' as const },
     { alive: true, authenticated: true, state: 'AUTHENTICATED' as const },
     { alive: false, authenticated: false, state: 'TO_BE_TEARED_DOWN' as const },
     { alive: false, authenticated: false, state: 'CLOSING' as const },
     { alive: false, authenticated: false, state: 'CLOSED' as const },
-  ])('isAlive answers $alive and isAuthenticated $authenticated for a connection in the state $state', ({ alive, authenticated, state }) => {
-    const connection = { state: HAPConnectionState[state] } as unknown as HAPConnection
+  ]) {
+    it(`isAlive answers ${alive} and isAuthenticated ${authenticated} for a connection in the state ${state}`, () => {
+      const connection = { state: HAPConnectionState[state] } as unknown as HAPConnection
 
-    expect([
-      HAPConnection.prototype.isAlive.call(connection),
-      HAPConnection.prototype.isAuthenticated.call(connection),
-    ]).toEqual([alive, authenticated])
-  })
+      assert.deepEqual([
+        HAPConnection.prototype.isAlive.call(connection),
+        HAPConnection.prototype.isAuthenticated.call(connection),
+      ], [alive, authenticated])
+    })
+  }
 })

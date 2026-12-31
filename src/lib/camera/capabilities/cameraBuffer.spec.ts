@@ -7,9 +7,9 @@ import type {
   CameraRecordingPublishingPointPayload,
 } from './cameraBuffer.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import {
   BufferActivity,
@@ -98,81 +98,81 @@ describe('camera buffer', () => {
   it('encodes and decodes a buffer upload start and stop', () => {
     const value = Buffer.from(BUFFER_UPLOAD_START_AND_STOP_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeBufferUploadCommandRequest(BUFFER_UPLOAD_START_AND_STOP), 'base64').toString('hex')).toBe(BUFFER_UPLOAD_START_AND_STOP_HEX)
-    expect(decodeBufferUploadCommandRequest(value)).toEqual(BUFFER_UPLOAD_START_AND_STOP)
+    assert.equal(Buffer.from(encodeBufferUploadCommandRequest(BUFFER_UPLOAD_START_AND_STOP), 'base64').toString('hex'), BUFFER_UPLOAD_START_AND_STOP_HEX)
+    assert.deepEqual(decodeBufferUploadCommandRequest(value), BUFFER_UPLOAD_START_AND_STOP)
   })
 
   it('encodes and decodes a buffer upload start', () => {
     const value = Buffer.from(BUFFER_UPLOAD_START_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeBufferUploadCommandRequest(BUFFER_UPLOAD_START), 'base64').toString('hex')).toBe(BUFFER_UPLOAD_START_HEX)
-    expect(decodeBufferUploadCommandRequest(value)).toEqual(BUFFER_UPLOAD_START)
+    assert.equal(Buffer.from(encodeBufferUploadCommandRequest(BUFFER_UPLOAD_START), 'base64').toString('hex'), BUFFER_UPLOAD_START_HEX)
+    assert.deepEqual(decodeBufferUploadCommandRequest(value), BUFFER_UPLOAD_START)
   })
 
   it('encodes and decodes a buffer upload response', () => {
     const value = Buffer.from(BUFFER_UPLOAD_RESPONSE_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeBufferUploadCommandResponse(BUFFER_UPLOAD_RESPONSE), 'base64').toString('hex')).toBe(BUFFER_UPLOAD_RESPONSE_HEX)
-    expect(decodeBufferUploadCommandResponse(value)).toEqual(BUFFER_UPLOAD_RESPONSE)
+    assert.equal(Buffer.from(encodeBufferUploadCommandResponse(BUFFER_UPLOAD_RESPONSE), 'base64').toString('hex'), BUFFER_UPLOAD_RESPONSE_HEX)
+    assert.deepEqual(decodeBufferUploadCommandResponse(value), BUFFER_UPLOAD_RESPONSE)
   })
 
   it('encodes and decodes a buffer activity command', () => {
     const value = Buffer.from(BUFFER_ACTIVITY_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeBufferActivityCommandRequest(BUFFER_ACTIVITY), 'base64').toString('hex')).toBe(BUFFER_ACTIVITY_HEX)
-    expect(decodeBufferActivityCommandRequest(value)).toEqual(BUFFER_ACTIVITY)
+    assert.equal(Buffer.from(encodeBufferActivityCommandRequest(BUFFER_ACTIVITY), 'base64').toString('hex'), BUFFER_ACTIVITY_HEX)
+    assert.deepEqual(decodeBufferActivityCommandRequest(value), BUFFER_ACTIVITY)
   })
 
   it('encodes and decodes a buffer event query', () => {
     const value = Buffer.from(BUFFER_EVENT_QUERY_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeBufferEventCommandRequest(BUFFER_EVENT_QUERY), 'base64').toString('hex')).toBe(BUFFER_EVENT_QUERY_HEX)
-    expect(decodeBufferEventCommandRequest(value)).toEqual(BUFFER_EVENT_QUERY)
+    assert.equal(Buffer.from(encodeBufferEventCommandRequest(BUFFER_EVENT_QUERY), 'base64').toString('hex'), BUFFER_EVENT_QUERY_HEX)
+    assert.deepEqual(decodeBufferEventCommandRequest(value), BUFFER_EVENT_QUERY)
   })
 
   it('encodes and decodes a buffer event acknowledgement', () => {
     const value = Buffer.from(BUFFER_EVENT_ACKNOWLEDGE_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeBufferEventCommandRequest(BUFFER_EVENT_ACKNOWLEDGE), 'base64').toString('hex')).toBe(BUFFER_EVENT_ACKNOWLEDGE_HEX)
-    expect(decodeBufferEventCommandRequest(value)).toEqual(BUFFER_EVENT_ACKNOWLEDGE)
+    assert.equal(Buffer.from(encodeBufferEventCommandRequest(BUFFER_EVENT_ACKNOWLEDGE), 'base64').toString('hex'), BUFFER_EVENT_ACKNOWLEDGE_HEX)
+    assert.deepEqual(decodeBufferEventCommandRequest(value), BUFFER_EVENT_ACKNOWLEDGE)
   })
 
   it('encodes and decodes a buffer event response', () => {
     const value = Buffer.from(BUFFER_EVENT_RESPONSE_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeBufferEventCommandResponse(BUFFER_EVENT_RESPONSE), 'base64').toString('hex')).toBe(BUFFER_EVENT_RESPONSE_HEX)
-    expect(decodeBufferEventCommandResponse(value)).toEqual(BUFFER_EVENT_RESPONSE)
+    assert.equal(Buffer.from(encodeBufferEventCommandResponse(BUFFER_EVENT_RESPONSE), 'base64').toString('hex'), BUFFER_EVENT_RESPONSE_HEX)
+    assert.deepEqual(decodeBufferEventCommandResponse(value), BUFFER_EVENT_RESPONSE)
   })
 
   it('encodes and decodes a publishing point', () => {
     const value = Buffer.from(PUBLISHING_POINT_HEX, 'hex').toString('base64')
 
-    expect(Buffer.from(encodeCameraRecordingPublishingPoint(PUBLISHING_POINT), 'base64').toString('hex')).toBe(PUBLISHING_POINT_HEX)
-    expect(decodeCameraRecordingPublishingPoint(value)).toEqual(PUBLISHING_POINT)
+    assert.equal(Buffer.from(encodeCameraRecordingPublishingPoint(PUBLISHING_POINT), 'base64').toString('hex'), PUBLISHING_POINT_HEX)
+    assert.deepEqual(decodeCameraRecordingPublishingPoint(value), PUBLISHING_POINT)
   })
 
   it('ignores an unknown tag', () => {
     const value = Buffer.from(`${BUFFER_UPLOAD_START_AND_STOP_HEX}ff0100`, 'hex').toString('base64')
 
-    expect(decodeBufferUploadCommandRequest(value)).toEqual(BUFFER_UPLOAD_START_AND_STOP)
+    assert.deepEqual(decodeBufferUploadCommandRequest(value), BUFFER_UPLOAD_START_AND_STOP)
   })
 
   it('refuses a write without its session id, naming the field', () => {
     const value = Buffer.from(BUFFER_UPLOAD_START_AND_STOP_HEX.replace(/^0108f{16}/, ''), 'hex').toString('base64')
 
-    expect(() => decodeBufferUploadCommandRequest(value)).toThrow('The Session ID field is missing.')
+    assert.throws(() => decodeBufferUploadCommandRequest(value), (error: Error) => error.message.includes('The Session ID field is missing.'))
   })
 
   it('decodes a buffer upload start and stop whose session id is seven bytes long', () => {
     const value = Buffer.from(SEVEN_BYTE_SESSION_ID_START_AND_STOP_HEX, 'hex').toString('base64')
 
-    expect(decodeBufferUploadCommandRequest(value)).toEqual({ ...BUFFER_UPLOAD_START_AND_STOP, sessionID: 2n ** 56n - 1n })
+    assert.deepEqual(decodeBufferUploadCommandRequest(value), { ...BUFFER_UPLOAD_START_AND_STOP, sessionID: 2n ** 56n - 1n })
   })
 
   it('refuses a session id nine bytes long, naming the field', () => {
     const value = Buffer.from(BUFFER_UPLOAD_START_AND_STOP_HEX.replace(/^0108f{16}/, '0109ffffffffffffffff00'), 'hex').toString('base64')
 
-    expect(() => decodeBufferUploadCommandRequest(value)).toThrow(RangeError)
-    expect(() => decodeBufferUploadCommandRequest(value)).toThrow('The Session ID field is 9 bytes long, but its format takes at most 8 bytes.')
+    assert.throws(() => decodeBufferUploadCommandRequest(value), RangeError)
+    assert.throws(() => decodeBufferUploadCommandRequest(value), { message: 'The Session ID field is 9 bytes long, but its format takes at most 8 bytes.' })
   })
 })

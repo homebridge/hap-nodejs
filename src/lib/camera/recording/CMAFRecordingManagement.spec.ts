@@ -1,4 +1,4 @@
-import type { MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { ScriptedTierDelegate } from '../../../test-utils/cameraFixtures.js'
 import type { MockIngestAnswer, MockIngestRequest, MockIngestServerOptions } from '../../../test-utils/MockIngestServer.js'
@@ -12,23 +12,27 @@ import type { HAPConnection } from '../../util/eventedhttp.js'
 import type { BufferUploadCommandRequest, CameraBufferEvent, CameraRecordingPublishingPointPayload } from '../capabilities/cameraBuffer.js'
 import type { CameraClientCertificateRequest, CameraClientCSRResponse, CameraKeyPayload } from '../capabilities/provisioning.js'
 import type { CameraReporter } from '../diagnostics/CameraReporter.js'
+import type { CameraProblem } from '../diagnostics/problems.js'
 import type { RecordingPacket } from '../RecordingManagement.js'
 import type { TierStream } from '../StreamingOptions.js'
+import type { CameraBufferEventInput } from './CameraEventQueue.js'
 import type { PlaylistSegment } from './clipPackaging.js'
 import type { CMAFRecordingManagementOptions } from './CMAFRecordingManagement.js'
 import type { IngestObject } from './IngestSession.js'
 import type { ServedRecording, ServedRecordingsOptions } from './ServedRecording.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { randomBytes, verify, X509Certificate } from 'node:crypto'
+import { once } from 'node:events'
 import http2 from 'node:http2'
 import process from 'node:process'
+import { afterEach, describe, it, mock as nodeMock } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import v8 from 'node:v8'
 import vm from 'node:vm'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../../test-utils/callArguments.js'
 import {
   bufferCamera,
   createCameraControllerOptions,
@@ -48,10 +52,12 @@ import {
   twoSensorCameraOptions,
 } from '../../../test-utils/cameraFixtures.js'
 import { CertificateAuthority, signingRequestKey } from '../../../test-utils/certificateAuthority.js'
+import { fakeTime } from '../../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../../test-utils/connectionFixtures.js'
 import { DataStreamClient } from '../../../test-utils/dataStreamClient.js'
 import { captureDebug, captureDebugEvents } from '../../../test-utils/engineDebug.js'
 import { INGEST_CERTIFICATES, MockIngestServer } from '../../../test-utils/MockIngestServer.js'
+import { mockSymbolMethod } from '../../../test-utils/mockSymbolMethod.js'
 import {
   avc1SampleEntry,
   hvc1SampleEntry,
@@ -63,9 +69,13 @@ import {
   TIER_STREAM_PARAMETER_SETS,
   tierStreamInitialization,
 } from '../../../test-utils/mp4Fixtures.js'
+import { onlyArgument } from '../../../test-utils/onlyArgument.js'
 import { detachedReporter, namedReporter, problemsOf } from '../../../test-utils/reporterFixtures.js'
+import { afterRow } from '../../../test-utils/runner/afterRow.js'
+import { waitFor } from '../../../test-utils/runner/waitFor.js'
 import { openSealedSegment, openSealedStart } from '../../../test-utils/sealedValues.js'
 import { deferred, settle } from '../../../test-utils/settle.js'
+import { countWalks } from '../../../test-utils/shims/mp4Boxes.js'
 import { failedWriteWarning, failWrites, holdWrites, storedText } from '../../../test-utils/storeFixtures.js'
 import { Accessory, AccessoryEventTypes, Categories, MDNSAdvertiser } from '../../Accessory.js'
 import { Bridge } from '../../Bridge.js'
@@ -111,7 +121,7 @@ import { readProducerReferenceTime, readTrackSamples, walkBoxes } from '../mp4/m
 import { splitInitialization } from '../mp4/mp4TrackSplit.js'
 import { box } from '../mp4/mp4Writer.js'
 import { OperatingModePolicy } from '../OperatingModePolicy.js'
-import { EventTriggerOption, PacketDataType } from '../RecordingManagement.js'
+import { EventTriggerOption, PacketDataType, RecordingManagement } from '../RecordingManagement.js'
 import { BufferRecorder } from './BufferRecorder.js'
 import { SKIP_AHEAD } from './CameraEventQueue.js'
 import { ClipTrack, closingMediaPlaylist } from './clipPackaging.js'
@@ -343,6 +353,14 @@ interface ClipCamera extends AsyncDisposable {
   wallClock: number
   writer: ProducerReferenceTimeWriter
 }
+
+// The private method of a management that queues each of its events.
+interface EventQueuing {
+  enqueue: (event: CameraBufferEventInput) => void
+}
+
+// The problem a camera raises for a record it could not save, with the code of the error the store threw.
+type StorageProblem = Extract<CameraProblem, { readonly kind: 'storage-failed' }> & { readonly error: { readonly code?: string } }
 
 // What a clip camera is made with beside its mock's options: the UUID of its accessory, which names its record, whether it holds a Camera Key, the tiers
 // it records, the reporter its management reports through, whether its recording carries sound, and the sensors it records, its recording the first's.
@@ -582,15 +600,15 @@ function leftOutOf(events: readonly Partial<Record<string, unknown>>[], kind: 'c
 
 // Waits for the answer to the last object the camera's clips put and for the turn that takes it, after which a clip that drained to a Pause has paused:
 // the mock lists a request as it reads it, before its answer.
-async function lastAnswered(put: MockInstance<IngestSession['put']>): Promise<void> {
-  await (await put.mock.results.at(-1)!.value).answer
+async function lastAnswered(put: Mock<IngestSession['put']>): Promise<void> {
+  await (await put.mock.calls.at(-1)!.result!).answer
   await settle()
 }
 
 // Waits for the camera's clips to put an object at a path, then for the answer to the last such put and for the turn that takes it.
-async function answeredAt(put: MockInstance<IngestSession['put']>, path: string): Promise<void> {
-  await eventually(() => expect(put.mock.calls.some(([sent]) => sent === path)).toBe(true))
-  await (await put.mock.results[put.mock.calls.findLastIndex(([sent]) => sent === path)].value).answer
+async function answeredAt(put: Mock<IngestSession['put']>, path: string): Promise<void> {
+  await eventually(() => assert.equal(callArguments(put).some(([sent]) => sent === path), true))
+  await (await put.mock.calls[callArguments(put).findLastIndex(([sent]) => sent === path)].result!).answer
   await settle()
 }
 
@@ -652,9 +670,31 @@ async function stopAt(
   })
 }
 
-// Waits for a condition the upload reaches on its own, checking often and for longer than any repeat's wait.
+// Waits for a condition the upload reaches on its own, checking often and for longer than any repeat's wait. The wait is on real time, and each check moves a
+// clock the row installed by the same interval, which lets the timers the condition waits on run. The first error a timer throws there is kept and thrown once
+// the wait has settled, passed or timed out, because the wait itself takes any error thrown inside it for a check that has yet to pass.
 async function eventually<T>(check: () => T | Promise<T>): Promise<T> {
-  return await vi.waitFor(check, { interval: 10, timeout: 8000 })
+  const interval = 10
+  const thrown: unknown[] = []
+  const waited = waitFor(() => {
+    if (fakeTime.installed) {
+      try {
+        fakeTime.advance(interval)
+      } catch (error) {
+        thrown.push(error)
+      }
+    }
+
+    return check()
+  }, { interval, timeout: 8000 })
+
+  await Promise.allSettled([waited])
+
+  if (thrown.length > 0) {
+    throw thrown[0]
+  }
+
+  return await waited
 }
 
 // The events a clip queued, in order.
@@ -662,15 +702,48 @@ async function clipEvents(camera: Pick<ClipCamera, 'connection' | 'management'>,
   return (await queried(camera.management, camera.connection)).filter(event => 'cmafSessionID' in event && event.cmafSessionID === clipID)
 }
 
+/* Mocks the private method through which a management queues each of its events until the row ends. Each event goes to the listener given as its call begins, and
+ * then to the queue. A row reads the mock's calls for the events a reset, a removal or a destroy drops with the queue.
+ */
+function mockEnqueue(
+  management: CMAFRecordingManagement,
+  listener: (event: CameraBufferEventInput) => void = () => undefined,
+): Mock<EventQueuing['enqueue']> {
+  const queuing = management as unknown as EventQueuing
+  const enqueue = queuing.enqueue.bind(management)
+
+  return nodeMock.method(queuing, 'enqueue', (event: CameraBufferEventInput) => {
+    listener(event)
+    enqueue(event)
+  })
+}
+
 // The event that ended a clip, Session Stop or a CMAF error, once the clip has queued it.
 async function ended(camera: Pick<ClipCamera, 'connection' | 'management'>, clipID: bigint): Promise<CameraBufferEvent> {
   return await eventually(async () => {
     const end = (await clipEvents(camera, clipID)).find(({ type }) => type !== CameraBufferEventType.CMAF_SESSION_START)
 
-    expect(end).toBeDefined()
+    assert.notEqual(end, undefined)
 
     return end!
   })
+}
+
+// The event that ended a clip, Session Stop or a CMAF error, once the clip has queued it. The queue is read again at each number the camera announces, as a hub
+// reads it. No time bounds the wait, which is why a row that takes it states a timeout of its own.
+async function endAnnounced(camera: Pick<ClipCamera, 'connection' | 'management'>, clipID: bigint): Promise<CameraBufferEvent> {
+  const announced = characteristic(camera.management, Characteristic.BufferEventSequenceNumber)
+
+  for (;;) {
+    const next = once(announced, CharacteristicEventTypes.CHANGE)
+    const end = (await clipEvents(camera, clipID)).find(({ type }) => type !== CameraBufferEventType.CMAF_SESSION_START)
+
+    if (end !== undefined) {
+      return end
+    }
+
+    await next
+  }
 }
 
 // Each object's path beneath the publishing point, in the order the mock read them.
@@ -793,8 +866,8 @@ async function unhandledRejections(call: () => Promise<void>): Promise<unknown[]
 describe('cMAFRecordingManagement', () => {
   // Each row's records are removed on disk before the next row begins, which leaves no write of one row to meet another row's stand-ins.
   afterEach(async () => {
-    vi.restoreAllMocks()
-    vi.useRealTimers()
+    nodeMock.reset()
+    fakeTime.uninstall()
     await Promise.all([
       RecordingProvisioning.remove(USERNAME),
       RecordingProvisioning.remove(OTHER_USERNAME),
@@ -807,11 +880,11 @@ describe('cMAFRecordingManagement', () => {
       const answer = await write(management, Characteristic.CameraClientCSR, encodeCameraClientCSRRequest({ nonce: NONCE }), buildEmitterConnection())
       const { csr, nonceSignature } = decodeCameraClientCSRResponse(answer as string)
 
-      expect(nonceSignature).toHaveLength(64)
-      expect(verify('sha256', NONCE, {
+      assert.equal(nonceSignature.length, 64)
+      assert.equal(verify('sha256', NONCE, {
         dsaEncoding: 'ieee-p1363',
         key: signingRequestKey(csr),
-      }, nonceSignature)).toBe(true)
+      }, nonceSignature), true)
       await management.destroy()
     })
 
@@ -822,16 +895,16 @@ describe('cMAFRecordingManagement', () => {
 
       await writeCertificate(management, credential, connection)
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.credential?.certificate).toEqual(credential.clientCertificate)
-      expect(await needsUpdate(management, connection)).toBe(true)
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, CAMERA)?.credential?.certificate, credential.clientCertificate)
+      assert.equal(await needsUpdate(management, connection), true)
 
       await writeKey(management, CAMERA_KEY, connection)
 
-      expect(await needsUpdate(management, connection)).toBe(true)
+      assert.equal(await needsUpdate(management, connection), true)
 
       await writePoint(management, POINT, connection)
 
-      expect(await needsUpdate(management, connection)).toBe(false)
+      assert.equal(await needsUpdate(management, connection), false)
       await management.destroy()
     })
 
@@ -853,10 +926,10 @@ describe('cMAFRecordingManagement', () => {
       ]
 
       for (const request of refused) {
-        await expect(writeCertificate(management, request, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(writeCertificate(management, request, connection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
       }
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.credential).toBeUndefined()
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.credential, undefined)
       await management.destroy()
     })
 
@@ -864,12 +937,12 @@ describe('cMAFRecordingManagement', () => {
       const connection = buildEmitterConnection()
       const management = published()
 
-      expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
+      assert.equal(await read(management, Characteristic.CameraKeyID, connection), '')
 
       await writeKey(management, CAMERA_KEY, connection)
 
-      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(7n)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.cameraKey).toEqual(CAMERA_KEY)
+      assert.equal(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID, 7n)
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, CAMERA)?.cameraKey, CAMERA_KEY)
       await management.destroy()
     })
 
@@ -880,18 +953,18 @@ describe('cMAFRecordingManagement', () => {
 
       await writePoint(management, POINT, connection)
 
-      expect(await read(management, Characteristic.CameraRecordingPublishingPoint, connection)).toBe(encodeCameraRecordingPublishingPoint(POINT))
-      expect(point.value).not.toContain(encodeCameraRecordingPublishingPoint(POINT))
-      expect(JSON.stringify(CharacteristicSerialize(point))).not.toContain(encodeCameraRecordingPublishingPoint(POINT))
+      assert.equal(await read(management, Characteristic.CameraRecordingPublishingPoint, connection), encodeCameraRecordingPublishingPoint(POINT))
+      assert.ok((typeof point.value === 'string') && !point.value.includes(encodeCameraRecordingPublishingPoint(POINT)))
+      assert.ok(!JSON.stringify(CharacteristicSerialize(point)).includes(encodeCameraRecordingPublishingPoint(POINT)))
 
       for (const refused of [
         { ...POINT, url: 'http://ingest.example/v1/token/' },
         { ...POINT, serverCACertificates: [] },
       ]) {
-        await expect(writePoint(management, refused, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+        await assert.rejects(writePoint(management, refused, connection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
       }
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.publishingPoint).toEqual(POINT)
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, CAMERA)?.publishingPoint, POINT)
       await management.destroy()
     })
 
@@ -901,8 +974,8 @@ describe('cMAFRecordingManagement', () => {
       const cameraKey = characteristic(management, Characteristic.CameraKey).props
       const certificate = characteristic(management, Characteristic.CameraClientCertificate).props
 
-      expect([point.transient, point.sensitive]).toEqual([true, true])
-      expect([point.adminOnlyAccess, cameraKey.adminOnlyAccess, certificate.adminOnlyAccess]).toEqual([
+      assert.deepEqual([point.transient, point.sensitive], [true, true])
+      assert.deepEqual([point.adminOnlyAccess, cameraKey.adminOnlyAccess, certificate.adminOnlyAccess], [
         [Access.READ, Access.WRITE],
         [Access.WRITE],
         [Access.READ, Access.WRITE],
@@ -922,20 +995,20 @@ describe('cMAFRecordingManagement', () => {
       await provision(management, connection)
       await write(management, Characteristic.CameraClientCertificate, '', connection)
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)).toStrictEqual({ clipMark: 25n, publishingPoint: POINT, sequenceMark: 5n + SKIP_AHEAD })
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, CAMERA), { clipMark: 25n, publishingPoint: POINT, sequenceMark: 5n + SKIP_AHEAD })
 
       await write(management, Characteristic.CameraRecordingPublishingPoint, '', connection)
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)).toStrictEqual({ clipMark: 25n, sequenceMark: 5n + SKIP_AHEAD })
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, CAMERA), { clipMark: 25n, sequenceMark: 5n + SKIP_AHEAD })
 
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const setItem = nodeMock.method(HAPStorage.storage(), 'setItem')
 
       await write(management, Characteristic.CameraRecordingPublishingPoint, '', connection)
       await write(management, Characteristic.CameraClientCertificate, '', connection)
 
-      expect(setItem).not.toHaveBeenCalled()
-      expect(await needsUpdate(management, connection)).toBe(true)
-      expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
+      assert.equal(setItem.mock.callCount(), 0)
+      assert.equal(await needsUpdate(management, connection), true)
+      assert.equal(await read(management, Characteristic.CameraKeyID, connection), '')
       await management.destroy()
     })
 
@@ -947,8 +1020,8 @@ describe('cMAFRecordingManagement', () => {
       RecordingProvisioning.save(USERNAME, CAMERA, { cameraKey: CAMERA_KEY })
       management.handleFactoryReset()
 
-      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(7n)
-      await expect(writeCertificate(management, credential, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.equal(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID, 7n)
+      await assert.rejects(writeCertificate(management, credential, connection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
       await management.destroy()
     })
 
@@ -960,10 +1033,10 @@ describe('cMAFRecordingManagement', () => {
       await destroyed.destroy()
 
       for (const management of [unpublished, destroyed]) {
-        await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        await assert.rejects(writeKey(management, CAMERA_KEY, connection), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       }
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.cameraKey).toBeUndefined()
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.cameraKey, undefined)
       await unpublished.destroy()
     })
   })
@@ -975,16 +1048,16 @@ describe('cMAFRecordingManagement', () => {
       const management = published()
       const certificate = characteristic(management, Characteristic.CameraClientCertificate)
 
-      expect(await read(management, Characteristic.CameraClientCertificate, reader)).toBe('')
+      assert.equal(await read(management, Characteristic.CameraClientCertificate, reader), '')
 
       const credential = await provision(management, connection)
       const answer = decodeCameraClientCertificateRequest(await read(management, Characteristic.CameraClientCertificate, reader))
 
-      expect(answer).toEqual(credential)
-      expect(new X509Certificate(answer.clientCertificate).checkIssued(new X509Certificate(answer.ca))).toBe(true)
-      expect(await read(management, Characteristic.CameraClientCertificate, connection)).toBe(encodeCameraClientCertificateRequest(credential))
-      expect(certificate.value).toBe('')
-      expect(JSON.stringify(CharacteristicSerialize(certificate))).not.toContain(encodeCameraClientCertificateRequest(credential))
+      assert.deepEqual(answer, credential)
+      assert.equal(new X509Certificate(answer.clientCertificate).checkIssued(new X509Certificate(answer.ca)), true)
+      assert.equal(await read(management, Characteristic.CameraClientCertificate, connection), encodeCameraClientCertificateRequest(credential))
+      assert.equal(certificate.value, '')
+      assert.ok(!JSON.stringify(CharacteristicSerialize(certificate)).includes(encodeCameraClientCertificateRequest(credential)))
       await management.destroy()
     })
 
@@ -1002,33 +1075,33 @@ describe('cMAFRecordingManagement', () => {
 
       await provision(management, connection)
 
-      const load = vi.spyOn(RecordingProvisioning, 'load')
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const load = nodeMock.method(RecordingProvisioning, 'load')
+      const setItem = nodeMock.method(HAPStorage.storage(), 'setItem')
 
       management.handleAccessoryContext(context(USERNAME))
 
-      expect(load).not.toHaveBeenCalled()
-      expect(setItem).not.toHaveBeenCalled()
-      expect(await needsUpdate(management, connection)).toBe(false)
+      assert.equal(load.mock.callCount(), 0)
+      assert.equal(setItem.mock.callCount(), 0)
+      assert.equal(await needsUpdate(management, connection), false)
 
       const credential = await certify(management, connection)
 
       management.handleAccessoryContext(context())
 
-      expect(await needsUpdate(management, connection)).toBe(true)
-      expect(await read(management, Characteristic.CameraRecordingPublishingPoint, connection)).toBe('')
+      assert.equal(await needsUpdate(management, connection), true)
+      assert.equal(await read(management, Characteristic.CameraRecordingPublishingPoint, connection), '')
 
       management.handleAccessoryContext(context(OTHER_USERNAME))
 
-      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(3n)
-      await expect(writeCertificate(management, credential, connection)).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(setItem.mock.calls.map(([key]) => key)).toEqual([
+      assert.equal(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID, 3n)
+      await assert.rejects(writeCertificate(management, credential, connection), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+      assert.deepEqual(callArguments(setItem).map(([key]) => key), [
         RecordingProvisioning.persistKey(OTHER_USERNAME),
       ])
       await management.destroy()
     })
 
-    it.each([
+    for (const [what, cleared, told, reads] of [
       [
         'nothing where its record stands',
         false,
@@ -1041,43 +1114,45 @@ describe('cMAFRecordingManagement', () => {
         ['Camera Key ID', 'Camera Client Certificate Status'],
         { keyID: undefined, needsUpdate: true },
       ],
-    ] as const)('tells a subscriber to Camera Key ID and the certificate status of a provisioned camera\'s adopted services %s, at the first context and none '
-      + 'before it', async (_, cleared, told, reads) => {
-      const connection = buildEmitterConnection()
-      const first = published()
-      const moves: string[] = []
+    ] as const) {
+      it(`tells a subscriber to Camera Key ID and the certificate status of a provisioned camera's adopted services ${what}, at the first context and none `
+        + 'before it', async () => {
+        const connection = buildEmitterConnection()
+        const first = published()
+        const moves: string[] = []
 
-      await provision(first, connection)
-      await first.destroy()
+        await provision(first, connection)
+        await first.destroy()
 
-      if (cleared) {
-        await RecordingProvisioning.clearProvisioning(USERNAME, CAMERA)
-      }
+        if (cleared) {
+          await RecordingProvisioning.clearProvisioning(USERNAME, CAMERA)
+        }
 
-      for (const type of [Characteristic.CameraKeyID, Characteristic.CameraClientCertificateStatus]) {
-        characteristic(first, type).on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue }: CharacteristicChange) => {
-          if (newValue !== oldValue) {
-            moves.push(characteristic(first, type).displayName)
-          }
-        })
-      }
+        for (const type of [Characteristic.CameraKeyID, Characteristic.CameraClientCertificateStatus]) {
+          characteristic(first, type).on(CharacteristicEventTypes.CHANGE, ({ newValue, oldValue }: CharacteristicChange) => {
+            if (newValue !== oldValue) {
+              moves.push(characteristic(first, type).displayName)
+            }
+          })
+        }
 
-      const adopting = new CMAFRecordingManagement(options(), first.services)
-      const adopted = [...moves]
+        const adopting = new CMAFRecordingManagement(options(), first.services)
+        const adopted = [...moves]
 
-      adopting.handleAccessoryContext(context(USERNAME))
+        adopting.handleAccessoryContext(context(USERNAME))
 
-      const keyID = await read(adopting, Characteristic.CameraKeyID, connection)
+        const keyID = await read(adopting, Characteristic.CameraKeyID, connection)
 
-      expect([adopted, moves]).toEqual([[], told])
-      expect({
-        keyID: keyID === ''
-          ? undefined
-          : decodeCameraKeyID(keyID).keyID,
-        needsUpdate: await needsUpdate(adopting, connection),
-      }).toEqual(reads)
-      await adopting.destroy()
-    })
+        assert.deepEqual([adopted, moves], [[], told])
+        assert.deepEqual({
+          keyID: keyID === ''
+            ? undefined
+            : decodeCameraKeyID(keyID).keyID,
+          needsUpdate: await needsUpdate(adopting, connection),
+        }, reads)
+        await adopting.destroy()
+      })
+    }
 
     it('publishes each part its stored record leaves out as a part-unreadable debug event naming its camera, the part named alone', async () => {
       const events = captureDebugEvents('HAP-NodeJS:RecordingProvisioning')
@@ -1098,7 +1173,7 @@ describe('cMAFRecordingManagement', () => {
 
       management.handleAccessoryContext(context(USERNAME))
 
-      expect(events).toStrictEqual([
+      assert.deepEqual(events, [
         {
           accessoryUUID: CAMERA,
           kind: 'part-unreadable',
@@ -1111,7 +1186,7 @@ describe('cMAFRecordingManagement', () => {
 
     it('answers a Camera Key write the record cannot save with a failure the hub repeats, serving what the record holds', async () => {
       const connection = buildEmitterConnection()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
       const management = published()
       const key = RecordingProvisioning.persistKey(USERNAME)
       let writes: ReturnType<typeof failWrites> | undefined
@@ -1121,29 +1196,29 @@ describe('cMAFRecordingManagement', () => {
 
       try {
         writes = failWrites(key, 'ENOSPC')
-        await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-        expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
+        await assert.rejects(writeKey(management, CAMERA_KEY, connection), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        assert.equal(await read(management, Characteristic.CameraKeyID, connection), '')
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
       // The store's warning of the failed write, then the camera's storage problem, which its channel prints with no subscriber.
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
-        ],
-        [
-          expect.stringMatching(/^The recording provisioning record could not be saved: ENOSPC: /),
-        ],
+      const [stored, reported] = callArguments(warn).map(([line]) => line)
+
+      assert.deepEqual(callArguments(warn), [
+        [stored],
+        [reported],
       ])
+      assert.ok(stored.includes(`${failedWriteWarning(key)}ENOSPC: `))
+      assert.match(reported, /^The recording provisioning record could not be saved: ENOSPC: /)
       await management.destroy()
     })
 
     it('reports a provisioning write the record cannot save as a storage problem of the camera beside the failure the write answers, printing nothing '
       + 'while the camera\'s channel has a subscriber', async () => {
       const connection = buildEmitterConnection()
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
       const { problems, reporter } = problemsOf(CAMERA)
       const management = new CMAFRecordingManagement({
         ...options(),
@@ -1158,27 +1233,29 @@ describe('cMAFRecordingManagement', () => {
 
       try {
         writes = failWrites(key, 'ENOSPC')
-        await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(writeKey(management, CAMERA_KEY, connection), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
-      expect(problems).toEqual([
+      const { error, sentence } = problems[0] as StorageProblem
+
+      assert.deepEqual(problems, [
         {
           accessoryUUID: CAMERA,
-          error: expect.objectContaining({ code: 'ENOSPC' }),
+          error,
           kind: 'storage-failed',
           level: 'warning',
-          sentence: expect.stringMatching(/^The recording provisioning record could not be saved: ENOSPC: /),
+          sentence,
         },
       ])
+      assert.equal(error.code, 'ENOSPC')
+      assert.match(sentence, /^The recording provisioning record could not be saved: ENOSPC: /)
+
       // The camera prints nothing of its own, and the store's warning of the failed write stands for the record.
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
-        ],
-      ])
+      const line = onlyArgument(warn)
+      assert.ok(line.includes(`${failedWriteWarning(key)}ENOSPC: `))
       await management.destroy()
     })
 
@@ -1202,20 +1279,20 @@ describe('cMAFRecordingManagement', () => {
         await writes.reached
         await settle()
 
-        expect(answered).toBe(false)
-        expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
-        expect(JSON.parse(storedText(key)!).accessories[CAMERA]).not.toHaveProperty('keyNumber')
+        assert.equal(answered, false)
+        assert.equal(await read(management, Characteristic.CameraKeyID, connection), '')
+        assert.ok(!('keyNumber' in JSON.parse(storedText(key)!).accessories[CAMERA]))
 
         writes.release()
         await written
 
-        expect(JSON.parse(storedText(key)!).accessories[CAMERA].keyNumber).toBe('7')
+        assert.equal(JSON.parse(storedText(key)!).accessories[CAMERA].keyNumber, '7')
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
-      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(7n)
+      assert.equal(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID, 7n)
       await management.destroy()
     })
 
@@ -1231,7 +1308,7 @@ describe('cMAFRecordingManagement', () => {
       const key = RecordingProvisioning.persistKey(USERNAME)
       let writes: ReturnType<typeof failWrites> | undefined
 
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      nodeMock.method(console, 'warn', () => undefined)
       management.handleAccessoryContext(context(USERNAME))
       await RecordingProvisioning.save(USERNAME, neighbor, { clipMark: 3n, publishingPoint: POINT })
       await HAPStorage.storage().idle()
@@ -1242,29 +1319,25 @@ describe('cMAFRecordingManagement', () => {
       // The write's undo is a save of the entry the camera held before it, which makes that entry what the store holds and writes, beside the neighbor's.
       try {
         writes = failWrites(key, 'ENOSPC')
-        await expect(writeKey(management, CAMERA_KEY, connection)).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(writeKey(management, CAMERA_KEY, connection), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         await HAPStorage.storage().idle()
 
-        expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual([
-          [
-            'storage-failed',
-            expect.stringMatching(/^The recording provisioning record could not be saved: ENOSPC: /),
-          ],
-        ])
-        expect(HAPStorage.storage().getItem(key)).toEqual(before)
-        expect(storedText(key)).toBe(stored)
+        assert.deepEqual(problems.map(({ kind }) => kind), ['storage-failed'])
+        assert.match(problems[0].sentence, /^The recording provisioning record could not be saved: ENOSPC: /)
+        assert.deepEqual(HAPStorage.storage().getItem(key), before)
+        assert.equal(storedText(key), stored)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
-      expect(JSON.parse(storedText(key)!)).toEqual(before)
-      expect(Object.keys(before.accessories)).toEqual([CAMERA, neighbor])
-      expect(await read(management, Characteristic.CameraKeyID, connection)).toBe('')
+      assert.deepEqual(JSON.parse(storedText(key)!), before)
+      assert.deepEqual(Object.keys(before.accessories), [CAMERA, neighbor])
+      assert.equal(await read(management, Characteristic.CameraKeyID, connection), '')
       await management.destroy()
     })
 
-    it.each([
+    for (const [how, settleWrite, storedKeyNumber] of [
       [
         'fails',
         (held: ReturnType<typeof holdWrites>) => held.fail('ENOSPC'),
@@ -1275,49 +1348,51 @@ describe('cMAFRecordingManagement', () => {
         (held: ReturnType<typeof holdWrites>) => held.release(),
         '7',
       ],
-    ])('leaves another identity\'s entry and record alone where a Camera Key write\'s save %s once the management serves that identity, the write\'s own '
-      + 'record taking nothing of that entry', async (_, settleWrite, storedKeyNumber) => {
-      const connection = buildEmitterConnection()
-      const key = RecordingProvisioning.persistKey(USERNAME)
-      let held: ReturnType<typeof holdWrites> | undefined
+    ] as const) {
+      it(`leaves another identity's entry and record alone where a Camera Key write's save ${how} once the management serves that identity, the write's own `
+        + 'record taking nothing of that entry', async () => {
+        const connection = buildEmitterConnection()
+        const key = RecordingProvisioning.persistKey(USERNAME)
+        let held: ReturnType<typeof holdWrites> | undefined
 
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      await RecordingProvisioning.save(OTHER_USERNAME, CAMERA, {
-        cameraKey: {
-          key: Buffer.alloc(32, 1),
-          keyNumber: 3n,
-        },
-      })
+        nodeMock.method(console, 'warn', () => undefined)
+        await RecordingProvisioning.save(OTHER_USERNAME, CAMERA, {
+          cameraKey: {
+            key: Buffer.alloc(32, 1),
+            keyNumber: 3n,
+          },
+        })
 
-      const management = published()
+        const management = published()
 
-      // The context's mark save lands before the record's writes are held.
-      await HAPStorage.storage().idle()
-
-      // The write's save is held, the management comes to serve the other identity, and the save then fails or lands, the stand-in taken off before any
-      // later write reaches its rename.
-      try {
-        held = holdWrites(key)
-
-        const written = writeKey(management, CAMERA_KEY, connection)
-
-        await held.reached
-        management.handleAccessoryContext(context(OTHER_USERNAME))
-        settleWrite(held)
-        held.restore()
-        await written.catch(() => undefined)
+        // The context's mark save lands before the record's writes are held.
         await HAPStorage.storage().idle()
 
-        expect(JSON.parse(storedText(key)!).accessories[CAMERA].keyNumber).toBe(storedKeyNumber)
-      } finally {
-        held?.restore()
-        await HAPStorage.storage().settled(key)
-      }
+        // The write's save is held, the management comes to serve the other identity, and the save then fails or lands, the stand-in taken off before any
+        // later write reaches its rename.
+        try {
+          held = holdWrites(key)
 
-      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(3n)
-      expect(RecordingProvisioning.load(OTHER_USERNAME, CAMERA)?.cameraKey?.keyNumber).toBe(3n)
-      await management.destroy()
-    })
+          const written = writeKey(management, CAMERA_KEY, connection)
+
+          await held.reached
+          management.handleAccessoryContext(context(OTHER_USERNAME))
+          settleWrite(held)
+          held.restore()
+          await written.catch(() => undefined)
+          await HAPStorage.storage().idle()
+
+          assert.equal(JSON.parse(storedText(key)!).accessories[CAMERA].keyNumber, storedKeyNumber)
+        } finally {
+          held?.restore()
+          await HAPStorage.storage().settled(key)
+        }
+
+        assert.equal(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID, 3n)
+        assert.equal(RecordingProvisioning.load(OTHER_USERNAME, CAMERA)?.cameraKey?.keyNumber, 3n)
+        await management.destroy()
+      })
+    }
 
     it('changes nothing at a second factory reset in the same removal: no characteristic updated and no record written', async () => {
       const connection = buildEmitterConnection()
@@ -1327,7 +1402,7 @@ describe('cMAFRecordingManagement', () => {
       management.handleFactoryReset()
 
       const changes: ServiceCharacteristicChange[] = []
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const setItem = nodeMock.method(HAPStorage.storage(), 'setItem')
 
       for (const service of Object.values(management.services)) {
         service.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, (change: ServiceCharacteristicChange) => changes.push(change))
@@ -1335,8 +1410,8 @@ describe('cMAFRecordingManagement', () => {
 
       management.handleFactoryReset()
 
-      expect(changes).toEqual([])
-      expect(setItem).not.toHaveBeenCalled()
+      assert.deepEqual(changes, [])
+      assert.equal(setItem.mock.callCount(), 0)
       await management.destroy()
     })
   })
@@ -1347,10 +1422,10 @@ describe('cMAFRecordingManagement', () => {
       const connection = buildEmitterConnection()
       const management = published()
 
-      expect(process.getActiveResourcesInfo().filter(resource => resource === 'Timeout').length).toBe(timers)
+      assert.equal(process.getActiveResourcesInfo().filter(resource => resource === 'Timeout').length, timers)
       await management.destroy()
 
-      vi.useFakeTimers()
+      fakeTime.install()
 
       const renewing = published()
 
@@ -1361,35 +1436,32 @@ describe('cMAFRecordingManagement', () => {
 
       renewing.services.certificate.on(ServiceEventTypes.CHARACTERISTIC_CHANGE, change => changes.push(change))
 
-      expect(await needsUpdate(renewing, connection)).toBe(false)
+      assert.equal(await needsUpdate(renewing, connection), false)
 
-      vi.advanceTimersByTime(DAY - 1)
+      fakeTime.advance(DAY - 1)
 
-      expect(changes).toEqual([])
+      assert.equal(changes.length, 0)
 
-      vi.advanceTimersByTime(1)
+      fakeTime.advance(1)
 
-      expect(changes.map(({ characteristic, newValue }) => [characteristic.UUID, newValue])).toEqual([
-        [
-          Characteristic.CameraClientCertificateStatus.UUID,
-          expect.any(String),
-        ],
+      assert.deepEqual(changes.map(({ characteristic, newValue }) => [characteristic.UUID, typeof newValue]), [
+        [Characteristic.CameraClientCertificateStatus.UUID, 'string'],
       ])
-      expect(await needsUpdate(renewing, connection)).toBe(true)
+      assert.equal(await needsUpdate(renewing, connection), true)
 
-      vi.advanceTimersByTime(3 * DAY)
+      fakeTime.advance(3 * DAY)
 
-      expect(changes).toHaveLength(1)
+      assert.equal(changes.length, 1)
 
       await renewing.destroy()
 
-      expect(vi.getTimerCount()).toBe(0)
+      assert.equal(fakeTime.pending, 0)
     })
 
     it('reports a Client Certificate Status listener\'s throw at the daily check as its warning, the status reading Needs Update', async () => {
       const connection = buildEmitterConnection()
 
-      vi.useFakeTimers()
+      fakeTime.install()
 
       const renewing = published()
       const warnings: string[] = []
@@ -1403,9 +1475,9 @@ describe('cMAFRecordingManagement', () => {
       })
       status.on(CharacteristicEventTypes.CHARACTERISTIC_WARNING, (_type, message) => warnings.push(message))
 
-      expect(() => vi.advanceTimersByTime(DAY)).not.toThrow()
-      expect(warnings).toEqual([LISTENER_FAILURE])
-      expect(await needsUpdate(renewing, connection)).toBe(true)
+      assert.doesNotThrow(() => fakeTime.advance(DAY))
+      assert.deepEqual(warnings, [LISTENER_FAILURE])
+      assert.equal(await needsUpdate(renewing, connection), true)
       await renewing.destroy()
     })
 
@@ -1429,24 +1501,24 @@ describe('cMAFRecordingManagement', () => {
 
       const stored = RecordingProvisioning.load(USERNAME, CAMERA)
 
-      expect(stored?.credential?.certificate).toEqual(renewed.clientCertificate)
-      expect(stored?.cameraKey).toEqual(renewedKey)
-      expect([stored?.clipMark, stored?.sequenceMark]).toEqual([25n, 5n + SKIP_AHEAD])
-      expect(await needsUpdate(management, connection)).toBe(false)
+      assert.deepEqual(stored?.credential?.certificate, renewed.clientCertificate)
+      assert.deepEqual(stored?.cameraKey, renewedKey)
+      assert.deepEqual([stored?.clipMark, stored?.sequenceMark], [25n, 5n + SKIP_AHEAD])
+      assert.equal(await needsUpdate(management, connection), false)
 
       RecordingProvisioning.save(USERNAME, CAMERA, { ...stored!, cameraKey: undefined })
       management.handleFactoryReset()
 
-      expect(await needsUpdate(management, connection)).toBe(true)
+      assert.equal(await needsUpdate(management, connection), true)
 
       await writeKey(management, CAMERA_KEY, connection)
       await write(management, Characteristic.CameraRecordingPublishingPoint, '', connection)
 
-      expect(await needsUpdate(management, connection)).toBe(true)
+      assert.equal(await needsUpdate(management, connection), true)
 
       await writePoint(management, POINT, connection)
 
-      expect(await needsUpdate(management, connection)).toBe(false)
+      assert.equal(await needsUpdate(management, connection), false)
       await management.destroy()
     })
   })
@@ -1498,20 +1570,20 @@ describe('cMAFRecordingManagement', () => {
     it('saves the counter as the sequence mark at the context, and again once it passes the saved mark by half a skip-ahead', async () => {
       const management = published()
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.sequenceMark).toBe(0n)
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.sequenceMark, 0n)
 
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const setItem = nodeMock.method(HAPStorage.storage(), 'setItem')
 
       // The counter also numbers the error event an overflow queues, which is why the loop drives edges until the counter, not a count of edges, reaches its target.
       while ((sequenceNumberOf(management) as number) < Number(SKIP_AHEAD / 2n) - 1) {
         management.motionChanged((sequenceNumberOf(management) as number) % 2 === 0)
       }
 
-      expect(setItem).not.toHaveBeenCalled()
+      assert.equal(setItem.mock.callCount(), 0)
 
       management.motionChanged(true)
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.sequenceMark).toBe(SKIP_AHEAD / 2n)
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.sequenceMark, SKIP_AHEAD / 2n)
       await management.destroy()
     })
 
@@ -1525,7 +1597,7 @@ describe('cMAFRecordingManagement', () => {
       let held: ReturnType<typeof holdWrites> | undefined
       let failing: ReturnType<typeof failWrites> | undefined
 
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      nodeMock.method(console, 'warn', () => undefined)
       management.handleAccessoryContext(context(USERNAME))
       await HAPStorage.storage().idle()
 
@@ -1534,12 +1606,12 @@ describe('cMAFRecordingManagement', () => {
         driveTo(management, SKIP_AHEAD / 2n)
         await held.reached
 
-        expect(heldMarkOf(management)).toBe(SKIP_AHEAD / 2n)
+        assert.equal(heldMarkOf(management), SKIP_AHEAD / 2n)
 
         held.release()
         await HAPStorage.storage().idle()
 
-        expect(heldMarkOf(management)).toBe(SKIP_AHEAD / 2n)
+        assert.equal(heldMarkOf(management), SKIP_AHEAD / 2n)
       } finally {
         held?.restore()
         await HAPStorage.storage().settled(key)
@@ -1550,13 +1622,9 @@ describe('cMAFRecordingManagement', () => {
         driveTo(management, SKIP_AHEAD)
         await HAPStorage.storage().idle()
 
-        expect(heldMarkOf(management)).toBe(SKIP_AHEAD / 2n)
-        expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual([
-          [
-            'storage-failed',
-            expect.stringMatching(/^The camera's recording provisioning record could not be written: ENOSPC: /),
-          ],
-        ])
+        assert.equal(heldMarkOf(management), SKIP_AHEAD / 2n)
+        assert.deepEqual(problems.map(({ kind }) => kind), ['storage-failed'])
+        assert.match(problems[0].sentence, /^The camera's recording provisioning record could not be written: ENOSPC: /)
       } finally {
         failing?.restore()
         await HAPStorage.storage().settled(key)
@@ -1587,7 +1655,7 @@ describe('cMAFRecordingManagement', () => {
         await settle()
         writes.release()
 
-        expect(await start).toBe(1n)
+        assert.equal(await start, 1n)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
@@ -1597,12 +1665,12 @@ describe('cMAFRecordingManagement', () => {
 
       const stored = storedMark()
 
-      expect({
+      assert.deepEqual({
         held: heldMarkOf(management),
         stored,
-      }).toEqual({ held: SKIP_AHEAD / 2n, stored: SKIP_AHEAD / 2n })
+      }, { held: SKIP_AHEAD / 2n, stored: SKIP_AHEAD / 2n })
       // A restart from the mark on disk numbers its first event a skip-ahead and one past it.
-      expect(Number(stored + SKIP_AHEAD + 1n)).toBeGreaterThan(await usedBeforeNextSave(management))
+      assert.ok(Number(stored + SKIP_AHEAD + 1n) > await usedBeforeNextSave(management))
     })
 
     it('keeps on disk the sequence mark the camera holds where a hub\'s Camera Key write lands while that mark\'s save waits, a restart numbering its '
@@ -1633,11 +1701,11 @@ describe('cMAFRecordingManagement', () => {
 
       const stored = storedMark()
 
-      expect({
+      assert.deepEqual({
         held: heldMarkOf(management),
         stored,
-      }).toEqual({ held: SKIP_AHEAD / 2n, stored: SKIP_AHEAD / 2n })
-      expect(Number(stored + SKIP_AHEAD + 1n)).toBeGreaterThan(await usedBeforeNextSave(management))
+      }, { held: SKIP_AHEAD / 2n, stored: SKIP_AHEAD / 2n })
+      assert.ok(Number(stored + SKIP_AHEAD + 1n) > await usedBeforeNextSave(management))
       await management.destroy()
     })
 
@@ -1670,10 +1738,10 @@ describe('cMAFRecordingManagement', () => {
         await HAPStorage.storage().idle()
       }
 
-      expect({
+      assert.deepEqual({
         held: heldMarkOf(management),
         stored: storedMark(),
-      }).toEqual({ held: SKIP_AHEAD, stored: SKIP_AHEAD })
+      }, { held: SKIP_AHEAD, stored: SKIP_AHEAD })
       await management.destroy()
     })
 
@@ -1717,7 +1785,7 @@ describe('cMAFRecordingManagement', () => {
 
       restarted.motionChanged(true)
 
-      expect(sequenceNumberOf(restarted) as number).toBeGreaterThan(used)
+      assert.ok((sequenceNumberOf(restarted) as number) > used)
       await restarted.destroy()
     })
 
@@ -1730,7 +1798,7 @@ describe('cMAFRecordingManagement', () => {
       const key = RecordingProvisioning.persistKey(USERNAME)
       let held: ReturnType<typeof holdWrites> | undefined
 
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      nodeMock.method(console, 'warn', () => undefined)
       management.handleAccessoryContext(context(USERNAME))
       await HAPStorage.storage().idle()
 
@@ -1749,16 +1817,12 @@ describe('cMAFRecordingManagement', () => {
         await HAPStorage.storage().settled(key)
       }
 
-      expect({
+      assert.deepEqual({
         held: heldMarkOf(management),
         stored: storedMark(),
-      }).toEqual({ held: SKIP_AHEAD, stored: SKIP_AHEAD })
-      expect(problems.map(({ kind, sentence }) => [kind, sentence])).toEqual([
-        [
-          'storage-failed',
-          expect.stringMatching(/^The camera's recording provisioning record could not be written: ENOSPC: /),
-        ],
-      ])
+      }, { held: SKIP_AHEAD, stored: SKIP_AHEAD })
+      assert.deepEqual(problems.map(({ kind }) => kind), ['storage-failed'])
+      assert.match(problems[0].sentence, /^The camera's recording provisioning record could not be written: ENOSPC: /)
       await management.destroy()
     })
 
@@ -1767,7 +1831,7 @@ describe('cMAFRecordingManagement', () => {
       const key = RecordingProvisioning.persistKey(USERNAME)
       let held: ReturnType<typeof holdWrites> | undefined
 
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      nodeMock.method(console, 'warn', () => undefined)
 
       // The first identity's context saves its mark, the first number, and that write is held, and the other identity's context then holds a mark of its
       // own with the same number.
@@ -1777,7 +1841,7 @@ describe('cMAFRecordingManagement', () => {
         await held.reached
         management.handleAccessoryContext(context(OTHER_USERNAME))
 
-        expect(heldMarkOf(management)).toBe(0n)
+        assert.equal(heldMarkOf(management), 0n)
 
         held.fail('ENOSPC')
         held.restore()
@@ -1787,10 +1851,10 @@ describe('cMAFRecordingManagement', () => {
         await HAPStorage.storage().settled(key)
       }
 
-      expect({
+      assert.deepEqual({
         held: heldMarkOf(management),
         stored: storedMark(OTHER_USERNAME),
-      }).toEqual({ held: 0n, stored: 0n })
+      }, { held: 0n, stored: 0n })
       await management.destroy()
     })
 
@@ -1807,8 +1871,8 @@ describe('cMAFRecordingManagement', () => {
 
       const restarted = published()
 
-      expect(sequenceNumberOf(restarted)).toBe(Number(SKIP_AHEAD))
-      expect(sequenceNumberOf(restarted) as number).toBeGreaterThan(used)
+      assert.equal(sequenceNumberOf(restarted), Number(SKIP_AHEAD))
+      assert.ok((sequenceNumberOf(restarted) as number) > used)
       await restarted.destroy()
     })
 
@@ -1819,15 +1883,15 @@ describe('cMAFRecordingManagement', () => {
       management.motionChanged(true)
       management.motionChanged(false)
 
-      expect(await queried(management, connection)).toEqual([
+      assert.deepEqual(await queried(management, connection), [
         { active: true, sequenceNumber: 1n, type: CameraBufferEventType.MOTION },
         { active: false, sequenceNumber: 2n, type: CameraBufferEventType.MOTION },
       ])
 
       const acknowledgement = encodeBufferEventCommandRequest({ command: BufferEventCommandType.ACKNOWLEDGE, sequenceNumber: 1n })
 
-      expect(decodeBufferEventCommandResponse(await write(management, Characteristic.BufferEventCommand, acknowledgement, connection) as string).events).toEqual([])
-      expect((await queried(management, connection)).map(({ sequenceNumber }) => sequenceNumber)).toEqual([2n])
+      assert.deepEqual(decodeBufferEventCommandResponse(await write(management, Characteristic.BufferEventCommand, acknowledgement, connection) as string).events, [])
+      assert.deepEqual((await queried(management, connection)).map(({ sequenceNumber }) => sequenceNumber), [2n])
       await management.destroy()
     })
 
@@ -1841,9 +1905,11 @@ describe('cMAFRecordingManagement', () => {
       management.motionChanged(false)
       management.motionChanged(true)
 
-      expect(changes.map(({ characteristic, newValue }) => [characteristic.UUID, newValue]))
-        .toEqual([1, 2, 3].map(value => [Characteristic.BufferEventSequenceNumber.UUID, value]))
-      expect((await queried(management, connection)).map(event => event.type === CameraBufferEventType.MOTION && event.active)).toEqual([true, false, true])
+      assert.deepEqual(
+        changes.map(({ characteristic, newValue }) => [characteristic.UUID, newValue]),
+        [1, 2, 3].map(value => [Characteristic.BufferEventSequenceNumber.UUID, value]),
+      )
+      assert.deepEqual((await queried(management, connection)).map(event => event.type === CameraBufferEventType.MOTION && event.active), [true, false, true])
       await management.destroy()
     })
 
@@ -1855,11 +1921,11 @@ describe('cMAFRecordingManagement', () => {
       management.motionChanged(false)
       management.handleFactoryReset()
 
-      expect(await queried(management, connection)).toEqual([])
+      assert.deepEqual(await queried(management, connection), [])
 
       management.motionChanged(true)
 
-      expect((await queried(management, connection)).map(({ sequenceNumber }) => sequenceNumber)).toEqual([3n])
+      assert.deepEqual((await queried(management, connection)).map(({ sequenceNumber }) => sequenceNumber), [3n])
       await management.destroy()
     })
 
@@ -1868,8 +1934,8 @@ describe('cMAFRecordingManagement', () => {
 
       const management = published()
 
-      expect(sequenceNumberOf(management)).toBe(0)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.sequenceMark).toBe(0n)
+      assert.equal(sequenceNumberOf(management), 0)
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.sequenceMark, 0n)
       await management.destroy()
     })
 
@@ -1878,7 +1944,7 @@ describe('cMAFRecordingManagement', () => {
 
       const management = published()
 
-      expect(sequenceNumberOf(management)).toBe(Number(5n + SKIP_AHEAD))
+      assert.equal(sequenceNumberOf(management), Number(5n + SKIP_AHEAD))
       await management.destroy()
     })
 
@@ -1890,7 +1956,7 @@ describe('cMAFRecordingManagement', () => {
       management.handleAccessoryContext(context(USERNAME))
       management.motionChanged(false)
 
-      expect((await queried(management, connection)).map(({ sequenceNumber }) => sequenceNumber)).toEqual([1n, 2n])
+      assert.deepEqual((await queried(management, connection)).map(({ sequenceNumber }) => sequenceNumber), [1n, 2n])
       await management.destroy()
     })
 
@@ -1900,13 +1966,13 @@ describe('cMAFRecordingManagement', () => {
 
       await RecordingProvisioning.save(USERNAME, CAMERA, { cameraKey: CAMERA_KEY })
 
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
       const management = new CMAFRecordingManagement(options())
       let writes: ReturnType<typeof failWrites> | undefined
 
       try {
         writes = failWrites(key, 'ENOSPC')
-        expect(() => management.handleAccessoryContext(context(USERNAME))).not.toThrow()
+        assert.doesNotThrow(() => management.handleAccessoryContext(context(USERNAME)))
         await HAPStorage.storage().idle()
       } finally {
         writes?.restore()
@@ -1914,21 +1980,21 @@ describe('cMAFRecordingManagement', () => {
       }
 
       // The camera's one warning of its mark save follows the store's own warning of the failed write, and neither names a stored value.
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
-        ],
-        [
-          expect.stringContaining('The camera\'s recording provisioning record could not be written: ENOSPC: '),
-        ],
+      const [stored, reported] = callArguments(warn).map(([line]) => line)
+
+      assert.deepEqual(callArguments(warn), [
+        [stored],
+        [reported],
       ])
-      expect(warn.mock.calls.flat().filter(line => String(line).includes(CAMERA_KEY.key.toString('hex')))).toEqual([])
-      expect(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID).toBe(7n)
+      assert.ok(stored.includes(`${failedWriteWarning(key)}ENOSPC: `))
+      assert.ok(reported.includes('The camera\'s recording provisioning record could not be written: ENOSPC: '))
+      assert.deepEqual(callArguments(warn).flat().filter(line => String(line).includes(CAMERA_KEY.key.toString('hex'))), [])
+      assert.equal(decodeCameraKeyID(await read(management, Characteristic.CameraKeyID, connection)).keyID, 7n)
       await management.destroy()
     })
 
     it('opens a record write\'s warning with the camera\'s Name', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
       const information = new Service.AccessoryInformation() as AccessoryInformation
 
       information.setCharacteristic(Characteristic.Name, 'Front Door')
@@ -1954,14 +2020,14 @@ describe('cMAFRecordingManagement', () => {
         await HAPStorage.storage().settled(key)
       }
 
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
-        ],
-        [
-          expect.stringMatching(/^\[Front Door\] The camera's recording provisioning record could not be written: ENOSPC: /),
-        ],
+      const [stored, reported] = callArguments(warn).map(([line]) => line)
+
+      assert.deepEqual(callArguments(warn), [
+        [stored],
+        [reported],
       ])
+      assert.ok(stored.includes(`${failedWriteWarning(key)}ENOSPC: `))
+      assert.match(reported, /^\[Front Door\] The camera's recording provisioning record could not be written: ENOSPC: /)
       await management.destroy()
     })
   })
@@ -1975,22 +2041,22 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0) + A_FEW_MILLISECONDS)
 
-      expect(clipID).toBe(1n)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      assert.equal(clipID, 1n)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
       serve(camera, 2)
       await judge(camera, 1)
       await judge(camera, 2)
 
-      expect(await stopAt(camera, endOf(camera, 2) - A_FEW_MILLISECONDS)).toBe(1n)
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera)).toEqual([
+      assert.equal(await stopAt(camera, endOf(camera, 2) - A_FEW_MILLISECONDS), 1n)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera), [
         'session_1/index.m3u8',
         'session_1/high/index.m3u8',
         'session_1/high/high.init',
         ...segmentsOf(1n, 3),
         'session_1/high/index.m3u8',
       ])
-      expect(camera.mock.requests.map(({ headers }) => headers['content-type'])).toEqual([
+      assert.deepEqual(camera.mock.requests.map(({ headers }) => headers['content-type']), [
         'application/vnd.apple.mpegurl',
         'application/vnd.apple.mpegurl',
         'video/mp4',
@@ -1999,8 +2065,8 @@ describe('cMAFRecordingManagement', () => {
         'video/iso.segment',
         'application/vnd.apple.mpegurl',
       ])
-      expect(new Set(camera.mock.requests.map(({ headers }) => headers['user-agent']))).toEqual(new Set([USER_AGENT]))
-      expect(camera.mock.requests.map(({ headers }) => headers['x-extinf-duration'])).toEqual([
+      assert.deepEqual(new Set(camera.mock.requests.map(({ headers }) => headers['user-agent'])), new Set([USER_AGENT]))
+      assert.deepEqual(camera.mock.requests.map(({ headers }) => headers['x-extinf-duration']), [
         undefined,
         undefined,
         undefined,
@@ -2009,15 +2075,15 @@ describe('cMAFRecordingManagement', () => {
         '4.00000',
         undefined,
       ])
-      expect(segmentsOf(1n, 3).map(path => body(camera, path))).toEqual(camera.served)
-      expect(body(camera, 'session_1/high/high.init')).toEqual(camera.recording.run?.initialization)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+      assert.deepEqual(segmentsOf(1n, 3).map(path => body(camera, path)), camera.served)
+      assert.deepEqual(body(camera, 'session_1/high/high.init'), camera.recording.run?.initialization)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(3))
 
       // The stream line states the bit rates the served High tier states, its peak and its average, whatever the fragments read held.
       const multivariant = body(camera, 'session_1/index.m3u8').toString()
 
-      expect(multivariant).toContain('#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,RESOLUTION=1920x1080,CODECS="avc1.4d0028"\n')
-      expect(await clipEvents(camera, clipID)).toEqual([
+      assert.ok(multivariant.includes('#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,RESOLUTION=1920x1080,CODECS="avc1.4d0028"\n'))
+      assert.deepEqual(await clipEvents(camera, clipID), [
         { cmafSessionID: 1n, sequenceNumber: 1n, type: CameraBufferEventType.CMAF_SESSION_START },
         { cmafSessionID: 1n, sequenceNumber: 2n, type: CameraBufferEventType.CMAF_SESSION_STOP },
       ])
@@ -2032,7 +2098,7 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
 
       // A later fragment that outlasts the target, its decode time counting on from the first's.
       const written = camera.writer.writePacket(mediaFragment({
@@ -2049,16 +2115,16 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, BigInt.asUintN(64, later.place + later.duration))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       // The opening form and the closing form, in the order the clip sent them.
       const playlists = camera.mock.requests.filter(({ path }) => path === `${POINT_PATH}session_1/high/index.m3u8`).map(({ body }) => body.toString())
 
-      expect(playlists.map(playlist => /^#EXT-X-TARGETDURATION:(\d+)$/m.exec(playlist)?.[1])).toEqual([
+      assert.deepEqual(playlists.map(playlist => /^#EXT-X-TARGETDURATION:(\d+)$/m.exec(playlist)?.[1]), [
         String(TARGET_DURATION),
         String(TARGET_DURATION),
       ])
-      expect(playlists[1]).toBe(closingMediaPlaylist({
+      assert.equal(playlists[1], closingMediaPlaylist({
         keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
         segments: [
           { initialization: 1, seconds: 4 },
@@ -2075,14 +2141,14 @@ describe('cMAFRecordingManagement', () => {
       serve(camera)
       await judge(camera, 0)
 
-      expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(1n)
-      expect(await startAt(camera, placeOf(camera, 0), SESSION + 1n)).toBe(2n)
+      assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 1n)
+      assert.equal(await startAt(camera, placeOf(camera, 0), SESSION + 1n), 2n)
 
       // A factory reset reads the record again and raises nothing.
       camera.management.handleFactoryReset()
 
-      expect(await startAt(camera, placeOf(camera, 0), SESSION + 2n)).toBe(3n)
+      assert.equal(await startAt(camera, placeOf(camera, 0), SESSION + 2n), 3n)
 
       await camera.management.destroy()
 
@@ -2095,8 +2161,8 @@ describe('cMAFRecordingManagement', () => {
 
       restarted.handleAccessoryContext(context(USERNAME))
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(19n)
-      expect(await startAt({ connection: camera.connection, management: restarted }, placeOf(camera, 0), SESSION + 3n)).toBe(20n)
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 19n)
+      assert.equal(await startAt({ connection: camera.connection, management: restarted }, placeOf(camera, 0), SESSION + 3n), 20n)
       await restarted.destroy()
     })
 
@@ -2114,11 +2180,11 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_2/high/segment_1001.m4s')))
       await stopAt(camera, endOf(camera, 0))
 
-      expect(await ended(camera, clipID)).toEqual({ cmafSessionID: 1n, sequenceNumber: 2n, type: CameraBufferEventType.CMAF_SESSION_STOP })
-      expect(paths(camera)).toEqual([
+      assert.deepEqual(await ended(camera, clipID), { cmafSessionID: 1n, sequenceNumber: 2n, type: CameraBufferEventType.CMAF_SESSION_STOP })
+      assert.deepEqual(paths(camera), [
         'session_1/index.m3u8',
         'session_2/index.m3u8',
         'session_2/high/index.m3u8',
@@ -2126,7 +2192,7 @@ describe('cMAFRecordingManagement', () => {
         ...segmentsOf(2n, 1),
         'session_2/high/index.m3u8',
       ])
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n)
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 2n)
     })
 
     it('goes on at a 208 on the repeat of a segment a 503 refused, the repeat being its own earlier send', async () => {
@@ -2144,17 +2210,17 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera).filter(path => path === 'session_1/high/segment_1001.m4s')).toHaveLength(2))
+      await eventually(() => assert.equal(paths(camera).filter(path => path === 'session_1/high/segment_1001.m4s').length, 2))
       await stopAt(camera, endOf(camera, 0))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
-      expect(body(camera, 'session_1/high/segment_1001.m4s')).toEqual(camera.served[0])
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(1))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => !path.startsWith('session_1/')), [])
+      assert.deepEqual(body(camera, 'session_1/high/segment_1001.m4s'), camera.served[0])
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(1))
     })
 
     it('repeats an object a 503 refused a second later in a new ingest session, and goes on', async () => {
-      const open = vi.spyOn(IngestSession, 'open')
+      const open = nodeMock.method(IngestSession, 'open')
 
       await using camera = await clipCamera({
         answer: answers({
@@ -2169,16 +2235,16 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
       await stopAt(camera, endOf(camera, 0))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path === 'session_1/high/index.m3u8')).toHaveLength(3)
-      expect(open).toHaveBeenCalledTimes(2)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(paths(camera).filter(path => path === 'session_1/high/index.m3u8').length, 3)
+      assert.equal(open.mock.callCount(), 2)
     })
 
     it('ends a clip with the 5xx\'s CMAF error once two repeats are spent, and at once at a 400, its CMAF error carrying the Clip ID', async () => {
-      const open = vi.spyOn(IngestSession, 'open')
+      const open = nodeMock.method(IngestSession, 'open')
 
       await using unavailable = await clipCamera({
         answer: answers({
@@ -2195,19 +2261,19 @@ describe('cMAFRecordingManagement', () => {
 
       const first = await startAt(unavailable, placeOf(unavailable, 0))
 
-      expect(await ended(unavailable, first)).toEqual({
+      assert.deepEqual(await ended(unavailable, first), {
         cmafError: CMAFError.HTTP_SERVICE_UNAVAILABLE,
         cmafSessionID: 1n,
         sequenceNumber: 2n,
         type: CameraBufferEventType.CMAF_ERROR,
       })
-      expect(paths(unavailable).filter(path => path === 'session_1/high/high.init')).toHaveLength(3)
-      expect(paths(unavailable)).not.toContain('session_1/high/segment_1001.m4s')
-      expect(open).toHaveBeenCalledTimes(3)
+      assert.equal(paths(unavailable).filter(path => path === 'session_1/high/high.init').length, 3)
+      assert.ok(!paths(unavailable).includes('session_1/high/segment_1001.m4s'))
+      assert.equal(open.mock.callCount(), 3)
 
       await unavailable[Symbol.asyncDispose]()
       RecordingProvisioning.remove(USERNAME)
-      open.mockClear()
+      open.mock.resetCalls()
 
       await using refused = await clipCamera({
         answer: answers({
@@ -2222,9 +2288,9 @@ describe('cMAFRecordingManagement', () => {
 
       const second = await startAt(refused, placeOf(refused, 0))
 
-      expect(await ended(refused, second)).toMatchObject({ cmafError: CMAFError.HTTP_BAD_REQUEST, cmafSessionID: second })
-      expect(paths(refused).filter(path => path === 'session_1/high/index.m3u8')).toHaveLength(1)
-      expect(open).toHaveBeenCalledTimes(1)
+      assert.partialDeepStrictEqual(await ended(refused, second), { cmafError: CMAFError.HTTP_BAD_REQUEST, cmafSessionID: second })
+      assert.equal(paths(refused).filter(path => path === 'session_1/high/index.m3u8').length, 1)
+      assert.equal(open.mock.callCount(), 1)
     })
 
     it('keeps the identity a clip opened with through a clear and a renewal\'s four writes naming another point', async () => {
@@ -2240,7 +2306,7 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
       await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
       await write(camera.management, Characteristic.CameraClientCertificate, '', camera.connection)
       await writeCertificate(camera.management, await certify(camera.management, camera.connection), camera.connection)
@@ -2262,13 +2328,13 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 1)
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera)).toContain('session_1/high/segment_1002.m4s')
-      expect(other.requests).toEqual([])
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s'))
+      assert.deepEqual(other.requests, [])
 
       // The segment sent after the Camera Key's replacement opens under the content key the clip opened with, and under no other.
-      expect(body(camera, 'session_1/high/segment_1002.m4s')).toEqual(camera.served[1])
-      expect(() => body(camera, 'session_1/high/segment_1002.m4s', renewedKey)).toThrow()
+      assert.deepEqual(body(camera, 'session_1/high/segment_1002.m4s'), camera.served[1])
+      assert.throws(() => body(camera, 'session_1/high/segment_1002.m4s', renewedKey))
     })
 
     it('seals every media segment and the initialization segment under the content key of the Camera Key held, the playlists carrying the key lines, '
@@ -2283,26 +2349,26 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       const attributes = keyAttributes(contentKeyOf(CAMERA_KEY))
 
       // Each segment goes out as a 16-byte IV, its ciphertext and a 16-byte tag, the layout the body reader opens.
       for (const [index, path] of segmentsOf(1n, 2).entries()) {
-        expect(sent(camera, path)).toHaveLength(camera.served[index].length + 32)
-        expect(body(camera, path)).toEqual(camera.served[index])
+        assert.equal(sent(camera, path).length, camera.served[index].length + 32)
+        assert.deepEqual(body(camera, path), camera.served[index])
       }
 
-      expect(sent(camera, 'session_1/high/high.init')).toHaveLength(camera.recording.run!.initialization.length + 32)
-      expect(body(camera, 'session_1/high/high.init')).toEqual(camera.recording.run?.initialization)
-      expect(body(camera, 'session_1/index.m3u8').toString()).toContain(`#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-SESSION-KEY:${attributes}\n`)
-      expect(camera.mock.requests[1].body.toString()).toContain(`#EXT-X-KEY:${attributes}\n#EXT-X-MAP:URI="high.init"\n`)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal(sent(camera, 'session_1/high/high.init').length, camera.recording.run!.initialization.length + 32)
+      assert.deepEqual(body(camera, 'session_1/high/high.init'), camera.recording.run?.initialization)
+      assert.ok(body(camera, 'session_1/index.m3u8').toString().includes(`#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-SESSION-KEY:${attributes}\n`))
+      assert.ok(camera.mock.requests[1].body.toString().includes(`#EXT-X-KEY:${attributes}\n#EXT-X-MAP:URI="high.init"\n`))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     it('seals a later recording\'s initialization segment, sent after a discontinuity as a paused clip resumes on that recording, under the content key '
       + 'the clip opened with, the closing playlist\'s key line before its map', async () => {
-      const put = vi.spyOn(IngestSession.prototype, 'put')
+      const put = nodeMock.method(IngestSession.prototype, 'put')
 
       await using camera = await clipCamera()
 
@@ -2313,8 +2379,8 @@ describe('cMAFRecordingManagement', () => {
       const clipID = await startAt(camera, placeOf(camera, 0))
       const older = camera.recording
 
-      expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      assert.equal(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE), clipID)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       await lastAnswered(put)
       older.end()
       begin(camera, WALL_CLOCK + 60 * 1000)
@@ -2322,27 +2388,27 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 0)
       await judge(camera, 1)
 
-      expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      assert.equal(await startAt(camera, placeOf(camera, 0)), clipID)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       const attributes = keyAttributes(contentKeyOf(CAMERA_KEY))
 
-      expect(paths(camera).filter(path => path.endsWith('.init'))).toEqual(['session_1/high/high.init', 'session_1/high/high_2.init'])
+      assert.deepEqual(paths(camera).filter(path => path.endsWith('.init')), ['session_1/high/high.init', 'session_1/high/high_2.init'])
 
       for (const [path, recording] of [
         ['session_1/high/high.init', older],
         ['session_1/high/high_2.init', camera.recording],
       ] as const) {
-        expect(sent(camera, path)).toHaveLength(recording.run!.initialization.length + 32)
-        expect(sent(camera, path).subarray(16, -16)).not.toEqual(recording.run!.initialization)
-        expect(body(camera, path)).toEqual(recording.run!.initialization)
+        assert.equal(sent(camera, path).length, recording.run!.initialization.length + 32)
+        assert.notDeepEqual(sent(camera, path).subarray(16, -16), recording.run!.initialization)
+        assert.deepEqual(body(camera, path), recording.run!.initialization)
       }
 
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toContain(`segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:${attributes}\n`
-        + '#EXT-X-MAP:URI="high_2.init"\n')
+      assert.ok(body(camera, 'session_1/high/index.m3u8').toString().includes(`segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:${attributes}\n`
+        + '#EXT-X-MAP:URI="high_2.init"\n'))
     })
 
     it('states each clip\'s start, sealed, in its multivariant playlist\'s date line after the session key line: the wall clock that placed the recording '
@@ -2356,7 +2422,7 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 0))
 
-      expect((await ended(camera, first)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(camera, first)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       await judge(camera, 1)
       await judge(camera, 2)
@@ -2365,14 +2431,16 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 2), BufferUploadStopAction.FINALIZE, SESSION + 1n)
 
-      expect((await ended(camera, later)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(body(camera, `session_${first}/index.m3u8`).toString())
-        .toMatch(/\n#EXT-X-SESSION-KEY:[^\n]+\n#EXT-X-SESSION-DATA:DATA-ID="com\.apple\.encrypted-datetime\.timestamp",VALUE="[^"\n]+"\n\n#EXT-X-STREAM-INF:/)
+      assert.equal((await ended(camera, later)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.match(
+        body(camera, `session_${first}/index.m3u8`).toString(),
+        /\n#EXT-X-SESSION-KEY:[^\n]+\n#EXT-X-SESSION-DATA:DATA-ID="com\.apple\.encrypted-datetime\.timestamp",VALUE="[^"\n]+"\n\n#EXT-X-STREAM-INF:/,
+      )
       // The later clip starts at fragment 2, past every fragment before it, each lasting its samples' durations at 90 kHz, ninety ticks a millisecond.
-      expect([
+      assert.deepEqual([
         startOf(camera, `session_${first}/index.m3u8`),
         startOf(camera, `session_${later}/index.m3u8`),
-      ]).toEqual([
+      ], [
         new Date(WALL_CLOCK).toISOString(),
         new Date(WALL_CLOCK + 2 * SAMPLES * SAMPLE_DURATION / 90).toISOString(),
       ])
@@ -2398,12 +2466,12 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 2)
       await stopAt(camera, endOf(camera, 2))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(2n, 3))
-      expect([
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(2n, 3))
+      assert.deepEqual([
         startOf(camera, 'session_1/index.m3u8'),
         startOf(camera, 'session_2/index.m3u8'),
-      ]).toEqual([
+      ], [
         new Date(WALL_CLOCK).toISOString(),
         new Date(WALL_CLOCK).toISOString(),
       ])
@@ -2416,7 +2484,7 @@ describe('cMAFRecordingManagement', () => {
 
       await using camera = await clipCamera()
 
-      vi.spyOn(Date, 'now').mockReturnValue(pastWrap)
+      nodeMock.method(Date, 'now', () => pastWrap)
       begin(camera, pastWrap)
       serve(camera)
       await judge(camera, 0)
@@ -2425,11 +2493,11 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 0))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(startOf(camera, `session_${clipID}/index.m3u8`)).toBe(new Date(pastWrap).toISOString())
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(startOf(camera, `session_${clipID}/index.m3u8`), new Date(pastWrap).toISOString())
     })
 
-    it.each([
+    for (const [what, cameraKey, keyID, status, reason] of [
       [
         'no Camera Key',
         undefined,
@@ -2454,81 +2522,77 @@ describe('cMAFRecordingManagement', () => {
         false,
         'the camera cannot encrypt its video and audio with the Camera Key it holds: A Camera Key\'s number must fit in 48 bits.',
       ],
-    ] as const)('refuses a Start, uploading nothing, while the camera holds %s, warning why at the first refusal and an hour on with the count', async (
-      _name,
-      cameraKey,
-      keyID,
-      status,
-      reason,
-    ) => {
-      vi.useFakeTimers({
-        toFake: ['Date'],
-      })
+    ] as const) {
+      it(`refuses a Start, uploading nothing, while the camera holds ${what}, warning why at the first refusal and an hour on with the count`, async () => {
+        fakeTime.install({
+          fake: ['Date'],
+        })
 
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = nodeMock.method(console, 'warn', () => undefined)
 
-      await using camera = await clipCamera({
-        key: false,
-        reporter: namedReporter('Front Door'),
-      })
+        await using camera = await clipCamera({
+          key: false,
+          reporter: namedReporter('Front Door'),
+        })
 
-      if (cameraKey !== undefined) {
-        await writeKey(camera.management, cameraKey, camera.connection)
-      }
-
-      camera.information.setCharacteristic(Characteristic.Name, 'Front Door')
-      serve(camera)
-      await judge(camera, 0)
-
-      // A hub's repeated Start: the second a millisecond inside the hour after the first warning, the hub having written the same key again before it,
-      // the third at the hour, the fourth an hour after that, and the last with the clock set back past the last warning.
-      const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording', 'HAP-NodeJS:Camera:Ingest', 'HAP-NodeJS:Camera:ServedRecording')
-
-      for (const wait of [0, HOUR - 1, 1, HOUR]) {
-        vi.advanceTimersByTime(wait)
-
-        if (wait === HOUR - 1 && cameraKey !== undefined) {
+        if (cameraKey !== undefined) {
           await writeKey(camera.management, cameraKey, camera.connection)
         }
 
-        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      }
+        camera.information.setCharacteristic(Characteristic.Name, 'Front Door')
+        serve(camera)
+        await judge(camera, 0)
 
-      vi.setSystemTime(Date.now() - 2 * HOUR)
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        // A hub's repeated Start: the second a millisecond inside the hour after the first warning, the hub having written the same key again before it,
+        // the third at the hour, the fourth an hour after that, and the last with the clock set back past the last warning.
+        const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording', 'HAP-NodeJS:Camera:Ingest', 'HAP-NodeJS:Camera:ServedRecording')
 
-      expect(warn.mock.calls).toEqual([
-        [`[Front Door] No clip is uploaded, because ${reason}`],
-        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 2 requests for a clip since the last warning.`],
-        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
-        [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
-      ])
-      expect(lines.filter(line => line.includes('refuses a Start while the camera holds no Camera Key it can encrypt'))).toHaveLength(5)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBeUndefined()
-      expect(await queried(camera.management, camera.connection)).toEqual([])
-      expect(camera.mock.requests).toEqual([])
-      expect(camera.feed.holding).toBe(false)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.cameraKey).toEqual(cameraKey)
-      expect(await read(camera.management, Characteristic.CameraKeyID, camera.connection)).toBe(keyID)
-      expect(await needsUpdate(camera.management, camera.connection)).toBe(status)
+        for (const wait of [0, HOUR - 1, 1, HOUR]) {
+          fakeTime.advance(wait)
 
-      // A usable Camera Key holds the feed and opens a clip, the refusals having spent no clip number, and a key refused after it warns at its first refusal.
-      await writeKey(camera.management, CAMERA_KEY, camera.connection)
-      serve(camera)
-      await judge(camera, 1)
+          if (wait === HOUR - 1 && cameraKey !== undefined) {
+            await writeKey(camera.management, cameraKey, camera.connection)
+          }
 
-      expect(await startAt(camera, placeOf(camera, 1))).toBe(1n)
+          await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        }
 
-      await writeKey(camera.management, SHORT_KEY, camera.connection)
-      await expect(startAt(camera, placeOf(camera, 1), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        fakeTime.setWall(Date.now() - 2 * HOUR)
+        await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
-      expect(warn.mock.calls.slice(4)).toEqual([
-        [`[Front Door] No clip is uploaded, because ${SHORT_KEY_REASON}`],
-      ])
-    })
+        assert.deepEqual(callArguments(warn), [
+          [`[Front Door] No clip is uploaded, because ${reason}`],
+          [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 2 requests for a clip since the last warning.`],
+          [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
+          [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
+        ])
+        assert.equal(lines.filter(line => line.includes('refuses a Start while the camera holds no Camera Key it can encrypt')).length, 5)
+        assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, undefined)
+        assert.deepEqual(await queried(camera.management, camera.connection), [])
+        assert.deepEqual(camera.mock.requests, [])
+        assert.equal(camera.feed.holding, false)
+        assert.deepEqual(RecordingProvisioning.load(USERNAME, CAMERA)?.cameraKey, cameraKey)
+        assert.equal(await read(camera.management, Characteristic.CameraKeyID, camera.connection), keyID)
+        assert.equal(await needsUpdate(camera.management, camera.connection), status)
+
+        // A usable Camera Key holds the feed and opens a clip, the refusals having spent no clip number, and a key refused after it warns at its first refusal.
+        await writeKey(camera.management, CAMERA_KEY, camera.connection)
+        serve(camera)
+        await judge(camera, 1)
+
+        assert.equal(await startAt(camera, placeOf(camera, 1)), 1n)
+
+        await writeKey(camera.management, SHORT_KEY, camera.connection)
+        await assert.rejects(startAt(camera, placeOf(camera, 1), SESSION + 1n), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+
+        assert.deepEqual(callArguments(warn).slice(4), [
+          [`[Front Door] No clip is uploaded, because ${SHORT_KEY_REASON}`],
+        ])
+      })
+    }
 
     it('refuses a Start while a running clip holds its fragment and the Camera Key has turned unusable, spending no clip number and queuing no event', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      nodeMock.method(console, 'warn', () => undefined)
 
       await using camera = await clipCamera({
         answer: answers({
@@ -2541,21 +2605,21 @@ describe('cMAFRecordingManagement', () => {
       serve(camera)
       await judge(camera, 0)
 
-      expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+      assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
 
       await writeKey(camera.management, SHORT_KEY, camera.connection)
 
       // The running clip's reader keeps the fragment: the feed could serve this Start and the refusal alone stands between it and a second clip.
-      expect(held(camera.recording)).toEqual([true])
-      await expect(startAt(camera, placeOf(camera, 0), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(1n)
-      expect((await queried(camera.management, camera.connection)).filter(event => 'cmafSessionID' in event).map(event => event.cmafSessionID)).toEqual([1n])
+      assert.deepEqual(held(camera.recording), [true])
+      await assert.rejects(startAt(camera, placeOf(camera, 0), SESSION + 1n), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 1n)
+      assert.deepEqual((await queried(camera.management, camera.connection)).filter(event => 'cmafSessionID' in event).map(event => event.cmafSessionID), [1n])
       await sleep(100)
-      expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
+      assert.deepEqual(paths(camera).filter(path => !path.startsWith('session_1/')), [])
     })
 
     it('refuses a Start with no warning while recording is disallowed on a camera holding no Camera Key', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
 
       await using camera = await clipCamera({ key: false })
 
@@ -2563,16 +2627,16 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 0)
       camera.recordingService.updateCharacteristic(Characteristic.Active, false)
 
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(warn).not.toHaveBeenCalled()
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.equal(warn.mock.callCount(), 0)
     })
 
     it('refuses a Start, uploading nothing, while the camera holds no publishing point, warning why at the first refusal and an hour on with the count', async () => {
-      vi.useFakeTimers({
-        toFake: ['Date'],
+      fakeTime.install({
+        fake: ['Date'],
       })
 
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
       const reason = 'the camera holds no upload credential or no publishing point from a home hub.'
       const refusal = 'Buffer Upload Command refuses a Start while the camera holds no upload credential or no publishing point from a home hub.'
 
@@ -2589,27 +2653,27 @@ describe('cMAFRecordingManagement', () => {
       const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
 
       for (const wait of [0, HOUR - 1, 1, HOUR]) {
-        vi.advanceTimersByTime(wait)
-        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        fakeTime.advance(wait)
+        await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       }
 
-      vi.setSystemTime(Date.now() - 2 * HOUR)
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      fakeTime.setWall(Date.now() - 2 * HOUR)
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         [`[Front Door] No clip is uploaded, because ${reason}`],
         [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 2 requests for a clip since the last warning.`],
         [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
         [`[Front Door] No clip is uploaded, because ${reason} The camera has refused 1 request for a clip since the last warning.`],
       ])
-      expect(lines).toEqual(Array.from({ length: 5 }).fill(refusal))
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBeUndefined()
-      expect(await queried(camera.management, camera.connection)).toEqual([])
-      expect(camera.mock.requests).toEqual([])
+      assert.deepEqual(lines, Array.from({ length: 5 }).fill(refusal))
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, undefined)
+      assert.deepEqual(await queried(camera.management, camera.connection), [])
+      assert.deepEqual(camera.mock.requests, [])
     })
 
     it('refuses a Start, uploading nothing, while the camera holds a publishing point and no upload credential, warning why', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
 
       await using camera = await clipCamera({
         reporter: namedReporter('Front Door'),
@@ -2621,15 +2685,17 @@ describe('cMAFRecordingManagement', () => {
 
       const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
 
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(warn).toHaveBeenCalledExactlyOnceWith('[Front Door] No clip is uploaded, because the camera holds no upload credential or no publishing point from a '
-        + 'home hub.')
-      expect(lines).toEqual(['Buffer Upload Command refuses a Start while the camera holds no upload credential or no publishing point from a home hub.'])
-      expect(camera.mock.requests).toEqual([])
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.deepEqual(callArguments(warn), [
+        ['[Front Door] No clip is uploaded, because the camera holds no upload credential or no publishing point from a '
+          + 'home hub.'],
+      ])
+      assert.deepEqual(lines, ['Buffer Upload Command refuses a Start while the camera holds no upload credential or no publishing point from a home hub.'])
+      assert.deepEqual(camera.mock.requests, [])
     })
 
     it('refuses a Start with no warning while recording is disallowed on a camera holding no publishing point', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
 
       await using camera = await clipCamera()
 
@@ -2640,27 +2706,27 @@ describe('cMAFRecordingManagement', () => {
 
       const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
 
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(warn).not.toHaveBeenCalled()
-      expect(lines).toEqual(['Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.'])
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.equal(warn.mock.callCount(), 0)
+      assert.deepEqual(lines, ['Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.'])
     })
 
     it('clears its refusal warning when the reason it cannot upload turns from no publishing point to no Camera Key, warning of the new reason at once', async () => {
-      vi.useFakeTimers({
-        toFake: ['Date'],
+      fakeTime.install({
+        fake: ['Date'],
       })
 
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
 
       await using camera = await clipCamera({ key: false })
 
       serve(camera)
       await judge(camera, 0)
       await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       // The point is written again a minute on, well inside the hour, which leaves the camera refusing for want of a Camera Key alone.
-      vi.advanceTimersByTime(60 * 1000)
+      fakeTime.advance(60 * 1000)
       await writePoint(camera.management, {
         serverCACertificates: [
           {
@@ -2669,9 +2735,9 @@ describe('cMAFRecordingManagement', () => {
         ],
         url: camera.mock.url,
       }, camera.connection)
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         ['No clip is uploaded, because the camera holds no upload credential or no publishing point from a home hub.'],
         ['No clip is uploaded, because the camera holds no Camera Key to encrypt its video and audio with.'],
       ])
@@ -2686,32 +2752,32 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      assert.equal(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE), clipID)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       await sleep(100)
 
-      expect(paths(camera).filter(path => path === 'session_1/high/index.m3u8')).toHaveLength(1)
-      expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
+      assert.equal(paths(camera).filter(path => path === 'session_1/high/index.m3u8').length, 1)
+      assert.deepEqual((await clipEvents(camera, clipID)).map(({ type }) => type), [CameraBufferEventType.CMAF_SESSION_START])
 
       serve(camera, 2)
       await judge(camera, 2)
       await judge(camera, 3)
 
       // The verdicts have passed the first fragment and the paused clip's reader has ended, which is why a resume naming it is refused and the clip stays paused.
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       await sleep(100)
 
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, 2))
-      expect(await startAt(camera, placeOf(camera, 2))).toBe(clipID)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, 2))
+      assert.equal(await startAt(camera, placeOf(camera, 2)), clipID)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
       await stopAt(camera, endOf(camera, 3))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(segmentsOf(1n, 4).map(path => body(camera, path))).toEqual(camera.served)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(4))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(segmentsOf(1n, 4).map(path => body(camera, path)), camera.served)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(4))
     })
 
-    it.each([
+    for (const [when, close, segments] of [
       [
         'a Finalize at the Pause\'s stop',
         async (camera: ClipCamera): Promise<bigint> => await stopAt(camera, endOf(camera, 1)),
@@ -2728,37 +2794,39 @@ describe('cMAFRecordingManagement', () => {
         }),
         4,
       ],
-    ] as const)('keeps a paused clip as it is at a second Pause, and finalizes it at %s', async (_name, close, segments) => {
-      await using camera = await clipCamera()
+    ] as const) {
+      it(`keeps a paused clip as it is at a second Pause, and finalizes it at ${when}`, async () => {
+        await using camera = await clipCamera()
 
-      serve(camera, 4)
-      await judge(camera, 0)
-      await judge(camera, 1)
+        serve(camera, 4)
+        await judge(camera, 0)
+        await judge(camera, 1)
 
-      const clipID = await startAt(camera, placeOf(camera, 0))
+        const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
-      await sleep(100)
+        await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
+        await sleep(100)
 
-      const paused = paths(camera)
+        const paused = paths(camera)
 
-      expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
-      await sleep(100)
+        assert.equal(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE), clipID)
+        await sleep(100)
 
-      expect(paths(camera)).toEqual(paused)
-      expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
-      expect(await close(camera)).toBe(clipID)
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera)).toEqual([
-        'session_1/index.m3u8',
-        'session_1/high/index.m3u8',
-        'session_1/high/high.init',
-        ...segmentsOf(1n, segments),
-        'session_1/high/index.m3u8',
-      ])
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(segments))
-    })
+        assert.deepEqual(paths(camera), paused)
+        assert.deepEqual((await clipEvents(camera, clipID)).map(({ type }) => type), [CameraBufferEventType.CMAF_SESSION_START])
+        assert.equal(await close(camera), clipID)
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera), [
+          'session_1/index.m3u8',
+          'session_1/high/index.m3u8',
+          'session_1/high/high.init',
+          ...segmentsOf(1n, segments),
+          'session_1/high/index.m3u8',
+        ])
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(segments))
+      })
+    }
 
     it('ends every open and paused clip with CMAF Error CANCELED when recording is switched off mid-upload, sending nothing more', async () => {
       await using camera = await clipCamera()
@@ -2776,11 +2844,11 @@ describe('cMAFRecordingManagement', () => {
 
       const open = await startAt(camera, placeOf(camera, 1))
 
-      await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1001.m4s', 'session_2/high/segment_1001.m4s'])))
+      await eventually(() => assert.ok(['session_1/high/segment_1001.m4s', 'session_2/high/segment_1001.m4s'].every(path => paths(camera).includes(path))))
       camera.recordingService.updateCharacteristic(Characteristic.Active, false)
 
       for (const clipID of [paused, open]) {
-        expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
+        assert.partialDeepStrictEqual(await ended(camera, clipID), { cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
       }
 
       const sent = camera.mock.requests.length
@@ -2789,21 +2857,19 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 2)
       await sleep(100)
 
-      expect(camera.mock.requests).toHaveLength(sent)
+      assert.equal(camera.mock.requests.length, sent)
     })
 
     it('leaves no ingest session, timer or reader after a destroy mid-clip', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: [
+      fakeTime.install({
+        paced: true,
+        fake: [
           'setTimeout',
-          'clearTimeout',
           'setInterval',
-          'clearInterval',
         ],
       })
 
-      const open = vi.spyOn(IngestSession, 'open')
+      const open = nodeMock.method(IngestSession, 'open')
 
       await using camera = await clipCamera({
         answer: answers({
@@ -2816,22 +2882,22 @@ describe('cMAFRecordingManagement', () => {
       serve(camera)
       await judge(camera, 0)
       await startAt(camera, placeOf(camera, 0))
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
       await camera.management.destroy()
 
-      const sessions = await Promise.all(open.mock.results.map(async ({ value }) => await (value as Promise<IngestSession>)))
+      const sessions = await Promise.all(open.mock.calls.map(async ({ result }) => await result!))
 
-      expect(sessions).toHaveLength(1)
+      assert.equal(sessions.length, 1)
       // @ts-expect-error: private access
-      expect(sessions[0].session.destroyed).toBe(true)
+      assert.equal(sessions[0].session.destroyed, true)
       // @ts-expect-error: private access
-      expect(camera.recording.readers.size).toBe(0)
-      expect(vi.getTimerCount()).toBe(0)
+      assert.equal(camera.recording.readers.size, 0)
+      assert.equal(fakeTime.pending, 0)
     })
 
     it('logs and warns of an upload failure by its message and status alone, no line carrying the point\'s URL or the answer\'s body', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
+      const error = nodeMock.method(console, 'error', () => undefined)
       let url = ''
       const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording', 'HAP-NodeJS:Camera:Ingest', 'HAP-NodeJS:Camera:ServedRecording')
 
@@ -2851,17 +2917,15 @@ describe('cMAFRecordingManagement', () => {
         await ended(camera, await startAt(camera, placeOf(camera, 0)))
       }
 
-      expect(lines.some(line => line.includes('The publishing point did not accept an object. (CMAF error 15, status 400)'))).toBe(true)
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringMatching(/^A clip's upload failed\. The publishing point did not accept an object\. Its answer was status 400\.$/),
-        ],
+      assert.equal(lines.some(line => line.includes('The publishing point did not accept an object. (CMAF error 15, status 400)')), true)
+      assert.deepEqual(callArguments(warn), [
+        ['A clip\'s upload failed. The publishing point did not accept an object. Its answer was status 400.'],
       ])
 
       for (const line of [
         ...lines,
-        ...warn.mock.calls.flat(),
-        ...error.mock.calls.flat(),
+        ...callArguments(warn).flat(),
+        ...callArguments(error).flat(),
       ].map(String)) {
         for (const secret of [
           url,
@@ -2869,12 +2933,12 @@ describe('cMAFRecordingManagement', () => {
           'a body the service wrote',
           CAMERA_KEY.key.toString('hex'),
         ]) {
-          expect(line).not.toContain(secret)
+          assert.ok(!line.includes(secret))
         }
       }
     })
 
-    it.each([
+    for (const { site, kind, raise } of [
       {
         kind: 'upload-refused',
         // A Start while the camera holds no Camera Key, which refuses the Start and uploads nothing.
@@ -2883,7 +2947,7 @@ describe('cMAFRecordingManagement', () => {
 
           serve(camera)
           await judge(camera, 0)
-          await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+          await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
         },
         site: 'a Start refused for no Camera Key',
       },
@@ -2896,7 +2960,7 @@ describe('cMAFRecordingManagement', () => {
           serve(camera)
           await judge(camera, 0)
           await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
-          await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+          await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
         },
         site: 'a Start refused for no publishing point',
       },
@@ -2919,21 +2983,23 @@ describe('cMAFRecordingManagement', () => {
         },
         site: 'a clip whose upload fails',
       },
-    ])('raises one problem of its kind at the level warning, carrying no field but its accessory, for $site', async ({ kind, raise }) => {
-      const { problems, reporter } = problemsOf(CAMERA)
+    ]) {
+      it(`raises one problem of its kind at the level warning, carrying no field but its accessory, for ${site}`, async () => {
+        const { problems, reporter } = problemsOf(CAMERA)
 
-      await raise(reporter)
+        await raise(reporter)
 
-      // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-      expect(problems).toEqual([
-        {
-          accessoryUUID: CAMERA,
-          kind,
-          level: 'warning',
-          sentence: expect.any(String),
-        },
-      ])
-    })
+        // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
+        assert.deepEqual(problems.map(({ sentence, ...rest }) => ({ ...rest, sentence: typeof sentence })), [
+          {
+            accessoryUUID: CAMERA,
+            kind,
+            level: 'warning',
+            sentence: 'string',
+          },
+        ])
+      })
+    }
 
     it('answers six clips open at once under six Session IDs, two of them reading one recording, each its own Clip ID, each uploading', async () => {
       await using camera = await clipCamera()
@@ -2964,17 +3030,17 @@ describe('cMAFRecordingManagement', () => {
         clipIDs.push(await startAt(camera, start, SESSION + BigInt(index)))
       }
 
-      expect(clipIDs).toEqual([1n, 2n, 3n, 4n, 5n, 6n])
-      await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(clipIDs.map(clipID => `session_${clipID}/high/segment_1001.m4s`))))
-      expect(clipIDs.map(clipID => body(camera, `session_${clipID}/high/segment_1001.m4s`))).toEqual([sharedBytes[0], sharedBytes[1], ...firsts])
+      assert.deepEqual(clipIDs, [1n, 2n, 3n, 4n, 5n, 6n])
+      await eventually(() => assert.ok(clipIDs.every(clipID => paths(camera).includes(`session_${clipID}/high/segment_1001.m4s`))))
+      assert.deepEqual(clipIDs.map(clipID => body(camera, `session_${clipID}/high/segment_1001.m4s`)), [sharedBytes[0], sharedBytes[1], ...firsts])
       // @ts-expect-error: private access
-      expect(shared.readers.size).toBe(2)
+      assert.equal(shared.readers.size, 2)
     })
 
     it('finalizes by the grace a clip whose recording ended with no Stop', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -2985,22 +3051,22 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE - 1000)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE - 1000)
 
-      expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
+      assert.deepEqual((await clipEvents(camera, clipID)).map(({ type }) => type), [CameraBufferEventType.CMAF_SESSION_START])
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     it('finalizes no clip a second before the grace has run from the end of a recording that ends well after its last fragment, and finalizes it then', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout', 'Date'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout', 'Date'],
       })
 
       await using camera = await clipCamera()
@@ -3011,20 +3077,20 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
-      await vi.advanceTimersByTimeAsync(10 * 1000)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
+      await fakeTime.advanceAsync(10 * 1000)
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE - 1000)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE - 1000)
 
       // A grace timed from the last fragment's arrival would already have finalized the clip, and its closing playlist's answer queued Session Stop.
       await sleep(300)
 
-      expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
+      assert.deepEqual((await clipEvents(camera, clipID)).map(({ type }) => type), [CameraBufferEventType.CMAF_SESSION_START])
 
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     // The hubs end a recording in this order: its close, then the last fragment's verdict a few milliseconds later, then the Stop at that fragment's end.
@@ -3038,7 +3104,7 @@ describe('cMAFRecordingManagement', () => {
 
       serve(camera)
       await judge(camera, 1)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       serve(camera)
       await sleep(50)
       camera.recording.end()
@@ -3046,15 +3112,15 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 2)
       await stopAt(camera, endOf(camera, 2))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, 3))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, 3))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(3))
     })
 
     it('widens the window of a clip whose recording ended with no Stop at a verdict a second before the grace has run from the end', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -3064,16 +3130,16 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
       serve(camera)
       await sleep(20)
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE - 1000)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE - 1000)
       await judge(camera, 1)
-      await vi.advanceTimersByTimeAsync(1000)
+      await fakeTime.advanceAsync(1000)
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     it('finishes a finalized clip\'s ingest session and prints its debug numbers with no bigint suffix, one segment in the singular', async () => {
@@ -3089,14 +3155,14 @@ describe('cMAFRecordingManagement', () => {
         const clipID = await startAt(camera, placeOf(camera, 0))
 
         await stopAt(camera, endOf(camera, 0))
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
         await sleep(100)
       }
 
-      expect(lines.filter(line => line.includes('The ingest session failed'))).toEqual([])
-      expect(lines).toContainEqual(expect.stringContaining('The ingest session ended after it finished'))
-      expect(lines).toContainEqual(expect.stringContaining('Clip 1 finalized with 1 segment, '))
-      expect(lines.filter(line => /\d+n\b/.test(line))).toEqual([])
+      assert.deepEqual(lines.filter(line => line.includes('The ingest session failed')), [])
+      assert.ok(lines.some(line => line.includes('The ingest session ended after it finished')))
+      assert.ok(lines.some(line => line.includes('Clip 1 finalized with 1 segment, ')))
+      assert.deepEqual(lines.filter(line => /\d+n\b/.test(line)), [])
     })
 
     it('publishes a finalized clip\'s length in its finalized debug event, the durations its media playlist states for its segments summed', async () => {
@@ -3114,7 +3180,7 @@ describe('cMAFRecordingManagement', () => {
         const clipID = await startAt(camera, placeOf(camera, 0))
 
         await stopAt(camera, endOf(camera, 1))
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
         playlist = body(camera, `session_${clipID}/high/index.m3u8`).toString()
       }
 
@@ -3122,8 +3188,8 @@ describe('cMAFRecordingManagement', () => {
       const stated = Array.from(playlist.matchAll(/^#EXTINF:([\d.]+),$/gm), ([, seconds]) => Number(seconds))
       const summed = stated.reduce((sum, duration) => sum + duration, 0)
 
-      expect(stated).toHaveLength(2)
-      expect(events.filter(({ kind }) => kind === 'clip-finalized')).toEqual([
+      assert.equal(stated.length, 2)
+      assert.deepEqual(events.filter(({ kind }) => kind === 'clip-finalized'), [
         {
           clipID: '1',
           kind: 'clip-finalized',
@@ -3136,7 +3202,10 @@ describe('cMAFRecordingManagement', () => {
 
     it('finalizes a clip whose ingest session\'s finish rejects after the closing playlist\'s answer', async () => {
       await using camera = await clipCamera()
-      const finish = vi.spyOn(IngestSession.prototype, 'finish').mockRejectedValueOnce(new Error('The session failed late.'))
+      const finish = nodeMock.method(IngestSession.prototype, 'finish')
+      finish.mock.mockImplementationOnce(async () => {
+        throw new Error('The session failed late.')
+      })
 
       serve(camera)
       await judge(camera, 0)
@@ -3145,9 +3214,9 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 0))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(finish).toHaveBeenCalledOnce()
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(1))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(finish.mock.callCount(), 1)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(1))
     })
 
     it('takes the mark plus one at each 208 on a clip\'s first object, saved before its resend, never another open clip\'s number', async () => {
@@ -3170,28 +3239,28 @@ describe('cMAFRecordingManagement', () => {
       const saved: [bigint | undefined, number][] = []
       const saveMarks = RecordingProvisioning.saveMarks.bind(RecordingProvisioning)
 
-      vi.spyOn(RecordingProvisioning, 'saveMarks').mockImplementation(async (username, accessoryUUID, marks) => {
+      nodeMock.method(RecordingProvisioning, 'saveMarks').mock.mockImplementation(async (username, accessoryUUID, marks) => {
         await saveMarks(username, accessoryUUID, marks)
         saved.push([marks.clipMark, paths(camera).length])
       })
 
-      expect(await startAt(camera, placeOf(camera, 0), SESSION)).toBe(1n)
-      expect(await startAt(camera, placeOf(camera, 0), SESSION + 1n)).toBe(2n)
-      await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_2/high/segment_1001.m4s', 'session_4/high/segment_1001.m4s'])))
+      assert.equal(await startAt(camera, placeOf(camera, 0), SESSION), 1n)
+      assert.equal(await startAt(camera, placeOf(camera, 0), SESSION + 1n), 2n)
+      await eventually(() => assert.ok(['session_2/high/segment_1001.m4s', 'session_4/high/segment_1001.m4s'].every(path => paths(camera).includes(path))))
 
       for (const folder of [1, 2, 3, 4]) {
-        expect(paths(camera).filter(path => path === `session_${folder}/index.m3u8`)).toHaveLength(1)
+        assert.equal(paths(camera).filter(path => path === `session_${folder}/index.m3u8`).length, 1)
       }
 
       // Each advance's number was on disk before any request under it.
       for (const folder of [3n, 4n]) {
         const sent = saved.find(([clipMark]) => clipMark === folder)?.[1]
 
-        expect(sent).toBeDefined()
-        expect(paths(camera).slice(0, sent)).not.toContain(`session_${folder}/index.m3u8`)
+        assert.notEqual(sent, undefined)
+        assert.ok(!paths(camera).slice(0, sent).includes(`session_${folder}/index.m3u8`))
       }
 
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(4n)
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 4n)
     })
 
     it('takes the next number at each of five 208s in a row on a clip\'s first object, going on under the first free one', async () => {
@@ -3211,15 +3280,15 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_6/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_6/high/segment_1001.m4s')))
       await stopAt(camera, endOf(camera, 0))
 
-      expect(await ended(camera, clipID)).toMatchObject({ cmafSessionID: 1n, type: CameraBufferEventType.CMAF_SESSION_STOP })
-      expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(6n)
+      assert.partialDeepStrictEqual(await ended(camera, clipID), { cmafSessionID: 1n, type: CameraBufferEventType.CMAF_SESSION_STOP })
+      assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 6n)
     })
 
     it('ends a clip with CMAF Error UNKNOWN and a warning when the number a 208 asks for cannot be saved, sending nothing more', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
       const key = RecordingProvisioning.persistKey(USERNAME)
       let writes: ReturnType<typeof failWrites> | undefined
 
@@ -3242,22 +3311,23 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(camera, placeOf(camera, 0))
 
-        expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
-        expect(paths(camera)).toEqual(['session_1/index.m3u8'])
-        expect(warn.mock.calls).toEqual([
-          [
-            expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
-          ],
-          [
-            expect.stringMatching(/^A clip's upload failed\. The next clip number could not be saved: ENOSPC: /),
-          ],
+        assert.partialDeepStrictEqual(await ended(camera, clipID), { cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
+        assert.deepEqual(paths(camera), ['session_1/index.m3u8'])
+
+        const [stored, reported] = callArguments(warn).map(([line]) => line)
+
+        assert.deepEqual(callArguments(warn), [
+          [stored],
+          [reported],
         ])
+        assert.ok(stored.includes(`${failedWriteWarning(key)}ENOSPC: `))
+        assert.match(reported, /^A clip's upload failed\. The next clip number could not be saved: ENOSPC: /)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
-      vi.restoreAllMocks()
+      nodeMock.reset()
     })
 
     it('advances at a 208 on the repeat of a multivariant playlist a reset cut off, and goes on under the same folder when the reset follows its 201', async () => {
@@ -3273,9 +3343,9 @@ describe('cMAFRecordingManagement', () => {
       serve(cutOff)
       await judge(cutOff, 0)
       await startAt(cutOff, placeOf(cutOff, 0))
-      await eventually(() => expect(paths(cutOff)).toContain('session_2/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(cutOff).includes('session_2/high/segment_1001.m4s')))
 
-      expect(paths(cutOff).slice(0, 3)).toEqual(['session_1/index.m3u8', 'session_1/index.m3u8', 'session_2/index.m3u8'])
+      assert.deepEqual(paths(cutOff).slice(0, 3), ['session_1/index.m3u8', 'session_1/index.m3u8', 'session_2/index.m3u8'])
 
       await cutOff[Symbol.asyncDispose]()
       RecordingProvisioning.remove(USERNAME)
@@ -3291,9 +3361,9 @@ describe('cMAFRecordingManagement', () => {
       serve(answered)
       await judge(answered, 0)
       await startAt(answered, placeOf(answered, 0))
-      await eventually(() => expect(paths(answered)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(answered).includes('session_1/high/segment_1001.m4s')))
 
-      expect(paths(answered).filter(path => !path.startsWith('session_1/'))).toEqual([])
+      assert.deepEqual(paths(answered).filter(path => !path.startsWith('session_1/')), [])
     })
 
     it('opens a Start in an older held recording, refuses one matching no held boundary, and clamps a Stop past an ended recording\'s last fragment', async () => {
@@ -3313,12 +3383,15 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 1, older) + FRAGMENT / 2n)
 
-      await expect(startAt(camera, placeOf(camera, 0, older) - 10n * FRAGMENT, SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(
+        startAt(camera, placeOf(camera, 0, older) - 10n * FRAGMENT, SESSION + 1n),
+        (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE,
+      )
       await stopAt(camera, endOf(camera, 1, older) + 5n * FRAGMENT)
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(body(camera, 'session_1/high/segment_1001.m4s')).toEqual(olderBytes[1])
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(1))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(body(camera, 'session_1/high/segment_1001.m4s'), olderBytes[1])
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(1))
     })
 
     it('answers a Start whose Clip ID the record cannot save with Service Communication Failure, opening, queuing and sending nothing', async () => {
@@ -3336,10 +3409,10 @@ describe('cMAFRecordingManagement', () => {
       // The file keeps the record as stored, which holds no clip mark, while memory holds the number the failed save spent.
       try {
         writes = failWrites(key, 'ENOSPC')
-        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-        expect(storedText(key)).toBe(stored)
-        expect(JSON.parse(stored!).accessories[CAMERA]).not.toHaveProperty('clipMark')
-        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(1n)
+        await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        assert.equal(storedText(key), stored)
+        assert.ok(!('clipMark' in JSON.parse(stored!).accessories[CAMERA]))
+        assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 1n)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
@@ -3347,13 +3420,13 @@ describe('cMAFRecordingManagement', () => {
 
       await sleep(100)
 
-      expect(await queried(camera.management, camera.connection)).toEqual([])
-      expect(camera.mock.requests).toEqual([])
+      assert.deepEqual(await queried(camera.management, camera.connection), [])
+      assert.deepEqual(camera.mock.requests, [])
     })
 
     it('reports a Start whose Clip ID the record cannot save as a storage problem of the camera beside the Service Communication Failure it answers, '
       + 'printing nothing while the camera\'s channel has a subscriber', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
       const { problems, reporter } = problemsOf(CAMERA)
       const key = RecordingProvisioning.persistKey(USERNAME)
       let writes: ReturnType<typeof failWrites> | undefined
@@ -3367,27 +3440,29 @@ describe('cMAFRecordingManagement', () => {
 
       try {
         writes = failWrites(key, 'ENOSPC')
-        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
-      expect(problems).toEqual([
+      const { error, sentence } = problems[0] as StorageProblem
+
+      assert.deepEqual(problems, [
         {
           accessoryUUID: CAMERA,
-          error: expect.objectContaining({ code: 'ENOSPC' }),
+          error,
           kind: 'storage-failed',
           level: 'warning',
-          sentence: expect.stringMatching(/^Buffer Upload Command could not save the clip number: ENOSPC: /),
+          sentence,
         },
       ])
+      assert.equal(error.code, 'ENOSPC')
+      assert.match(sentence, /^Buffer Upload Command could not save the clip number: ENOSPC: /)
+
       // The camera prints nothing of its own, and the store's warning of the failed write stands for the record.
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringContaining(`${failedWriteWarning(key)}ENOSPC: `),
-        ],
-      ])
+      const line = onlyArgument(warn)
+      assert.ok(line.includes(`${failedWriteWarning(key)}ENOSPC: `))
     })
 
     it('takes two numbers for a Start and a clip\'s 208 advance whose saves are in flight together', async () => {
@@ -3405,7 +3480,7 @@ describe('cMAFRecordingManagement', () => {
       serve(camera)
       await judge(camera, 0)
 
-      expect(await startAt(camera, placeOf(camera, 0), SESSION)).toBe(1n)
+      assert.equal(await startAt(camera, placeOf(camera, 0), SESSION), 1n)
 
       try {
         writes = holdWrites(key)
@@ -3414,17 +3489,17 @@ describe('cMAFRecordingManagement', () => {
         const second = startAt(camera, placeOf(camera, 0), SESSION + 1n)
 
         // Each allocation holds its number before its save, which is why the second takes the number after the advance's while that one still waits.
-        await eventually(() => expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(3n))
+        await eventually(() => assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 3n))
         writes.release()
 
-        expect(await second).toBe(3n)
+        assert.equal(await second, 3n)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
       // The advanced clip sends under its new number and the second clip under its own.
-      await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_2/high/segment_1001.m4s', 'session_3/high/segment_1001.m4s'])))
+      await eventually(() => assert.ok(['session_2/high/segment_1001.m4s', 'session_3/high/segment_1001.m4s'].every(path => paths(camera).includes(path))))
     })
 
     it('keeps the number a clip\'s 208 advance took when a hub\'s Camera Key write waiting beside it lands', async () => {
@@ -3442,7 +3517,7 @@ describe('cMAFRecordingManagement', () => {
       serve(camera)
       await judge(camera, 0)
 
-      expect(await startAt(camera, placeOf(camera, 0), SESSION)).toBe(1n)
+      assert.equal(await startAt(camera, placeOf(camera, 0), SESSION), 1n)
 
       try {
         writes = holdWrites(key)
@@ -3450,7 +3525,7 @@ describe('cMAFRecordingManagement', () => {
         const written = writeKey(camera.management, { ...CAMERA_KEY, keyNumber: 8n }, camera.connection)
 
         await writes.reached
-        await eventually(() => expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n))
+        await eventually(() => assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 2n))
         writes.release()
         await written
       } finally {
@@ -3458,11 +3533,11 @@ describe('cMAFRecordingManagement', () => {
         await HAPStorage.storage().settled(key)
       }
 
-      await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+      await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
       // The camera holds the Camera Key the hub wrote beside the advance's mark, which is why the next Start takes the number after the advance's.
-      expect(decodeCameraKeyID(await read(camera.management, Characteristic.CameraKeyID, camera.connection)).keyID).toBe(8n)
-      expect(await startAt(camera, placeOf(camera, 0), SESSION + 1n)).toBe(3n)
+      assert.equal(decodeCameraKeyID(await read(camera.management, Characteristic.CameraKeyID, camera.connection)).keyID, 8n)
+      assert.equal(await startAt(camera, placeOf(camera, 0), SESSION + 1n), 3n)
     })
 
     it('answers a Start only once its number is on disk, the tier\'s video still written to the recording while the number waits', async () => {
@@ -3487,14 +3562,14 @@ describe('cMAFRecordingManagement', () => {
         serve(camera, 2)
         await settle()
 
-        expect(camera.recording.length).toBe(3)
-        expect(answered).toBe(false)
-        expect(JSON.parse(storedText(key)!).accessories[CAMERA]).not.toHaveProperty('clipMark')
+        assert.equal(camera.recording.length, 3)
+        assert.equal(answered, false)
+        assert.ok(!('clipMark' in JSON.parse(storedText(key)!).accessories[CAMERA]))
 
         writes.release()
 
-        expect(await start).toBe(1n)
-        expect(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark).toBe('1')
+        assert.equal(await start, 1n)
+        assert.equal(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark, '1')
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
@@ -3521,16 +3596,16 @@ describe('cMAFRecordingManagement', () => {
         camera.recording.releaseOldest()
         writes.release()
 
-        await expect(start).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        await assert.rejects(start, (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
-      expect(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark).toBe('1')
-      expect(await startAt(camera, placeOf(camera, 1))).toBe(2n)
-      await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
-      expect(paths(camera).filter(path => path.startsWith('session_1/'))).toEqual([])
+      assert.equal(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark, '1')
+      assert.equal(await startAt(camera, placeOf(camera, 1)), 2n)
+      await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
+      assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/')), [])
     })
 
     it('opens no clip at a camera destroyed while a Start\'s number waits for the disk', async () => {
@@ -3552,7 +3627,7 @@ describe('cMAFRecordingManagement', () => {
         await camera.management.destroy()
         writes.release()
 
-        await expect(start).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        await assert.rejects(start, (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
@@ -3561,12 +3636,12 @@ describe('cMAFRecordingManagement', () => {
       await sleep(100)
 
       // @ts-expect-error: private access
-      expect(camera.management.clips.size).toBe(0)
-      expect(camera.mock.requests).toEqual([])
+      assert.equal(camera.management.clips.size, 0)
+      assert.deepEqual(camera.mock.requests, [])
     })
 
     it('spends a number whose save fails, the next Start taking the number after it', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      nodeMock.method(console, 'warn', () => undefined)
 
       await using camera = await clipCamera()
       const key = RecordingProvisioning.persistKey(USERNAME)
@@ -3579,14 +3654,14 @@ describe('cMAFRecordingManagement', () => {
 
       try {
         writes = failWrites(key, 'ENOSPC')
-        await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       } finally {
         writes?.restore()
         await HAPStorage.storage().settled(key)
       }
 
-      expect(await startAt(camera, placeOf(camera, 0))).toBe(2n)
-      expect(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark).toBe('2')
+      assert.equal(await startAt(camera, placeOf(camera, 0)), 2n)
+      assert.equal(JSON.parse(storedText(key)!).accessories[CAMERA].clipMark, '2')
     })
 
     it('holds every fragment from a held answer on, repeats the answer after a GOAWAY, and releases each fragment by the rule once it is answered', async () => {
@@ -3603,28 +3678,28 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
 
       for (const index of [1, 2, 3]) {
         serve(camera)
         await judge(camera, index)
       }
 
-      expect(held(camera.recording)).toEqual([true, true, true, true])
+      assert.deepEqual(held(camera.recording), [true, true, true, true])
 
       camera.mock.goaway()
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
       await stopAt(camera, endOf(camera, 3))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path === 'session_1/high/segment_1001.m4s')).toHaveLength(2)
-      expect(held(camera.recording)).toEqual([false, false, true, true])
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(paths(camera).filter(path => path === 'session_1/high/segment_1001.m4s').length, 2)
+      assert.deepEqual(held(camera.recording), [false, false, true, true])
     })
 
     it('ends a clip CANCELED and never by the grace when HomeKit Camera Active turns off in the turn its recording ends', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -3634,16 +3709,16 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
       camera.recording.end()
       camera.operatingMode.updateCharacteristic(Characteristic.HomeKitCameraActive, false)
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE)
 
-      expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START, CameraBufferEventType.CMAF_ERROR])
-      expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED })
+      assert.deepEqual((await clipEvents(camera, clipID)).map(({ type }) => type), [CameraBufferEventType.CMAF_SESSION_START, CameraBufferEventType.CMAF_ERROR])
+      assert.partialDeepStrictEqual(await ended(camera, clipID), { cmafError: CMAFError.CANCELED })
     })
 
-    it.each([
+    for (const [what, served, sent] of [
       [
         'every fragment served judged Should Record, at its last fragment',
         3,
@@ -3654,38 +3729,40 @@ describe('cMAFRecordingManagement', () => {
         4,
         2,
       ],
-    ])('finalizes a clip by the grace when its data stream connection closes mid-clip, with %s', async (_name, served, sent) => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+    ] as const) {
+      it(`finalizes a clip by the grace when its data stream connection closes mid-clip, with ${what}`, async () => {
+        fakeTime.install({
+          paced: true,
+          fake: ['setTimeout'],
+        })
+
+        await using camera = await clipCamera()
+
+        serve(camera)
+        await judge(camera, 0)
+
+        const clipID = await startAt(camera, placeOf(camera, 0))
+
+        serve(camera, served - 1)
+
+        for (let index = 1; index < sent; index++) {
+          await judge(camera, index)
+        }
+
+        await eventually(() => assert.ok(paths(camera).includes(segmentsOf(1n, sent).at(-1)!)))
+        camera.recording.end()
+        await fakeTime.advanceAsync(SERVED_RECORDING_GRACE)
+
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, sent))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(sent))
       })
-
-      await using camera = await clipCamera()
-
-      serve(camera)
-      await judge(camera, 0)
-
-      const clipID = await startAt(camera, placeOf(camera, 0))
-
-      serve(camera, served - 1)
-
-      for (let index = 1; index < sent; index++) {
-        await judge(camera, index)
-      }
-
-      await eventually(() => expect(paths(camera)).toContain(segmentsOf(1n, sent).at(-1)))
-      camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE)
-
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
-    })
+    }
 
     it('finalizes a clip at the hub\'s Stop when it comes before the grace of a closed connection', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -3696,12 +3773,12 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       camera.recording.end()
       await stopAt(camera, endOf(camera, 0))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     it('writes nothing to the record once a destroy mid-clip has begun, a 208 pending and the event counter one short of the half step', async () => {
@@ -3724,14 +3801,14 @@ describe('cMAFRecordingManagement', () => {
       }
 
       await startAt(camera, placeOf(camera, 0))
-      await eventually(() => expect(paths(camera)).toContain('session_1/index.m3u8'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/index.m3u8')))
 
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const setItem = nodeMock.method(HAPStorage.storage(), 'setItem')
 
       await camera.management.destroy()
       await sleep(400)
 
-      expect(setItem).not.toHaveBeenCalled()
+      assert.equal(setItem.mock.callCount(), 0)
     })
 
     it('keeps the record cleared at an unpairing\'s reset when a clip\'s cancel takes the counter across the half step', async () => {
@@ -3758,8 +3835,8 @@ describe('cMAFRecordingManagement', () => {
       camera.management.handleFactoryReset()
 
       // The cancel's save moved the sequence mark: the record was written during the reset, and it holds the marks alone.
-      expect(RecordingProvisioning.load(USERNAME, accessoryUUID)).toStrictEqual({ clipMark, sequenceMark: SKIP_AHEAD / 2n })
-      expect(await needsUpdate(camera.management, camera.connection)).toBe(true)
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, accessoryUUID), { clipMark, sequenceMark: SKIP_AHEAD / 2n })
+      assert.equal(await needsUpdate(camera.management, camera.connection), true)
     })
 
     it('writes the marks alone into a record cleared behind the management when a motion edge takes the counter across the half step', async () => {
@@ -3776,7 +3853,7 @@ describe('cMAFRecordingManagement', () => {
       RecordingProvisioning.clearProvisioning(USERNAME)
       camera.management.motionChanged(true)
 
-      expect(RecordingProvisioning.load(USERNAME, accessoryUUID)).toStrictEqual({ sequenceMark: SKIP_AHEAD / 2n })
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, accessoryUUID), { sequenceMark: SKIP_AHEAD / 2n })
     })
 
     it('writes the marks alone into a record cleared behind the management before a Start, its Clip ID the held mark plus one', async () => {
@@ -3788,12 +3865,12 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 0)
       RecordingProvisioning.clearProvisioning(USERNAME)
 
-      expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
-      expect(RecordingProvisioning.load(USERNAME, accessoryUUID)).toStrictEqual({ clipMark: 1n, sequenceMark: 0n })
+      assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, accessoryUUID), { clipMark: 1n, sequenceMark: 0n })
     })
 
     it('sends the next fragment on a new session after a GOAWAY between live fragments, its repeats unspent', async () => {
-      const open = vi.spyOn(IngestSession, 'open')
+      const open = nodeMock.method(IngestSession, 'open')
 
       await using camera = await clipCamera({
         answer: answers({
@@ -3811,7 +3888,7 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
       await sleep(100)
       camera.mock.goaway()
       await sleep(100)
@@ -3821,12 +3898,12 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, index)
       }
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
       await stopAt(camera, endOf(camera, 3))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(open).toHaveBeenCalledTimes(4)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(4))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(open.mock.callCount(), 4)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(4))
     })
 
     it('hands each verdict to the feed through Buffer Activity Command, refusing an Activity outside the two, and holds while provisioned for uploads', async () => {
@@ -3841,28 +3918,28 @@ describe('cMAFRecordingManagement', () => {
 
       management.handleAccessoryContext(context(USERNAME))
 
-      expect(feed.holding).toBe(false)
+      assert.equal(feed.holding, false)
 
       await writeCertificate(management, await certify(management, connection), connection)
 
-      expect(feed.holding).toBe(false)
+      assert.equal(feed.holding, false)
 
       // A certificate and a point alone, or with a Camera Key no content key derives from, hold nothing, and a usable key holds.
       await writePoint(management, POINT, connection)
 
-      expect(feed.holding).toBe(false)
+      assert.equal(feed.holding, false)
 
       await writeKey(management, SHORT_KEY, connection)
 
-      expect(feed.holding).toBe(false)
+      assert.equal(feed.holding, false)
 
       await writeKey(management, CAMERA_KEY, connection)
 
-      expect(feed.holding).toBe(true)
+      assert.equal(feed.holding, true)
 
       await write(management, Characteristic.CameraClientCertificate, '', connection)
 
-      expect(feed.holding).toBe(false)
+      assert.equal(feed.holding, false)
       await management.destroy()
 
       await using camera = await clipCamera()
@@ -3870,9 +3947,9 @@ describe('cMAFRecordingManagement', () => {
       serve(camera, 3)
       await judge(camera, 2, false)
 
-      expect(held(camera.recording)).toEqual([false, true, true])
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(await startAt(camera, placeOf(camera, 1), SESSION + 1n)).toBe(1n)
+      assert.deepEqual(held(camera.recording), [false, true, true])
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.equal(await startAt(camera, placeOf(camera, 1), SESSION + 1n), 1n)
 
       serve(camera)
 
@@ -3882,10 +3959,11 @@ describe('cMAFRecordingManagement', () => {
         start: placeOf(camera, 3),
       })
 
-      await expect(characteristic(camera.management, Characteristic.BufferActivityCommand).handleSetRequest(refused, camera.connection))
-        .rejects
-        .toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      expect(held(camera.recording)).toEqual([false, true, true, true])
+      await assert.rejects(
+        characteristic(camera.management, Characteristic.BufferActivityCommand).handleSetRequest(refused, camera.connection),
+        (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST,
+      )
+      assert.deepEqual(held(camera.recording), [false, true, true, true])
     })
 
     it('opens a clip on an ended recording at the Start its last verdict draws after the hub\'s close, and finalizes it at the Stop', async () => {
@@ -3901,9 +3979,9 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 2))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(segmentsOf(1n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(1))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(segmentsOf(1n, 2).map(path => body(camera, path)), camera.served.slice(1))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     it('runs two clips on one recording as a hub drives them, the second opening at a fragment the first read and never requested', async () => {
@@ -3919,12 +3997,12 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, index)
       }
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1003.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1003.m4s')))
       serve(camera)
       await judge(camera, 3, false)
       await stopAt(camera, placeOf(camera, 3))
 
-      expect((await ended(camera, first)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(camera, first)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       serve(camera)
       await judge(camera, 4)
@@ -3934,11 +4012,11 @@ describe('cMAFRecordingManagement', () => {
       camera.recording.end()
       await stopAt(camera, endOf(camera, 4), BufferUploadStopAction.FINALIZE, SESSION + 1n)
 
-      expect([first, second]).toEqual([1n, 2n])
-      expect((await ended(camera, second)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 3))
-      expect(segmentsOf(1n, 3).map(path => body(camera, path))).toEqual(camera.served.slice(0, 3))
-      expect(segmentsOf(2n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(3))
+      assert.deepEqual([first, second], [1n, 2n])
+      assert.equal((await ended(camera, second)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 3))
+      assert.deepEqual(segmentsOf(1n, 3).map(path => body(camera, path)), camera.served.slice(0, 3))
+      assert.deepEqual(segmentsOf(2n, 2).map(path => body(camera, path)), camera.served.slice(3))
     })
 
     it('opens at its Start\'s fragment and uploads its window whole while its multivariant playlist\'s answer is held past two verdicts and the close', async () => {
@@ -3963,13 +4041,13 @@ describe('cMAFRecordingManagement', () => {
 
       camera.recording.end()
 
-      expect(held(camera.recording)).toEqual([true, true, true])
+      assert.deepEqual(held(camera.recording), [true, true, true])
 
       await stopAt(camera, endOf(camera, 2))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).indexOf('session_1/index.m3u8')).toBe(0)
-      expect(segmentsOf(1n, 3).map(path => body(camera, path))).toEqual(camera.served)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(paths(camera).indexOf('session_1/index.m3u8'), 0)
+      assert.deepEqual(segmentsOf(1n, 3).map(path => body(camera, path)), camera.served)
     })
 
     it('requests no fragment until a verdict brings it into the window, nor past a stop a later verdict reads beyond, the playlist listing each one sent', async () => {
@@ -3987,23 +4065,23 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
       serve(camera)
       await sleep(100)
 
-      expect(paths(camera)).not.toContain('session_1/high/segment_1002.m4s')
+      assert.ok(!paths(camera).includes('session_1/high/segment_1002.m4s'))
 
       await judge(camera, 1)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       serve(camera)
       await judge(camera, 2, false)
       await stopAt(camera, placeOf(camera, 2))
       serve(camera)
       await judge(camera, 3)
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, 2))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, 2))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     it('stops at the latest fragment requested when a Stop ends before it, the playlist listing every segment the folder holds', async () => {
@@ -4019,74 +4097,78 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, index)
       }
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1003.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1003.m4s')))
       await stopAt(camera, endOf(camera, 0))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, 3))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, 3))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(3))
     })
 
-    it.each([
+    for (const [what, served, sent] of [
       ['uploads on through the fragment whose end matches it', true, 4],
       ['finalizes at the recording\'s last fragment when the recording ends first', false, 3],
-    ])('keeps a Stop naming a fragment end not yet served and %s', async (_name, served, sent) => {
-      await using camera = await clipCamera()
+    ] as const) {
+      it(`keeps a Stop naming a fragment end not yet served and ${what}`, async () => {
+        await using camera = await clipCamera()
 
-      serve(camera, 2)
-      await judge(camera, 0)
-      await judge(camera, 1)
+        serve(camera, 2)
+        await judge(camera, 0)
+        await judge(camera, 1)
 
-      const clipID = await startAt(camera, placeOf(camera, 0))
+        const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
-      await stopAt(camera, endOf(camera, 1) + 2n * FRAGMENT)
-      serve(camera)
-
-      if (served) {
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
+        await stopAt(camera, endOf(camera, 1) + 2n * FRAGMENT)
         serve(camera)
-      } else {
-        camera.recording.end()
-      }
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
-      expect(segmentsOf(1n, sent).map(path => body(camera, path))).toEqual(camera.served.slice(0, sent))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
-    })
+        if (served) {
+          serve(camera)
+        } else {
+          camera.recording.end()
+        }
 
-    it.each([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, sent))
+        assert.deepEqual(segmentsOf(1n, sent).map(path => body(camera, path)), camera.served.slice(0, sent))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(sent))
+      })
+    }
+
+    for (const [where, stop, sent] of [
       ['at the held fragment\'s end, listing the fragments before the rejected one', 1, 2],
       ['past the rejected fragment, sending it because the Stop includes it', 3, 4],
-    ])('holds a clip at the fragment before a Should Not Record verdict until its Stop, whatever a later verdict reads, and stops %s', async (_name, stop, sent) => {
-      await using camera = await clipCamera()
+    ] as const) {
+      it(`holds a clip at the fragment before a Should Not Record verdict until its Stop, whatever a later verdict reads, and stops ${where}`, async () => {
+        await using camera = await clipCamera()
 
-      serve(camera)
-      await judge(camera, 0)
+        serve(camera)
+        await judge(camera, 0)
 
-      const clipID = await startAt(camera, placeOf(camera, 0))
+        const clipID = await startAt(camera, placeOf(camera, 0))
 
-      serve(camera, 3)
-      await judge(camera, 1)
-      await judge(camera, 2, false)
-      await judge(camera, 3)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
-      await sleep(100)
+        serve(camera, 3)
+        await judge(camera, 1)
+        await judge(camera, 2, false)
+        await judge(camera, 3)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
+        await sleep(100)
 
-      expect(paths(camera)).not.toContain('session_1/high/segment_1003.m4s')
+        assert.ok(!paths(camera).includes('session_1/high/segment_1003.m4s'))
 
-      await stopAt(camera, endOf(camera, stop))
+        await stopAt(camera, endOf(camera, stop))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, sent))
-      expect(segmentsOf(1n, sent).map(path => body(camera, path))).toEqual(camera.served.slice(0, sent))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(sent))
-    })
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, sent))
+        assert.deepEqual(segmentsOf(1n, sent).map(path => body(camera, path)), camera.served.slice(0, sent))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(sent))
+      })
+    }
 
     it('finalizes a held clip whose recording ended with no Stop by the grace, sending nothing past its hold', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -4100,13 +4182,13 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 1)
       await judge(camera, 2, false)
       await judge(camera, 3)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       camera.recording.end()
-      await vi.advanceTimersByTimeAsync(SERVED_RECORDING_GRACE)
+      await fakeTime.advanceAsync(SERVED_RECORDING_GRACE)
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, 2))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, 2))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     it('keeps a clip at its first hold through a second Should Not Record verdict after a Should Record, sending nothing past it before its Stop', async () => {
@@ -4122,16 +4204,16 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 2, false)
       await judge(camera, 3)
       await judge(camera, 4, false)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       await sleep(100)
 
-      expect(paths(camera)).not.toContain('session_1/high/segment_1003.m4s')
+      assert.ok(!paths(camera).includes('session_1/high/segment_1003.m4s'))
 
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, 2))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, 2))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
     })
 
     it('holds neither a clip opened after a Should Not Record verdict nor a clip at a verdict on another recording', async () => {
@@ -4144,7 +4226,7 @@ describe('cMAFRecordingManagement', () => {
       const clipID = await startAt(camera, placeOf(camera, 0))
 
       await judge(camera, 2)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1003.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1003.m4s')))
 
       const older = camera.recording
 
@@ -4152,11 +4234,11 @@ describe('cMAFRecordingManagement', () => {
       serve(camera)
       await judge(camera, 0, false)
       await judge(camera, 3, true, older)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
       await stopAt(camera, endOf(camera, 3, older))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(4))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(4))
     })
 
     it('ends a hold a paused clip takes at its resume, the resumed clip uploading on past the fragment the hold kept back', async () => {
@@ -4169,20 +4251,20 @@ describe('cMAFRecordingManagement', () => {
       const clipID = await startAt(camera, placeOf(camera, 0))
 
       await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       await sleep(100)
       serve(camera, 2)
       await judge(camera, 2, false)
       await judge(camera, 3)
 
-      expect(await startAt(camera, placeOf(camera, 2))).toBe(clipID)
+      assert.equal(await startAt(camera, placeOf(camera, 2)), clipID)
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
       await stopAt(camera, endOf(camera, 3))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(segmentsOf(1n, 4).map(path => body(camera, path))).toEqual(camera.served)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(4))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(segmentsOf(1n, 4).map(path => body(camera, path)), camera.served)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(4))
     })
 
     it('finalizes a clip at the Stop after its recording\'s close and a last Should Not Record verdict, listing every fragment before it', async () => {
@@ -4200,20 +4282,20 @@ describe('cMAFRecordingManagement', () => {
       }
 
       serve(camera)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
       camera.recording.end()
       await judge(camera, 4, false)
       await stopAt(camera, endOf(camera, 3))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(segmentsOf(1n, 4).map(path => body(camera, path))).toEqual(camera.served.slice(0, 4))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(4))
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(segmentsOf(1n, 4).map(path => body(camera, path)), camera.served.slice(0, 4))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(4))
     })
 
     it('opens a StartAndStop with both bounds set, and answers an ended clip\'s Session ID with its Clip ID for sixty seconds', async () => {
-      vi.useFakeTimers({
-        shouldAdvanceTime: true,
-        toFake: ['setTimeout', 'clearTimeout'],
+      fakeTime.install({
+        paced: true,
+        fake: ['setTimeout'],
       })
 
       await using camera = await clipCamera()
@@ -4230,49 +4312,52 @@ describe('cMAFRecordingManagement', () => {
         stopAction: BufferUploadStopAction.FINALIZE,
       })
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(1n, 2))
-      expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
-      expect(await stopAt(camera, endOf(camera, 1))).toBe(clipID)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.includes('/segment_')), segmentsOf(1n, 2))
+      assert.equal(await startAt(camera, placeOf(camera, 0)), clipID)
+      assert.equal(await stopAt(camera, endOf(camera, 1)), clipID)
 
-      await vi.advanceTimersByTimeAsync(60 * 1000)
+      await fakeTime.advanceAsync(60 * 1000)
 
-      await expect(stopAt(camera, endOf(camera, 1))).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
-      expect(paths(camera).filter(path => path === 'session_1/index.m3u8')).toHaveLength(1)
+      await assert.rejects(stopAt(camera, endOf(camera, 1)), (reason: unknown) => reason === HAPStatus.RESOURCE_DOES_NOT_EXIST)
+      assert.equal(paths(camera).filter(path => path === 'session_1/index.m3u8').length, 1)
     })
 
     it('refuses a Stop naming no session, a malformed command, and a Start with recording disallowed or before provisioning', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
 
       await using camera = await clipCamera()
 
       serve(camera)
       await judge(camera, 0)
 
-      await expect(stopAt(camera, endOf(camera, 0))).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
-      await expect(command(camera, { command: BufferUploadCommandType.START, sessionID: SESSION })).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      await expect(command(camera, {
+      await assert.rejects(stopAt(camera, endOf(camera, 0)), (reason: unknown) => reason === HAPStatus.RESOURCE_DOES_NOT_EXIST)
+      await assert.rejects(
+        command(camera, { command: BufferUploadCommandType.START, sessionID: SESSION }),
+        (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST,
+      )
+      await assert.rejects(command(camera, {
         command: BufferUploadCommandType.STOP,
         sessionID: SESSION,
         stop: endOf(camera, 0),
-      })).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
-      await expect(command(camera, {
+      }), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
+      await assert.rejects(command(camera, {
         command: BufferUploadCommandType.START_AND_STOP,
         sessionID: SESSION,
         start: placeOf(camera, 0),
-      })).rejects.toBe(HAPStatus.INVALID_VALUE_IN_REQUEST)
+      }), (reason: unknown) => reason === HAPStatus.INVALID_VALUE_IN_REQUEST)
 
       camera.recordingService.updateCharacteristic(Characteristic.Active, false)
 
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       camera.recordingService.updateCharacteristic(Characteristic.Active, true)
       await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
 
-      await expect(startAt(camera, placeOf(camera, 0))).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(camera.mock.requests).toEqual([])
+      await assert.rejects(startAt(camera, placeOf(camera, 0)), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.deepEqual(camera.mock.requests, [])
       // The Start before provisioning alone is warned of, recording switched off following the user's own choice.
-      expect(warn.mock.calls).toEqual([
+      assert.deepEqual(callArguments(warn), [
         ['No clip is uploaded, because the camera holds no upload credential or no publishing point from a home hub.'],
       ])
     })
@@ -4285,7 +4370,7 @@ describe('cMAFRecordingManagement', () => {
 
       // The publishing point ends the clip's first session idle before its multivariant playlist goes, and recording is switched off while the clip
       // closes that session.
-      vi.spyOn(IngestSession, 'open').mockImplementationOnce(async (sessionOptions) => {
+      nodeMock.method(IngestSession, 'open').mock.mockImplementationOnce(async (sessionOptions) => {
         const session = await open(sessionOptions)
         const dispose = session[Symbol.asyncDispose].bind(session)
 
@@ -4293,10 +4378,10 @@ describe('cMAFRecordingManagement', () => {
           camera.recordingService.updateCharacteristic(Characteristic.Active, false)
           await dispose()
         }
-        await eventually(() => expect(camera.mock.openSessions).toBe(1))
+        await eventually(() => assert.equal(camera.mock.openSessions, 1))
         camera.mock.goaway()
         // @ts-expect-error: private access
-        await eventually(() => expect(session.failure).toBeDefined())
+        await eventually(() => assert.notEqual(session.failure, undefined))
 
         return session
       })
@@ -4312,16 +4397,18 @@ describe('cMAFRecordingManagement', () => {
         await camera.management.destroy()
       })
 
-      expect(rejections).toEqual([])
-      expect(events.filter(({ type }) => type !== CameraBufferEventType.CMAF_SESSION_START)).toEqual([
-        expect.objectContaining({ cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR }),
-      ])
-      expect(camera.mock.requests).toEqual([])
-      expect(lines.filter(line => line.includes('failure of its own'))).toEqual([])
+      assert.deepEqual(rejections, [])
+
+      const ends = events.filter(({ type }) => type !== CameraBufferEventType.CMAF_SESSION_START)
+
+      assert.equal(ends.length, 1)
+      assert.partialDeepStrictEqual(ends[0], { cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
+      assert.deepEqual(camera.mock.requests, [])
+      assert.deepEqual(lines.filter(line => line.includes('failure of its own')), [])
     })
 
     it('ends a clip with CMAF Error UNKNOWN and a warning, nothing rejecting, when its upload throws, and another when a reading throws', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
 
       await using camera = await clipCamera()
 
@@ -4332,7 +4419,7 @@ describe('cMAFRecordingManagement', () => {
         const { run } = camera.recording
 
         // The multivariant playlist's packaging reads the sample entries of the run the clip read, which throw once read, and the upload throws.
-        vi.spyOn(camera.recording, 'run', 'get').mockImplementationOnce(() => ({
+        nodeMock.getter(camera.recording, 'run').mock.mockImplementationOnce(() => ({
           ...run!,
           get sampleEntries(): never {
             throw new Error('The sample entries cannot be read.')
@@ -4341,31 +4428,27 @@ describe('cMAFRecordingManagement', () => {
 
         const failedUpload = await startAt(camera, placeOf(camera, 0))
 
-        expect(await ended(camera, failedUpload)).toMatchObject({ cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
+        assert.partialDeepStrictEqual(await ended(camera, failedUpload), { cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
 
         // The reading's throw is on a recording of its own, and no reading of the first clip's meets it.
         begin(camera, WALL_CLOCK + 60 * 1000)
         serve(camera)
         await judge(camera, 0)
-        vi.spyOn(camera.recording, 'run', 'get').mockImplementationOnce(() => {
+        nodeMock.getter(camera.recording, 'run').mock.mockImplementationOnce(() => {
           throw new Error('The run cannot be read.')
         })
 
         const failedReading = await startAt(camera, placeOf(camera, 0), SESSION + 1n)
 
-        expect(await ended(camera, failedReading)).toMatchObject({ cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
+        assert.partialDeepStrictEqual(await ended(camera, failedReading), { cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
         await camera.management.destroy()
       })
 
-      expect(rejections).toEqual([])
-      expect(camera.mock.requests).toEqual([])
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringMatching(/^A clip's upload failed\. HAP-NodeJS met a failure of its own: The sample entries cannot be read\.$/),
-        ],
-        [
-          expect.stringMatching(/^A clip's upload failed\. HAP-NodeJS met a failure of its own: The run cannot be read\.$/),
-        ],
+      assert.deepEqual(rejections, [])
+      assert.deepEqual(camera.mock.requests, [])
+      assert.deepEqual(callArguments(warn), [
+        ['A clip\'s upload failed. HAP-NodeJS met a failure of its own: The sample entries cannot be read.'],
+        ['A clip\'s upload failed. HAP-NodeJS met a failure of its own: The run cannot be read.'],
       ])
     })
 
@@ -4379,14 +4462,14 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0) + A_FEW_MILLISECONDS)
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/audio1/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/audio1/segment_1001.m4s')))
       serveWithSound(camera, 2)
       await judge(camera, 1)
       await judge(camera, 2)
       await stopAt(camera, endOf(camera, 2) - A_FEW_MILLISECONDS)
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(foldersOf(paths(camera))).toEqual(foldersOf([
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(foldersOf(paths(camera)), foldersOf([
         'session_1/index.m3u8',
         'session_1/high/index.m3u8',
         'session_1/high/high.init',
@@ -4396,8 +4479,8 @@ describe('cMAFRecordingManagement', () => {
         'session_1/high/index.m3u8',
         'session_1/audio1/index.m3u8',
       ]))
-      expect(paths(camera)[0]).toBe('session_1/index.m3u8')
-      expect(paths(camera).slice(-2).toSorted()).toEqual(['session_1/audio1/index.m3u8', 'session_1/high/index.m3u8'])
+      assert.equal(paths(camera)[0], 'session_1/index.m3u8')
+      assert.deepEqual(paths(camera).slice(-2).toSorted(), ['session_1/audio1/index.m3u8', 'session_1/high/index.m3u8'])
 
       // Each track's objects carry their own content types and durations, in the track's own order.
       const types = [
@@ -4407,12 +4490,12 @@ describe('cMAFRecordingManagement', () => {
         'application/vnd.apple.mpegurl',
       ]
 
-      expect(foldersOf(paths(camera), camera.mock.requests.map(({ headers }) => headers['content-type']))).toEqual({
+      assert.deepEqual(foldersOf(paths(camera), camera.mock.requests.map(({ headers }) => headers['content-type'])), {
         'session_1': ['application/vnd.apple.mpegurl'],
         'session_1/audio1': types,
         'session_1/high': types,
       })
-      expect(foldersOf(paths(camera), camera.mock.requests.map(({ headers }) => headers['x-extinf-duration']))).toEqual({
+      assert.deepEqual(foldersOf(paths(camera), camera.mock.requests.map(({ headers }) => headers['x-extinf-duration'])), {
         'session_1': [undefined],
         'session_1/audio1': [
           undefined,
@@ -4432,26 +4515,26 @@ describe('cMAFRecordingManagement', () => {
       const [video, audio] = splitInitialization(camera.recording.run!.initialization)
 
       for (const index of [0, 1, 2]) {
-        expect(samplesIn(body(camera, `session_1/high/segment_${1001 + index}.m4s`), VIDEO.id)).toEqual(picturesOf(index).map(({ data }) => data))
-        expect(samplesIn(body(camera, `session_1/audio1/segment_${1001 + index}.m4s`), SOUND.id)).toEqual(soundsOf(index).map(({ data }) => data))
+        assert.deepEqual(samplesIn(body(camera, `session_1/high/segment_${1001 + index}.m4s`), VIDEO.id), picturesOf(index).map(({ data }) => data))
+        assert.deepEqual(samplesIn(body(camera, `session_1/audio1/segment_${1001 + index}.m4s`), SOUND.id), soundsOf(index).map(({ data }) => data))
       }
 
-      expect(body(camera, 'session_1/high/high.init')).toEqual(video.initialization)
-      expect(body(camera, 'session_1/audio1/audio1.init')).toEqual(audio.initialization)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 1].map(initialization => ({ initialization, seconds: 4 }))))
-      expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, [1, 1, 1].map(initialization => ({
+      assert.deepEqual(body(camera, 'session_1/high/high.init'), video.initialization)
+      assert.deepEqual(body(camera, 'session_1/audio1/audio1.init'), audio.initialization)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closingOf(ClipTrack.high, [1, 1, 1].map(initialization => ({ initialization, seconds: 4 }))))
+      assert.equal(body(camera, 'session_1/audio1/index.m3u8').toString(), closingOf(ClipTrack.audio, [1, 1, 1].map(initialization => ({
         initialization,
         seconds: SOUND_SECONDS,
       }))))
-      expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toContain('#EXTINF:4.020000,\nsegment_1001.m4s\n')
+      assert.ok(body(camera, 'session_1/audio1/index.m3u8').toString().includes('#EXTINF:4.020000,\nsegment_1001.m4s\n'))
 
       // The stream line states the bit rates the served High tier states with the sensor's stated sound of 24 kbps added to its peak and its average alike.
       const multivariant = body(camera, 'session_1/index.m3u8').toString()
 
-      expect(multivariant).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",URI="audio1/index.m3u8"\n')
-      expect(multivariant).toContain('\n#EXT-X-STREAM-INF:BANDWIDTH=1824000,AVERAGE-BANDWIDTH=1724000,RESOLUTION=1920x1080,CODECS="avc1.4d0028,Opus",'
-        + 'AUDIO="aud"\nhigh/index.m3u8\n')
-      expect(await clipEvents(camera, clipID)).toEqual([
+      assert.ok(multivariant.includes('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",URI="audio1/index.m3u8"\n'))
+      assert.ok(multivariant.includes('\n#EXT-X-STREAM-INF:BANDWIDTH=1824000,AVERAGE-BANDWIDTH=1724000,RESOLUTION=1920x1080,CODECS="avc1.4d0028,Opus",'
+        + 'AUDIO="aud"\nhigh/index.m3u8\n'))
+      assert.deepEqual(await clipEvents(camera, clipID), [
         { cmafSessionID: 1n, sequenceNumber: 1n, type: CameraBufferEventType.CMAF_SESSION_START },
         { cmafSessionID: 1n, sequenceNumber: 2n, type: CameraBufferEventType.CMAF_SESSION_STOP },
       ])
@@ -4475,10 +4558,10 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(moved, endOf(moved, 0))
 
-      expect(movedID).toBe(1n)
-      expect((await ended(moved, movedID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(moved).slice(0, 2)).toEqual(['session_1/index.m3u8', 'session_2/index.m3u8'])
-      expect(foldersOf(paths(moved))).toEqual(foldersOf([
+      assert.equal(movedID, 1n)
+      assert.equal((await ended(moved, movedID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(moved).slice(0, 2), ['session_1/index.m3u8', 'session_2/index.m3u8'])
+      assert.deepEqual(foldersOf(paths(moved)), foldersOf([
         'session_1/index.m3u8',
         'session_2/index.m3u8',
         'session_2/high/index.m3u8',
@@ -4502,14 +4585,14 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path !== 'session_1/index.m3u8').every(path => path.startsWith('session_1/high/'))).toBe(true)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal(paths(camera).filter(path => path !== 'session_1/index.m3u8').every(path => path.startsWith('session_1/high/')), true)
 
       const multivariant = body(camera, 'session_1/index.m3u8').toString()
 
-      expect(multivariant).toContain('#EXTM3U\n#EXT-X-VERSION:11\n')
-      expect(multivariant).not.toContain('#EXT-X-MEDIA')
-      expect(multivariant).not.toContain('AUDIO=')
+      assert.ok(multivariant.includes('#EXTM3U\n#EXT-X-VERSION:11\n'))
+      assert.ok(!multivariant.includes('#EXT-X-MEDIA'))
+      assert.ok(!multivariant.includes('AUDIO='))
     })
 
     it('numbers each track\'s segments on its own count, a fragment served with no sound run sending its video segment alone', async () => {
@@ -4526,15 +4609,15 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 2)
       await stopAt(camera, endOf(camera, 2))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(foldersOf(paths(camera).filter(path => path.includes('/segment_'))), {
         'session_1/audio1': ['session_1/audio1/segment_1001.m4s', 'session_1/audio1/segment_1002.m4s'],
         'session_1/high': segmentsOf(1n, 3),
       })
-      expect(samplesIn(body(camera, 'session_1/audio1/segment_1001.m4s'), SOUND.id)).toEqual(soundsOf(0).map(({ data }) => data))
-      expect(samplesIn(body(camera, 'session_1/audio1/segment_1002.m4s'), SOUND.id)).toEqual(soundsOf(2).map(({ data }) => data))
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 1].map(initialization => ({ initialization, seconds: 4 }))))
-      expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, [1, 1].map(initialization => ({
+      assert.deepEqual(samplesIn(body(camera, 'session_1/audio1/segment_1001.m4s'), SOUND.id), soundsOf(0).map(({ data }) => data))
+      assert.deepEqual(samplesIn(body(camera, 'session_1/audio1/segment_1002.m4s'), SOUND.id), soundsOf(2).map(({ data }) => data))
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closingOf(ClipTrack.high, [1, 1, 1].map(initialization => ({ initialization, seconds: 4 }))))
+      assert.equal(body(camera, 'session_1/audio1/index.m3u8').toString(), closingOf(ClipTrack.audio, [1, 1].map(initialization => ({
         initialization,
         seconds: SOUND_SECONDS,
       }))))
@@ -4542,7 +4625,7 @@ describe('cMAFRecordingManagement', () => {
 
     it('sends each track\'s later initialization segment before its first segment of a later recording a paused clip resumes on, each closing playlist '
       + 'opening its discontinuity with its own map', async () => {
-      const put = vi.spyOn(IngestSession.prototype, 'put')
+      const put = nodeMock.method(IngestSession.prototype, 'put')
 
       await using camera = await clipCamera({ sound: true })
 
@@ -4552,7 +4635,7 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
+      assert.equal(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE), clipID)
       await answeredAt(put, 'session_1/high/segment_1002.m4s')
       await answeredAt(put, 'session_1/audio1/segment_1002.m4s')
       camera.recording.end()
@@ -4561,12 +4644,12 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 0)
       await judge(camera, 1)
 
-      expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
-      await eventually(() => expect(paths(camera)).toContain('session_1/audio1/segment_1004.m4s'))
+      assert.equal(await startAt(camera, placeOf(camera, 0)), clipID)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/audio1/segment_1004.m4s')))
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(foldersOf(paths(camera).filter(path => !path.endsWith('.m3u8')))).toEqual(foldersOf([
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(foldersOf(paths(camera).filter(path => !path.endsWith('.m3u8'))), foldersOf([
         'session_1/high/high.init',
         'session_1/audio1/audio1.init',
         ...trackSegmentsOf(1n, 2),
@@ -4579,19 +4662,19 @@ describe('cMAFRecordingManagement', () => {
 
       const [video, audio] = splitInitialization(camera.recording.run!.initialization)
 
-      expect(body(camera, 'session_1/high/high_2.init')).toEqual(video.initialization)
-      expect(body(camera, 'session_1/audio1/audio1_2.init')).toEqual(audio.initialization)
-      expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 }))))
-      expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, [1, 1, 2, 2].map(initialization => ({
+      assert.deepEqual(body(camera, 'session_1/high/high_2.init'), video.initialization)
+      assert.deepEqual(body(camera, 'session_1/audio1/audio1_2.init'), audio.initialization)
+      assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closingOf(ClipTrack.high, [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 }))))
+      assert.equal(body(camera, 'session_1/audio1/index.m3u8').toString(), closingOf(ClipTrack.audio, [1, 1, 2, 2].map(initialization => ({
         initialization,
         seconds: SOUND_SECONDS,
       }))))
-      expect(body(camera, 'session_1/audio1/index.m3u8').toString())
-        .toContain(`segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:${keyAttributes(contentKeyOf(CAMERA_KEY))}\n#EXT-X-MAP:URI="audio1_2.init"\n`)
+      assert.ok(body(camera, 'session_1/audio1/index.m3u8').toString().includes('segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:'
+        + `${keyAttributes(contentKeyOf(CAMERA_KEY))}\n#EXT-X-MAP:URI="audio1_2.init"\n`))
     })
 
     it('keeps a fragment held, and unreported to its reader, until every track\'s segment of it is answered, a repeat of its sound\'s among them', async () => {
-      const put = vi.spyOn(IngestSession.prototype, 'put')
+      const put = nodeMock.method(IngestSession.prototype, 'put')
       const refusal = deferred()
 
       await using camera = await clipCamera({
@@ -4608,7 +4691,7 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      await eventually(() => expect(paths(camera)).toContain('session_1/audio1/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(camera).includes('session_1/audio1/segment_1001.m4s')))
 
       // Verdicts through the fourth fragment pass the first, which the release rule's floor then leaves to its reader alone, while its sound's segment
       // waits on its answer, a refusal that comes once the video track has sent its own and then on its repeat a second on.
@@ -4619,15 +4702,15 @@ describe('cMAFRecordingManagement', () => {
 
       await answeredAt(put, 'session_1/high/segment_1004.m4s')
 
-      expect(paths(camera).filter(path => path === 'session_1/audio1/segment_1001.m4s')).toHaveLength(1)
-      expect(held(camera.recording)).toEqual([true, true, true, true])
+      assert.equal(paths(camera).filter(path => path === 'session_1/audio1/segment_1001.m4s').length, 1)
+      assert.deepEqual(held(camera.recording), [true, true, true, true])
       refusal.resolve()
-      await eventually(() => expect(paths(camera).filter(path => path === 'session_1/audio1/segment_1001.m4s')).toHaveLength(2))
-      await eventually(() => expect(held(camera.recording)[0]).toBe(false))
+      await eventually(() => assert.equal(paths(camera).filter(path => path === 'session_1/audio1/segment_1001.m4s').length, 2))
+      await eventually(() => assert.equal(held(camera.recording)[0], false))
       await stopAt(camera, endOf(camera, 3))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual(foldersOf([
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(foldersOf(paths(camera).filter(path => path.includes('/segment_'))), foldersOf([
         'session_1/high/segment_1001.m4s',
         'session_1/audio1/segment_1001.m4s',
         ...trackSegmentsOf(1n, 4).slice(1),
@@ -4645,11 +4728,11 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       const sealed = paths(camera).filter(path => !path.endsWith('.m3u8'))
 
-      expect(foldersOf(sealed)).toEqual(foldersOf([
+      assert.deepEqual(foldersOf(sealed), foldersOf([
         'session_1/high/high.init',
         'session_1/audio1/audio1.init',
         ...trackSegmentsOf(1n, 2),
@@ -4658,13 +4741,13 @@ describe('cMAFRecordingManagement', () => {
       for (const path of sealed) {
         const plaintext = body(camera, path)
 
-        expect(sent(camera, path)).toHaveLength(plaintext.length + 32)
-        expect(sent(camera, path).subarray(16, -16)).not.toEqual(plaintext)
+        assert.equal(sent(camera, path).length, plaintext.length + 32)
+        assert.notDeepEqual(sent(camera, path).subarray(16, -16), plaintext)
       }
     })
 
     it('sends the video segments alone under its video track of a clip whose first recording holds no sound, resumed on a later recording with sound', async () => {
-      const put = vi.spyOn(IngestSession.prototype, 'put')
+      const put = nodeMock.method(IngestSession.prototype, 'put')
 
       await using camera = await clipCamera()
 
@@ -4674,8 +4757,8 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(camera, placeOf(camera, 0))
 
-      expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+      assert.equal(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE), clipID)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
       await lastAnswered(put)
       camera.recording.end()
       begin(camera, WALL_CLOCK + 60 * 1000, true)
@@ -4683,26 +4766,26 @@ describe('cMAFRecordingManagement', () => {
       await judge(camera, 0)
       await judge(camera, 1)
 
-      expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
-      await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+      assert.equal(await startAt(camera, placeOf(camera, 0)), clipID)
+      await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(camera).filter(path => path.includes('audio1'))).toEqual([])
-      expect(paths(camera).filter(path => !path.endsWith('.m3u8'))).toEqual([
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(camera).filter(path => path.includes('audio1')), [])
+      assert.deepEqual(paths(camera).filter(path => !path.endsWith('.m3u8')), [
         'session_1/high/high.init',
         ...segmentsOf(1n, 2),
         'session_1/high/high_2.init',
         ...segmentsOf(1n, 4).slice(2),
       ])
-      expect(body(camera, 'session_1/high/high_2.init')).toEqual(splitInitialization(camera.recording.run!.initialization)[0].initialization)
-      expect(samplesIn(body(camera, 'session_1/high/segment_1003.m4s'), VIDEO.id)).toEqual(picturesOf(0).map(({ data }) => data))
-      expect(samplesIn(body(camera, 'session_1/high/segment_1004.m4s'), VIDEO.id)).toEqual(picturesOf(1).map(({ data }) => data))
-      expect(body(camera, 'session_1/index.m3u8').toString()).not.toContain('#EXT-X-MEDIA')
+      assert.deepEqual(body(camera, 'session_1/high/high_2.init'), splitInitialization(camera.recording.run!.initialization)[0].initialization)
+      assert.deepEqual(samplesIn(body(camera, 'session_1/high/segment_1003.m4s'), VIDEO.id), picturesOf(0).map(({ data }) => data))
+      assert.deepEqual(samplesIn(body(camera, 'session_1/high/segment_1004.m4s'), VIDEO.id), picturesOf(1).map(({ data }) => data))
+      assert.ok(!body(camera, 'session_1/index.m3u8').toString().includes('#EXT-X-MEDIA'))
     })
 
     it('spends each track\'s repeats from a budget of its own, the multivariant playlist\'s from the video track\'s', async () => {
-      const put = vi.spyOn(IngestSession.prototype, 'put')
+      const put = nodeMock.method(IngestSession.prototype, 'put')
       const videoRefused = deferred()
       const soundRefused = deferred()
 
@@ -4729,20 +4812,20 @@ describe('cMAFRecordingManagement', () => {
       // fragment once the sound has sent its segment of it, and the sound's at the second once the video has sent its segment of it.
       await answeredAt(put, 'session_1/audio1/segment_1001.m4s')
       videoRefused.resolve()
-      await eventually(() => expect(paths(within).filter(path => path === 'session_1/high/segment_1001.m4s')).toHaveLength(3))
+      await eventually(() => assert.equal(paths(within).filter(path => path === 'session_1/high/segment_1001.m4s').length, 3))
       serveWithSound(within)
       await judge(within, 1)
       await answeredAt(put, 'session_1/high/segment_1002.m4s')
       soundRefused.resolve()
       await stopAt(within, endOf(within, 1))
 
-      expect(await ended(within, first)).toMatchObject({ type: CameraBufferEventType.CMAF_SESSION_STOP })
+      assert.partialDeepStrictEqual(await ended(within, first), { type: CameraBufferEventType.CMAF_SESSION_STOP })
 
       for (const path of ['session_1/high/segment_1001.m4s', 'session_1/audio1/segment_1002.m4s']) {
-        expect(paths(within).filter(sentPath => sentPath === path)).toHaveLength(3)
+        assert.equal(paths(within).filter(sentPath => sentPath === path).length, 3)
       }
 
-      expect(paths(within).slice(-2).toSorted()).toEqual(['session_1/audio1/index.m3u8', 'session_1/high/index.m3u8'])
+      assert.deepEqual(paths(within).slice(-2).toSorted(), ['session_1/audio1/index.m3u8', 'session_1/high/index.m3u8'])
 
       await within[Symbol.asyncDispose]()
       RecordingProvisioning.remove(USERNAME)
@@ -4765,8 +4848,8 @@ describe('cMAFRecordingManagement', () => {
 
       const second = await startAt(spent, placeOf(spent, 0))
 
-      expect(await ended(spent, second)).toMatchObject({ cmafError: CMAFError.HTTP_SERVICE_UNAVAILABLE, type: CameraBufferEventType.CMAF_ERROR })
-      expect(paths(spent).filter(path => path === 'session_1/high/segment_1001.m4s')).toHaveLength(2)
+      assert.partialDeepStrictEqual(await ended(spent, second), { cmafError: CMAFError.HTTP_SERVICE_UNAVAILABLE, type: CameraBufferEventType.CMAF_ERROR })
+      assert.equal(paths(spent).filter(path => path === 'session_1/high/segment_1001.m4s').length, 2)
     })
 
     it('sends a clip with sound whose every fragment is served with no sound run its audio track\'s opening playlist and initialization segment, no audio '
@@ -4781,8 +4864,8 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(camera, endOf(camera, 1))
 
-      expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(foldersOf(paths(camera))).toEqual(foldersOf([
+      assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(foldersOf(paths(camera)), foldersOf([
         'session_1/index.m3u8',
         'session_1/high/index.m3u8',
         'session_1/high/high.init',
@@ -4792,9 +4875,9 @@ describe('cMAFRecordingManagement', () => {
         'session_1/high/index.m3u8',
         'session_1/audio1/index.m3u8',
       ]))
-      expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, []))
-      expect(body(camera, 'session_1/index.m3u8').toString()).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",'
-        + 'URI="audio1/index.m3u8"\n')
+      assert.equal(body(camera, 'session_1/audio1/index.m3u8').toString(), closingOf(ClipTrack.audio, []))
+      assert.ok(body(camera, 'session_1/index.m3u8').toString().includes('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",'
+        + 'URI="audio1/index.m3u8"\n'))
     })
 
     describe('a clip\'s video levels', () => {
@@ -4842,14 +4925,14 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await clipThrough(camera, 0)
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(foldersOf(paths(camera))).toEqual(foldersOf([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(foldersOf(paths(camera)), foldersOf([
           'session_1/index.m3u8',
           ...['high', 'mid', 'low', 'audio1'].flatMap(track => [`session_1/${track}/index.m3u8`, `session_1/${track}/${track}.init`]),
           ...['high', 'mid', 'low', 'audio1'].map(track => `session_1/${track}/segment_1001.m4s`),
           ...['high', 'mid', 'low', 'audio1'].map(track => `session_1/${track}/index.m3u8`),
         ]))
-        expect(body(camera, 'session_1/index.m3u8').toString().split('\n').filter(line => line.endsWith('/index.m3u8'))).toEqual([
+        assert.deepEqual(body(camera, 'session_1/index.m3u8').toString().split('\n').filter(line => line.endsWith('/index.m3u8')), [
           'high/index.m3u8',
           'mid/index.m3u8',
           'low/index.m3u8',
@@ -4865,19 +4948,19 @@ describe('cMAFRecordingManagement', () => {
         const levels = [0, 1].map(index => serveLevel(camera, 2, { decodeTime: BigInt(index) * FRAGMENT_TICKS, hangsFrom: index }))
         const clipID = await clipThrough(camera, 1)
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(1n, 2).map(path => body(camera, path))).toEqual(camera.served)
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(1n, 2).map(path => body(camera, path)), camera.served)
 
         for (const [index, { bytes, pictures }] of levels.entries()) {
           const segment = body(camera, `session_1/mid/segment_${1001 + index}.m4s`)
 
-          expect(segment).toEqual(bytes)
-          expect(samplesIn(segment, 1)).toEqual(pictures.map(({ data }) => data))
-          expect(segment).not.toEqual(camera.served[index])
+          assert.deepEqual(segment, bytes)
+          assert.deepEqual(samplesIn(segment, 1), pictures.map(({ data }) => data))
+          assert.notDeepEqual(segment, camera.served[index])
         }
 
-        expect(body(camera, 'session_1/mid/mid.init')).toEqual(camera.recording.levels.get(2)![0].initialization)
-        expect(body(camera, 'session_1/high/high.init')).toEqual(camera.recording.run!.initialization)
+        assert.deepEqual(body(camera, 'session_1/mid/mid.init'), camera.recording.levels.get(2)![0].initialization)
+        assert.deepEqual(body(camera, 'session_1/high/high.init'), camera.recording.run!.initialization)
       })
 
       it('states each video track\'s own picture size and codecs on its stream line, the sound\'s codec on the first alone, and the bit rates its tier '
@@ -4900,8 +4983,8 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await clipThrough(camera, 0)
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(body(camera, 'session_1/index.m3u8').toString().split('\n').slice(6)).toEqual([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(body(camera, 'session_1/index.m3u8').toString().split('\n').slice(6), [
           '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,CHANNELS="1",URI="audio1/index.m3u8"',
           '#EXT-X-STREAM-INF:BANDWIDTH=1824000,AVERAGE-BANDWIDTH=1724000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.90,Opus",AUDIO="aud"',
           'high/index.m3u8',
@@ -4927,8 +5010,8 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await clipThrough(camera, 0)
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(foldersOf(paths(camera))).toEqual(foldersOf([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(foldersOf(paths(camera)), foldersOf([
           'session_1/index.m3u8',
           'session_1/mid/index.m3u8',
           'session_1/mid/mid.init',
@@ -4939,14 +5022,14 @@ describe('cMAFRecordingManagement', () => {
           'session_1/mid/index.m3u8',
           'session_1/low/index.m3u8',
         ]))
-        expect(body(camera, 'session_1/index.m3u8').toString().split('\n').filter(line => line.endsWith('/index.m3u8'))).toEqual([
+        assert.deepEqual(body(camera, 'session_1/index.m3u8').toString().split('\n').filter(line => line.endsWith('/index.m3u8')), [
           'mid/index.m3u8',
           'low/index.m3u8',
         ])
-        expect(body(camera, 'session_1/mid/segment_1001.m4s')).toEqual(camera.served[0])
-        expect(body(camera, 'session_1/mid/mid.init')).toEqual(camera.recording.run!.initialization)
-        expect(body(camera, 'session_1/index.m3u8').toString()).toContain('\n#EXT-X-STREAM-INF:BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000,RESOLUTION=1920x1080,'
-          + 'CODECS="avc1.4d0028"\nmid/index.m3u8\n')
+        assert.deepEqual(body(camera, 'session_1/mid/segment_1001.m4s'), camera.served[0])
+        assert.deepEqual(body(camera, 'session_1/mid/mid.init'), camera.recording.run!.initialization)
+        assert.ok(body(camera, 'session_1/index.m3u8').toString().includes('\n#EXT-X-STREAM-INF:BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000,RESOLUTION=1920x1080,'
+          + 'CODECS="avc1.4d0028"\nmid/index.m3u8\n'))
       })
 
       it('numbers a level\'s segments on its own count from 1001 and lists each with its own length, for a level that begins a fragment late and whose '
@@ -4978,16 +5061,18 @@ describe('cMAFRecordingManagement', () => {
         ]
         const clipID = await clipThrough(camera, 2)
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(foldersOf(paths(camera).filter(path => path.includes('/segment_'))), {
           'session_1/high': segmentsOf(1n, 3),
           'session_1/mid': ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s', 'session_1/mid/segment_1003.m4s'],
         })
-        expect([1001, 1002, 1003].map(number => body(camera, `session_1/mid/segment_${number}.m4s`))).toEqual(levels.map(({ bytes }) => bytes))
-        expect(camera.mock.requests.filter(({ path }) => path.includes('/mid/segment_')).map(({ headers }) => headers['x-extinf-duration']))
-          .toEqual(['3.00000', '3.00000', '2.50000'])
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [3, 3, 2.5].map(seconds => ({ initialization: 1, seconds }))))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+        assert.deepEqual([1001, 1002, 1003].map(number => body(camera, `session_1/mid/segment_${number}.m4s`)), levels.map(({ bytes }) => bytes))
+        assert.deepEqual(
+          camera.mock.requests.filter(({ path }) => path.includes('/mid/segment_')).map(({ headers }) => headers['x-extinf-duration']),
+          ['3.00000', '3.00000', '2.50000'],
+        )
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, [3, 3, 2.5].map(seconds => ({ initialization: 1, seconds }))))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(3))
       })
 
       it('lists in a level\'s closing playlist the segments it sent before its run ended, the other tracks running on and finalizing', async () => {
@@ -5001,7 +5086,7 @@ describe('cMAFRecordingManagement', () => {
         const clipID = await startAt(camera, placeOf(camera, 0))
 
         // The level's run is open as the clip's tracks are made, and ends after its fragment of the second served fragment.
-        await eventually(() => expect(paths(camera)).toContain('session_1/mid/mid.init'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/mid/mid.init')))
         serve(camera)
         serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
         endLevel(camera, 2)
@@ -5013,16 +5098,16 @@ describe('cMAFRecordingManagement', () => {
 
         await stopAt(camera, endOf(camera, 3))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(1n, 4).map(path => body(camera, path))).toEqual(camera.served)
-        expect(paths(camera).filter(path => path.startsWith('session_1/mid/segment_'))).toEqual(['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'])
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(4))
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(1n, 4).map(path => body(camera, path)), camera.served)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/mid/segment_')), ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'])
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(4))
       })
 
       it('holds a fragment, unreported to its reader, until its level\'s segment arrives late and is answered, and reports one settled for the level '
         + 'with no segment of it once its served segment is answered', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
 
@@ -5032,7 +5117,7 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(camera, placeOf(camera, 0))
 
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
 
         // Verdicts through the fourth fragment pass the first, which the release rule's floor then leaves to its reader alone.
         for (const index of [1, 2, 3]) {
@@ -5040,11 +5125,11 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, index)
         }
 
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
         await lastAnswered(put)
 
-        expect(held(camera.recording)).toEqual([true, true, true, true])
-        expect(paths(camera)).not.toContain('session_1/mid/segment_1001.m4s')
+        assert.deepEqual(held(camera.recording), [true, true, true, true])
+        assert.ok(!paths(camera).includes('session_1/mid/segment_1001.m4s'))
 
         // The level's fragment of the first served fragment lasts eight seconds, which reaches through the second and settles it too, though no level
         // fragment hangs from it.
@@ -5053,9 +5138,9 @@ describe('cMAFRecordingManagement', () => {
           hangsFrom: 0,
           seconds: [1, 1, 1, 1, 1, 1, 1, 1],
         })
-        await eventually(() => expect(held(camera.recording).slice(0, 2)).toEqual([false, false]))
+        await eventually(() => assert.deepEqual(held(camera.recording).slice(0, 2), [false, false]))
 
-        expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
+        assert.deepEqual(foldersOf(paths(camera).filter(path => path.includes('/segment_'))), {
           'session_1/high': segmentsOf(1n, 4),
           'session_1/mid': ['session_1/mid/segment_1001.m4s'],
         })
@@ -5063,8 +5148,8 @@ describe('cMAFRecordingManagement', () => {
         endLevel(camera, 2)
         await stopAt(camera, endOf(camera, 3))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/mid/segment_'))).toEqual(['session_1/mid/segment_1001.m4s'])
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/mid/segment_')), ['session_1/mid/segment_1001.m4s'])
       })
 
       it('sends the segments a level owes when its run ends and finalizes, its end settling every fragment after them', async () => {
@@ -5083,7 +5168,7 @@ describe('cMAFRecordingManagement', () => {
 
         // The level's run is open as the clip's tracks are made, and ends with its fragment of the second served fragment owed, its end settling every
         // fragment after it.
-        await eventually(() => expect(paths(camera)).toContain('session_1/mid/mid.init'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/mid/mid.init')))
         serve(camera)
         levels.push(serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 }))
         endLevel(camera, 2)
@@ -5092,10 +5177,10 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 2)
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([1001, 1002].map(number => body(camera, `session_1/mid/segment_${number}.m4s`))).toEqual(levels.map(({ bytes }) => bytes))
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([1001, 1002].map(number => body(camera, `session_1/mid/segment_${number}.m4s`)), levels.map(({ bytes }) => bytes))
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(3))
       })
 
       it('lists as a gap of its own seconds a level\'s segment of a fragment the ceiling releases before that segment goes, the level going on and the clip '
@@ -5117,7 +5202,7 @@ describe('cMAFRecordingManagement', () => {
         // The level's lane waits at the second fragment, its level fragment not yet arrived, while the first leaves the clip. That fragment, its pictures
         // three seconds long against the served fragment's four, then arrives and the ceiling takes the lowest fragment held, the second, in the same turn,
         // before the level's segment of it goes.
-        await eventually(() => expect(held(camera.recording)[0]).toBe(false))
+        await eventually(() => assert.equal(held(camera.recording)[0], false))
         serveLevel(camera, 2, {
           decodeTime: FRAGMENT_TICKS,
           hangsFrom: 1,
@@ -5127,23 +5212,23 @@ describe('cMAFRecordingManagement', () => {
 
         const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
 
-        expect(held(camera.recording)).toEqual([false, false, true])
-        expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false, true])
+        assert.deepEqual(held(camera.recording), [false, false, true])
+        assert.deepEqual(levelBytesOf(camera, 2).map(bytes => bytes !== undefined), [false, false, true])
 
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(foldersOf(paths(camera).filter(path => path.includes('/segment_')))).toEqual({
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(foldersOf(paths(camera).filter(path => path.includes('/segment_'))), {
           'session_1/high': segmentsOf(1n, 3),
           'session_1/mid': ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1003.m4s'],
         })
-        expect(body(camera, 'session_1/mid/segment_1003.m4s')).toEqual(third.bytes)
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [
+        assert.deepEqual(body(camera, 'session_1/mid/segment_1003.m4s'), third.bytes)
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, [
           { initialization: 1, seconds: 4 },
           { gap: true, initialization: 1, seconds: 3 },
           { initialization: 1, seconds: 4 },
         ]))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(3))
       })
 
       it('keeps with no bytes a level\'s fragment that arrives after the ceiling released its served fragment, lists it as a gap and sends the level\'s later '
@@ -5171,30 +5256,30 @@ describe('cMAFRecordingManagement', () => {
 
         // The ceiling takes the second fragment while its served segment is in flight, before the level's fragment of it arrives, which the served recording
         // then keeps as a record with no bytes.
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
         camera.recording.releaseOldest()
         serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
 
         const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
 
-        expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false, true])
+        assert.deepEqual(levelBytesOf(camera, 2).map(bytes => bytes !== undefined), [false, false, true])
 
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/mid/segment_'))).toEqual(['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1003.m4s'])
-        expect(body(camera, 'session_1/mid/segment_1003.m4s')).toEqual(third.bytes)
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/mid/segment_')), ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1003.m4s'])
+        assert.deepEqual(body(camera, 'session_1/mid/segment_1003.m4s'), third.bytes)
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, [
           { initialization: 1, seconds: 4 },
           { gap: true, initialization: 1, seconds: 4 },
           { initialization: 1, seconds: 4 },
         ]))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(3))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(3))
       })
 
       it('sends once and lists once a level\'s segment in flight when the ceiling releases its fragment and a Stop lands, no closing playlist going before '
         + 'its answer, and sends the level\'s segment of the next fragment after it', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const midHeld = deferred()
 
         await using camera = await clipCamera({
@@ -5226,7 +5311,7 @@ describe('cMAFRecordingManagement', () => {
 
         // The level's segment of the second fragment waits on its answer while the ceiling releases through that fragment and a Stop lands at the third's
         // end.
-        await eventually(() => expect(paths(camera)).toContain('session_1/mid/segment_1002.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/mid/segment_1002.m4s')))
         await answeredAt(put, 'session_1/high/segment_1003.m4s')
 
         while (held(camera.recording)[1]) {
@@ -5237,19 +5322,19 @@ describe('cMAFRecordingManagement', () => {
         await stopAt(camera, endOf(camera, 2))
         await settle()
 
-        const before = put.mock.calls.map(([path]) => path)
+        const before = callArguments(put).map(([path]) => path)
 
         midHeld.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           before.filter(path => path.endsWith('index.m3u8')).toSorted(),
           paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
           body(camera, 'session_1/mid/segment_1002.m4s').equals(second.bytes),
           body(camera, 'session_1/mid/segment_1003.m4s').equals(third.bytes),
           body(camera, 'session_1/mid/index.m3u8').toString(),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           ['session_1/high/index.m3u8', 'session_1/index.m3u8', 'session_1/mid/index.m3u8'],
           ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s', 'session_1/mid/segment_1003.m4s'],
           true,
@@ -5261,7 +5346,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('sends once the first of two level fragments of one served fragment in flight when the ceiling releases that fragment, lists the second as a gap '
         + 'of its own seconds, and sends the next fragment\'s segment under the number after', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const midHeld = deferred()
 
         await using camera = await clipCamera({
@@ -5300,7 +5385,7 @@ describe('cMAFRecordingManagement', () => {
 
         await judge(camera, 1)
         await judge(camera, 2)
-        await eventually(() => expect(paths(camera)).toContain('session_1/mid/segment_1002.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/mid/segment_1002.m4s')))
         await answeredAt(put, 'session_1/high/segment_1003.m4s')
 
         while (held(camera.recording)[1]) {
@@ -5312,13 +5397,13 @@ describe('cMAFRecordingManagement', () => {
         await settle()
         midHeld.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
           body(camera, 'session_1/mid/segment_1002.m4s').equals(first.bytes),
           body(camera, 'session_1/mid/segment_1004.m4s').equals(third.bytes),
           body(camera, 'session_1/mid/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s', 'session_1/mid/segment_1004.m4s'],
           true,
           true,
@@ -5333,7 +5418,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('repeats under its own number and lists once, with no gap, a level\'s segment whose fragment the ceiling releases during its repeat delay after a 503',
         async () => {
-          const put = vi.spyOn(IngestSession.prototype, 'put')
+          const put = nodeMock.method(IngestSession.prototype, 'put')
           const highDone = deferred()
 
           await using camera = await clipCamera({
@@ -5378,13 +5463,13 @@ describe('cMAFRecordingManagement', () => {
           await settle()
           await stopAt(camera, endOf(camera, 2))
 
-          expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-          expect([
+          assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+          assert.deepEqual([
             paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
             body(camera, 'session_1/mid/segment_1002.m4s').equals(second.bytes),
             body(camera, 'session_1/mid/segment_1003.m4s').equals(third.bytes),
             body(camera, 'session_1/mid/index.m3u8').toString(),
-          ]).toEqual([
+          ], [
             [
               'session_1/mid/segment_1001.m4s',
               'session_1/mid/segment_1002.m4s',
@@ -5398,7 +5483,7 @@ describe('cMAFRecordingManagement', () => {
         })
 
       it('sends a level\'s later segments after the ceiling releases a fragment the level already sent its segment of, listing no gap', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const highHeld = deferred()
 
         await using camera = await clipCamera({
@@ -5427,23 +5512,23 @@ describe('cMAFRecordingManagement', () => {
         // which the clip still holds.
         await answeredAt(put, 'session_1/mid/segment_1002.m4s')
 
-        expect(held(camera.recording)[0]).toBe(true)
+        assert.equal(held(camera.recording)[0], true)
         camera.recording.releaseOldest()
-        expect(held(camera.recording)).toEqual([false, true, true])
+        assert.deepEqual(held(camera.recording), [false, true, true])
 
         const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
 
         highHeld.resolve()
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
           body(camera, 'session_1/mid/segment_1003.m4s').equals(third.bytes),
           levelBytesOf(camera, 2).map(bytes => bytes !== undefined),
           body(camera, 'session_1/mid/index.m3u8').toString(),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s', 'session_1/mid/segment_1003.m4s'],
           true,
           [false, true, true],
@@ -5469,7 +5554,7 @@ describe('cMAFRecordingManagement', () => {
         }
 
         // The level's fragments of the second served fragment, three seconds and one, arrive and the ceiling takes that fragment in the same turn.
-        await eventually(() => expect(held(camera.recording)[0]).toBe(false))
+        await eventually(() => assert.equal(held(camera.recording)[0], false))
         serveLevel(camera, 2, {
           decodeTime: FRAGMENT_TICKS,
           hangsFrom: 1,
@@ -5484,16 +5569,16 @@ describe('cMAFRecordingManagement', () => {
 
         const third = serveLevel(camera, 2, { decodeTime: 2n * FRAGMENT_TICKS, hangsFrom: 2 })
 
-        expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false, false, true])
+        assert.deepEqual(levelBytesOf(camera, 2).map(bytes => bytes !== undefined), [false, false, false, true])
 
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
           body(camera, 'session_1/mid/segment_1004.m4s').equals(third.bytes),
           body(camera, 'session_1/mid/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1004.m4s'],
           true,
           closingOf(ClipTrack.mid, [
@@ -5517,7 +5602,7 @@ describe('cMAFRecordingManagement', () => {
 
         // Each served fragment goes out and the ceiling takes it before the level's fragments of it arrive, the second arrival the level's last of the clip,
         // after which its run ends.
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s')))
         camera.recording.releaseOldest()
         serveLevel(camera, 2, {
           decodeTime: 0n,
@@ -5526,7 +5611,7 @@ describe('cMAFRecordingManagement', () => {
         })
         serve(camera)
         await judge(camera, 1)
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
         camera.recording.releaseOldest()
         serveLevel(camera, 2, {
           decodeTime: FRAGMENT_TICKS,
@@ -5535,16 +5620,16 @@ describe('cMAFRecordingManagement', () => {
         })
         endLevel(camera, 2)
 
-        expect(levelBytesOf(camera, 2).map(bytes => bytes !== undefined)).toEqual([false, false])
+        assert.deepEqual(levelBytesOf(camera, 2).map(bytes => bytes !== undefined), [false, false])
 
         await stopAt(camera, endOf(camera, 1))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => path.startsWith('session_1/mid/')),
           body(camera, 'session_1/mid/index.m3u8').toString(),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           ['session_1/mid/index.m3u8', 'session_1/mid/mid.init', 'session_1/mid/index.m3u8'],
           closingOf(ClipTrack.mid, [
             { gap: true, initialization: 1, seconds: 3 },
@@ -5583,18 +5668,18 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await clipThrough(camera, 0)
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path === 'session_1/mid/segment_1001.m4s')).toHaveLength(2)
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal(paths(camera).filter(path => path === 'session_1/mid/segment_1001.m4s').length, 2)
 
         const [run] = camera.recording.levels.get(2)!
         const segment = body(camera, 'session_1/mid/segment_1001.m4s')
 
-        expect(segment.length).toBeGreaterThan(10 * 1000 * 1000)
-        expect(segment).toEqual(large.fragments[0].bytes)
-        expect(sent(camera, 'session_1/mid/segment_1001.m4s')).toHaveLength(segment.length + 32)
-        expect(body(camera, 'session_1/mid/mid.init')).toEqual(run.initialization)
-        expect(sent(camera, 'session_1/mid/mid.init').includes(run.initialization)).toBe(false)
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [
+        assert.ok(segment.length > (10 * 1000 * 1000))
+        assert.deepEqual(segment, large.fragments[0].bytes)
+        assert.equal(sent(camera, 'session_1/mid/segment_1001.m4s').length, segment.length + 32)
+        assert.deepEqual(body(camera, 'session_1/mid/mid.init'), run.initialization)
+        assert.equal(sent(camera, 'session_1/mid/mid.init').includes(run.initialization), false)
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, [
           { initialization: 1, seconds: 4 },
         ]))
       })
@@ -5611,8 +5696,8 @@ describe('cMAFRecordingManagement', () => {
         // The level's one fragment starts at the end of the clip's one fragment and waits there, its reach settling that fragment.
         serveLevel(camera, 2, { decodeTime: FRAGMENT_TICKS, hangsFrom: 1 })
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(foldersOf(paths(camera))).toEqual(foldersOf([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(foldersOf(paths(camera)), foldersOf([
           'session_1/index.m3u8',
           'session_1/high/index.m3u8',
           'session_1/high/high.init',
@@ -5622,12 +5707,12 @@ describe('cMAFRecordingManagement', () => {
           'session_1/high/index.m3u8',
           'session_1/mid/index.m3u8',
         ]))
-        expect(body(camera, 'session_1/mid/mid.init')).toEqual(camera.recording.levels.get(2)![0].initialization)
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, []))
+        assert.deepEqual(body(camera, 'session_1/mid/mid.init'), camera.recording.levels.get(2)![0].initialization)
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, []))
       })
 
       it('ends every level for the rest of a paused clip resumed on a later recording, the served track carrying on after a discontinuity', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
 
@@ -5640,7 +5725,7 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(camera, placeOf(camera, 0))
 
-        expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
+        assert.equal(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE), clipID)
         await answeredAt(put, 'session_1/high/segment_1002.m4s')
         await answeredAt(put, 'session_1/mid/segment_1002.m4s')
         camera.recording.end()
@@ -5654,12 +5739,12 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 0)
         await judge(camera, 1)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1004.m4s'))
+        assert.equal(await startAt(camera, placeOf(camera, 0)), clipID)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1004.m4s')))
         await stopAt(camera, endOf(camera, 1))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(foldersOf(paths(camera).filter(path => !path.endsWith('.m3u8')))).toEqual(foldersOf([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(foldersOf(paths(camera).filter(path => !path.endsWith('.m3u8'))), foldersOf([
           'session_1/high/high.init',
           'session_1/mid/mid.init',
           'session_1/high/segment_1001.m4s',
@@ -5670,14 +5755,17 @@ describe('cMAFRecordingManagement', () => {
           'session_1/high/segment_1003.m4s',
           'session_1/high/segment_1004.m4s',
         ]))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 }))))
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
+        assert.equal(
+          body(camera, 'session_1/high/index.m3u8').toString(),
+          closingOf(ClipTrack.high, [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 }))),
+        )
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, [4, 4].map(seconds => ({ initialization: 1, seconds }))))
       })
 
       it('tells clip-level-ended once, of cause later-recording, naming the clip and the level\'s tier, as a paused clip resumed on a later recording ends '
         + 'its level, though every later walk of the clip reads the level', async () => {
         const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
 
@@ -5701,8 +5789,8 @@ describe('cMAFRecordingManagement', () => {
         await startAt(camera, placeOf(camera, 0))
         await stopAt(camera, endOf(camera, 1))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(leftOutOf(events, 'clip-level-ended')).toEqual([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(leftOutOf(events, 'clip-level-ended'), [
           [
             String(clipID),
             2,
@@ -5736,8 +5824,8 @@ describe('cMAFRecordingManagement', () => {
         const clipID = await startAt(camera, placeOf(camera, 0))
 
         await stopAt(camera, endOf(camera, 0))
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(events.filter(({ kind }) => kind === 'clip-level-absent')).toEqual([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(events.filter(({ kind }) => kind === 'clip-level-absent'), [
           {
             clipID: String(clipID),
             kind: 'clip-level-absent',
@@ -5756,7 +5844,7 @@ describe('cMAFRecordingManagement', () => {
       it('tells clip-level-fragment-passed once, naming the clip, the level\'s tier and its seconds, for each level fragment its walk passes over that '
         + 'reaches into the clip, at its first fragment and at a resume on the same recording, and none for one that ends before the fragment it reads', async () => {
         const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
 
@@ -5787,15 +5875,15 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 2)
         await judge(camera, 3)
 
-        expect(await startAt(camera, placeOf(camera, 3))).toBe(clipID)
+        assert.equal(await startAt(camera, placeOf(camera, 3)), clipID)
 
         await stopAt(camera, endOf(camera, 3))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
           leftOutOf(events, 'clip-level-fragment-passed'),
-        ]).toEqual([
+        ], [
           ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'],
           Array.from({ length: 2 }, () => [
             String(clipID),
@@ -5808,7 +5896,7 @@ describe('cMAFRecordingManagement', () => {
       it('tells no clip-level-fragment-passed of a level fragment its walk passes over that ends exactly where the fragment it reads starts, on a level '
         + 'whose fragments share the served fragments\' bounds, at the clip\'s first fragment and at a resume on the same recording', async () => {
         const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM })
 
@@ -5833,15 +5921,15 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 2)
         await judge(camera, 3)
 
-        expect(await startAt(camera, placeOf(camera, 3))).toBe(clipID)
+        assert.equal(await startAt(camera, placeOf(camera, 3)), clipID)
 
         await stopAt(camera, endOf(camera, 3))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
           leftOutOf(events, 'clip-level-fragment-passed'),
-        ]).toEqual([
+        ], [
           ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'],
           [],
         ])
@@ -5874,7 +5962,7 @@ describe('cMAFRecordingManagement', () => {
 
         // The ceiling takes the second fragment while its served segment is in flight, before the level's fragment of it arrives, which the served recording
         // keeps as a record with no bytes; the level's fourth fragment arrives before its served fragment and waits for it.
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
         camera.recording.releaseOldest()
 
         for (const index of [1, 2, 3]) {
@@ -5885,11 +5973,11 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 3)
         await stopAt(camera, endOf(camera, 3))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => path.startsWith('session_1/mid/segment_')),
           events.filter(({ kind }) => ['clip-level-ended', 'clip-level-fragment-passed', 'level-fragment-dropped'].includes(kind)),
-        ]).toEqual([
+        ], [
           ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1003.m4s', 'session_1/mid/segment_1004.m4s'],
           [],
         ])
@@ -5930,7 +6018,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('lists in each served track a gap of its own seconds for a fragment read and not yet requested that the ceiling releases, sending nothing for it, '
         + 'each track\'s next segment going under the number after the gap and the clip finalizing', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({ sound: true })
 
@@ -5950,19 +6038,19 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 2)
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentFolders(camera)).toEqual({
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentFolders(camera), {
           'session_1/audio1': ['session_1/audio1/segment_1001.m4s', 'session_1/audio1/segment_1003.m4s'],
           'session_1/high': ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1003.m4s'],
         })
-        expect(samplesIn(body(camera, 'session_1/high/segment_1003.m4s'), VIDEO.id)).toEqual(picturesOf(2).map(({ data }) => data))
-        expect(samplesIn(body(camera, 'session_1/audio1/segment_1003.m4s'), SOUND.id)).toEqual(soundsOf(2).map(({ data }) => data))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])))
-        expect(body(camera, 'session_1/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS, SOUND_SECONDS], [1])))
+        assert.deepEqual(samplesIn(body(camera, 'session_1/high/segment_1003.m4s'), VIDEO.id), picturesOf(2).map(({ data }) => data))
+        assert.deepEqual(samplesIn(body(camera, 'session_1/audio1/segment_1003.m4s'), SOUND.id), soundsOf(2).map(({ data }) => data))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])))
+        assert.equal(body(camera, 'session_1/audio1/index.m3u8').toString(), closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS, SOUND_SECONDS], [1])))
       })
 
       it('lists a gap in every track, a level\'s of its own seconds, for a fragment the ceiling releases before any track takes its segment', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({ recorded: HIGH_AND_MEDIUM, sound: true })
 
@@ -5994,13 +6082,13 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 2)
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentFolders(camera)).toEqual(Object.fromEntries(['high', 'mid', 'audio1'].map(track => [
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentFolders(camera), Object.fromEntries(['high', 'mid', 'audio1'].map(track => [
           `session_1/${track}`,
           [`session_1/${track}/segment_1001.m4s`, `session_1/${track}/segment_1003.m4s`],
         ])))
-        expect(body(camera, 'session_1/mid/segment_1003.m4s')).toEqual(third.bytes)
-        expect([ClipTrack.high, ClipTrack.mid, ClipTrack.audio].map(track => body(camera, `session_1/${track}/index.m3u8`).toString())).toEqual([
+        assert.deepEqual(body(camera, 'session_1/mid/segment_1003.m4s'), third.bytes)
+        assert.deepEqual([ClipTrack.high, ClipTrack.mid, ClipTrack.audio].map(track => body(camera, `session_1/${track}/index.m3u8`).toString()), [
           closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])),
           closingOf(ClipTrack.mid, entriesOf([4, 3, 4], [1])),
           closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS, SOUND_SECONDS], [1])),
@@ -6009,7 +6097,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('sends once and lists once with no gap a served segment in flight when the ceiling releases its fragment and a Stop lands, while another track\'s '
         + 'lane walks the clip, no closing playlist going before its answer', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const pictureHeld = deferred()
 
         await using camera = await clipCamera({
@@ -6031,24 +6119,24 @@ describe('cMAFRecordingManagement', () => {
 
         // The picture's segment of the second fragment waits on its answer, the sound's answered, while the ceiling releases through that fragment and a
         // Stop lands at the third's end, which wakes the sound's lane to walk the clip.
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
         await answeredAt(put, 'session_1/audio1/segment_1003.m4s')
         releaseThrough(camera.recording, 1)
         await stopAt(camera, endOf(camera, 2))
         await settle()
 
-        const before = put.mock.calls.map(([path]) => path)
+        const before = callArguments(put).map(([path]) => path)
 
         pictureHeld.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           before.filter(path => path.endsWith('index.m3u8')).toSorted(),
           segmentFolders(camera)['session_1/high'],
           samplesIn(body(camera, 'session_1/high/segment_1002.m4s'), VIDEO.id),
           body(camera, 'session_1/high/index.m3u8').toString(),
           body(camera, 'session_1/audio1/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           ['session_1/audio1/index.m3u8', 'session_1/high/index.m3u8', 'session_1/index.m3u8'],
           segmentsOf(1n, 3),
           picturesOf(1).map(({ data }) => data),
@@ -6059,7 +6147,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('repeats under its own number, with the bytes it took and no gap, a served segment whose fragment the ceiling releases during its repeat delay '
         + 'after a 503', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const soundDone = deferred()
 
         await using camera = await clipCamera({
@@ -6089,12 +6177,12 @@ describe('cMAFRecordingManagement', () => {
         await settle()
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           segmentFolders(camera)['session_1/high'],
           samplesIn(body(camera, 'session_1/high/segment_1002.m4s'), VIDEO.id),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           [
             'session_1/high/segment_1001.m4s',
             'session_1/high/segment_1002.m4s',
@@ -6108,7 +6196,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('sends whole the sound\'s segment in flight when the ceiling releases through the next fragment, whose picture is answered, and lists a gap of '
         + 'the sound\'s own seconds in the sound alone', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const soundHeld = deferred()
 
         await using camera = await clipCamera({
@@ -6134,13 +6222,13 @@ describe('cMAFRecordingManagement', () => {
         soundHeld.resolve()
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           segmentFolders(camera),
           samplesIn(body(camera, 'session_1/audio1/segment_1001.m4s'), SOUND.id),
           body(camera, 'session_1/audio1/index.m3u8').toString(),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           {
             'session_1/audio1': ['session_1/audio1/segment_1001.m4s', 'session_1/audio1/segment_1003.m4s'],
             'session_1/high': segmentsOf(1n, 3),
@@ -6180,19 +6268,19 @@ describe('cMAFRecordingManagement', () => {
         }
 
         // Each track's segment of the first fragment waits on its answer while the ceiling releases through the third fragment in one turn.
-        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1001.m4s', 'session_1/audio1/segment_1001.m4s'])))
+        await eventually(() => assert.ok(['session_1/high/segment_1001.m4s', 'session_1/audio1/segment_1001.m4s'].every(path => paths(camera).includes(path))))
         releaseThrough(camera.recording, 2)
         firstHeld.resolve()
         await stopAt(camera, endOf(camera, 3))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           segmentFolders(camera),
           samplesIn(body(camera, 'session_1/high/segment_1004.m4s'), VIDEO.id),
           samplesIn(body(camera, 'session_1/audio1/segment_1003.m4s'), SOUND.id),
           body(camera, 'session_1/high/index.m3u8').toString(),
           body(camera, 'session_1/audio1/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           {
             'session_1/audio1': ['session_1/audio1/segment_1001.m4s', 'session_1/audio1/segment_1003.m4s'],
             'session_1/high': ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1004.m4s'],
@@ -6206,7 +6294,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('lists once as a gap a fragment the ceiling releases while a Should Not Record verdict holds the clip before it, once a Stop past it takes it in',
         async () => {
-          const put = vi.spyOn(IngestSession.prototype, 'put')
+          const put = nodeMock.method(IngestSession.prototype, 'put')
 
           await using camera = await clipCamera()
 
@@ -6222,12 +6310,12 @@ describe('cMAFRecordingManagement', () => {
           releaseThrough(camera.recording, 1)
           await stopAt(camera, endOf(camera, 2))
 
-          expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-          expect([
+          assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+          assert.deepEqual([
             segmentFolders(camera)['session_1/high'],
             body(camera, 'session_1/high/segment_1003.m4s'),
             body(camera, 'session_1/high/index.m3u8').toString(),
-          ]).toEqual([
+          ], [
             ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1003.m4s'],
             camera.served[2],
             closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])),
@@ -6236,7 +6324,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('yields to the clip a fragment served and released before its reader reads it, which a verdict takes in and the clip lists as a gap, going on to '
         + 'the next and finalizing at a Stop', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera()
 
@@ -6255,12 +6343,12 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 2)
         await stopAt(camera, endOf(camera, 2))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           segmentFolders(camera)['session_1/high'],
           body(camera, 'session_1/high/segment_1003.m4s'),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1003.m4s'],
           camera.served[2],
           closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])),
@@ -6268,14 +6356,14 @@ describe('cMAFRecordingManagement', () => {
       })
 
       // A clip paused at the end of the camera's first recording, whose second fragment it sent, and a later recording begun with two fragments judged.
-      async function pausedAtFirstRecording(camera: ClipCamera, put: MockInstance<IngestSession['put']>): Promise<bigint> {
+      async function pausedAtFirstRecording(camera: ClipCamera, put: Mock<IngestSession['put']>): Promise<bigint> {
         serve(camera, 2)
         await judge(camera, 0)
         await judge(camera, 1)
 
         const clipID = await startAt(camera, placeOf(camera, 0))
 
-        expect(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
+        assert.equal(await stopAt(camera, endOf(camera, 1), BufferUploadStopAction.PAUSE), clipID)
         await answeredAt(put, 'session_1/high/segment_1002.m4s')
         camera.recording.end()
         begin(camera, WALL_CLOCK + 60 * 1000)
@@ -6288,7 +6376,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('lists as a gap under the first order, with no initialization segment for it, a later recording\'s first fragment released at the resumed reader\'s '
         + 'first read of it, that recording\'s initialization segment going once before its next segment, the discontinuity after the gap', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera()
 
@@ -6298,22 +6386,23 @@ describe('cMAFRecordingManagement', () => {
         const read = later.fragment.bind(later)
 
         // The resume's own check finds the fragment's bytes, and the ceiling releases them at the resumed reader's first read of it, in the same turn.
-        const reads = vi.spyOn(later, 'fragment').mockImplementationOnce((index) => {
+        const reads = nodeMock.method(later, 'fragment')
+        reads.mock.mockImplementationOnce((index) => {
           releaseThrough(later, index)
 
           return read(index)
         })
 
-        expect(await startAt(camera, start)).toBe(clipID)
-        expect(reads).toHaveBeenNthCalledWith(1, 0)
+        assert.equal(await startAt(camera, start), clipID)
+        assert.deepEqual(reads.mock.calls[0]?.arguments, [0])
         await stopAt(camera, endOf(camera, 1))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => !path.endsWith('.m3u8')),
           body(camera, 'session_1/high/high_2.init'),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           [
             'session_1/high/high.init',
             'session_1/high/segment_1001.m4s',
@@ -6333,7 +6422,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('lists under the later order, after its discontinuity and map, a later recording\'s first fragment the ceiling releases while that recording\'s '
         + 'initialization segment is in flight, sent once', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const initializationHeld = deferred()
 
         await using camera = await clipCamera({
@@ -6346,17 +6435,17 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await pausedAtFirstRecording(camera, put)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(clipID)
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/high_2.init'))
+        assert.equal(await startAt(camera, placeOf(camera, 0)), clipID)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/high_2.init')))
         releaseThrough(camera.recording, 0)
         initializationHeld.resolve()
         await stopAt(camera, endOf(camera, 1))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => !path.endsWith('.m3u8')),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           [
             'session_1/high/high.init',
             'session_1/high/segment_1001.m4s',
@@ -6374,16 +6463,24 @@ describe('cMAFRecordingManagement', () => {
       })
 
       it('holds the store at or under its ceiling for an upload slower than its stream, listing a gap for each fragment the ceiling released before its '
-        + 'lane took it, sending every other whole and raising one store-full', async () => {
-        const problem = vi.spyOn(QUIET_FEED.reporter, 'problem')
+        + 'lane took it, sending every other whole and raising one store-full', { timeout: 120000 }, async () => {
+        const problem = nodeMock.method(QUIET_FEED.reporter, 'problem')
         const firstHeld = deferred()
+        const firstRead = deferred()
+        const scripted = answers({
+          'session_1/high/segment_1001.m4s': [
+            { status: 201, until: firstHeld.promise },
+          ],
+        })
 
         await using camera = await clipCamera({
-          answer: answers({
-            'session_1/high/segment_1001.m4s': [
-              { status: 201, until: firstHeld.promise },
-            ],
-          }),
+          answer: (request) => {
+            if (request.path.endsWith('/high/segment_1001.m4s')) {
+              firstRead.resolve()
+            }
+
+            return scripted(request)
+          },
         })
 
         const octets: number[] = []
@@ -6413,7 +6510,11 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(camera, placeOf(camera, 0))
 
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1001.m4s'))
+        const end = endAnnounced(camera, clipID)
+
+        // The mock has read the first segment whole and holds its answer. A clip that ends before that ends the wait, and the check below fails the row.
+        await Promise.race([firstRead.promise, end])
+        assert.ok(paths(camera).includes('session_1/high/segment_1001.m4s'))
 
         // Six more fragments are served and judged while the first segment waits on its answer, and the ceiling releases the oldest past four blocks.
         for (let index = 1; index < 7; index++) {
@@ -6424,22 +6525,20 @@ describe('cMAFRecordingManagement', () => {
         firstHeld.resolve()
         await stopAt(camera, endOf(camera, 6))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(octets).toEqual([1, 2, 3, 4, 4, 4, 4].map(blocks => blocks * QUARTER_BLOCK))
-        expect(segmentFolders(camera)['session_1/high']).toEqual([1001, 1004, 1005, 1006, 1007].map(number => `session_1/high/segment_${number}.m4s`))
-        expect([0, 3, 4, 5, 6].map((index, at) => body(camera, `session_1/high/segment_${[1001, 1004, 1005, 1006, 1007][at]}.m4s`)
-          .equals(Buffer.alloc(QUARTER_BLOCK, fillOf(index))))).toEqual([true, true, true, true, true])
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, entriesOf([4, 4, 4, 4, 4, 4, 4], [1, 2])))
-        expect(problem.mock.calls.filter(([{ kind }]) => kind === 'store-full')).toEqual([
-          [
-            expect.objectContaining({ kind: 'store-full', level: 'warning' }),
-          ],
+        assert.equal((await end).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(octets, [1, 2, 3, 4, 4, 4, 4].map(blocks => blocks * QUARTER_BLOCK))
+        assert.deepEqual(segmentFolders(camera)['session_1/high'], [1001, 1004, 1005, 1006, 1007].map(number => `session_1/high/segment_${number}.m4s`))
+        assert.deepEqual([0, 3, 4, 5, 6].map((index, at) => body(camera, `session_1/high/segment_${[1001, 1004, 1005, 1006, 1007][at]}.m4s`)
+          .equals(Buffer.alloc(QUARTER_BLOCK, fillOf(index)))), [true, true, true, true, true])
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closingOf(ClipTrack.high, entriesOf([4, 4, 4, 4, 4, 4, 4], [1, 2])))
+        assert.deepEqual(callArguments(problem).filter(([{ kind }]) => kind === 'store-full').map(([{ kind, level }, ...rest]) => [kind, level, ...rest]), [
+          ['store-full', 'warning'],
         ])
       })
 
       it('publishes a finalized clip\'s finalized debug event over the segments its first video track sent, its gaps left out', async () => {
         const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         // The camera is disposed as its block ends: every event its end publishes is read below.
         {
@@ -6458,11 +6557,11 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, 2)
           await stopAt(camera, endOf(camera, 2))
 
-          expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-          expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])))
+          assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+          assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closingOf(ClipTrack.high, entriesOf([4, 4, 4], [1])))
         }
 
-        expect(events.filter(({ kind }) => kind === 'clip-finalized')).toEqual([
+        assert.deepEqual(events.filter(({ kind }) => kind === 'clip-finalized'), [
           {
             clipID: '1',
             kind: 'clip-finalized',
@@ -6502,7 +6601,7 @@ describe('cMAFRecordingManagement', () => {
         v8.setFlagsFromString('--expose_gc')
 
         const collect = vm.runInNewContext('gc') as () => void
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({ sound: true })
 
@@ -6526,16 +6625,16 @@ describe('cMAFRecordingManagement', () => {
           await settle()
         }
 
-        expect(memory.deref()).toBeUndefined()
+        assert.equal(memory.deref(), undefined)
 
         await judge(camera, 1)
         await stopAt(camera, endOf(camera, 1))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           body(camera, 'session_1/high/index.m3u8').toString(),
           body(camera, 'session_1/audio1/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           closingOf(ClipTrack.high, entriesOf([4, 4], [1])),
           closingOf(ClipTrack.audio, entriesOf([SOUND_SECONDS, SOUND_SECONDS], [1])),
         ])
@@ -6543,8 +6642,8 @@ describe('cMAFRecordingManagement', () => {
 
       it('ends a clip with CMAF Error UNKNOWN, naming the library\'s own failure, at a fragment the split refuses, after the whole one before it is sent',
         async () => {
-          const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-          const put = vi.spyOn(IngestSession.prototype, 'put')
+          const warn = nodeMock.method(console, 'warn', () => undefined)
+          const put = nodeMock.method(IngestSession.prototype, 'put')
 
           await using camera = await clipCamera({ sound: true })
 
@@ -6579,12 +6678,12 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, 1)
           await stopAt(camera, endOf(camera, 1))
 
-          expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
-          expect(segmentFolders(camera)).toEqual({
+          assert.partialDeepStrictEqual(await ended(camera, clipID), { cmafError: CMAFError.UNKNOWN, type: CameraBufferEventType.CMAF_ERROR })
+          assert.deepEqual(segmentFolders(camera), {
             'session_1/audio1': ['session_1/audio1/segment_1001.m4s'],
             'session_1/high': ['session_1/high/segment_1001.m4s'],
           })
-          expect(warn.mock.calls).toEqual([
+          assert.deepEqual(callArguments(warn), [
             [`A clip's upload failed. HAP-NodeJS met a failure of its own: ${UNSPLITTABLE}`],
           ])
         })
@@ -6610,7 +6709,7 @@ describe('cMAFRecordingManagement', () => {
         const clipID = await startAt(camera, placeOf(camera, 0))
 
         await judge(camera, 1)
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1002.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1002.m4s')))
 
         return clipID
       }
@@ -6627,17 +6726,17 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, index, false)
         }
 
-        expect(held(camera.recording)).toEqual([false, true, true, true, true])
+        assert.deepEqual(held(camera.recording), [false, true, true, true, true])
 
         await stopAt(camera, endOf(camera, 1))
 
-        expect(held(camera.recording)).toEqual([false, true, false, true, true])
+        assert.deepEqual(held(camera.recording), [false, true, false, true, true])
 
         second.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(1n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(0, 2))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(2))
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(1n, 2).map(path => body(camera, path)), camera.served.slice(0, 2))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(2))
       })
 
       it('lifts the bound where a later Stop names a place past the fragments served, keeping every fragment the clip read until a fragment\'s end matches '
@@ -6657,14 +6756,14 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, index, false)
         }
 
-        expect(held(camera.recording)).toEqual([false, true, true, true, true])
+        assert.deepEqual(held(camera.recording), [false, true, true, true, true])
 
         serve(camera, 2)
         second.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(1n, 7).map(path => body(camera, path))).toEqual(camera.served)
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(7))
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(1n, 7).map(path => body(camera, path)), camera.served)
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(7))
       })
 
       it('lists as gaps what the release rule let go past a Stop once a later Stop takes it in, sending what still stands', async () => {
@@ -6681,17 +6780,17 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, index, false)
         }
 
-        expect(held(camera.recording)).toEqual([false, true, false, false, true, true])
+        assert.deepEqual(held(camera.recording), [false, true, false, false, true, true])
 
         await stopAt(camera, endOf(camera, 4))
         second.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           paths(camera).filter(path => path.startsWith('session_1/high/segment_')),
           body(camera, 'session_1/high/segment_1005.m4s'),
           body(camera, 'session_1/high/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           ['session_1/high/segment_1001.m4s', 'session_1/high/segment_1002.m4s', 'session_1/high/segment_1005.m4s'],
           camera.served[4],
           closingOf(ClipTrack.high, entriesOf([4, 4, 4, 4, 4], [2, 3])),
@@ -6707,17 +6806,17 @@ describe('cMAFRecordingManagement', () => {
         serve(camera)
         await judge(camera, 0)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+        assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
 
         // The fragments after the Start are served and the eightieth judged at once, which moves the floor past the crossing fragment before the cut.
         serve(camera, 80)
         await judge(camera, 80)
-        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/high/segment_1001.m4s')))
         second.resolve()
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
-        expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 75))
+        assert.deepEqual(body(camera, 'session_2/high/segment_1001.m4s'), camera.served[75])
       })
     })
 
@@ -6814,23 +6913,23 @@ describe('cMAFRecordingManagement', () => {
         const clipID = await startThrough(camera, 1)
 
         // While the mid track's first segment waits on its answer, every other track sends each of its segments and no closing playlist goes.
-        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['high', 'low', 'audio1'].map(track => `session_1/${track}/segment_1002.m4s`))))
+        await eventually(() => assert.ok(['high', 'low', 'audio1'].every(track => paths(camera).includes(`session_1/${track}/segment_1002.m4s`))))
 
-        expect(foldersOf(paths(camera))['session_1/mid']).toEqual(['session_1/mid/index.m3u8', 'session_1/mid/mid.init', 'session_1/mid/segment_1001.m4s'])
-        expect(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/index.m3u8`))).toEqual(TRACKS.map(track => [
+        assert.deepEqual(foldersOf(paths(camera))['session_1/mid'], ['session_1/mid/index.m3u8', 'session_1/mid/mid.init', 'session_1/mid/segment_1001.m4s'])
+        assert.deepEqual(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/index.m3u8`)), TRACKS.map(track => [
           `session_1/${track}/index.m3u8`,
         ]))
         held.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(foldersOf(paths(camera))).toEqual(clipObjects(2))
-        expect(paths(camera)[0]).toBe('session_1/index.m3u8')
-        expect(paths(camera).slice(-4).toSorted()).toEqual(TRACKS.map(track => `session_1/${track}/index.m3u8`).toSorted())
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(foldersOf(paths(camera)), clipObjects(2))
+        assert.equal(paths(camera)[0], 'session_1/index.m3u8')
+        assert.deepEqual(paths(camera).slice(-4).toSorted(), TRACKS.map(track => `session_1/${track}/index.m3u8`).toSorted())
       })
 
       it('sends no closing playlist while a level\'s opening playlist waits on its answer and the served track has drained to a Finalize, then that '
         + 'level\'s initialization segment and the closings', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const opening = deferred()
 
         await using camera = await clipCamera({
@@ -6853,17 +6952,17 @@ describe('cMAFRecordingManagement', () => {
         await answeredAt(put, 'session_1/high/segment_1001.m4s')
         await settle()
 
-        const before = put.mock.calls.map(([path]) => path)
+        const before = callArguments(put).map(([path]) => path)
 
         opening.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           before.filter(path => path.endsWith('/index.m3u8')).toSorted(),
           foldersOf(paths(camera)),
           paths(camera).at(-3),
           paths(camera).slice(-2).toSorted(),
-        ]).toEqual([
+        ], [
           ['session_1/high/index.m3u8', 'session_1/index.m3u8', 'session_1/mid/index.m3u8'],
           foldersOf([
             'session_1/index.m3u8',
@@ -6882,8 +6981,8 @@ describe('cMAFRecordingManagement', () => {
 
       it('meets one lane\'s reset with the other lanes\' requests held as each lane\'s own failure, discarding that session once and opening one '
         + 'session for every lane, each track spending one repeat and the clip finalizing', async () => {
-        const open = vi.spyOn(IngestSession, 'open')
-        const dispose = vi.spyOn(IngestSession.prototype, Symbol.asyncDispose)
+        const open = nodeMock.method(IngestSession, 'open')
+        const dispose = mockSymbolMethod(IngestSession.prototype, Symbol.asyncDispose)
         const othersSent = deferred()
 
         await using camera = await levelCamera({
@@ -6913,18 +7012,18 @@ describe('cMAFRecordingManagement', () => {
         const [clip] = camera.management.clips.keys()
 
         // The mid track's second segment goes, and its stream is reset, once every other track's first segment is in flight.
-        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
+        await eventually(() => assert.equal(paths(camera).filter(path => path.endsWith('/segment_1001.m4s')).length, 4))
         othersSent.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(repeatsOf(clip)).toEqual({ audio1: 1, high: 1, low: 1, mid: 1 })
-        expect(open).toHaveBeenCalledTimes(2)
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(repeatsOf(clip), { audio1: 1, high: 1, low: 1, mid: 1 })
+        assert.equal(open.mock.callCount(), 2)
 
-        const first = await open.mock.results[0].value
+        const first = await open.mock.calls[0].result!
 
-        expect(dispose.mock.contexts.filter(session => session === first)).toHaveLength(1)
-        expect(['high', 'low', 'audio1'].map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1001.m4s`).length)).toEqual([2, 2, 2])
-        expect(paths(camera).filter(path => path === 'session_1/mid/segment_1002.m4s')).toHaveLength(2)
+        assert.equal(dispose.mock.calls.filter(({ this: session }) => session === first).length, 1)
+        assert.deepEqual(['high', 'low', 'audio1'].map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1001.m4s`).length), [2, 2, 2])
+        assert.equal(paths(camera).filter(path => path === 'session_1/mid/segment_1002.m4s').length, 2)
       })
 
       it('ends a clip with the CMAF error of a 400 on one track\'s segment, every other lane\'s request in flight canceled and sent again by none, its '
@@ -6954,19 +7053,19 @@ describe('cMAFRecordingManagement', () => {
         // @ts-expect-error: private access
         const [clip] = camera.management.clips.keys()
 
-        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1002.m4s'))).toHaveLength(4))
+        await eventually(() => assert.equal(paths(camera).filter(path => path.endsWith('/segment_1002.m4s')).length, 4))
         refused.resolve()
 
-        expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
+        assert.partialDeepStrictEqual(await ended(camera, clipID), { cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
         await clip.settled()
-        await eventually(() => expect(camera.mock.openSessions).toBe(0))
+        await eventually(() => assert.equal(camera.mock.openSessions, 0))
 
-        expect((await clipEvents(camera, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START, CameraBufferEventType.CMAF_ERROR])
-        expect(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1002.m4s`).length)).toEqual([1, 1, 1, 1])
-        expect(paths(camera).filter(path => path.endsWith('/index.m3u8'))).toHaveLength(1 + TRACKS.length)
+        assert.deepEqual((await clipEvents(camera, clipID)).map(({ type }) => type), [CameraBufferEventType.CMAF_SESSION_START, CameraBufferEventType.CMAF_ERROR])
+        assert.deepEqual(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1002.m4s`).length), [1, 1, 1, 1])
+        assert.equal(paths(camera).filter(path => path.endsWith('/index.m3u8')).length, 1 + TRACKS.length)
       })
 
-      it.each([
+      for (const { how, close } of [
         {
           close: async (_camera: ClipCamera, clip: { end: (cmafError?: CMAFError) => void }) => clip.end(CMAFError.CANCELED),
           how: 'its own end',
@@ -6981,61 +7080,61 @@ describe('cMAFRecordingManagement', () => {
           close: async (camera: ClipCamera) => await camera.management.destroy(),
           how: 'a destroy',
         },
-      ])('ends a clip by $how with three lanes\' requests in flight, every lane ending, each late answer changing nothing and nothing rejecting', async ({
-        close,
-      }) => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
-        const late = deferred()
+      ]) {
+        it(`ends a clip by ${how} with three lanes' requests in flight, every lane ending, each late answer changing nothing and nothing rejecting`, async () => {
+          const put = nodeMock.method(IngestSession.prototype, 'put')
+          const late = deferred()
 
-        await using camera = await levelCamera({
-          answer: answers({
-            'session_1/audio1/segment_1001.m4s': [
-              { status: 201, until: late.promise },
-            ],
-            'session_1/low/segment_1001.m4s': [
-              { status: 201, until: late.promise },
-            ],
-            'session_1/mid/segment_1001.m4s': [
-              { status: 201, until: late.promise },
-            ],
-          }),
-        })
+          await using camera = await levelCamera({
+            answer: answers({
+              'session_1/audio1/segment_1001.m4s': [
+                { status: 201, until: late.promise },
+              ],
+              'session_1/low/segment_1001.m4s': [
+                { status: 201, until: late.promise },
+              ],
+              'session_1/mid/segment_1001.m4s': [
+                { status: 201, until: late.promise },
+              ],
+            }),
+          })
 
-        serveTracks(camera)
-        await judge(camera, 0)
+          serveTracks(camera)
+          await judge(camera, 0)
 
-        const clipID = await startAt(camera, placeOf(camera, 0))
-        // @ts-expect-error: private access
-        const [clip] = camera.management.clips.keys()
-        const enqueue = vi.spyOn(camera.management, 'enqueue')
-
-        // The high track's lane waits once its segment is answered, while each other lane's segment waits on its answer.
-        await answeredAt(put, 'session_1/high/segment_1001.m4s')
-        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
-
-        const rejections = await unhandledRejections(async () => {
-          const closing = close(camera, clip)
-
-          expect(await Promise.race([
-            clip.settled().then(() => 'settled'),
-            sleep(2000).then(() => 'waiting'),
-          ])).toBe('settled')
-          await closing
-
+          const clipID = await startAt(camera, placeOf(camera, 0))
           // @ts-expect-error: private access
-          const answered = clip.tracks.map(({ segments }) => segments.length)
+          const [clip] = camera.management.clips.keys()
+          const enqueue = mockEnqueue(camera.management)
 
-          late.resolve()
-          await sleep(100)
+          // The high track's lane waits once its segment is answered, while each other lane's segment waits on its answer.
+          await answeredAt(put, 'session_1/high/segment_1001.m4s')
+          await eventually(() => assert.equal(paths(camera).filter(path => path.endsWith('/segment_1001.m4s')).length, 4))
 
-          // @ts-expect-error: private access
-          expect(clip.tracks.map(({ segments }) => segments.length)).toEqual(answered)
+          const rejections = await unhandledRejections(async () => {
+            const closing = close(camera, clip)
+
+            assert.equal(await Promise.race([
+              clip.settled().then(() => 'settled'),
+              sleep(2000).then(() => 'waiting'),
+            ]), 'settled')
+            await closing
+
+            // @ts-expect-error: private access
+            const answered = clip.tracks.map(({ segments }) => segments.length)
+
+            late.resolve()
+            await sleep(100)
+
+            // @ts-expect-error: private access
+            assert.deepEqual(clip.tracks.map(({ segments }) => segments.length), answered)
+          })
+
+          assert.deepEqual(rejections, [])
+          assert.equal(clip.state, 'ended')
+          assert.equal(callArguments(enqueue).filter(([event]) => 'cmafSessionID' in event && event.cmafSessionID === clipID).length, 1)
         })
-
-        expect(rejections).toEqual([])
-        expect(clip.state).toBe('ended')
-        expect(enqueue.mock.calls.filter(([event]) => 'cmafSessionID' in event && event.cmafSessionID === clipID)).toHaveLength(1)
-      })
+      }
 
       it('moves the folder at a 208 on the multivariant playlist before any track\'s object goes', async () => {
         await using camera = await levelCamera({
@@ -7050,21 +7149,21 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startThrough(camera, 0)
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).slice(0, 2)).toEqual(['session_1/index.m3u8', 'session_2/index.m3u8'])
-        expect(paths(camera).slice(2).filter(path => !path.startsWith('session_2/'))).toEqual([])
-        expect(paths(camera)).toHaveLength(2 + (4 * TRACKS.length))
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).slice(0, 2), ['session_1/index.m3u8', 'session_2/index.m3u8'])
+        assert.deepEqual(paths(camera).slice(2).filter(path => !path.startsWith('session_2/')), [])
+        assert.equal(paths(camera).length, 2 + (4 * TRACKS.length))
       })
 
       it('finishes the session once every lane\'s closing playlist is answered, the last answered a track\'s before the last listed', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const finish = IngestSession.prototype.finish
         const closed = deferred()
         const finishes: boolean[] = []
         let answered = false
 
         // Each finish is read with whether the high track's closing playlist had its answer when it began.
-        vi.spyOn(IngestSession.prototype, 'finish').mockImplementation(async function (this: IngestSession): Promise<void> {
+        nodeMock.method(IngestSession.prototype, 'finish', async function (this: IngestSession): Promise<void> {
           finishes.push(answered)
           await finish.call(this)
         })
@@ -7082,22 +7181,22 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startThrough(camera, 0)
 
-        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/index.m3u8'))).toHaveLength(1 + (2 * TRACKS.length)))
+        await eventually(() => assert.equal(paths(camera).filter(path => path.endsWith('/index.m3u8')).length, 1 + (2 * TRACKS.length)))
 
         for (const track of ['mid', 'low', 'audio1']) {
           await answeredAt(put, `session_1/${track}/index.m3u8`)
         }
 
-        expect(finishes).toEqual([])
+        assert.deepEqual(finishes, [])
         answered = true
         closed.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(finishes).toEqual([true])
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(finishes, [true])
       })
 
       it('wakes every waiting lane at a change, each sending its closing playlist at a Stop that comes once every segment is answered', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await levelCamera()
 
@@ -7112,13 +7211,13 @@ describe('cMAFRecordingManagement', () => {
 
         await stopAt(camera, endOf(camera, 0))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(foldersOf(paths(camera))).toEqual(clipObjects(1))
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(foldersOf(paths(camera)), clipObjects(1))
       })
 
       it('reports a fragment sent once every lane has answered its segments of it and every level is settled for it', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
-        const sent = vi.spyOn(ServedReader.prototype, 'sent')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
+        const sent = nodeMock.method(ServedReader.prototype, 'sent')
         const held = deferred()
 
         await using camera = await levelCamera({
@@ -7140,23 +7239,23 @@ describe('cMAFRecordingManagement', () => {
           await answeredAt(put, `session_1/${track}/segment_1001.m4s`)
         }
 
-        await eventually(() => expect(paths(camera)).toContain('session_1/mid/segment_1001.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_1/mid/segment_1001.m4s')))
 
-        expect(sent).not.toHaveBeenCalled()
+        assert.equal(sent.mock.callCount(), 0)
         held.resolve()
         await answeredAt(put, 'session_1/mid/segment_1001.m4s')
 
-        expect(sent).not.toHaveBeenCalled()
+        assert.equal(sent.mock.callCount(), 0)
         serveLevel(camera, 3, { decodeTime: 0n, hangsFrom: 0 })
         await answeredAt(put, 'session_1/low/segment_1001.m4s')
-        await eventually(() => expect(sent.mock.calls.map(([index]) => index)).toEqual([0]))
+        await eventually(() => assert.deepEqual(callArguments(sent).map(([index]) => index), [0]))
         await stopAt(camera, endOf(camera, 0))
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
       })
 
       it('spends the multivariant playlist\'s repeats from the served track\'s budget alone', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const refused = deferred()
 
         await using camera = await levelCamera({
@@ -7185,14 +7284,14 @@ describe('cMAFRecordingManagement', () => {
 
         refused.resolve()
 
-        expect(await ended(camera, clipID)).toMatchObject({ cmafError: CMAFError.HTTP_SERVICE_UNAVAILABLE, type: CameraBufferEventType.CMAF_ERROR })
-        expect(paths(camera).filter(path => path === 'session_1/index.m3u8')).toHaveLength(2)
-        expect(paths(camera).filter(path => path === 'session_1/high/segment_1001.m4s')).toHaveLength(2)
-        expect(repeatsOf(clip)).toEqual({ audio1: 0, high: 2, low: 0, mid: 0 })
+        assert.partialDeepStrictEqual(await ended(camera, clipID), { cmafError: CMAFError.HTTP_SERVICE_UNAVAILABLE, type: CameraBufferEventType.CMAF_ERROR })
+        assert.equal(paths(camera).filter(path => path === 'session_1/index.m3u8').length, 2)
+        assert.equal(paths(camera).filter(path => path === 'session_1/high/segment_1001.m4s').length, 2)
+        assert.deepEqual(repeatsOf(clip), { audio1: 0, high: 2, low: 0, mid: 0 })
       })
 
       it('leaves the session another lane opened alone when a lane reads the failure of the session before it late, the clip finalizing on it', async () => {
-        const open = vi.spyOn(IngestSession, 'open')
+        const open = nodeMock.method(IngestSession, 'open')
         const finish = IngestSession.prototype.finish
         const othersSent = deferred()
         const late = deferred()
@@ -7200,7 +7299,7 @@ describe('cMAFRecordingManagement', () => {
         let reads = 0
 
         // The second lane to read the first session's failure reads it only once every other lane has sent again on the new session.
-        vi.spyOn(IngestSession.prototype, 'finish').mockImplementation(async function (this: IngestSession): Promise<void> {
+        nodeMock.method(IngestSession.prototype, 'finish', async function (this: IngestSession): Promise<void> {
           reads++
 
           if (reads === 2) {
@@ -7238,23 +7337,23 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startThrough(camera, 1)
 
-        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
+        await eventually(() => assert.equal(paths(camera).filter(path => path.endsWith('/segment_1001.m4s')).length, 4))
         othersSent.resolve()
 
         // Every other lane sends again on the new session, its object in flight, before the late lane reads the first session's failure.
-        await eventually(() => expect(paths(camera).filter(path => path.includes('/segment_'))).toHaveLength(8))
+        await eventually(() => assert.equal(paths(camera).filter(path => path.includes('/segment_')).length, 8))
         late.resolve()
         await settle()
         await settle()
         resent.resolve()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(open).toHaveBeenCalledTimes(2)
-        expect(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/index.m3u8`).length)).toEqual([2, 2, 2, 2])
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal(open.mock.callCount(), 2)
+        assert.deepEqual(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/index.m3u8`).length), [2, 2, 2, 2])
       })
 
       it('meets a GOAWAY with every lane\'s request in flight as each lane\'s failure, each track spending one repeat on one new session', async () => {
-        const open = vi.spyOn(IngestSession, 'open')
+        const open = nodeMock.method(IngestSession, 'open')
 
         await using camera = await levelCamera({
           answer: answers(Object.fromEntries(TRACKS.map(track => [
@@ -7271,13 +7370,13 @@ describe('cMAFRecordingManagement', () => {
         // @ts-expect-error: private access
         const [clip] = camera.management.clips.keys()
 
-        await eventually(() => expect(paths(camera).filter(path => path.endsWith('/segment_1001.m4s'))).toHaveLength(4))
+        await eventually(() => assert.equal(paths(camera).filter(path => path.endsWith('/segment_1001.m4s')).length, 4))
         camera.mock.goaway()
 
-        expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(repeatsOf(clip)).toEqual({ audio1: 1, high: 1, low: 1, mid: 1 })
-        expect(open).toHaveBeenCalledTimes(2)
-        expect(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1001.m4s`).length)).toEqual([2, 2, 2, 2])
+        assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(repeatsOf(clip), { audio1: 1, high: 1, low: 1, mid: 1 })
+        assert.equal(open.mock.callCount(), 2)
+        assert.deepEqual(TRACKS.map(track => paths(camera).filter(path => path === `session_1/${track}/segment_1001.m4s`).length), [2, 2, 2, 2])
       })
 
       it('reads an open every waiting lane shares that fails as each of those lanes\' own failure, each spending one repeat before one further open',
@@ -7290,7 +7389,8 @@ describe('cMAFRecordingManagement', () => {
 
           // The first session carries the multivariant playlist alone: each lane's first object waits until that session has ended idle. The second
           // open waits until every lane has joined it, then fails.
-          const opens = vi.spyOn(IngestSession, 'open').mockImplementation(async (sessionOptions) => {
+          const opens = nodeMock.method(IngestSession, 'open')
+          opens.mock.mockImplementation(async (sessionOptions) => {
             opened++
 
             if (opened === 2) {
@@ -7301,7 +7401,8 @@ describe('cMAFRecordingManagement', () => {
 
             return await open(sessionOptions)
           })
-          const puts = vi.spyOn(IngestSession.prototype, 'put').mockImplementation(async function (this: IngestSession, ...object): Promise<IngestObject> {
+          const puts = nodeMock.method(IngestSession.prototype, 'put')
+          puts.mock.mockImplementation(async function (this: IngestSession, ...object): Promise<IngestObject> {
             if (object[0] !== 'session_1/index.m3u8') {
               await parked.promise
             }
@@ -7319,23 +7420,23 @@ describe('cMAFRecordingManagement', () => {
 
           await answeredAt(puts, 'session_1/index.m3u8')
 
-          const first: IngestSession = await opens.mock.results[0].value
+          const first: IngestSession = await opens.mock.calls[0].result!
 
           camera.mock.goaway()
           // @ts-expect-error: private access
-          await eventually(() => expect(first.failure).toBeDefined())
+          await eventually(() => assert.notEqual(first.failure, undefined))
 
           // Every lane reads the first session's idle end and needs a session, the second open, which fails once each lane waits on it.
-          const lanesOpen = vi.spyOn(clip as unknown as { open: () => Promise<IngestSession> }, 'open')
+          const lanesOpen = nodeMock.method(clip as unknown as { open: () => Promise<IngestSession> }, 'open')
 
           parked.resolve()
-          await eventually(() => expect(lanesOpen).toHaveBeenCalledTimes(TRACKS.length))
+          await eventually(() => assert.equal(lanesOpen.mock.callCount(), TRACKS.length))
           joined.resolve()
 
-          expect((await ended(camera, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-          expect(repeatsOf(clip)).toEqual({ audio1: 1, high: 1, low: 1, mid: 1 })
-          expect(opens).toHaveBeenCalledTimes(3)
-          expect(foldersOf(paths(camera))).toEqual(clipObjects(1))
+          assert.equal((await ended(camera, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+          assert.deepEqual(repeatsOf(clip), { audio1: 1, high: 1, low: 1, mid: 1 })
+          assert.equal(opens.mock.callCount(), 3)
+          assert.deepEqual(foldersOf(paths(camera)), clipObjects(1))
         })
     })
 
@@ -7375,11 +7476,6 @@ describe('cMAFRecordingManagement', () => {
         serve(camera)
       }
 
-      // Each event a management queued, read through a spy on its private enqueue, which sees an event a boundary that drops the queue leaves unread.
-      function eventsOf(enqueue: MockInstance): unknown[] {
-        return enqueue.mock.calls.map(([event]) => event)
-      }
-
       // Adds a fragment of tier 2's level that begins half a second into the served fragment of the index given, which it hangs from, and answers its bytes:
       // the one hanging from a cut clip's last fragment ends at 300.5 seconds.
       function levelHalfIn(camera: ClipCamera, index: number): Buffer {
@@ -7390,23 +7486,23 @@ describe('cMAFRecordingManagement', () => {
         + 'number with its Session Start and its own start', async () => {
         await using camera = await clipCamera()
 
-        expect(await liveClip(camera, 75)).toBe(1n)
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+        assert.equal(await liveClip(camera, 75), 1n)
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => assert.ok(paths(camera).includes('session_2/high/segment_1001.m4s')))
 
-        expect(paths(camera).filter(path => path.startsWith('session_1/'))).toEqual([
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/')), [
           'session_1/index.m3u8',
           'session_1/high/index.m3u8',
           'session_1/high/high.init',
           ...segmentsOf(1n, 75),
           'session_1/high/index.m3u8',
         ])
-        expect(segmentsOf(1n, 75).map(path => body(camera, path))).toEqual(camera.served.slice(0, 75))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(75))
-        expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
-        expect((await clipEvents(camera, 2n)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
-        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n)
-        expect(startOf(camera, 'session_2/index.m3u8')).toBe(new Date(WALL_CLOCK + 75 * 4 * 1000).toISOString())
+        assert.deepEqual(segmentsOf(1n, 75).map(path => body(camera, path)), camera.served.slice(0, 75))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(75))
+        assert.deepEqual(body(camera, 'session_2/high/segment_1001.m4s'), camera.served[75])
+        assert.deepEqual((await clipEvents(camera, 2n)).map(({ type }) => type), [CameraBufferEventType.CMAF_SESSION_START])
+        assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 2n)
+        assert.equal(startOf(camera, 'session_2/index.m3u8'), new Date(WALL_CLOCK + 75 * 4 * 1000).toISOString())
       })
 
       it('never requests the fragment that crosses a clip\'s five minutes, even where a verdict lets it into the window before the clip reads it', async () => {
@@ -7415,15 +7511,15 @@ describe('cMAFRecordingManagement', () => {
         serve(camera)
         await judge(camera, 0)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+        assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
 
         // The fragments after the Start are served and judged at once, before the clip has read them.
         serve(camera, 80)
         await judge(camera, 80)
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(75))
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 75))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(75))
       })
 
       it('answers the hub\'s Stop at five minutes under the cut clip\'s Session ID with its Clip ID, changing nothing, and joins its Start under a new '
@@ -7431,19 +7527,19 @@ describe('cMAFRecordingManagement', () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
-        expect(await stopAt(camera, after(camera, 300))).toBe(1n)
-        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+        assert.equal(await stopAt(camera, after(camera, 300)), 1n)
+        assert.equal(await startAt(camera, after(camera, 300), SESSION + 1n), 2n)
 
         await serveLive(camera, 2)
 
-        expect(await stopAt(camera, endOf(camera, 77), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
-        expect(segmentsOf(2n, 3).map(path => body(camera, path))).toEqual(camera.served.slice(75))
-        expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
+        assert.equal(await stopAt(camera, endOf(camera, 77), BufferUploadStopAction.FINALIZE, SESSION + 1n), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 75))
+        assert.deepEqual(segmentsOf(2n, 3).map(path => body(camera, path)), camera.served.slice(75))
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_3/')), [])
       })
 
       it('declares audio1 in the next clip of a recording whose sound ended before the cut, and sends that clip no audio segment', async () => {
@@ -7452,7 +7548,7 @@ describe('cMAFRecordingManagement', () => {
         serveWithSound(camera)
         await judge(camera, 0)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+        assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
 
         // The recording's sound ends after its tenth fragment: each later fragment carries its picture alone, as the recorder writes every segment once
         // Recording Audio Active turns off.
@@ -7461,21 +7557,21 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, fragment)
         }
 
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
-        expect(await stopAt(camera, after(camera, 300))).toBe(1n)
-        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+        assert.equal(await stopAt(camera, after(camera, 300)), 1n)
+        assert.equal(await startAt(camera, after(camera, 300), SESSION + 1n), 2n)
 
         for (let fragment = 76; fragment < 78; fragment++) {
           serveWithSound(camera, 1, { sound: false })
           await judge(camera, fragment)
         }
 
-        expect(await stopAt(camera, endOf(camera, 77), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/audio1/segment_'))).toHaveLength(10)
-        expect(foldersOf(paths(camera).filter(path => path.startsWith('session_2/')))).toEqual(foldersOf([
+        assert.equal(await stopAt(camera, endOf(camera, 77), BufferUploadStopAction.FINALIZE, SESSION + 1n), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal(paths(camera).filter(path => path.startsWith('session_1/audio1/segment_')).length, 10)
+        assert.deepEqual(foldersOf(paths(camera).filter(path => path.startsWith('session_2/'))), foldersOf([
           'session_2/index.m3u8',
           'session_2/high/index.m3u8',
           'session_2/high/high.init',
@@ -7485,68 +7581,68 @@ describe('cMAFRecordingManagement', () => {
           'session_2/high/index.m3u8',
           'session_2/audio1/index.m3u8',
         ]))
-        expect(body(camera, 'session_2/audio1/index.m3u8').toString()).toBe(closingOf(ClipTrack.audio, []))
-        expect(body(camera, 'session_2/index.m3u8').toString()).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,'
-          + 'CHANNELS="1",URI="audio1/index.m3u8"\n')
+        assert.equal(body(camera, 'session_2/audio1/index.m3u8').toString(), closingOf(ClipTrack.audio, []))
+        assert.ok(body(camera, 'session_2/index.m3u8').toString().includes('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,'
+          + 'CHANNELS="1",URI="audio1/index.m3u8"\n'))
       })
 
       it('routes the hub\'s commands at five minutes by Session ID over fragments of seven seconds, which do not divide five minutes', async () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 42, SEVEN_SECONDS)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
         // Fragment 42 would end at 301 seconds, which is why the first clip ends at fragment 41's end, 294 seconds, and the next opens at fragment 42.
-        expect(await stopAt(camera, after(camera, 300))).toBe(1n)
-        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+        assert.equal(await stopAt(camera, after(camera, 300)), 1n)
+        assert.equal(await startAt(camera, after(camera, 300), SESSION + 1n), 2n)
 
         await serveLive(camera, 1, SEVEN_SECONDS)
 
-        expect(await stopAt(camera, after(camera, 308), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(1n, 42).map(path => body(camera, path))).toEqual(camera.served.slice(0, 42))
-        expect(segmentsOf(2n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(42))
-        expect(paths(camera).filter(path => path.startsWith('session_2/high/segment_'))).toEqual(segmentsOf(2n, 2))
+        assert.equal(await stopAt(camera, after(camera, 308), BufferUploadStopAction.FINALIZE, SESSION + 1n), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(1n, 42).map(path => body(camera, path)), camera.served.slice(0, 42))
+        assert.deepEqual(segmentsOf(2n, 2).map(path => body(camera, path)), camera.served.slice(42))
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_2/high/segment_')), segmentsOf(2n, 2))
       })
 
       it('stops the next clip at a Stop under the cut clip\'s Session ID whose place lies past five minutes', async () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
         await serveLive(camera, 2)
 
-        expect(await stopAt(camera, endOf(camera, 77))).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(2n, 3).map(path => body(camera, path))).toEqual(camera.served.slice(75, 78))
-        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(3))
+        assert.equal(await stopAt(camera, endOf(camera, 77)), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(2n, 3).map(path => body(camera, path)), camera.served.slice(75, 78))
+        assert.equal(body(camera, 'session_2/high/index.m3u8').toString(), closing(3))
       })
 
       it('carries a hub that writes its Stop and Start every five minutes through a third clip over fragments of seven seconds', async () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 42, SEVEN_SECONDS)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
-        expect(await stopAt(camera, after(camera, 300))).toBe(1n)
-        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+        assert.equal(await stopAt(camera, after(camera, 300)), 1n)
+        assert.equal(await startAt(camera, after(camera, 300), SESSION + 1n), 2n)
 
         // The second clip, opened at 294 seconds, ends at fragment 83's end, 588 seconds, since fragment 84 would end at 595.
         await serveLive(camera, 42, SEVEN_SECONDS)
-        await eventually(() => expect(paths(camera)).toContain('session_3/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_3/index.m3u8')))
 
-        expect(await stopAt(camera, after(camera, 600), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
-        expect(await startAt(camera, after(camera, 600), SESSION + 2n)).toBe(3n)
+        assert.equal(await stopAt(camera, after(camera, 600), BufferUploadStopAction.FINALIZE, SESSION + 1n), 2n)
+        assert.equal(await startAt(camera, after(camera, 600), SESSION + 2n), 3n)
 
         await serveLive(camera, 1, SEVEN_SECONDS)
 
-        expect(await stopAt(camera, after(camera, 602), BufferUploadStopAction.FINALIZE, SESSION + 2n)).toBe(3n)
-        expect((await ended(camera, 3n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([1n, 2n, 3n].map(clip => paths(camera).filter(path => path.startsWith(`session_${clip}/high/segment_`)).length)).toEqual([42, 42, 2])
-        expect(segmentsOf(3n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(84))
+        assert.equal(await stopAt(camera, after(camera, 602), BufferUploadStopAction.FINALIZE, SESSION + 2n), 3n)
+        assert.equal((await ended(camera, 3n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([1n, 2n, 3n].map(clip => paths(camera).filter(path => path.startsWith(`session_${clip}/high/segment_`)).length), [42, 42, 2])
+        assert.deepEqual(segmentsOf(3n, 2).map(path => body(camera, path)), camera.served.slice(84))
       })
 
       it('answers a hub\'s Start at five minutes only once the next clip\'s number is on disk, with that clip\'s Clip ID, the first clip closing at its '
@@ -7572,32 +7668,32 @@ describe('cMAFRecordingManagement', () => {
 
           // The first clip sends its closing playlist while the number waits, and the hub's Start waits on the queue behind the open, as an event's
           // query would.
-          await eventually(() => expect(paths(held).filter(path => path === 'session_1/high/index.m3u8')).toHaveLength(2))
+          await eventually(() => assert.equal(paths(held).filter(path => path === 'session_1/high/index.m3u8').length, 2))
           await settle()
 
-          expect(answered).toBe(false)
-          expect(paths(held).filter(path => path.startsWith('session_2/'))).toEqual([])
+          assert.equal(answered, false)
+          assert.deepEqual(paths(held).filter(path => path.startsWith('session_2/')), [])
 
           writes.release()
 
-          expect(await start).toBe(2n)
+          assert.equal(await start, 2n)
         } finally {
           writes?.restore()
           await HAPStorage.storage().settled(key)
         }
 
-        expect((await ended(held, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(held).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
-        await eventually(() => expect(paths(held)).toContain('session_2/high/segment_1001.m4s'))
+        assert.equal((await ended(held, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(held).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 75))
+        await eventually(() => assert.ok(paths(held).includes('session_2/high/segment_1001.m4s')))
       })
 
       it('leaves the first clip cut and the next unopened when the next clip\'s number cannot be saved, raising the storage problem, the hub\'s Start '
         + 'opening a clip of its own and the chain answering for its tail', async () => {
-        vi.useFakeTimers({
-          shouldAdvanceTime: true,
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          paced: true,
+          fake: ['setTimeout'],
         })
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        nodeMock.method(console, 'warn', () => undefined)
 
         const key = RecordingProvisioning.persistKey(USERNAME)
         const { problems, reporter } = problemsOf(CAMERA)
@@ -7612,101 +7708,109 @@ describe('cMAFRecordingManagement', () => {
           failing = failWrites(key, 'ENOSPC')
           await serveLive(failed, 75)
 
-          expect((await ended(failed, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-          await eventually(() => expect(problems).toEqual([
+          assert.equal((await ended(failed, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+          await eventually(() => assert.equal(problems.length, 1))
+
+          const { error, sentence } = problems[0] as StorageProblem
+
+          assert.deepEqual(problems, [
             {
               accessoryUUID: CAMERA,
-              error: expect.objectContaining({ code: 'ENOSPC' }),
+              error,
               kind: 'storage-failed',
               level: 'warning',
-              sentence: expect.stringMatching(/^The camera could not save the number of its own next clip, /),
+              sentence,
             },
-          ]))
+          ])
+          assert.equal(error.code, 'ENOSPC')
+          assert.match(sentence, /^The camera could not save the number of its own next clip, /)
         } finally {
           failing?.restore()
           await HAPStorage.storage().settled(key)
         }
 
-        expect(paths(failed).filter(path => !path.startsWith('session_1/'))).toEqual([])
+        assert.deepEqual(paths(failed).filter(path => !path.startsWith('session_1/')), [])
 
         // The hub's Start opens a clip of its own, the number the failed save spent passed over.
-        expect(await startAt(failed, after(failed, 300), SESSION + 1n)).toBe(3n)
-        await eventually(() => expect(paths(failed)).toContain('session_3/high/segment_1001.m4s'))
-        await vi.advanceTimersByTimeAsync(60 * 1000)
+        assert.equal(await startAt(failed, after(failed, 300), SESSION + 1n), 3n)
+        await eventually(() => assert.ok(paths(failed).includes('session_3/high/segment_1001.m4s')))
+        await fakeTime.advanceAsync(60 * 1000)
 
-        await expect(stopAt(failed, after(failed, 300))).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
+        await assert.rejects(stopAt(failed, after(failed, 300)), (reason: unknown) => reason === HAPStatus.RESOURCE_DOES_NOT_EXIST)
       })
 
-      it.each([
+      for (const [what, action] of [
         ['a Finalize', BufferUploadStopAction.FINALIZE],
         ['a Pause', BufferUploadStopAction.PAUSE],
-      ] as const)('finalizes a cut clip at its cut when the next clip\'s number cannot be saved and a Stop with %s past five minutes under its Session ID '
-        + 'comes while it still sends, the Stop answered its Clip ID and changing nothing', async (_name, action) => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      ] as const) {
+        it(`finalizes a cut clip at its cut when the next clip's number cannot be saved and a Stop with ${what} past five minutes under its Session ID `
+          + 'comes while it still sends, the Stop answered its Clip ID and changing nothing', async () => {
+          nodeMock.method(console, 'warn', () => undefined)
 
-        const key = RecordingProvisioning.persistKey(USERNAME)
-        const { problems, reporter } = problemsOf(CAMERA)
-        const answered = deferred()
+          const key = RecordingProvisioning.persistKey(USERNAME)
+          const { problems, reporter } = problemsOf(CAMERA)
+          const answered = deferred()
 
-        await using camera = await clipCamera({
-          answer: answers({
-            'session_1/high/segment_1075.m4s': [
-              { status: 201, until: answered.promise },
-            ],
-          }),
-          reporter,
+          await using camera = await clipCamera({
+            answer: answers({
+              'session_1/high/segment_1075.m4s': [
+                { status: 201, until: answered.promise },
+              ],
+            }),
+            reporter,
+          })
+          let failing: ReturnType<typeof failWrites> | undefined
+
+          await liveClip(camera, 0)
+          await HAPStorage.storage().idle()
+
+          try {
+            failing = failWrites(key, 'ENOSPC')
+            await serveLive(camera, 76)
+
+            // The storage problem is the next open's refusal, after which the chain holds no pending open and the cut clip is its last.
+            await eventually(() => assert.deepEqual(problems.map(({ kind }) => kind), ['storage-failed']))
+          } finally {
+            failing?.restore()
+            await HAPStorage.storage().settled(key)
+          }
+
+          // The cut clip's last segment waits for its answer, and the Stop names the end of the fragment after the one the next clip would have opened at.
+          await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1075.m4s')))
+
+          assert.equal(await stopAt(camera, endOf(camera, 76), action), 1n)
+
+          answered.resolve()
+
+          assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+          assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 75))
+          assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(75))
+          assert.deepEqual(paths(camera).filter(path => !path.startsWith('session_1/')), [])
         })
-        let failing: ReturnType<typeof failWrites> | undefined
-
-        await liveClip(camera, 0)
-        await HAPStorage.storage().idle()
-
-        try {
-          failing = failWrites(key, 'ENOSPC')
-          await serveLive(camera, 76)
-
-          // The storage problem is the next open's refusal, after which the chain holds no pending open and the cut clip is its last.
-          await eventually(() => expect(problems.map(({ kind }) => kind)).toEqual(['storage-failed']))
-        } finally {
-          failing?.restore()
-          await HAPStorage.storage().settled(key)
-        }
-
-        // The cut clip's last segment waits for its answer, and the Stop names the end of the fragment after the one the next clip would have opened at.
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1075.m4s'))
-
-        expect(await stopAt(camera, endOf(camera, 76), action)).toBe(1n)
-
-        answered.resolve()
-
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(75))
-        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
-      })
+      }
 
       it('finalizes a paused clip at its pause\'s stop when its resume names a fragment ending past its five minutes, the Start opening the next clip '
         + 'there under its own Session ID', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera()
 
         await liveClip(camera, 49)
 
-        expect(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE)).toBe(1n)
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1050.m4s'))
+        assert.equal(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE), 1n)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1050.m4s')))
         await lastAnswered(put)
         await serveLive(camera, 26)
 
-        expect(await startAt(camera, after(camera, 300))).toBe(2n)
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+        assert.equal(await startAt(camera, after(camera, 300)), 2n)
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => assert.ok(paths(camera).includes('session_2/high/segment_1001.m4s')))
 
-        expect(await stopAt(camera, endOf(camera, 75))).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 50))
-        expect(body(camera, 'session_1/high/index.m3u8').toString()).toBe(closing(50))
-        expect(segmentsOf(2n, 1).map(path => body(camera, path))).toEqual([camera.served[75]])
+        assert.equal(await stopAt(camera, endOf(camera, 75)), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 50))
+        assert.equal(body(camera, 'session_1/high/index.m3u8').toString(), closing(50))
+        assert.deepEqual(segmentsOf(2n, 1).map(path => body(camera, path)), [camera.served[75]])
       })
 
       it('cuts a clip at the bound and hands the next clip a Stop that came before the crossing fragment with its place past the bound', async () => {
@@ -7715,14 +7819,14 @@ describe('cMAFRecordingManagement', () => {
         await liveClip(camera, 74)
 
         // The Stop names 310 seconds while the fragments served end at 300, which is why the clip keeps its place until the cut hands it on.
-        expect(await stopAt(camera, after(camera, 310))).toBe(1n)
+        assert.equal(await stopAt(camera, after(camera, 310)), 1n)
         await serveLive(camera, 3)
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
-        expect(segmentsOf(2n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(75, 77))
-        expect(paths(camera).filter(path => path.startsWith('session_2/high/segment_'))).toEqual(segmentsOf(2n, 2))
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 75))
+        assert.deepEqual(segmentsOf(2n, 2).map(path => body(camera, path)), camera.served.slice(75, 77))
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_2/high/segment_')), segmentsOf(2n, 2))
       })
 
       it('hands the next clip a Stop that runs while that clip\'s open still waits on the queue, its place past the hub\'s own cut', async () => {
@@ -7751,8 +7855,8 @@ describe('cMAFRecordingManagement', () => {
           await settle()
           writes.release()
 
-          expect(await other).toBe(2n)
-          expect(await stop).toBe(1n)
+          assert.equal(await other, 2n)
+          assert.equal(await stop, 1n)
         } finally {
           writes?.restore()
           await HAPStorage.storage().settled(key)
@@ -7760,12 +7864,12 @@ describe('cMAFRecordingManagement', () => {
 
         await serveLive(camera, 3)
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 3n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_3/high/segment_'))).toEqual(segmentsOf(3n, 2))
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 3n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_3/high/segment_')), segmentsOf(3n, 2))
       })
 
-      it.each([
+      for (const [when, boundary] of [
         [
           'recording switched off',
           (camera: ClipCamera): void => {
@@ -7791,31 +7895,36 @@ describe('cMAFRecordingManagement', () => {
             await camera.management.destroy()
           },
         ],
-      ] as const)('ends a cut clip still sending and its next clip with CMAF Error CANCELED at %s, each queuing its event, and settles both', async (_name, boundary) => {
-        await using camera = await clipCamera({
-          answer: answers({
-            'session_1/high/segment_1075.m4s': [
-              { hold: true },
-            ],
-          }),
+      ] as const) {
+        it(`ends a cut clip still sending and its next clip with CMAF Error CANCELED at ${when}, each queuing its event, and settles both`, async () => {
+          await using camera = await clipCamera({
+            answer: answers({
+              'session_1/high/segment_1075.m4s': [
+                { hold: true },
+              ],
+            }),
+          })
+
+          await liveClip(camera, 75)
+          await eventually(() => assert.ok(['session_1/high/segment_1075.m4s', 'session_2/high/segment_1001.m4s'].every(path => paths(camera).includes(path))))
+
+          const clips = [
+            // @ts-expect-error: private access
+            ...camera.management.clips.keys(),
+          ]
+          const enqueue = mockEnqueue(camera.management)
+
+          assert.deepEqual(clips.map(({ state }) => state), ['uploading', 'uploading'])
+          await boundary(camera)
+          await Promise.all(clips.map(async clip => await clip.settled()))
+
+          assert.deepEqual(clips.map(({ state }) => state), ['ended', 'ended'])
+          assert.deepEqual(
+            callArguments(enqueue).map(([event]) => event),
+            [1n, 2n].map(cmafSessionID => ({ cmafError: CMAFError.CANCELED, cmafSessionID, type: CameraBufferEventType.CMAF_ERROR })),
+          )
         })
-
-        await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1075.m4s', 'session_2/high/segment_1001.m4s'])))
-
-        const clips = [
-          // @ts-expect-error: private access
-          ...camera.management.clips.keys(),
-        ]
-        const enqueue = vi.spyOn(camera.management, 'enqueue')
-
-        expect(clips.map(({ state }) => state)).toEqual(['uploading', 'uploading'])
-        await boundary(camera)
-        await Promise.all(clips.map(async clip => await clip.settled()))
-
-        expect(clips.map(({ state }) => state)).toEqual(['ended', 'ended'])
-        expect(eventsOf(enqueue)).toEqual([1n, 2n].map(cmafSessionID => ({ cmafError: CMAFError.CANCELED, cmafSessionID, type: CameraBufferEventType.CMAF_ERROR })))
-      })
+      }
 
       it('opens no next clip after a clip that ends on a failure, the hub\'s next Start opening one of its own', async () => {
         await using camera = await clipCamera({
@@ -7828,69 +7937,72 @@ describe('cMAFRecordingManagement', () => {
 
         await liveClip(camera, 75)
 
-        expect(await ended(camera, 2n)).toMatchObject({ cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
+        assert.partialDeepStrictEqual(await ended(camera, 2n), { cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
 
         await serveLive(camera, 75)
         await sleep(100)
 
-        expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
-        expect(await startAt(camera, after(camera, 600), SESSION + 1n)).toBe(3n)
-        await eventually(() => expect(paths(camera)).toContain('session_3/high/segment_1001.m4s'))
-        expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[150])
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_3/')), [])
+        assert.equal(await startAt(camera, after(camera, 600), SESSION + 1n), 3n)
+        await eventually(() => assert.ok(paths(camera).includes('session_3/high/segment_1001.m4s')))
+        assert.deepEqual(body(camera, 'session_3/high/segment_1001.m4s'), camera.served[150])
       })
 
       it('opens no next clip at a cut once a hub has cleared the publishing point while the cut clip runs, warning why once', async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = nodeMock.method(console, 'warn', () => undefined)
         const events = captureDebugEvents('HAP-NodeJS:Camera:CMAFRecording')
 
         await using camera = await clipCamera()
 
-        expect(await liveClip(camera, 74)).toBe(1n)
+        assert.equal(await liveClip(camera, 74), 1n)
         await write(camera.management, Characteristic.CameraRecordingPublishingPoint, '', camera.connection)
         await serveLive(camera, 1)
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
         await sleep(100)
 
-        expect(events.filter(event => event.kind === 'next-clip-refused')).toMatchObject([
+        assert.deepEqual(events.filter(({ kind }) => kind === 'next-clip-refused').map(({ refusal, sentence }) => ({ refusal, sentence })), [
           {
             refusal: 'unprovisioned',
             sentence: 'The camera opens no next clip at fragment 75, because the camera holds no upload credential or no publishing point from a home hub.',
           },
         ])
-        expect(warn.mock.calls).toEqual([
+        assert.deepEqual(callArguments(warn), [
           ['No clip is uploaded, because the camera holds no upload credential or no publishing point from a home hub.'],
         ])
-        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
+        assert.deepEqual(paths(camera).filter(path => !path.startsWith('session_1/')), [])
       })
 
       it('refuses a Stop under any of a chain\'s Session IDs sixty seconds after its last clip ended, its clips gone from the ones the management holds', async () => {
-        vi.useFakeTimers({
-          shouldAdvanceTime: true,
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          paced: true,
+          fake: ['setTimeout'],
         })
 
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
-        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
-        expect(await stopAt(camera, endOf(camera, 75), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal(await startAt(camera, after(camera, 300), SESSION + 1n), 2n)
+        assert.equal(await stopAt(camera, endOf(camera, 75), BufferUploadStopAction.FINALIZE, SESSION + 1n), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
         // @ts-expect-error: private access
-        expect(camera.management.clips.size).toBe(2)
-        expect(await stopAt(camera, endOf(camera, 75))).toBe(1n)
+        assert.equal(camera.management.clips.size, 2)
+        assert.equal(await stopAt(camera, endOf(camera, 75)), 1n)
 
-        await vi.advanceTimersByTimeAsync(60 * 1000)
+        await fakeTime.advanceAsync(60 * 1000)
 
         for (const sessionID of [SESSION, SESSION + 1n]) {
-          await expect(stopAt(camera, endOf(camera, 75), BufferUploadStopAction.FINALIZE, sessionID)).rejects.toBe(HAPStatus.RESOURCE_DOES_NOT_EXIST)
+          await assert.rejects(
+            stopAt(camera, endOf(camera, 75), BufferUploadStopAction.FINALIZE, sessionID),
+            (reason: unknown) => reason === HAPStatus.RESOURCE_DOES_NOT_EXIST,
+          )
         }
 
         // @ts-expect-error: private access
-        expect(camera.management.clips.size).toBe(0)
+        assert.equal(camera.management.clips.size, 0)
       })
 
       it('answers the hub\'s Start at five minutes with the next clip\'s Clip ID once a 208 has moved that clip\'s folder', async () => {
@@ -7903,47 +8015,47 @@ describe('cMAFRecordingManagement', () => {
         })
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_3/high/segment_1001.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_3/high/segment_1001.m4s')))
 
-        expect(await startAt(camera, after(camera, 300), SESSION + 1n)).toBe(2n)
+        assert.equal(await startAt(camera, after(camera, 300), SESSION + 1n), 2n)
 
         await serveLive(camera, 1)
 
-        expect(await stopAt(camera, endOf(camera, 76), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(3n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(75))
-        expect(paths(camera).filter(path => path.startsWith('session_4/'))).toEqual([])
+        assert.equal(await stopAt(camera, endOf(camera, 76), BufferUploadStopAction.FINALIZE, SESSION + 1n), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(3n, 2).map(path => body(camera, path)), camera.served.slice(75))
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_4/')), [])
       })
 
       it('cuts a paused and resumed clip where its fragments pass five minutes from its first fragment\'s place, whatever the media it sent', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera()
 
         await liveClip(camera, 24)
 
-        expect(await stopAt(camera, endOf(camera, 24), BufferUploadStopAction.PAUSE)).toBe(1n)
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1025.m4s'))
+        assert.equal(await stopAt(camera, endOf(camera, 24), BufferUploadStopAction.PAUSE), 1n)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1025.m4s')))
         await lastAnswered(put)
         await serveLive(camera, 13)
 
-        expect(await startAt(camera, after(camera, 150))).toBe(1n)
+        assert.equal(await startAt(camera, after(camera, 150)), 1n)
 
         await serveLive(camera, 38)
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => assert.ok(paths(camera).includes('session_2/high/segment_1001.m4s')))
 
         // The clip sent fragments 0 to 24 and 37 to 74, 252 seconds of media, and fragment 75 would end at 304 seconds from its first place.
-        expect(segmentsOf(1n, 63).map(path => body(camera, path))).toEqual([
+        assert.deepEqual(segmentsOf(1n, 63).map(path => body(camera, path)), [
           ...camera.served.slice(0, 25),
           ...camera.served.slice(37, 75),
         ])
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toHaveLength(63)
-        expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
+        assert.equal(paths(camera).filter(path => path.startsWith('session_1/high/segment_')).length, 63)
+        assert.deepEqual(body(camera, 'session_2/high/segment_1001.m4s'), camera.served[75])
       })
 
-      it.each([
+      for (const [what, boundary] of [
         [
           'a context naming another identity',
           (camera: ClipCamera): void => {
@@ -7976,47 +8088,49 @@ describe('cMAFRecordingManagement', () => {
             camera.feed.clear()
           },
         ],
-      ] as const)('opens no next clip when %s comes while its number waits for the disk', async (_name, boundary) => {
-        await using camera = await clipCamera()
-        const key = RecordingProvisioning.persistKey(USERNAME)
-        let writes: ReturnType<typeof holdWrites> | undefined
-        const enqueue = vi.spyOn(camera.management, 'enqueue')
+      ] as const) {
+        it(`opens no next clip when ${what} comes while its number waits for the disk`, async () => {
+          await using camera = await clipCamera()
+          const key = RecordingProvisioning.persistKey(USERNAME)
+          let writes: ReturnType<typeof holdWrites> | undefined
+          const enqueue = mockEnqueue(camera.management)
 
-        await liveClip(camera, 0)
-        // The Start's mark save lands before the record's writes are held.
-        await HAPStorage.storage().idle()
+          await liveClip(camera, 0)
+          // The Start's mark save lands before the record's writes are held.
+          await HAPStorage.storage().idle()
 
-        const rejections = await unhandledRejections(async () => {
-          try {
-            writes = holdWrites(key)
-            await cutUnjudged(camera)
-            await writes.reached
-            await boundary(camera)
-            writes.release()
-          } finally {
-            writes?.restore()
-            await HAPStorage.storage().settled(key)
-          }
+          const rejections = await unhandledRejections(async () => {
+            try {
+              writes = holdWrites(key)
+              await cutUnjudged(camera)
+              await writes.reached
+              await boundary(camera)
+              writes.release()
+            } finally {
+              writes?.restore()
+              await HAPStorage.storage().settled(key)
+            }
+          })
+
+          assert.deepEqual(rejections, [])
+          assert.deepEqual(paths(camera).filter(path => !path.startsWith('session_1/')), [])
+          assert.deepEqual(callArguments(enqueue).filter(([event]) => 'cmafSessionID' in event && event.cmafSessionID === 2n), [])
+          assert.equal(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark, 2n)
         })
-
-        expect(rejections).toEqual([])
-        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
-        expect(eventsOf(enqueue).filter(event => (event as { cmafSessionID?: bigint }).cmafSessionID === 2n)).toEqual([])
-        expect(RecordingProvisioning.load(USERNAME, CAMERA)?.clipMark).toBe(2n)
-      })
+      }
 
       it('opens its own clip at a Start under a new Session ID that names a later recording inside the next clip\'s five minutes', async () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
         begin(camera, WALL_CLOCK + 301 * 1000)
         serve(camera)
         await judge(camera, 0)
 
-        expect(await startAt(camera, placeOf(camera, 0), SESSION + 1n)).toBe(3n)
-        await eventually(() => expect(paths(camera)).toContain('session_3/high/segment_1001.m4s'))
-        expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[0])
+        assert.equal(await startAt(camera, placeOf(camera, 0), SESSION + 1n), 3n)
+        await eventually(() => assert.ok(paths(camera).includes('session_3/high/segment_1001.m4s')))
+        assert.deepEqual(body(camera, 'session_3/high/segment_1001.m4s'), camera.served[0])
       })
 
       it('stops the next clip at a Stop under the cut clip\'s Session ID at seven minutes, and opens a clip of its own at a later Start under a new '
@@ -8031,17 +8145,17 @@ describe('cMAFRecordingManagement', () => {
         })
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1001.m4s'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/high/segment_1001.m4s')))
         await serveLive(camera, 29)
 
-        expect(await stopAt(camera, after(camera, 420))).toBe(2n)
+        assert.equal(await stopAt(camera, after(camera, 420)), 2n)
 
         await serveLive(camera, 6)
 
-        expect(await startAt(camera, after(camera, 440), SESSION + 1n)).toBe(3n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(2n, 30).map(path => body(camera, path))).toEqual(camera.served.slice(75, 105))
-        expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[110])
+        assert.equal(await startAt(camera, after(camera, 440), SESSION + 1n), 3n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(2n, 30).map(path => body(camera, path)), camera.served.slice(75, 105))
+        assert.deepEqual(body(camera, 'session_3/high/segment_1001.m4s'), camera.served[110])
       })
 
       it('opens the next clip holding the stop of a StartAndStop past five minutes with its action, finalizing there', async () => {
@@ -8050,42 +8164,42 @@ describe('cMAFRecordingManagement', () => {
         serve(camera)
         await judge(camera, 0)
 
-        expect(await command(camera, {
+        assert.equal(await command(camera, {
           command: BufferUploadCommandType.START_AND_STOP,
           sessionID: SESSION,
           start: placeOf(camera, 0),
           stop: after(camera, 320),
           stopAction: BufferUploadStopAction.FINALIZE,
-        })).toBe(1n)
+        }), 1n)
 
         await serveLive(camera, 80)
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(paths(camera).filter(path => path.startsWith('session_1/high/segment_'))).toEqual(segmentsOf(1n, 75))
-        expect(segmentsOf(2n, 5).map(path => body(camera, path))).toEqual(camera.served.slice(75, 80))
-        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(5))
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/high/segment_')), segmentsOf(1n, 75))
+        assert.deepEqual(segmentsOf(2n, 5).map(path => body(camera, path)), camera.served.slice(75, 80))
+        assert.equal(body(camera, 'session_2/high/index.m3u8').toString(), closing(5))
       })
 
       it('pauses and resumes the next clip, joined by no Start, at commands under the cut clip\'s Session ID past five minutes', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
         await serveLive(camera, 29)
 
-        expect(await stopAt(camera, after(camera, 420), BufferUploadStopAction.PAUSE)).toBe(2n)
-        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1030.m4s'))
+        assert.equal(await stopAt(camera, after(camera, 420), BufferUploadStopAction.PAUSE), 2n)
+        await eventually(() => assert.ok(paths(camera).includes('session_2/high/segment_1030.m4s')))
         await lastAnswered(put)
         await serveLive(camera, 6)
 
-        expect(await startAt(camera, after(camera, 440))).toBe(2n)
-        await eventually(() => expect(paths(camera)).toContain('session_2/high/segment_1031.m4s'))
-        expect(await stopAt(camera, endOf(camera, 110))).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(2n, 31).map(path => body(camera, path))).toEqual([
+        assert.equal(await startAt(camera, after(camera, 440)), 2n)
+        await eventually(() => assert.ok(paths(camera).includes('session_2/high/segment_1031.m4s')))
+        assert.equal(await stopAt(camera, endOf(camera, 110)), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(2n, 31).map(path => body(camera, path)), [
           ...camera.served.slice(75, 105),
           camera.served[110],
         ])
@@ -8095,19 +8209,19 @@ describe('cMAFRecordingManagement', () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
         await serveLive(camera, 3)
 
-        expect(await command(camera, {
+        assert.equal(await command(camera, {
           command: BufferUploadCommandType.START_AND_STOP,
           sessionID: SESSION,
           start: after(camera, 310),
           stop: endOf(camera, 78),
           stopAction: BufferUploadStopAction.FINALIZE,
-        })).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(2n, 4).map(path => body(camera, path))).toEqual(camera.served.slice(75, 79))
-        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(4))
+        }), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(2n, 4).map(path => body(camera, path)), camera.served.slice(75, 79))
+        assert.equal(body(camera, 'session_2/high/index.m3u8').toString(), closing(4))
       })
 
       it('joins a Start under a new Session ID to the clip the camera opened whose first place lies nearest it, of two open on one recording', async () => {
@@ -8116,18 +8230,18 @@ describe('cMAFRecordingManagement', () => {
         serve(camera, 11)
         await judge(camera, 0)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+        assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
 
         await judge(camera, 10)
 
-        expect(await startAt(camera, placeOf(camera, 10), SESSION + 1n)).toBe(2n)
+        assert.equal(await startAt(camera, placeOf(camera, 10), SESSION + 1n), 2n)
 
         await serveLive(camera, 75)
-        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_3/high/segment_1001.m4s', 'session_4/high/segment_1001.m4s'])))
+        await eventually(() => assert.ok(['session_3/high/segment_1001.m4s', 'session_4/high/segment_1001.m4s'].every(path => paths(camera).includes(path))))
 
-        expect(body(camera, 'session_3/high/segment_1001.m4s')).toEqual(camera.served[75])
-        expect(body(camera, 'session_4/high/segment_1001.m4s')).toEqual(camera.served[85])
-        expect(await startAt(camera, placeOf(camera, 85), SESSION + 2n)).toBe(4n)
+        assert.deepEqual(body(camera, 'session_3/high/segment_1001.m4s'), camera.served[75])
+        assert.deepEqual(body(camera, 'session_4/high/segment_1001.m4s'), camera.served[85])
+        assert.equal(await startAt(camera, placeOf(camera, 85), SESSION + 2n), 4n)
       })
 
       it('joins a Start under a new Session ID a second before the next clip\'s first place, inside half that clip\'s first fragment, to the next clip, '
@@ -8135,17 +8249,17 @@ describe('cMAFRecordingManagement', () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
         // Fragment 75, the next clip's first, opens at 300 seconds and lasts four, which is why a Start at 299 seconds lies inside half of it.
-        expect(await startAt(camera, after(camera, 299), SESSION + 1n)).toBe(2n)
+        assert.equal(await startAt(camera, after(camera, 299), SESSION + 1n), 2n)
 
         await serveLive(camera, 1)
 
-        expect(await stopAt(camera, endOf(camera, 76), BufferUploadStopAction.FINALIZE, SESSION + 1n)).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(2n, 2).map(path => body(camera, path))).toEqual(camera.served.slice(75, 77))
-        expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
+        assert.equal(await stopAt(camera, endOf(camera, 76), BufferUploadStopAction.FINALIZE, SESSION + 1n), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(2n, 2).map(path => body(camera, path)), camera.served.slice(75, 77))
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_3/')), [])
       })
 
       it('answers a Stop under the cut clip\'s Session ID a second past five minutes, inside half the next clip\'s first fragment, with the cut clip\'s '
@@ -8153,29 +8267,29 @@ describe('cMAFRecordingManagement', () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
-        expect(await stopAt(camera, after(camera, 301))).toBe(1n)
+        assert.equal(await stopAt(camera, after(camera, 301)), 1n)
 
         // @ts-expect-error: private access
         const [, next] = camera.management.clips.keys()
 
-        expect(next.bounded).toBe(false)
+        assert.equal(next.bounded, false)
 
         // A Stop past the margin reaches the next clip, which has sent every fragment since its first.
         await serveLive(camera, 2)
 
-        expect(await stopAt(camera, endOf(camera, 77))).toBe(2n)
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(2n, 3).map(path => body(camera, path))).toEqual(camera.served.slice(75, 78))
-        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(3))
+        assert.equal(await stopAt(camera, endOf(camera, 77)), 2n)
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(2n, 3).map(path => body(camera, path)), camera.served.slice(75, 78))
+        assert.equal(body(camera, 'session_2/high/index.m3u8').toString(), closing(3))
       })
 
       it('answers a Stop under the cut clip\'s Session ID sixty seconds after the next clip failed while the cut clip still sends, and cancels the cut '
         + 'clip at a destroy', async () => {
-        vi.useFakeTimers({
-          shouldAdvanceTime: true,
-          toFake: ['setTimeout', 'clearTimeout'],
+        fakeTime.install({
+          paced: true,
+          fake: ['setTimeout'],
         })
 
         await using camera = await clipCamera({
@@ -8191,27 +8305,27 @@ describe('cMAFRecordingManagement', () => {
 
         await liveClip(camera, 75)
 
-        expect(await ended(camera, 2n)).toMatchObject({ cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1075.m4s'))
+        assert.partialDeepStrictEqual(await ended(camera, 2n), { cmafError: CMAFError.HTTP_BAD_REQUEST, type: CameraBufferEventType.CMAF_ERROR })
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1075.m4s')))
         // The chain's tail is sixty seconds, and a chain whose cut clip still sends has not begun it.
-        await vi.advanceTimersByTimeAsync(60 * 1000)
+        await fakeTime.advanceAsync(60 * 1000)
 
-        expect(await stopAt(camera, endOf(camera, 74))).toBe(1n)
+        assert.equal(await stopAt(camera, endOf(camera, 74)), 1n)
 
-        const enqueue = vi.spyOn(camera.management, 'enqueue')
+        const enqueue = mockEnqueue(camera.management)
 
         await camera.management.destroy()
 
-        expect(eventsOf(enqueue)).toEqual([
+        assert.deepEqual(callArguments(enqueue).map(([event]) => event), [
           { cmafError: CMAFError.CANCELED, cmafSessionID: 1n, type: CameraBufferEventType.CMAF_ERROR },
         ])
       })
 
       it('keeps a paused clip paused, sending no closing playlist, when its resume on a fragment ending past five minutes is refused for a clip number '
         + 'that cannot be saved', async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        nodeMock.method(console, 'warn', () => undefined)
 
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const key = RecordingProvisioning.persistKey(USERNAME)
 
         await using camera = await clipCamera()
@@ -8219,15 +8333,15 @@ describe('cMAFRecordingManagement', () => {
 
         await liveClip(camera, 49)
 
-        expect(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE)).toBe(1n)
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1050.m4s'))
+        assert.equal(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE), 1n)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1050.m4s')))
         await lastAnswered(put)
         await serveLive(camera, 26)
         await HAPStorage.storage().idle()
 
         try {
           failing = failWrites(key, 'ENOSPC')
-          await expect(startAt(camera, after(camera, 300))).rejects.toBe(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+          await assert.rejects(startAt(camera, after(camera, 300)), (reason: unknown) => reason === HAPStatus.SERVICE_COMMUNICATION_FAILURE)
         } finally {
           failing?.restore()
           await HAPStorage.storage().settled(key)
@@ -8238,24 +8352,24 @@ describe('cMAFRecordingManagement', () => {
         // @ts-expect-error: private access
         const [clip] = camera.management.clips.keys()
 
-        expect(clip.state).toBe('paused')
-        expect(paths(camera).filter(path => path === 'session_1/high/index.m3u8')).toHaveLength(1)
-        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
+        assert.equal(clip.state, 'paused')
+        assert.equal(paths(camera).filter(path => path === 'session_1/high/index.m3u8').length, 1)
+        assert.deepEqual(paths(camera).filter(path => !path.startsWith('session_1/')), [])
       })
 
       it('opens nothing at a resume on a fragment ending past five minutes when recording is switched off and on while the next clip\'s number waits '
         + 'for the disk', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
         const key = RecordingProvisioning.persistKey(USERNAME)
 
         await using camera = await clipCamera()
-        const enqueue = vi.spyOn(camera.management, 'enqueue')
+        const enqueue = mockEnqueue(camera.management)
         let writes: ReturnType<typeof holdWrites> | undefined
 
         await liveClip(camera, 49)
 
-        expect(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE)).toBe(1n)
-        await eventually(() => expect(paths(camera)).toContain('session_1/high/segment_1050.m4s'))
+        assert.equal(await stopAt(camera, endOf(camera, 49), BufferUploadStopAction.PAUSE), 1n)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/high/segment_1050.m4s')))
         await lastAnswered(put)
         await serveLive(camera, 26)
         await HAPStorage.storage().idle()
@@ -8270,7 +8384,7 @@ describe('cMAFRecordingManagement', () => {
           camera.recordingService.updateCharacteristic(Characteristic.Active, true)
           writes.release()
 
-          await expect(start).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+          await assert.rejects(start, (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
         } finally {
           writes?.restore()
           await HAPStorage.storage().settled(key)
@@ -8278,31 +8392,31 @@ describe('cMAFRecordingManagement', () => {
 
         await sleep(100)
 
-        expect(paths(camera).filter(path => !path.startsWith('session_1/'))).toEqual([])
-        expect(eventsOf(enqueue).filter(event => (event as { cmafSessionID?: bigint }).cmafSessionID === 2n)).toEqual([])
+        assert.deepEqual(paths(camera).filter(path => !path.startsWith('session_1/')), [])
+        assert.deepEqual(callArguments(enqueue).filter(([event]) => 'cmafSessionID' in event && event.cmafSessionID === 2n), [])
       })
 
       it('joins a StartAndStop under a new Session ID at the next clip\'s first place to the next clip, which finalizes at its stop, opening no third', async () => {
         await using camera = await clipCamera()
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toContain('session_2/index.m3u8'))
+        await eventually(() => assert.ok(paths(camera).includes('session_2/index.m3u8')))
 
         // The stop names fragment 79's end, 320 seconds, before that fragment is served.
-        expect(await command(camera, {
+        assert.equal(await command(camera, {
           command: BufferUploadCommandType.START_AND_STOP,
           sessionID: SESSION + 1n,
           start: placeOf(camera, 75),
           stop: after(camera, 320),
           stopAction: BufferUploadStopAction.FINALIZE,
-        })).toBe(2n)
+        }), 2n)
 
         await serveLive(camera, 4)
 
-        expect((await ended(camera, 2n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(2n, 5).map(path => body(camera, path))).toEqual(camera.served.slice(75, 80))
-        expect(body(camera, 'session_2/high/index.m3u8').toString()).toBe(closing(5))
-        expect(paths(camera).filter(path => path.startsWith('session_3/'))).toEqual([])
+        assert.equal((await ended(camera, 2n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(2n, 5).map(path => body(camera, path)), camera.served.slice(75, 80))
+        assert.equal(body(camera, 'session_2/high/index.m3u8').toString(), closing(5))
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_3/')), [])
       })
 
       it('keeps no fragment in a cut clip that ends with its last segment in flight, no field of the clip or of its tracks holding one', async () => {
@@ -8315,7 +8429,7 @@ describe('cMAFRecordingManagement', () => {
         })
 
         await liveClip(camera, 75)
-        await eventually(() => expect(paths(camera)).toEqual(expect.arrayContaining(['session_1/high/segment_1075.m4s', 'session_2/high/segment_1001.m4s'])))
+        await eventually(() => assert.ok(['session_1/high/segment_1075.m4s', 'session_2/high/segment_1001.m4s'].every(path => paths(camera).includes(path))))
 
         // @ts-expect-error: private access
         const [clip] = camera.management.clips.keys()
@@ -8330,9 +8444,9 @@ describe('cMAFRecordingManagement', () => {
         // @ts-expect-error: private access
         const { pending, requested, tracks } = clip
 
-        expect(clip.state).toBe('ended')
-        expect([pending, requested]).toEqual([[], []])
-        expect([clip, ...tracks!].flatMap(holder => Object.entries(holder).filter(([, value]) => holdsFragment(value)).map(([name]) => name))).toEqual([])
+        assert.equal(clip.state, 'ended')
+        assert.deepEqual([pending, requested], [[], []])
+        assert.deepEqual([clip, ...tracks!].flatMap(holder => Object.entries(holder).filter(([, value]) => holdsFragment(value)).map(([name]) => name)), [])
       })
 
       it('hands the next clip the stop of a StartAndStop under the cut clip\'s Session ID that runs while that clip\'s open still waits on the queue, '
@@ -8368,8 +8482,8 @@ describe('cMAFRecordingManagement', () => {
           await settle()
           writes.release()
 
-          expect(await other).toBe(2n)
-          expect(await both).toBe(1n)
+          assert.equal(await other, 2n)
+          assert.equal(await both, 1n)
         } finally {
           writes?.restore()
           await HAPStorage.storage().settled(key)
@@ -8377,9 +8491,9 @@ describe('cMAFRecordingManagement', () => {
 
         await serveLive(camera, 4)
 
-        expect((await ended(camera, 3n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect(segmentsOf(3n, 5).map(path => body(camera, path))).toEqual(camera.served.slice(75, 80))
-        expect(body(camera, 'session_3/high/index.m3u8').toString()).toBe(closing(5))
+        assert.equal((await ended(camera, 3n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual(segmentsOf(3n, 5).map(path => body(camera, path)), camera.served.slice(75, 80))
+        assert.equal(body(camera, 'session_3/high/index.m3u8').toString(), closing(5))
       })
 
       it('carries a level whose run opens after a clip\'s multivariant playlist in the next clip alone, which lists it at the cut though no segment of its '
@@ -8391,8 +8505,8 @@ describe('cMAFRecordingManagement', () => {
           ]),
         })
 
-        expect(await liveClip(camera, 73)).toBe(1n)
-        await eventually(() => expect(paths(camera)).toContain('session_1/index.m3u8'))
+        assert.equal(await liveClip(camera, 73), 1n)
+        await eventually(() => assert.ok(paths(camera).includes('session_1/index.m3u8')))
 
         // The level's run opens after the fragments served, and its one fragment, which settles them, hangs from the cut clip's last.
         openLevel(camera, 2, levelTrack(1280, 720))
@@ -8401,8 +8515,8 @@ describe('cMAFRecordingManagement', () => {
         await judge(camera, 74)
         await serveLive(camera, 1)
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        await eventually(() => expect(foldersOf(paths(camera).filter(path => path.startsWith('session_2/')))).toEqual(foldersOf([
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => assert.deepEqual(foldersOf(paths(camera).filter(path => path.startsWith('session_2/'))), foldersOf([
           'session_2/index.m3u8',
           'session_2/high/index.m3u8',
           'session_2/high/high.init',
@@ -8411,8 +8525,8 @@ describe('cMAFRecordingManagement', () => {
           'session_2/high/segment_1001.m4s',
         ])))
 
-        expect(paths(camera).filter(path => path.startsWith('session_1/mid/'))).toEqual([])
-        expect(body(camera, 'session_2/index.m3u8').toString()).toContain('\nmid/index.m3u8\n')
+        assert.deepEqual(paths(camera).filter(path => path.startsWith('session_1/mid/')), [])
+        assert.ok(body(camera, 'session_2/index.m3u8').toString().includes('\nmid/index.m3u8\n'))
       })
 
       it('sends each level fragment in the clip of the served fragment it hangs from, the cut clip leaving out a level segment that would end past five '
@@ -8430,7 +8544,7 @@ describe('cMAFRecordingManagement', () => {
         levels.push(levelHalfIn(camera, 0))
         await judge(camera, 0)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+        assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
 
         for (let index = 1; index <= 75; index++) {
           serve(camera)
@@ -8438,20 +8552,20 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, index)
         }
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        await eventually(() => expect(paths(camera)).toContain('session_2/mid/segment_1001.m4s'))
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => assert.ok(paths(camera).includes('session_2/mid/segment_1001.m4s')))
 
         const sentLevel = paths(camera).filter(path => path.startsWith('session_1/mid/segment_'))
 
-        expect(segmentsOf(1n, 75).map(path => body(camera, path))).toEqual(camera.served.slice(0, 75))
-        expect(sentLevel.map(path => body(camera, path))).toEqual(levels.slice(0, 74))
-        expect(body(camera, 'session_1/mid/index.m3u8').toString()).toBe(closingOf(ClipTrack.mid, Array.from({ length: 74 }, () => ({ initialization: 1, seconds: 4 }))))
-        expect(body(camera, 'session_2/high/segment_1001.m4s')).toEqual(camera.served[75])
-        expect(body(camera, 'session_2/mid/segment_1001.m4s')).toEqual(levels[75])
+        assert.deepEqual(segmentsOf(1n, 75).map(path => body(camera, path)), camera.served.slice(0, 75))
+        assert.deepEqual(sentLevel.map(path => body(camera, path)), levels.slice(0, 74))
+        assert.equal(body(camera, 'session_1/mid/index.m3u8').toString(), closingOf(ClipTrack.mid, Array.from({ length: 74 }, () => ({ initialization: 1, seconds: 4 }))))
+        assert.deepEqual(body(camera, 'session_2/high/segment_1001.m4s'), camera.served[75])
+        assert.deepEqual(body(camera, 'session_2/mid/segment_1001.m4s'), levels[75])
       })
 
       it('lists nowhere a level\'s lost segment that would end past five minutes, the cut clip\'s level ending at the segment before', async () => {
-        const put = vi.spyOn(IngestSession.prototype, 'put')
+        const put = nodeMock.method(IngestSession.prototype, 'put')
 
         await using camera = await clipCamera({
           recorded: recordedOf([
@@ -8464,7 +8578,7 @@ describe('cMAFRecordingManagement', () => {
         levelHalfIn(camera, 0)
         await judge(camera, 0)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+        assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
 
         for (let index = 1; index <= 74; index++) {
           serve(camera)
@@ -8488,12 +8602,12 @@ describe('cMAFRecordingManagement', () => {
         serve(camera)
         await judge(camera, 75)
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect([
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.deepEqual([
           levelBytesOf(camera, 2).slice(-1).map(bytes => bytes !== undefined),
           paths(camera).filter(path => path.startsWith('session_1/mid/segment_')).length,
           body(camera, 'session_1/mid/index.m3u8').toString(),
-        ]).toEqual([
+        ], [
           [false],
           74,
           closingOf(ClipTrack.mid, Array.from({ length: 74 }, () => ({ initialization: 1, seconds: 4 }))),
@@ -8516,7 +8630,7 @@ describe('cMAFRecordingManagement', () => {
         levelHalfIn(camera, 0)
         await judge(camera, 0)
 
-        expect(await startAt(camera, placeOf(camera, 0))).toBe(1n)
+        assert.equal(await startAt(camera, placeOf(camera, 0)), 1n)
 
         for (let index = 1; index <= 75; index++) {
           serve(camera)
@@ -8524,13 +8638,13 @@ describe('cMAFRecordingManagement', () => {
           await judge(camera, index)
         }
 
-        expect((await ended(camera, 1n)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        await eventually(() => expect(paths(camera)).toContain('session_2/mid/segment_1001.m4s'))
+        assert.equal((await ended(camera, 1n)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        await eventually(() => assert.ok(paths(camera).includes('session_2/mid/segment_1001.m4s')))
 
-        expect([
+        assert.deepEqual([
           leftOutOf(events, 'clip-level-ended'),
           leftOutOf(events, 'clip-level-fragment-passed'),
-        ]).toEqual([
+        ], [
           [
             ['1', 2, 'past-bound'],
           ],
@@ -8610,14 +8724,14 @@ describe('cMAFRecordingManagement', () => {
       // @ts-expect-error: private access
       const [clip]: ClipSessionState[] = first.management.clips.keys()
 
-      await eventually(() => expect(clip.state).toBe('paused'))
+      await eventually(() => assert.equal(clip.state, 'paused'))
 
-      expect(await startAt(first, placeOf(first, 2) - nanoseconds(64))).toBe(clipID)
+      assert.equal(await startAt(first, placeOf(first, 2) - nanoseconds(64)), clipID)
 
       await stopAt(first, endOf(first, 2))
 
-      expect((await ended(first, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(first).filter(path => path.includes('/segment_')).map(path => body(first, path))).toEqual([first.served[0], first.served[2]])
+      assert.equal((await ended(first, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(first).filter(path => path.includes('/segment_')).map(path => body(first, path)), [first.served[0], first.served[2]])
     })
 
     it('reads a verdict and a Start whose own sensor\'s recording is gone as naming no fragment while the other sensor\'s runs: the verdict moves nothing '
@@ -8636,8 +8750,8 @@ describe('cMAFRecordingManagement', () => {
         start: places[1],
       }), first.connection)
 
-      expect(second.recording.latestShouldRecord).toBe(2)
-      await expect(startAt(first, places[0])).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.equal(second.recording.latestShouldRecord, 2)
+      await assert.rejects(startAt(first, places[0]), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
     })
 
     it('joins each hub session\'s second Start at its five-minute cut, 64 nanoseconds before or 700 after, to its own sensor\'s next clip', async () => {
@@ -8652,7 +8766,7 @@ describe('cMAFRecordingManagement', () => {
       ]
 
       await serveBoth([first, second], 75)
-      await eventually(() => expect(new Set(paths(first).filter(path => /^session_\d+\/index\.m3u8$/.test(path))).size).toBe(4))
+      await eventually(() => assert.equal(new Set(paths(first).filter(path => /^session_\d+\/index\.m3u8$/.test(path))).size, 4))
       await stopAt(first, placeOf(first, 75))
       await stopAt(second, placeOf(second, 75), BufferUploadStopAction.FINALIZE, SESSION + 1n)
 
@@ -8665,16 +8779,16 @@ describe('cMAFRecordingManagement', () => {
       await stopAt(first, endOf(first, 76), BufferUploadStopAction.FINALIZE, SESSION + 2n)
       await stopAt(second, endOf(second, 76), BufferUploadStopAction.FINALIZE, SESSION + 3n)
 
-      expect((await Promise.all([
+      assert.deepEqual((await Promise.all([
         ...opened,
         ...joined,
-      ].map(async clipID => await ended(first, clipID)))).map(({ type }) => type)).toEqual([
+      ].map(async clipID => await ended(first, clipID)))).map(({ type }) => type), [
         CameraBufferEventType.CMAF_SESSION_STOP,
         CameraBufferEventType.CMAF_SESSION_STOP,
         CameraBufferEventType.CMAF_SESSION_STOP,
         CameraBufferEventType.CMAF_SESSION_STOP,
       ])
-      expect(joined.map(clipID => body(first, `session_${clipID}/high/segment_1001.m4s`))).toEqual([first.served[75], second.served[75]])
+      assert.deepEqual(joined.map(clipID => body(first, `session_${clipID}/high/segment_1001.m4s`)), [first.served[75], second.served[75]])
     })
 
     it('joins a hub session\'s Start at its five-minute cut to a clip of its own sensor alone: a Start whose sensor\'s recording is gone joins no clip the '
@@ -8688,24 +8802,24 @@ describe('cMAFRecordingManagement', () => {
 
       first.recording.drop()
       await serveBoth([second], 75)
-      await eventually(() => expect(new Set(paths(second).filter(path => /^session_\d+\/index\.m3u8$/.test(path))).size).toBe(2))
+      await eventually(() => assert.equal(new Set(paths(second).filter(path => /^session_\d+\/index\.m3u8$/.test(path))).size, 2))
       await stopAt(second, placeOf(second, 75))
 
       // The first sensor's time at the instant of the second's cut, which the first's recording would have stamped had it run on.
       const cut = placeOf(second, 75) - second.recording.offset
 
-      await expect(startAt(first, cut - nanoseconds(64), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      await assert.rejects(startAt(first, cut - nanoseconds(64), SESSION + 1n), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
 
       const joined = await startAt(second, placeOf(second, 75) + nanoseconds(700), SESSION + 2n)
 
       await serveBoth([second], 1)
       await stopAt(second, endOf(second, 76), BufferUploadStopAction.FINALIZE, SESSION + 2n)
 
-      expect((await Promise.all([opened, joined].map(async clipID => await ended(second, clipID)))).map(({ type }) => type)).toEqual([
+      assert.deepEqual((await Promise.all([opened, joined].map(async clipID => await ended(second, clipID)))).map(({ type }) => type), [
         CameraBufferEventType.CMAF_SESSION_STOP,
         CameraBufferEventType.CMAF_SESSION_STOP,
       ])
-      expect(body(second, `session_${joined}/high/segment_1001.m4s`)).toEqual(second.served[75])
+      assert.deepEqual(body(second, `session_${joined}/high/segment_1001.m4s`), second.served[75])
     })
   })
 
@@ -8935,11 +9049,13 @@ describe('cMAFRecordingManagement', () => {
         url: mock.url,
       }, connection)
 
-      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const begin = nodeMock.method(feedOf(camera), 'begin')
       const client = await pull(camera, tier, sound)
-      const recording = begin.mock.results[0].value as ServedRecording
+      const recording = begin.mock.calls[0].result!
 
-      await eventually(() => expect(recording.run).toBeDefined())
+      // The mock comes off once the recording is read from it, because a row that reads a later one puts its own on the same method.
+      begin.mock.restore()
+      await eventually(() => assert.notEqual(recording.run, undefined))
 
       return {
         accessory,
@@ -8966,7 +9082,7 @@ describe('cMAFRecordingManagement', () => {
 
       frames(clip.tier(), clip.written, closing + 1, { sound: clip.sound })
       clip.written = closing + 1
-      await eventually(() => expect(clip.recording.length).toBe(served + count))
+      await eventually(() => assert.equal(clip.recording.length, served + count))
     }
 
     // Each media packet the hub received over the data stream, its chunks joined in order, which is a fragment's bytes as served.
@@ -8990,16 +9106,16 @@ describe('cMAFRecordingManagement', () => {
     it('builds its services under their keys at the end of the block, and adopts them at a restore, building one the saved map lacks', () => {
       const map = wiredCamera().camera.constructServices()
 
-      expect(prefixedKeys(map).slice(-3)).toEqual([KEYS.buffer, KEYS.key, KEYS.certificate])
-      expect(map[KEYS.buffer]!.UUID).toBe(Service.CameraBufferManagement.UUID)
-      expect(map[KEYS.key]!.UUID).toBe(Service.CameraKeyManagement.UUID)
-      expect(map[KEYS.certificate]!.UUID).toBe(Service.CameraClientCertificateManagement.UUID)
+      assert.deepEqual(prefixedKeys(map).slice(-3), [KEYS.buffer, KEYS.key, KEYS.certificate])
+      assert.equal(map[KEYS.buffer]!.UUID, Service.CameraBufferManagement.UUID)
+      assert.equal(map[KEYS.key]!.UUID, Service.CameraKeyManagement.UUID)
+      assert.equal(map[KEYS.certificate]!.UUID, Service.CameraClientCertificateManagement.UUID)
 
       const saved = savedMapOf(wiredCamera().camera)
       const adopting = wiredCamera().camera
 
-      expect(adopting.initWithServices(saved)).toBeUndefined()
-      expect(managementOf(adopting).services).toEqual({ buffer: saved[KEYS.buffer], certificate: saved[KEYS.certificate], key: saved[KEYS.key] })
+      assert.equal(adopting.initWithServices(saved), undefined)
+      assert.deepEqual(managementOf(adopting).services, { buffer: saved[KEYS.buffer], certificate: saved[KEYS.certificate], key: saved[KEYS.key] })
 
       const lacking = savedMapOf(wiredCamera().camera)
 
@@ -9007,20 +9123,20 @@ describe('cMAFRecordingManagement', () => {
 
       const restored = wiredCamera().camera.initWithServices(lacking)!
 
-      expect(prefixedKeys(restored).slice(-3)).toEqual([KEYS.buffer, KEYS.key, KEYS.certificate])
-      expect(restored[KEYS.key]!.UUID).toBe(Service.CameraKeyManagement.UUID)
+      assert.deepEqual(prefixedKeys(restored).slice(-3), [KEYS.buffer, KEYS.key, KEYS.certificate])
+      assert.equal(restored[KEYS.key]!.UUID, Service.CameraKeyManagement.UUID)
     })
 
     it('makes its management with the longest segment the camera\'s recording can cut as each clip\'s target duration, the camera buffer\'s longest reach '
       + 'at its prebuffer in whole seconds rounded up', () => {
       // A camera on demand, its settled prebuffer 0, first.
-      expect([undefined, 2400, 5000, 30000].map((prebuffer) => {
+      assert.deepEqual([undefined, 2400, 5000, 30000].map((prebuffer) => {
         const { camera } = wiredCamera(prebuffer)
 
         camera.constructServices()
 
         return targetDurationOf(camera)
-      })).toEqual([10, 13, 15, 40])
+      }), [10, 13, 15, 40])
     })
 
     it('makes its management\'s target duration from the camera\'s prebuffer where it records a tier on demand beside a buffered one, and 10 seconds '
@@ -9040,11 +9156,11 @@ describe('cMAFRecordingManagement', () => {
         return targetDurationOf(camera)
       }
 
-      expect([
+      assert.deepEqual([
         targetOf([2]),
         targetOf([1]),
         targetOf([1, 2]),
-      ]).toEqual([15, 15, 10])
+      ], [15, 15, 10])
     })
 
     it('writes the producer reference time box into a capability camera\'s recording and serves it to the feed, and a legacy camera\'s goes out as yielded', async () => {
@@ -9054,16 +9170,16 @@ describe('cMAFRecordingManagement', () => {
       camera.configureServices()
       handPublishedContext(camera)
 
-      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const begin = nodeMock.method(feedOf(camera), 'begin')
       const client = await pull(camera, tier)
 
       frames(tier(), 1, SEGMENT_FRAMES + 1, { sound: false })
-      await eventually(() => expect(client.events(Protocols.DATA_SEND, Topics.DATA)).toHaveLength(2))
+      await eventually(() => assert.equal(client.events(Protocols.DATA_SEND, Topics.DATA).length, 2))
 
       const segment = client.events(Protocols.DATA_SEND, Topics.DATA)[1].packets[0].data as Buffer
 
-      expect(segment.subarray(4, 8).toString('latin1')).toBe('prft')
-      expect((begin.mock.results[0].value as ServedRecording).length).toBe(1)
+      assert.equal(segment.subarray(4, 8).toString('latin1'), 'prft')
+      assert.equal((begin.mock.calls[0].result as ServedRecording).length, 1)
       client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.NORMAL, streamId: 1 })
 
       const [initialization, fragment] = skeletonPackets()
@@ -9076,10 +9192,10 @@ describe('cMAFRecordingManagement', () => {
       const legacyClient = await pull(legacy)
 
       delegate.push({ data: initialization, isLast: false }, { data: fragment, isLast: false })
-      await eventually(() => expect(legacyClient.events(Protocols.DATA_SEND, Topics.DATA)).toHaveLength(2))
+      await eventually(() => assert.equal(legacyClient.events(Protocols.DATA_SEND, Topics.DATA).length, 2))
 
-      expect(legacyClient.events(Protocols.DATA_SEND, Topics.DATA)[1].packets[0].data).toEqual(fragment)
-      expect(feedOf(legacy)).toBeUndefined()
+      assert.deepEqual(legacyClient.events(Protocols.DATA_SEND, Topics.DATA)[1].packets[0].data, fragment)
+      assert.equal(feedOf(legacy), undefined)
       legacyClient.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.NORMAL, streamId: 1 })
     })
 
@@ -9092,18 +9208,18 @@ describe('cMAFRecordingManagement', () => {
 
       await publishedWith(camera)
 
-      expect(decodeCameraKeyID(await read(managementOf(camera), Characteristic.CameraKeyID, connection)).keyID).toBe(CAMERA_KEY.keyNumber)
+      assert.equal(decodeCameraKeyID(await read(managementOf(camera), Characteristic.CameraKeyID, connection)).keyID, CAMERA_KEY.keyNumber)
 
       RecordingProvisioning.save(USERNAME, ACCESSORY_UUID, {
         cameraKey: { ...CAMERA_KEY, keyNumber: 9n },
       })
       camera.handleFactoryReset()
 
-      expect(decodeCameraKeyID(await read(managementOf(camera), Characteristic.CameraKeyID, connection)).keyID).toBe(9n)
+      assert.equal(decodeCameraKeyID(await read(managementOf(camera), Characteristic.CameraKeyID, connection)).keyID, 9n)
     })
 
     it('reports a Buffer Event Sequence Number listener\'s throw at the camera\'s first context as its warning, and saves the event mark', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = nodeMock.method(console, 'error', () => undefined)
       const { camera } = wiredCamera()
       const accessory = new Accessory('Camera', ACCESSORY_UUID)
       const warnings: string[] = []
@@ -9121,13 +9237,13 @@ describe('cMAFRecordingManagement', () => {
         username: USERNAME,
       })
 
-      expect(error.mock.calls.filter(([text]) => String(text).includes('A controller failed to take its accessory\'s context'))).toEqual([])
-      expect(warnings).toEqual([LISTENER_FAILURE])
-      expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)?.sequenceMark).toBe(0n)
+      assert.deepEqual(callArguments(error).filter(([text]) => String(text).includes('A controller failed to take its accessory\'s context')), [])
+      assert.deepEqual(warnings, [LISTENER_FAILURE])
+      assert.equal(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)?.sequenceMark, 0n)
     })
 
     it('writes the marks alone at an unpairing whose motion zones reset raises a motion edge that takes the counter across the half step', async () => {
-      vi.spyOn(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair').mockImplementation(() => undefined)
+      nodeMock.method(EventedHTTPServer, 'destroyExistingConnectionsAfterUnpair', () => undefined)
 
       const hub = 'AB:CD:EF:00:11:23'
       const zones = motionZonesFunction()
@@ -9150,7 +9266,7 @@ describe('cMAFRecordingManagement', () => {
       }
 
       // The zones function raises Motion Detected inside its reset call, which the controller's reset makes before the HKSV3 recording management's.
-      zones.mockImplementation(async (_zones, reason) => {
+      zones.mock.mockImplementation(async (_zones, reason) => {
         if (reason === 'reset') {
           motionDetected.updateValue(motionDetected.value !== true)
         }
@@ -9161,12 +9277,13 @@ describe('cMAFRecordingManagement', () => {
       // the unpairing runs its resets once the accessory's pairing record is on disk
       await HAPStorage.storage().idle()
 
-      expect(zones).toHaveBeenCalledWith(expect.anything(), 'reset', expect.any(AbortSignal))
-      expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toStrictEqual({ sequenceMark: SKIP_AHEAD / 2n })
+      assert.ok(callArguments(zones).some(([given, reason, signal, ...rest]) => given !== undefined && given !== null && reason === 'reset'
+        && signal instanceof AbortSignal && rest.length === 0))
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID), { sequenceMark: SKIP_AHEAD / 2n })
     })
 
     it('ends its clip and drops it at a removal mid-clip, the record kept, and builds it again at the next configure, which loads the record', async () => {
-      const open = vi.spyOn(IngestSession, 'open')
+      const open = nodeMock.method(IngestSession, 'open')
 
       await using clip = await wiredClip({
         answer: answers({
@@ -9179,7 +9296,7 @@ describe('cMAFRecordingManagement', () => {
       await stream(clip)
       await judge(clip, 0)
       await startAt(clip, placeOf(clip, 0))
-      await eventually(() => expect(paths(clip)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(clip).includes('session_1/high/segment_1001.m4s')))
 
       const entry = RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)
       const feed = feedOf(clip.camera)
@@ -9187,23 +9304,23 @@ describe('cMAFRecordingManagement', () => {
 
       clip.accessory.removeController(clip.camera)
 
-      const sessions = await Promise.all(open.mock.results.map(async ({ value }) => await (value as Promise<IngestSession>)))
+      const sessions = await Promise.all(open.mock.calls.map(async ({ result }) => await result!))
 
       // @ts-expect-error: private access
-      await eventually(() => expect(sessions.every(session => session.session.destroyed)).toBe(true))
+      await eventually(() => assert.equal(sessions.every(session => session.session.destroyed), true))
       // @ts-expect-error: private access
-      expect(clip.recording.readers.size).toBe(0)
-      expect(feed.fragmentAt(place, 'start')).toBeUndefined()
-      await expect(queried(clip.management, clip.connection)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toEqual(entry)
+      assert.equal(clip.recording.readers.size, 0)
+      assert.equal(feed.fragmentAt(place, 'start'), undefined)
+      await assert.rejects(queried(clip.management, clip.connection), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.deepEqual(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID), entry)
 
       clip.accessory.configureController(clip.camera)
 
       const rebuilt = managementOf(clip.camera)
 
-      expect(rebuilt).not.toBe(clip.management)
-      expect(rebuilt.services.buffer).not.toBe(clip.management.services.buffer)
-      expect(await read(rebuilt, Characteristic.CameraRecordingPublishingPoint, clip.connection)).not.toBe('')
+      assert.notEqual(rebuilt, clip.management)
+      assert.notEqual(rebuilt.services.buffer, clip.management.services.buffer)
+      assert.notEqual(await read(rebuilt, Characteristic.CameraRecordingPublishingPoint, clip.connection), '')
     })
 
     it('ends its clip as canceled once its accessory\'s unpublish takes the camera out of service, and refuses a Start while it is out', async () => {
@@ -9214,15 +9331,15 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(clip, placeOf(clip, 0))
 
-      await eventually(() => expect(paths(clip)).toContain('session_1/index.m3u8'))
+      await eventually(() => assert.ok(paths(clip).includes('session_1/index.m3u8')))
 
       const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
 
       await clip.accessory.unpublish()
 
-      expect(await ended(clip, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
-      await expect(startAt(clip, placeOf(clip, 0), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(lines.filter(line => line.startsWith('Buffer Upload Command refuses a Start'))).toEqual([
+      assert.partialDeepStrictEqual(await ended(clip, clipID), { cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
+      await assert.rejects(startAt(clip, placeOf(clip, 0), SESSION + 1n), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.deepEqual(lines.filter(line => line.startsWith('Buffer Upload Command refuses a Start')), [
         'Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.',
       ])
     })
@@ -9238,12 +9355,12 @@ describe('cMAFRecordingManagement', () => {
 
       const connection = buildEmitterConnection()
       const management = managementOf(camera)
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = nodeMock.method(console, 'warn', () => undefined)
       const lines = captureDebug('HAP-NodeJS:Camera:CMAFRecording')
 
-      await expect(startAt({ connection, management }, 0n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(warn).not.toHaveBeenCalled()
-      expect(lines).toEqual(['Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.'])
+      await assert.rejects(startAt({ connection, management }, 0n), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.equal(warn.mock.callCount(), 0)
+      assert.deepEqual(lines, ['Buffer Upload Command refuses a Start while recording is disallowed or the accessory is unpublished.'])
     })
 
     it('ends its clip as canceled once the camera is manually disabled, and refuses a Start while it is', async () => {
@@ -9254,15 +9371,15 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(clip, placeOf(clip, 0))
 
-      await eventually(() => expect(paths(clip)).toContain('session_1/index.m3u8'))
+      await eventually(() => assert.ok(paths(clip).includes('session_1/index.m3u8')))
 
       // Manually Disabled as the Camera Capabilities service projects it.
       clip.accessory.services.find(service => service.UUID === Service.CameraCapabilities.UUID)!
         .getCharacteristic(Characteristic.ManuallyDisabled)
         .updateValue(1)
 
-      expect(await ended(clip, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
-      await expect(startAt(clip, placeOf(clip, 0), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.partialDeepStrictEqual(await ended(clip, clipID), { cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
+      await assert.rejects(startAt(clip, placeOf(clip, 0), SESSION + 1n), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
     })
 
     describe('a source stated away', () => {
@@ -9282,7 +9399,7 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(clip, placeOf(clip, 0))
 
-        await eventually(() => expect(paths(clip)).toContain(`session_${clipID}/index.m3u8`))
+        await eventually(() => assert.ok(paths(clip).includes(`session_${clipID}/index.m3u8`)))
         clip.camera.updateSourceState('away')
 
         return clipID
@@ -9290,42 +9407,42 @@ describe('cMAFRecordingManagement', () => {
 
       // The hub acknowledges the recording's end of stream, which closes the recording its stream served.
       async function acknowledged(clip: WiredClip): Promise<void> {
-        await eventually(() => expect(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream).toBe(true))
+        await eventually(() => assert.equal(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream, true))
         clip.client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
-        await eventually(() => expect(clip.recording.closed).toBe(true))
+        await eventually(() => assert.equal(clip.recording.closed, true))
       }
 
-      it.each([
+      for (const { state, available } of [
         { available: false, state: 'away' },
         { available: true, state: 'available again before the hub\'s Stop' },
-      ])('finishes a clip uploading as the source is stated away, the source $state, at the hub\'s Stop with Session Stop and its closing playlist', async ({
-        available,
-      }) => {
-        await using clip = await wiredClip()
+      ]) {
+        it(`finishes a clip uploading as the source is stated away, the source ${state}, at the hub's Stop with Session Stop and its closing playlist`, async () => {
+          await using clip = await wiredClip()
 
-        const clipID = await uploadingAway(clip)
+          const clipID = await uploadingAway(clip)
 
-        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
+          assert.ok(!(await clipEvents(clip, clipID)).map(({ type }) => type).includes(CameraBufferEventType.CMAF_ERROR))
 
-        await acknowledged(clip)
+          await acknowledged(clip)
 
-        if (available) {
-          clip.camera.updateSourceState('available')
-        }
+          if (available) {
+            clip.camera.updateSourceState('available')
+          }
 
-        // The Stop names the end of the last fragment served before the statement, never a moment past the recording's last.
-        await stopAt(clip, endOf(clip, SERVED - 1))
+          // The Stop names the end of the last fragment served before the statement, never a moment past the recording's last.
+          await stopAt(clip, endOf(clip, SERVED - 1))
 
-        expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
-        expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(clipID, SERVED))
-        expect(body(clip, `session_${clipID}/high/index.m3u8`).toString()).toBe(closingMediaPlaylist({
-          keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
-          segments: Array.from({ length: SERVED }, () => ({ initialization: 1, seconds: 4 })),
-          targetDuration: WIRED_TARGET_DURATION,
-          track: ClipTrack.high,
-        }))
-      })
+          assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+          assert.ok(!(await clipEvents(clip, clipID)).map(({ type }) => type).includes(CameraBufferEventType.CMAF_ERROR))
+          assert.deepEqual(paths(clip).filter(path => path.includes('/segment_')), segmentsOf(clipID, SERVED))
+          assert.equal(body(clip, `session_${clipID}/high/index.m3u8`).toString(), closingMediaPlaylist({
+            keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
+            segments: Array.from({ length: SERVED }, () => ({ initialization: 1, seconds: 4 })),
+            targetDuration: WIRED_TARGET_DURATION,
+            track: ClipTrack.high,
+          }))
+        })
+      }
 
       it('uploads the segment its recorder closes as the source is stated away as its last, once the hub judges it, and finalizes at the hub\'s Stop with '
         + 'every segment its recording served', async () => {
@@ -9336,36 +9453,44 @@ describe('cMAFRecordingManagement', () => {
         await acknowledged(clip)
 
         // The recording serves the segment in progress the recorder closed at the statement, after those served before it.
-        expect(clip.recording.length).toBe(SERVED + 1)
+        assert.equal(clip.recording.length, SERVED + 1)
 
         await judge(clip, SERVED)
         await stopAt(clip, endOf(clip, SERVED))
 
-        expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
-        expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(clipID, SERVED + 1))
+        assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.ok(!(await clipEvents(clip, clipID)).map(({ type }) => type).includes(CameraBufferEventType.CMAF_ERROR))
+        assert.deepEqual(paths(clip).filter(path => path.includes('/segment_')), segmentsOf(clipID, SERVED + 1))
       })
 
       it('ends a clip uploading as the source is stated away with CMAF Error CANCELED once recording is switched off, sending nothing more', async () => {
         await using clip = await wiredClip()
         // Each object the clip puts and each event it queues, in the order of the calls: a request the mock reads only after the end still counts as one
         // the clip wrote before it.
-        const put = vi.spyOn(IngestSession.prototype, 'put')
-        const enqueue = vi.spyOn(clip.management, 'enqueue')
+        const calls: (CameraBufferEventType | string)[] = []
+        const put = IngestSession.prototype.put
+
+        nodeMock.method(IngestSession.prototype, 'put', async function (this: IngestSession, ...object: Parameters<IngestSession['put']>): Promise<IngestObject> {
+          calls.push(object[0])
+
+          return await put.apply(this, object)
+        })
+        mockEnqueue(clip.management, ({ type }) => calls.push(type))
+
         const clipID = await uploadingAway(clip)
 
         clip.camera.recordingManagement!.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.INACTIVE)
 
-        expect(await ended(clip, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
+        assert.partialDeepStrictEqual(await ended(clip, clipID), { cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
 
         await sleep(100)
 
-        const end = enqueue.mock.invocationCallOrder[enqueue.mock.calls.findIndex(([event]) => event.type === CameraBufferEventType.CMAF_ERROR)]
-        const written = put.mock.calls.filter((_, index) => put.mock.invocationCallOrder[index] < end).map(([path]) => path)
+        const end = calls.indexOf(CameraBufferEventType.CMAF_ERROR)
+        const written = calls.filter((call, index): call is string => (index < end) && (typeof call === 'string'))
 
         // Every request the mock read is one the clip put before its end, each put read once at most.
         for (const path of paths(clip)) {
-          expect(written).toContain(path)
+          assert.ok(written.includes(path))
           written.splice(written.indexOf(path), 1)
         }
       })
@@ -9377,32 +9502,31 @@ describe('cMAFRecordingManagement', () => {
 
         await clip.accessory.unpublish()
 
-        expect(await ended(clip, clipID)).toMatchObject({ cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
-        await expect(startAt(clip, placeOf(clip, 0), SESSION + 1n)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+        assert.partialDeepStrictEqual(await ended(clip, clipID), { cmafError: CMAFError.CANCELED, type: CameraBufferEventType.CMAF_ERROR })
+        await assert.rejects(startAt(clip, placeOf(clip, 0), SESSION + 1n), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       })
 
-      it.each([
+      for (const { end } of [
         { end: 'its management\'s factory reset' },
         { end: 'the controller\'s removal' },
-      ])('ends a clip uploading as the source is stated away with CMAF Error CANCELED at $end', async ({ end }) => {
-        await using clip = await wiredClip()
-        // The event each ended clip queues, read as it is queued, since a reset acknowledges the queue it empties and a removal drops the management.
-        const enqueue = vi.spyOn(clip.management, 'enqueue')
-        const clipID = await uploadingAway(clip)
+      ]) {
+        it(`ends a clip uploading as the source is stated away with CMAF Error CANCELED at ${end}`, async () => {
+          await using clip = await wiredClip()
+          // The event each ended clip queues, read as it is queued, since a reset acknowledges the queue it empties and a removal drops the management.
+          const enqueue = mockEnqueue(clip.management)
+          const clipID = await uploadingAway(clip)
 
-        // The management's own reset, which the controller's runs before it turns recording off: the clip ends by the reset's path alone.
-        if (end === 'its management\'s factory reset') {
-          clip.management.handleFactoryReset()
-        } else {
-          clip.accessory.removeController(clip.camera)
-        }
+          // The management's own reset, which the controller's runs before it turns recording off: the clip ends by the reset's path alone.
+          if (end === 'its management\'s factory reset') {
+            clip.management.handleFactoryReset()
+          } else {
+            clip.accessory.removeController(clip.camera)
+          }
 
-        expect(enqueue.mock.calls.map(([event]) => event)).toContainEqual(expect.objectContaining({
-          cmafError: CMAFError.CANCELED,
-          cmafSessionID: clipID,
-          type: CameraBufferEventType.CMAF_ERROR,
-        }))
-      })
+          assert.ok(callArguments(enqueue).some(([event]) => (event.type === CameraBufferEventType.CMAF_ERROR) && (event.cmafError === CMAFError.CANCELED)
+            && (event.cmafSessionID === clipID)))
+        })
+      }
 
       it('opens a clip at a Start for a fragment served before the statement while the source is away', async () => {
         await using clip = await wiredClip()
@@ -9413,7 +9537,7 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(clip, placeOf(clip, 0))
 
-        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).toEqual([CameraBufferEventType.CMAF_SESSION_START])
+        assert.deepEqual((await clipEvents(clip, clipID)).map(({ type }) => type), [CameraBufferEventType.CMAF_SESSION_START])
       })
 
       it('resumes a clip paused before the source is stated away at a Start under its Session ID, answering its own Clip ID and finishing at the hub\'s '
@@ -9426,17 +9550,17 @@ describe('cMAFRecordingManagement', () => {
 
         const clipID = await startAt(clip, placeOf(clip, 0))
 
-        expect(await stopAt(clip, endOf(clip, 0), BufferUploadStopAction.PAUSE)).toBe(clipID)
-        await eventually(() => expect(paths(clip)).toContain(`session_${clipID}/high/segment_1001.m4s`))
+        assert.equal(await stopAt(clip, endOf(clip, 0), BufferUploadStopAction.PAUSE), clipID)
+        await eventually(() => assert.ok(paths(clip).includes(`session_${clipID}/high/segment_1001.m4s`)))
         clip.camera.updateSourceState('away')
 
-        expect(await startAt(clip, placeOf(clip, 1))).toBe(clipID)
-        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
+        assert.equal(await startAt(clip, placeOf(clip, 1)), clipID)
+        assert.ok(!(await clipEvents(clip, clipID)).map(({ type }) => type).includes(CameraBufferEventType.CMAF_ERROR))
 
-        await eventually(() => expect(paths(clip)).toContain(`session_${clipID}/high/segment_1002.m4s`))
+        await eventually(() => assert.ok(paths(clip).includes(`session_${clipID}/high/segment_1002.m4s`)))
         await stopAt(clip, endOf(clip, 1))
 
-        expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
       })
     })
 
@@ -9445,7 +9569,7 @@ describe('cMAFRecordingManagement', () => {
 
       await publishedWith(camera)
 
-      const attribution = vi.spyOn(MotionAttribution.prototype, 'motionChanged')
+      const attribution = nodeMock.method(MotionAttribution.prototype, 'motionChanged')
       const management = managementOf(camera)
       const motionDetected = camera.motionService!.getCharacteristic(Characteristic.MotionDetected)
       const connection = buildEmitterConnection()
@@ -9454,11 +9578,8 @@ describe('cMAFRecordingManagement', () => {
       motionDetected.updateValue(true)
       motionDetected.updateValue(false)
 
-      expect((await queried(management, connection)).filter(({ type }) => type === CameraBufferEventType.MOTION)).toEqual([
-        expect.objectContaining({ active: true }),
-        expect.objectContaining({ active: false }),
-      ])
-      expect(attribution.mock.calls).toEqual([
+      assert.deepEqual((await queried(management, connection)).filter(event => event.type === CameraBufferEventType.MOTION).map(({ active }) => active), [true, false])
+      assert.deepEqual(callArguments(attribution), [
         [true],
         [false],
       ])
@@ -9483,21 +9604,21 @@ describe('cMAFRecordingManagement', () => {
 
         // The plugin's signal ends the recording, the segment in progress the recorder closes as it stands sent as its last fragment.
         event.abort()
-        await eventually(() => expect(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream).toBe(true))
+        await eventually(() => assert.equal(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream, true))
         clip.client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
-        await eventually(() => expect(clip.recording.closed).toBe(true))
+        await eventually(() => assert.equal(clip.recording.closed, true))
         await stopAt(clip, BigInt.asUintN(64, placeOf(clip, segments - 1) + (60n << 32n)))
 
-        expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-        expect((await clipEvents(clip, clipID)).map(({ type }) => type)).not.toContain(CameraBufferEventType.CMAF_ERROR)
-        expect(clip.recording.length).toBe(segments + 1)
+        assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.ok(!(await clipEvents(clip, clipID)).map(({ type }) => type).includes(CameraBufferEventType.CMAF_ERROR))
+        assert.equal(clip.recording.length, segments + 1)
         // @ts-expect-error: private access
-        expect(clip.recording.unusable).toBe(false)
-        expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(clipID, segments + 1))
+        assert.equal(clip.recording.unusable, false)
+        assert.deepEqual(paths(clip).filter(path => path.includes('/segment_')), segmentsOf(clipID, segments + 1))
       })
 
     it('uploads a clip from a recording its recorder serves from the recorded tier\'s stream, end to end, with nothing selected', async () => {
-      const updateRecordingConfiguration = vi.spyOn(BufferRecorder.prototype, 'updateRecordingConfiguration')
+      const updateRecordingConfiguration = nodeMock.method(BufferRecorder.prototype, 'updateRecordingConfiguration')
 
       await using clip = await wiredClip()
 
@@ -9512,42 +9633,41 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(clip, endOf(clip, 1))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(segmentsOf(clipID, 2))
-      expect(segmentsOf(clipID, 2).map(path => body(clip, path))).toEqual(served)
-      expect(body(clip, `session_${clipID}/high/high.init`)).toEqual(clip.recording.run?.initialization)
-      expect(clip.camera.recordingManagement!.recordingManagementService.testCharacteristic(Characteristic.SelectedCameraRecordingConfiguration)).toBe(false)
-      expect(updateRecordingConfiguration).not.toHaveBeenCalled()
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(clip).filter(path => path.includes('/segment_')), segmentsOf(clipID, 2))
+      assert.deepEqual(segmentsOf(clipID, 2).map(path => body(clip, path)), served)
+      assert.deepEqual(body(clip, `session_${clipID}/high/high.init`), clip.recording.run?.initialization)
+      assert.equal(clip.camera.recordingManagement!.recordingManagementService.testCharacteristic(Characteristic.SelectedCameraRecordingConfiguration), false)
+      assert.equal(updateRecordingConfiguration.mock.callCount(), 0)
     })
 
-    it.each([
+    for (const [sensors, sensorUUID] of [
       ['first', FIRST_VIDEO_SENSOR.uuid],
       ['second', SECOND_VIDEO_SENSOR.uuid],
-    ] as const)('names the recorded sensor, the %s of two, on the line after the date line of each clip\'s multivariant playlist, its UUID in capitals', async (
-      sensors,
-      sensorUUID,
-    ) => {
-      await using clip = await wiredClip({}, { sensors })
+    ] as const) {
+      it(`names the recorded sensor, the ${sensors} of two, on the line after the date line of each clip's multivariant playlist, its UUID in capitals`, async () => {
+        await using clip = await wiredClip({}, { sensors })
 
-      await stream(clip)
-      await judge(clip, 0)
+        await stream(clip)
+        await judge(clip, 0)
 
-      const clipID = await startAt(clip, placeOf(clip, 0))
+        const clipID = await startAt(clip, placeOf(clip, 0))
 
-      await stopAt(clip, endOf(clip, 0))
+        await stopAt(clip, endOf(clip, 0))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+        assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
-      // The camera holds each sensor's UUID in lowercase, which the line states in capitals.
-      const lines = body(clip, `session_${clipID}/index.m3u8`).toString().split('\n')
-      const date = lines.findIndex(line => line.startsWith('#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",'))
+        // The camera holds each sensor's UUID in lowercase, which the line states in capitals.
+        const lines = body(clip, `session_${clipID}/index.m3u8`).toString().split('\n')
+        const date = lines.findIndex(line => line.startsWith('#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",'))
 
-      expect(lines.slice(date + 1, date + 4)).toEqual([
-        `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${sensorUUID.toUpperCase()}"`,
-        '',
-        expect.stringMatching(/^#EXT-X-STREAM-INF:/),
-      ])
-    })
+        assert.deepEqual(lines.slice(date + 1, date + 3), [
+          `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${sensorUUID.toUpperCase()}"`,
+          '',
+        ])
+        assert.match(lines[date + 3], /^#EXT-X-STREAM-INF:/)
+      })
+    }
 
     /* A published camera that records both its sensors, the first's High tier 1 and the second's Medium tier 2 and Low tier 3, every other tier viewed
      * alone and each recorded tier kept running on demand, its HKSV3 management provisioned against a mock publishing point, with a recording of each
@@ -9585,7 +9705,7 @@ describe('cMAFRecordingManagement', () => {
         url: mock.url,
       }, connection)
 
-      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const begin = nodeMock.method(feedOf(camera), 'begin')
       const { dataStreamManagement, recordingManagementService } = camera.recordingManagement!
       // Every recorded tier's stream states its picture's decode time zero at one synthetic wall clock, which lines both sensors' keyframes up.
       const clock = ntpTime(Date.parse('2026-12-01T00:00:00.000Z'))
@@ -9619,7 +9739,7 @@ describe('cMAFRecordingManagement', () => {
         frames(stream, 0, 2 * SEGMENT_FRAMES + 1, { clock })
       }
 
-      const recordings = begin.mock.results.map(({ value }) => value as ServedRecording)
+      const recordings = begin.mock.calls.map(({ result }) => result!)
       const clips = new Map(recordings.map(recording => [
         recording.sensorUUID,
         {
@@ -9630,13 +9750,13 @@ describe('cMAFRecordingManagement', () => {
         },
       ]))
 
-      await eventually(() => expect(recordings.map(({ length }) => length)).toEqual([2, 2]))
-      await eventually(() => expect(clips.get(SECOND_VIDEO_SENSOR.uuid.toLowerCase())!.recording.levels.get(3)?.at(-1)?.fragments).toHaveLength(2))
+      await eventually(() => assert.deepEqual(recordings.map(({ length }) => length), [2, 2]))
+      await eventually(() => assert.equal(clips.get(SECOND_VIDEO_SENSOR.uuid.toLowerCase())!.recording.levels.get(3)?.at(-1)?.fragments.length, 2))
 
       return { camera, clips, mock }
     }
 
-    it.each([
+    for (const [which, sensors] of [
       [
         'first',
         [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR],
@@ -9645,58 +9765,66 @@ describe('cMAFRecordingManagement', () => {
         'second',
         [SECOND_VIDEO_SENSOR, FIRST_VIDEO_SENSOR],
       ],
-    ])('uploads a clip of each sensor of a camera that records two, its %s sensor opened and started first, each Start 64 nanoseconds before or 700 after '
-      + 'its recording\'s first stamp, each clip of its own sensor\'s tiers, bit rates and name', async (_name, sensors) => {
-      const order = sensors.map(({ uuid: sensorUUID }) => sensorUUID.toLowerCase())
-      const { clips, mock } = await twoSensorClips(order)
-      const clipIDs = new Map<string, bigint>()
-      // A span of NTP units of the nanoseconds given, rounded down.
-      const nanoseconds = (count: number): bigint => (BigInt(count) << 32n) / 1000000000n
+    ] as const) {
+      it(`uploads a clip of each sensor of a camera that records two, its ${which} sensor opened and started first, each Start 64 nanoseconds before or 700 after `
+        + 'its recording\'s first stamp, each clip of its own sensor\'s tiers, bit rates and name', async () => {
+        const order = sensors.map(({ uuid: sensorUUID }) => sensorUUID.toLowerCase())
+        const { clips, mock } = await twoSensorClips(order)
+        const clipIDs = new Map<string, bigint>()
+        // A span of NTP units of the nanoseconds given, rounded down.
+        const nanoseconds = (count: number): bigint => (BigInt(count) << 32n) / 1000000000n
 
-      await using _ = mock
+        await using _ = mock
 
-      for (const [index, sensorUUID] of order.entries()) {
-        const clip = clips.get(sensorUUID)!
-        const stray = (index === 0)
-          ? -nanoseconds(64)
-          : nanoseconds(700)
+        for (const [index, sensorUUID] of order.entries()) {
+          const clip = clips.get(sensorUUID)!
+          const stray = (index === 0)
+            ? -nanoseconds(64)
+            : nanoseconds(700)
 
-        await judge(clip, 0)
-        clipIDs.set(sensorUUID, await startAt(clip, BigInt.asUintN(64, placeOf(clip, 0) + stray), SESSION + BigInt(index)))
-      }
+          await judge(clip, 0)
+          clipIDs.set(sensorUUID, await startAt(clip, BigInt.asUintN(64, placeOf(clip, 0) + stray), SESSION + BigInt(index)))
+        }
 
-      for (const [index, sensorUUID] of order.entries()) {
-        const clip = clips.get(sensorUUID)!
+        for (const [index, sensorUUID] of order.entries()) {
+          const clip = clips.get(sensorUUID)!
 
-        await judge(clip, 1)
-        await stopAt(clip, endOf(clip, 1), BufferUploadStopAction.FINALIZE, SESSION + BigInt(index))
-      }
+          await judge(clip, 1)
+          await stopAt(clip, endOf(clip, 1), BufferUploadStopAction.FINALIZE, SESSION + BigInt(index))
+        }
 
-      const [first, second] = [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR].map(({ uuid: sensorUUID }) => sensorUUID.toLowerCase())
-      const linesOf = (sensorUUID: string): string[] => body(clips.get(sensorUUID)!, `session_${clipIDs.get(sensorUUID)}/index.m3u8`).toString().split('\n')
+        const [first, second] = [FIRST_VIDEO_SENSOR, SECOND_VIDEO_SENSOR].map(({ uuid: sensorUUID }) => sensorUUID.toLowerCase())
+        const linesOf = (sensorUUID: string): string[] => body(clips.get(sensorUUID)!, `session_${clipIDs.get(sensorUUID)}/index.m3u8`).toString().split('\n')
 
-      expect(await Promise.all([first, second].map(async sensorUUID => (await ended(clips.get(sensorUUID)!, clipIDs.get(sensorUUID)!)).type))).toEqual([
-        CameraBufferEventType.CMAF_SESSION_STOP,
-        CameraBufferEventType.CMAF_SESSION_STOP,
-      ])
-      expect([first, second].map(sensorUUID => linesOf(sensorUUID).filter(line => line.includes('sensor-id') || line.startsWith('#EXT-X-STREAM-INF:')
-        || line.endsWith('/index.m3u8')))).toEqual([
-        [
-          `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${first.toUpperCase()}"`,
-          expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,/),
-          'high/index.m3u8',
-        ],
-        [
-          `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${second.toUpperCase()}"`,
-          expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000,/),
-          'mid/index.m3u8',
-          expect.stringMatching(/^#EXT-X-STREAM-INF:BANDWIDTH=190000,AVERAGE-BANDWIDTH=180000,/),
-          'low/index.m3u8',
-        ],
-      ])
-      expect([first, second].map(sensorUUID => paths(clips.get(sensorUUID)!).filter(path => path.startsWith(`session_${clipIDs.get(sensorUUID)}/`)
-        && path.includes('/segment_')).length)).toEqual([2, 4])
-    })
+        assert.deepEqual(await Promise.all([first, second].map(async sensorUUID => (await ended(clips.get(sensorUUID)!, clipIDs.get(sensorUUID)!)).type)), [
+          CameraBufferEventType.CMAF_SESSION_STOP,
+          CameraBufferEventType.CMAF_SESSION_STOP,
+        ])
+
+        const [firstLines, secondLines] = [first, second].map(sensorUUID => linesOf(sensorUUID).filter(line => line.includes('sensor-id')
+          || line.startsWith('#EXT-X-STREAM-INF:') || line.endsWith('/index.m3u8')))
+
+        assert.deepEqual([firstLines, secondLines], [
+          [
+            `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${first.toUpperCase()}"`,
+            firstLines[1],
+            'high/index.m3u8',
+          ],
+          [
+            `#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",VALUE="${second.toUpperCase()}"`,
+            secondLines[1],
+            'mid/index.m3u8',
+            secondLines[3],
+            'low/index.m3u8',
+          ],
+        ])
+        assert.match(firstLines[1], /^#EXT-X-STREAM-INF:BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1700000,/)
+        assert.match(secondLines[1], /^#EXT-X-STREAM-INF:BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000,/)
+        assert.match(secondLines[3], /^#EXT-X-STREAM-INF:BANDWIDTH=190000,AVERAGE-BANDWIDTH=180000,/)
+        assert.deepEqual([first, second].map(sensorUUID => paths(clips.get(sensorUUID)!).filter(path => path.startsWith(`session_${clipIDs.get(sensorUUID)}/`)
+          && path.includes('/segment_')).length), [2, 4])
+      })
+    }
 
     it('names no sensor in the multivariant playlist of a clip of a camera of one video sensor, its date line followed by the empty line', async () => {
       await using clip = await wiredClip({}, { sensors: 'alone' })
@@ -9708,17 +9836,15 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(clip, endOf(clip, 0))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       const playlist = body(clip, `session_${clipID}/index.m3u8`).toString()
       const lines = playlist.split('\n')
       const date = lines.findIndex(line => line.startsWith('#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",'))
 
-      expect(lines.slice(date + 1, date + 3)).toEqual([
-        '',
-        expect.stringMatching(/^#EXT-X-STREAM-INF:/),
-      ])
-      expect(playlist).not.toContain('com.apple.homekit.sensor-id')
+      assert.equal(lines[date + 1], '')
+      assert.match(lines[date + 2], /^#EXT-X-STREAM-INF:/)
+      assert.ok(!playlist.includes('com.apple.homekit.sensor-id'))
     })
 
     it('uploads a wired recording\'s sound as audio1 segments under its own track\'s box, and sends the hub each fragment over the data stream as served, '
@@ -9736,26 +9862,26 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(clip, endOf(clip, 1))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(clip).filter(path => path.includes('/segment_'))).toEqual(trackSegmentsOf(clipID, 2))
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(clip).filter(path => path.includes('/segment_')), trackSegmentsOf(clipID, 2))
 
       for (const path of trackSegmentsOf(clipID, 2).filter(sent => sent.includes('/audio1/'))) {
         const segment = body(clip, path)
         const [prft] = walkBoxes(segment).boxes
 
-        expect(prft.type).toBe('prft')
-        expect(readProducerReferenceTime(segment, prft)?.trackId).toBe(2)
+        assert.equal(prft.type, 'prft')
+        assert.equal(readProducerReferenceTime(segment, prft)?.trackId, 2)
       }
 
       // Each media packet of the data stream, its chunks joined in order, is a fragment's bytes as served.
-      expect(mediaPacketsOf(clip.client).slice(0, 2)).toEqual(served)
+      assert.deepEqual(mediaPacketsOf(clip.client).slice(0, 2), served)
 
       for (const packet of served) {
         const boxes = walkBoxes(packet).boxes
         const moof = boxes[1]
 
-        expect(boxes.map(({ type }) => type)).toEqual(['prft', 'moof', 'mdat'])
-        expect(walkBoxes(packet, moof.payload, moof.end).boxes.map(({ type }) => type)).toEqual(['mfhd', 'traf', 'traf'])
+        assert.deepEqual(boxes.map(({ type }) => type), ['prft', 'moof', 'mdat'])
+        assert.deepEqual(walkBoxes(packet, moof.payload, moof.end).boxes.map(({ type }) => type), ['mfhd', 'traf', 'traf'])
       }
     })
 
@@ -9778,20 +9904,20 @@ describe('cMAFRecordingManagement', () => {
 
       await stopAt(clip, endOf(clip, 2))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      await eventually(() => expect(mediaPacketsOf(clip.client)).toHaveLength(3))
-      expect(mediaPacketsOf(clip.client).map((packet) => {
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      await eventually(() => assert.equal(mediaPacketsOf(clip.client).length, 3))
+      assert.deepEqual(mediaPacketsOf(clip.client).map((packet) => {
         const moof = walkBoxes(packet).boxes[1]
 
         return walkBoxes(packet, moof.payload, moof.end).boxes.filter(({ type }) => type === 'traf').length
-      })).toEqual([2, 1, 1])
-      expect(foldersOf(paths(clip).filter(path => path.includes('/segment_')))).toEqual({
+      }), [2, 1, 1])
+      assert.deepEqual(foldersOf(paths(clip).filter(path => path.includes('/segment_'))), {
         [`session_${clipID}/audio1`]: [`session_${clipID}/audio1/segment_1001.m4s`],
         [`session_${clipID}/high`]: segmentsOf(clipID, 3),
       })
-      expect(paths(clip)).toContain(`session_${clipID}/audio1/audio1.init`)
-      expect(body(clip, `session_${clipID}/index.m3u8`).toString()).toContain('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,'
-        + 'CHANNELS="1",URI="audio1/index.m3u8"\n')
+      assert.ok(paths(clip).includes(`session_${clipID}/audio1/audio1.init`))
+      assert.ok(body(clip, `session_${clipID}/index.m3u8`).toString().includes('\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Camera Audio",DEFAULT=YES,'
+        + 'CHANNELS="1",URI="audio1/index.m3u8"\n'))
     })
 
     it('sends the hub the served fragments alone from a camera recording three tiers with sound, each one prft, one moof of both tracks\' runs and one '
@@ -9807,37 +9933,37 @@ describe('cMAFRecordingManagement', () => {
       await publishedWith(camera)
       feedOf(camera).holding = true
 
-      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const begin = nodeMock.method(feedOf(camera), 'begin')
       const tier = (tierId: number): TierStream => streamsOf(delegate, tierId)[0]
       // Every tier's stream states its picture's decode time zero at one synthetic wall clock, which lines its keyframes up with the served tier's.
       const clock = ntpTime(Date.parse('2026-12-01T00:00:00.000Z'))
       const client = await pull(camera, undefined, true)
-      const recording = begin.mock.results[0].value as ServedRecording
+      const recording = begin.mock.calls[0].result as ServedRecording
 
       for (const tierId of [1, 2, 3]) {
         tier(tierId).write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: true }))
         frames(tier(tierId), 0, 2 * SEGMENT_FRAMES + 1, { clock, sound: true })
       }
 
-      await eventually(() => expect(recording.length).toBe(2))
+      await eventually(() => assert.equal(recording.length, 2))
       await settle()
 
       const served = [0, 1].map(index => recording.fragment(index)!.bytes!)
 
-      expect(mediaPacketsOf(client)).toEqual(served)
+      assert.deepEqual(mediaPacketsOf(client), served)
 
       for (const packet of served) {
         const boxes = walkBoxes(packet).boxes
         const moof = boxes[1]
 
-        expect(boxes.map(({ type }) => type)).toEqual(['prft', 'moof', 'mdat'])
-        expect(walkBoxes(packet, moof.payload, moof.end).boxes.map(({ type }) => type)).toEqual(['mfhd', 'traf', 'traf'])
+        assert.deepEqual(boxes.map(({ type }) => type), ['prft', 'moof', 'mdat'])
+        assert.deepEqual(walkBoxes(packet, moof.payload, moof.end).boxes.map(({ type }) => type), ['mfhd', 'traf', 'traf'])
       }
 
-      expect([...recording.levels].map(([tierId, runs]) => [
+      assert.deepEqual([...recording.levels].map(([tierId, runs]) => [
         tierId,
         runs.map(({ fragments }) => fragments.map(({ hangsFrom }) => hangsFrom)),
-      ])).toEqual([
+      ]), [
         [
           2,
           [
@@ -9885,7 +10011,7 @@ describe('cMAFRecordingManagement', () => {
         url: mock.url,
       }, connection)
 
-      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const begin = nodeMock.method(feedOf(camera), 'begin')
 
       await pull(camera)
 
@@ -9902,7 +10028,7 @@ describe('cMAFRecordingManagement', () => {
         connection,
         management,
         mock,
-        recording: begin.mock.results[0].value as ServedRecording,
+        recording: begin.mock.calls[0].result as ServedRecording,
         tier,
       }
     }
@@ -9919,27 +10045,27 @@ describe('cMAFRecordingManagement', () => {
 
       frames(tier(1), 0, SEGMENT_FRAMES + 1, { clock, sound: false })
       frames(tier(2), 0, SEGMENT_FRAMES / 2, { clock, sound: false })
-      await eventually(() => expect(clip.recording.levels.get(2)?.at(-1)?.settled).toBe(0))
+      await eventually(() => assert.equal(clip.recording.levels.get(2)?.at(-1)?.settled, 0))
       await judge(clip, 0)
 
       const clipID = await startAt(clip, placeOf(clip, 0))
 
-      await eventually(() => expect(paths(clip)).toContain('session_1/index.m3u8'))
+      await eventually(() => assert.ok(paths(clip).includes('session_1/index.m3u8')))
 
       const listed = clip.recording.levels.get(2)!.at(-1)!.fragments.length
 
       frames(tier(2), SEGMENT_FRAMES / 2, 2 * SEGMENT_FRAMES + 1, { clock, sound: false })
       frames(tier(1), SEGMENT_FRAMES + 1, 2 * SEGMENT_FRAMES + 1, { clock, sound: false })
-      await eventually(() => expect(clip.recording.length).toBe(2))
+      await eventually(() => assert.equal(clip.recording.length, 2))
       await judge(clip, 1)
       await stopAt(clip, endOf(clip, 1))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect([
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual([
         listed,
         body(clip, 'session_1/index.m3u8').toString().split('\n').filter(line => line.endsWith('/index.m3u8')),
         paths(clip).filter(path => path.startsWith('session_1/mid/segment_')),
-      ]).toEqual([
+      ], [
         0,
         ['high/index.m3u8', 'mid/index.m3u8'],
         ['session_1/mid/segment_1001.m4s', 'session_1/mid/segment_1002.m4s'],
@@ -9947,8 +10073,7 @@ describe('cMAFRecordingManagement', () => {
     })
 
     // This row sends five minutes of video through the camera's own stream path a picture at a time, on each tier it records, which is the work the
-    // five-minute cut needs. A small shared runner under coverage takes longer over it than the suite's limit allows, which is why the row states a limit
-    // of its own.
+    // five-minute cut needs. The limit it states leaves a small shared runner room for that work under coverage.
     it('ends a level that shares the served tier\'s keyframes from a later keyframe a served segment opens on with the served tier in a clip the camera cuts '
       + 'at five minutes, its keyframes standing off whole milliseconds, and a level whose keyframes the served tier does not share a segment early, as the '
       + 'five-minute rule stands', { timeout: 60000 }, async () => {
@@ -9979,7 +10104,7 @@ describe('cMAFRecordingManagement', () => {
 
       // The shared level's stream begins at 7 seconds, the keyframe that opens the second run's second segment.
       write(2, closing(1), closing(1) + 1)
-      await eventually(() => expect(recording.length).toBe(2))
+      await eventually(() => assert.equal(recording.length, 2))
 
       for (const index of [0, 1]) {
         await judge(clip, index)
@@ -9992,22 +10117,22 @@ describe('cMAFRecordingManagement', () => {
           write(tierId, closing(index - 1) + 1, closing(index) + 1)
         }
 
-        await eventually(() => expect(recording.length).toBe(index + 1))
+        await eventually(() => assert.equal(recording.length, index + 1))
         await judge(clip, index)
       }
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       // The level fragments of each level's run that hang from a fragment of the cut clip, its last the 65th.
       const within = (tierId: number): number => recording.levels.get(tierId)!.at(-1)!.fragments.filter(({ hangsFrom }) => hangsFrom <= 64).length
       const sent = (track: string): number => paths(clip).filter(path => path.startsWith(`session_1/${track}/segment_`)).length
 
-      expect([
+      assert.deepEqual([
         sent('high'),
         sent('mid'),
         within(2),
         sent('low'),
-      ]).toEqual([
+      ], [
         65,
         63,
         63,
@@ -10043,7 +10168,7 @@ describe('cMAFRecordingManagement', () => {
         url: mock.url,
       }, connection)
 
-      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const begin = nodeMock.method(feedOf(camera), 'begin')
       const tier = (tierId: number): TierStream => streamsOf(delegate, tierId)[0]
       // Each recorded tier's stream states its picture's decode time zero at one synthetic wall clock, which lines the level's keyframes up with the served
       // tier's.
@@ -10051,7 +10176,7 @@ describe('cMAFRecordingManagement', () => {
 
       await pull(camera, undefined, true)
 
-      const recording = begin.mock.results[0].value as ServedRecording
+      const recording = begin.mock.calls[0].result as ServedRecording
       const clip = {
         connection,
         management,
@@ -10064,7 +10189,7 @@ describe('cMAFRecordingManagement', () => {
         frames(tier(tierId), 0, 2 * SEGMENT_FRAMES + 1, { clock, sound: true })
       }
 
-      await eventually(() => expect(recording.levels.get(3)?.at(-1)?.fragments).toHaveLength(2))
+      await eventually(() => assert.equal(recording.levels.get(3)?.at(-1)?.fragments.length, 2))
       await judge(clip, 0)
 
       const clipID = await startAt(clip, placeOf(clip, 0))
@@ -10072,8 +10197,8 @@ describe('cMAFRecordingManagement', () => {
       await judge(clip, 1)
       await stopAt(clip, endOf(clip, 1))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(foldersOf(paths(clip).filter(path => !path.endsWith('.m3u8')))).toEqual(foldersOf([
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(foldersOf(paths(clip).filter(path => !path.endsWith('.m3u8'))), foldersOf([
         'session_1/mid/mid.init',
         'session_1/low/low.init',
         'session_1/audio1/audio1.init',
@@ -10088,9 +10213,11 @@ describe('cMAFRecordingManagement', () => {
       // Each video line states its tier's bit rates with the fixture's stated sound of 24 kbps added.
       const lines = body(clip, 'session_1/index.m3u8').toString().split('\n')
 
-      expect(lines.filter(line => line.startsWith('#EXT-X-STREAM-INF:')).map(line => /^#EXT-X-STREAM-INF:(BANDWIDTH=\d+,AVERAGE-BANDWIDTH=\d+),/.exec(line)![1]))
-        .toEqual(['BANDWIDTH=824000,AVERAGE-BANDWIDTH=792000', 'BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000'])
-      expect(lines.filter(line => line.endsWith('/index.m3u8'))).toEqual(['mid/index.m3u8', 'low/index.m3u8'])
+      assert.deepEqual(
+        lines.filter(line => line.startsWith('#EXT-X-STREAM-INF:')).map(line => /^#EXT-X-STREAM-INF:(BANDWIDTH=\d+,AVERAGE-BANDWIDTH=\d+),/.exec(line)![1]),
+        ['BANDWIDTH=824000,AVERAGE-BANDWIDTH=792000', 'BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000'],
+      )
+      assert.deepEqual(lines.filter(line => line.endsWith('/index.m3u8')), ['mid/index.m3u8', 'low/index.m3u8'])
     })
 
     it('uploads a tier no viewer is offered as a level of its clip under its quality, the form\'s example recording its 4K tier and its Low tier on demand '
@@ -10126,7 +10253,7 @@ describe('cMAFRecordingManagement', () => {
         url: mock.url,
       }, connection)
 
-      const begin = vi.spyOn(feedOf(camera), 'begin')
+      const begin = nodeMock.method(feedOf(camera), 'begin')
       // Each recorded tier's stream states its picture's decode time zero at one synthetic wall clock, which lines each level's keyframes up with the served
       // tier's.
       const clock = ntpTime(Date.parse('2026-12-01T00:00:00.000Z'))
@@ -10137,7 +10264,7 @@ describe('cMAFRecordingManagement', () => {
 
       await pull(camera)
 
-      const recording = begin.mock.results[0].value as ServedRecording
+      const recording = begin.mock.calls[0].result as ServedRecording
       const clip = {
         connection,
         management,
@@ -10152,7 +10279,7 @@ describe('cMAFRecordingManagement', () => {
       }
 
       frames(served, 2, 2 * SEGMENT_FRAMES + 1, { clock, sound: false })
-      await eventually(() => expect([3, 4].map(tierId => recording.levels.get(tierId)?.at(-1)?.fragments.length)).toEqual([2, 2]))
+      await eventually(() => assert.deepEqual([3, 4].map(tierId => recording.levels.get(tierId)?.at(-1)?.fragments.length), [2, 2]))
       await judge(clip, 0)
 
       const clipID = await startAt(clip, placeOf(clip, 0))
@@ -10160,15 +10287,15 @@ describe('cMAFRecordingManagement', () => {
       await judge(clip, 1)
       await stopAt(clip, endOf(clip, 1))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
 
       const lines = body(clip, 'session_1/index.m3u8').toString().split('\n')
 
-      expect([
+      assert.deepEqual([
         lines.filter(line => line.endsWith('/index.m3u8')),
         lines.filter(line => line.startsWith('#EXT-X-STREAM-INF:')).map(line => /^#EXT-X-STREAM-INF:(BANDWIDTH=\d+,AVERAGE-BANDWIDTH=\d+),/.exec(line)![1]),
         foldersOf(paths(clip).filter(path => !path.endsWith('.m3u8'))),
-      ]).toEqual([
+      ], [
         ['mid/index.m3u8', 'high/index.m3u8', 'low/index.m3u8'],
         ['BANDWIDTH=800000,AVERAGE-BANDWIDTH=768000', 'BANDWIDTH=5000000,AVERAGE-BANDWIDTH=4500000', 'BANDWIDTH=190000,AVERAGE-BANDWIDTH=180000'],
         foldersOf([
@@ -10189,6 +10316,8 @@ describe('cMAFRecordingManagement', () => {
       const realNow = Date.now
 
       await using clip = await wiredClip()
+      // The mock stands from the wiring on, which counts any recording the camera begins before the hub opens the next.
+      const begin = nodeMock.method(feedOf(clip.camera), 'begin')
 
       await stream(clip, 2)
       await judge(clip, 0)
@@ -10196,15 +10325,13 @@ describe('cMAFRecordingManagement', () => {
 
       const clipID = await startAt(clip, placeOf(clip, 0))
 
-      expect(await stopAt(clip, endOf(clip, 1), BufferUploadStopAction.PAUSE)).toBe(clipID)
-      await eventually(() => expect(paths(clip)).toContain(`session_${clipID}/high/segment_1002.m4s`))
+      assert.equal(await stopAt(clip, endOf(clip, 1), BufferUploadStopAction.PAUSE), clipID)
+      await eventually(() => assert.ok(paths(clip).includes(`session_${clipID}/high/segment_1002.m4s`)))
 
       // The hub closes the first recording and opens the next a minute later on its timeline, which the recorder serves from its buffer's latest keyframe.
       clip.client.event(Protocols.DATA_SEND, Topics.CLOSE, { reason: HDSProtocolSpecificErrorReason.NORMAL, streamId: 1 })
-      await eventually(() => expect(clip.recording.closed).toBe(true))
-      vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 60 * 1000)
-
-      const begin = vi.spyOn(feedOf(clip.camera), 'begin')
+      await eventually(() => assert.equal(clip.recording.closed, true))
+      nodeMock.method(Date, 'now', () => realNow() + 60 * 1000)
 
       clip.client.request(Protocols.DATA_SEND, Topics.OPEN, {
         reason: 'motion',
@@ -10212,32 +10339,32 @@ describe('cMAFRecordingManagement', () => {
         target: 'controller',
         type: 'ipcamera.recording',
       })
-      await eventually(() => expect(begin).toHaveBeenCalledTimes(2))
+      await eventually(() => assert.equal(begin.mock.callCount(), 1))
 
-      const later = begin.mock.results[1].value as ServedRecording
+      const later = begin.mock.calls[0].result!
 
       frames(clip.tier(), clip.written, 2 * SEGMENT_FRAMES + clip.written, { sound: false })
-      await eventually(() => expect(later.length).toBe(2))
+      await eventually(() => assert.equal(later.length, 2))
       await judge(clip, 0, true, later)
       await judge(clip, 1, true, later)
 
-      expect(await startAt(clip, placeOf(clip, 0, later))).toBe(clipID)
-      await eventually(() => expect(paths(clip)).toContain(`session_${clipID}/high/segment_1004.m4s`))
+      assert.equal(await startAt(clip, placeOf(clip, 0, later)), clipID)
+      await eventually(() => assert.ok(paths(clip).includes(`session_${clipID}/high/segment_1004.m4s`)))
       await stopAt(clip, endOf(clip, 1, later))
 
-      expect((await ended(clip, clipID)).type).toBe(CameraBufferEventType.CMAF_SESSION_STOP)
-      expect(paths(clip).filter(path => !path.endsWith('index.m3u8'))).toEqual([
+      assert.equal((await ended(clip, clipID)).type, CameraBufferEventType.CMAF_SESSION_STOP)
+      assert.deepEqual(paths(clip).filter(path => !path.endsWith('index.m3u8')), [
         `session_${clipID}/high/high.init`,
         ...segmentsOf(clipID, 2),
         `session_${clipID}/high/high_2.init`,
         ...segmentsOf(clipID, 4).slice(2),
       ])
-      expect(body(clip, `session_${clipID}/high/high_2.init`)).toEqual(later.run?.initialization)
+      assert.deepEqual(body(clip, `session_${clipID}/high/high_2.init`), later.run?.initialization)
 
       const playlist = body(clip, `session_${clipID}/high/index.m3u8`).toString()
 
-      expect(playlist).toContain(`segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:${keyAttributes(contentKeyOf(CAMERA_KEY))}\n#EXT-X-MAP:URI="high_2.init"\n`)
-      expect(playlist).toBe(closingMediaPlaylist({
+      assert.ok(playlist.includes(`segment_1002.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:${keyAttributes(contentKeyOf(CAMERA_KEY))}\n#EXT-X-MAP:URI="high_2.init"\n`))
+      assert.equal(playlist, closingMediaPlaylist({
         keyAttributes: keyAttributes(contentKeyOf(CAMERA_KEY)),
         segments: [1, 1, 2, 2].map(initialization => ({ initialization, seconds: 4 })),
         targetDuration: WIRED_TARGET_DURATION,
@@ -10246,71 +10373,51 @@ describe('cMAFRecordingManagement', () => {
     })
 
     it('walks each packet of a capability camera\'s recording once, the served recording taking what the writer\'s walk read', async () => {
-      const walks = vi.fn()
+      const walks = nodeMock.fn()
 
-      vi.resetModules()
-      vi.doMock('../mp4/mp4Boxes.js', async (importOriginal) => {
-        const original = await importOriginal<typeof import('../mp4/mp4Boxes.js')>()
+      // Every module that walks a packet's boxes takes the stand-in for mp4Boxes.ts, which calls this at each walk.
+      countWalks(walks)
+      afterRow(() => countWalks(undefined))
 
-        return {
-          ...original,
-          walkBoxes: (...parameters: Parameters<typeof original.walkBoxes>) => {
-            walks()
-
-            return original.walkBoxes(...parameters)
-          },
-        }
+      const delegate = new LiveDelegate()
+      const feed = new ServedRecordings(QUIET_FEED)
+      const begin = nodeMock.method(feed, 'begin')
+      const management = new RecordingManagement(mockRecordingOptions, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, {
+        feed,
+        recorders: new Map([
+          [QUIET_SENSOR, delegate],
+        ]),
+        reporter: detachedReporter(),
+        sensors: [QUIET_SENSOR],
       })
+      const packets = skeletonPackets()
 
-      try {
-        await import('../../definitions/index.js')
+      management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
+      management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
 
-        const { RecordingManagement } = await import('../RecordingManagement.js')
-        const { ServedRecordings: FreshServedRecordings } = await import('./ServedRecording.js')
-        const { DataStreamClient: FreshDataStreamClient } = await import('../../../test-utils/dataStreamClient.js')
-        const delegate = new LiveDelegate()
-        const feed = new FreshServedRecordings(QUIET_FEED)
-        const begin = vi.spyOn(feed, 'begin')
-        const management = new RecordingManagement(mockRecordingOptions, delegate, new Set([EventTriggerOption.MOTION]), undefined, undefined, {
-          feed,
-          recorders: new Map([
-            [QUIET_SENSOR, delegate],
-          ]),
-          reporter: detachedReporter(),
-          sensors: [QUIET_SENSOR],
-        })
-        const packets = skeletonPackets()
+      const client = await DataStreamClient.connect(management.dataStreamManagement)
 
-        management.recordingManagementService.getCharacteristic(Characteristic.SelectedCameraRecordingConfiguration).setValue(SELECTED_CONFIGURATION)
-        management.recordingManagementService.getCharacteristic(Characteristic.Active).setValue(Characteristic.Active.ACTIVE)
+      client.request(Protocols.DATA_SEND, Topics.OPEN, {
+        reason: 'motion',
+        streamId: 1,
+        target: 'controller',
+        type: 'ipcamera.recording',
+      })
+      await settle()
+      walks.mock.resetCalls()
+      delegate.push(...packets.map((data, index) => ({ data, isLast: index === packets.length - 1 })))
+      await eventually(() => assert.equal(client.events(Protocols.DATA_SEND, Topics.DATA).length, packets.length))
 
-        const client = await FreshDataStreamClient.connect(management.dataStreamManagement)
-
-        client.request(Protocols.DATA_SEND, Topics.OPEN, {
-          reason: 'motion',
-          streamId: 1,
-          target: 'controller',
-          type: 'ipcamera.recording',
-        })
-        await settle()
-        walks.mockClear()
-        delegate.push(...packets.map((data, index) => ({ data, isLast: index === packets.length - 1 })))
-        await eventually(() => expect(client.events(Protocols.DATA_SEND, Topics.DATA)).toHaveLength(packets.length))
-
-        expect(walks).toHaveBeenCalledTimes(packets.length)
-        expect((begin.mock.results[0].value as ServedRecording).length).toBe(packets.length - 1)
-        client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
-        management.destroy()
-        feed[Symbol.dispose]()
-      } finally {
-        vi.doUnmock('../mp4/mp4Boxes.js')
-        vi.resetModules()
-      }
+      assert.equal(walks.mock.callCount(), packets.length)
+      assert.equal((begin.mock.calls[0].result as ServedRecording).length, packets.length - 1)
+      client.event(Protocols.DATA_SEND, Topics.ACK, { endOfStream: true, streamId: 1 })
+      management.destroy()
+      feed[Symbol.dispose]()
     })
 
     it('ends its clip and its upload at a factory reset, emptying the queue and dropping every served recording, which the recording\'s end adds '
       + 'nothing to', async () => {
-      const open = vi.spyOn(IngestSession, 'open')
+      const open = nodeMock.method(IngestSession, 'open')
 
       await using clip = await wiredClip({
         answer: answers({
@@ -10324,7 +10431,7 @@ describe('cMAFRecordingManagement', () => {
       await stream(clip)
       await judge(clip, 0)
       await startAt(clip, placeOf(clip, 0))
-      await eventually(() => expect(paths(clip)).toContain('session_1/high/segment_1001.m4s'))
+      await eventually(() => assert.ok(paths(clip).includes('session_1/high/segment_1001.m4s')))
 
       const counter = sequenceNumber.value as number
       const feed = feedOf(clip.camera)
@@ -10332,28 +10439,28 @@ describe('cMAFRecordingManagement', () => {
 
       clip.camera.handleFactoryReset()
 
-      const sessions = await Promise.all(open.mock.results.map(async ({ value }) => await (value as Promise<IngestSession>)))
+      const sessions = await Promise.all(open.mock.calls.map(async ({ result }) => await result!))
 
       // @ts-expect-error: private access
-      await eventually(() => expect(sessions.every(session => session.session.destroyed)).toBe(true))
-      expect(await queried(clip.management, clip.connection)).toEqual([])
-      expect(sequenceNumber.value as number).toBeGreaterThan(counter)
-      expect(clip.recording.closed).toBe(true)
-      expect(feed.fragmentAt(place, 'start')).toBeUndefined()
+      await eventually(() => assert.equal(sessions.every(session => session.session.destroyed), true))
+      assert.deepEqual(await queried(clip.management, clip.connection), [])
+      assert.ok((sequenceNumber.value as number) > counter)
+      assert.equal(clip.recording.closed, true)
+      assert.equal(feed.fragmentAt(place, 'start'), undefined)
 
       const kept = clip.recording.length
       const sent = clip.mock.requests.length
 
       // The recorder ends its recording at the reset, and its end marker reaches the hub after the feed has dropped the recording.
-      await eventually(() => expect(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream).toBe(true))
+      await eventually(() => assert.equal(clip.client.events(Protocols.DATA_SEND, Topics.DATA).at(-1)?.endOfStream, true))
 
-      expect(clip.recording.length).toBe(kept)
-      expect(held(clip.recording)).not.toContain(true)
-      expect(clip.mock.requests).toHaveLength(sent)
+      assert.equal(clip.recording.length, kept)
+      assert.ok(!held(clip.recording).includes(true))
+      assert.equal(clip.mock.requests.length, sent)
 
       clip.accessory.removeController(clip.camera)
 
-      expect(feedOf(clip.camera)).toBeUndefined()
+      assert.equal(feedOf(clip.camera), undefined)
     })
 
     it('drops its identity, its queue and its clip at an accessory\'s destroy mid-clip, its unpublish\'s end of the clip saving the sequence mark before the '
@@ -10371,7 +10478,7 @@ describe('cMAFRecordingManagement', () => {
       }
 
       await startAt(clip, placeOf(clip, 0))
-      await eventually(() => expect(paths(clip)).toContain('session_1/index.m3u8'))
+      await eventually(() => assert.ok(paths(clip).includes('session_1/index.m3u8')))
 
       // Switching the recording on saved the controller storage at the end of its turn, which the row lets land first. The spy reads only what the destroy
       // causes.
@@ -10379,31 +10486,40 @@ describe('cMAFRecordingManagement', () => {
 
       const held = RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)?.sequenceMark ?? -1n
       const key = RecordingProvisioning.persistKey(USERNAME)
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
-      const removeItem = vi.spyOn(HAPStorage.storage(), 'removeItem')
+      const storage = HAPStorage.storage()
+      const setItem = storage.setItem.bind(storage)
+      const removeItem = storage.removeItem.bind(storage)
+      const calls: [call: 'removeItem' | 'setItem', record: string, value?: unknown][] = []
+
+      nodeMock.method(storage, 'setItem', async (record: string, value: unknown) => {
+        calls.push(['setItem', record, value])
+        await setItem(record, value)
+      })
+      nodeMock.method(storage, 'removeItem', async (record: string) => {
+        calls.push(['removeItem', record])
+        await removeItem(record)
+      })
 
       await clip.accessory.destroy()
       await sleep(100)
 
       // The destroy's unpublish takes the camera out of service, and the clip's end that causes saves a sequence mark past the one the record held, before
       // the data's removal deletes the record, which nothing writes after it.
-      const removed = removeItem.mock.invocationCallOrder[removeItem.mock.calls.findIndex(([removing]) => removing === key)]
-      const writes = setItem.mock.calls.map(([written, value], index) => [
-        written,
-        BigInt((value as { accessories: Record<string, { sequenceMark: string }> }).accessories[ACCESSORY_UUID].sequenceMark) > held,
-        setItem.mock.invocationCallOrder[index] < removed,
-      ])
+      const saves = calls.filter(([call, record]) => (call === 'setItem') || (record === key)).map(([call, record, value]) => (call === 'removeItem'
+        ? [call, record]
+        : [call, record, BigInt((value as { accessories: Record<string, { sequenceMark: string }> }).accessories[ACCESSORY_UUID].sequenceMark) > held]))
 
       // @ts-expect-error: private access
-      expect(clip.camera.accessoryContext.username).toBeUndefined()
+      assert.equal(clip.camera.accessoryContext.username, undefined)
       // @ts-expect-error: private access
-      expect(clip.management.clips.size).toBe(0)
-      await expect(queried(clip.management, clip.connection)).rejects.toBe(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
-      expect(writes).toEqual([
-        [key, true, true],
+      assert.equal(clip.management.clips.size, 0)
+      await assert.rejects(queried(clip.management, clip.connection), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
+      assert.deepEqual(saves, [
+        ['setItem', key, true],
+        ['removeItem', key],
       ])
-      expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toBeUndefined()
-      expect(storedText(key)).toBeUndefined()
+      assert.equal(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID), undefined)
+      assert.equal(storedText(key), undefined)
     })
 
     it('drops a bridged camera\'s identity and its clip at its bridge\'s destroy mid-clip, writing nothing to the record after the data is removed', async () => {
@@ -10416,23 +10532,23 @@ describe('cMAFRecordingManagement', () => {
       await stream(clip)
       await judge(clip, 0)
       await startAt(clip, placeOf(clip, 0))
-      await eventually(() => expect(paths(clip)).toContain('session_1/index.m3u8'))
+      await eventually(() => assert.ok(paths(clip).includes('session_1/index.m3u8')))
 
       // Switching the recording on saved the controller storage at the end of its turn, which the row lets land first. The spy reads only what the destroy
       // causes.
       await HAPStorage.storage().idle()
 
-      const setItem = vi.spyOn(HAPStorage.storage(), 'setItem')
+      const setItem = nodeMock.method(HAPStorage.storage(), 'setItem')
 
       await bridge.destroy()
       await sleep(100)
 
       // @ts-expect-error: private access
-      expect(clip.camera.accessoryContext.username).toBeUndefined()
+      assert.equal(clip.camera.accessoryContext.username, undefined)
       // @ts-expect-error: private access
-      expect(clip.management.clips.size).toBe(0)
-      expect(setItem).not.toHaveBeenCalled()
-      expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toBeUndefined()
+      assert.equal(clip.management.clips.size, 0)
+      assert.equal(setItem.mock.callCount(), 0)
+      assert.equal(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID), undefined)
     })
 
     describe('a camera replaced on its published accessory', () => {
@@ -10448,7 +10564,7 @@ describe('cMAFRecordingManagement', () => {
         accessory.replaceController(camera, wiredCamera().camera)
         log.push('returned')
 
-        expect(log).toEqual([
+        assert.deepEqual(log, [
           'started',
           'call',
           'ended cancelled',
@@ -10458,7 +10574,7 @@ describe('cMAFRecordingManagement', () => {
 
       it('ends a clip still uploading inside the call, its upload canceled before the call returns, and the replacement loads the record, its marks raised '
         + 'as at a restart', async () => {
-        const open = vi.spyOn(IngestSession, 'open')
+        const open = nodeMock.method(IngestSession, 'open')
 
         await using clip = await wiredClip({
           answer: answers({
@@ -10471,25 +10587,25 @@ describe('cMAFRecordingManagement', () => {
         await stream(clip)
         await judge(clip, 0)
         await startAt(clip, placeOf(clip, 0))
-        await eventually(() => expect(paths(clip)).toContain('session_1/high/segment_1001.m4s'))
+        await eventually(() => assert.ok(paths(clip).includes('session_1/high/segment_1001.m4s')))
 
         const entry = RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)!
-        const sessions = await Promise.all(open.mock.results.map(async ({ value }) => await (value as Promise<IngestSession>)))
+        const sessions = await Promise.all(open.mock.calls.map(async ({ result }) => await result!))
         const replacement = wiredCamera().camera
 
         clip.accessory.replaceController(clip.camera, replacement)
 
         // @ts-expect-error: private access
-        expect(sessions.map(session => session.failure?.message)).toEqual(sessions.map(() => 'The ingest session was canceled.'))
+        assert.deepEqual(sessions.map(session => session.failure?.message), sessions.map(() => 'The ingest session was canceled.'))
         // @ts-expect-error: private access
-        await eventually(() => expect(sessions.every(session => session.session.destroyed)).toBe(true))
+        await eventually(() => assert.equal(sessions.every(session => session.session.destroyed), true))
         // The credential, the Camera Key and the publishing point stay, and the replacement raises the marks as a restart raises them.
-        expect(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID)).toStrictEqual({
+        assert.deepEqual(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID), {
           ...entry,
           clipMark: entry.clipMark! + 16n,
           sequenceMark: entry.sequenceMark! + SKIP_AHEAD,
         })
-        expect(await read(managementOf(replacement), Characteristic.CameraRecordingPublishingPoint, clip.connection)).not.toBe('')
+        assert.notEqual(await read(managementOf(replacement), Characteristic.CameraRecordingPublishingPoint, clip.connection), '')
       })
 
       it('ends a hub\'s data stream connection inside the call, and the hub\'s next connection reaches the replacement\'s', async () => {
@@ -10500,28 +10616,28 @@ describe('cMAFRecordingManagement', () => {
 
         await settle()
 
-        expect(client.socket.end).not.toHaveBeenCalled()
+        assert.equal(client.socket.end.mock.callCount(), 0)
 
         accessory.replaceController(camera, replacement)
 
-        expect(client.socket.end).toHaveBeenCalledOnce()
+        assert.equal(client.socket.end.mock.callCount(), 1)
 
         client.closeSocket()
 
         const next = await DataStreamClient.connect(replacement.recordingManagement!.dataStreamManagement)
 
-        expect(next.answerTo(1)?.header).toMatchObject({ protocol: 'control', response: 'hello', status: 0 })
+        assert.partialDeepStrictEqual(next.answerTo(1)?.header, { protocol: 'control', response: 'hello', status: 0 })
       })
 
       it('allows a replacement inside the start of a tier on demand that a hub\'s recording open raised, which prints nothing a turn later', async () => {
-        const warn = vi.spyOn(console, 'warn')
-        const error = vi.spyOn(console, 'error')
+        const warn = nodeMock.method(console, 'warn')
+        const error = nodeMock.method(console, 'error')
         const { camera, delegate } = wiredCamera(false)
         const replacement = wiredCamera(false).camera
         const accessory = await publishedWith(camera)
         const thrown: unknown[] = []
 
-        delegate.tierDemandStarted.mockImplementationOnce(async () => {
+        delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
           try {
             accessory.replaceController(camera, replacement)
           } catch (cause) {
@@ -10532,11 +10648,14 @@ describe('cMAFRecordingManagement', () => {
         await new Promise(resolve => setImmediate(resolve))
         await settle()
 
-        expect(streamsOf(delegate).map(({ reason }) => reason)).toEqual(['recording'])
-        expect(thrown).toEqual([])
+        assert.deepEqual(streamsOf(delegate).map(({ reason }) => reason), ['recording'])
+        assert.deepEqual(thrown, [])
         // @ts-expect-error: private access
-        expect(accessory.activeCameraController).toBe(replacement)
-        expect([warn.mock.calls, error.mock.calls]).toEqual([[], []])
+        assert.equal(accessory.activeCameraController, replacement)
+        assert.deepEqual([
+          callArguments(warn),
+          callArguments(error),
+        ], [[], []])
       })
     })
   })

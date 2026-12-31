@@ -1,8 +1,9 @@
 import type { CameraRecordingOptions, CameraStreamingOptions, Resolution, VideoStreamingOptions } from './index.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
 import { MockDelegate, mockRecordingOptions } from '../../test-utils/cameraFixtures.js'
 import { Characteristic } from '../Characteristic.js'
@@ -178,7 +179,7 @@ const EVERY_PROFILE = [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH]
 
 describe('video codec configuration', () => {
   describe('the stream list', () => {
-    it.each([
+    for (const [position, named, high] of [
       [1, 'Baseline and Main', false],
       [15, 'Baseline and Main', false],
       [16, 'Baseline and Main', false],
@@ -186,16 +187,18 @@ describe('video codec configuration', () => {
       [24, 'Baseline and Main', false],
       [14, 'Baseline, Main and High', true],
       [15, 'Baseline, Main and High', true],
-    ] as const)('puts 320x240 at 15 in the part a device reads of the issue\'s list with it at position %i over %s', (position, _, high) => {
-      const profiles = high
-        ? EVERY_PROFILE
-        : [H264Profile.BASELINE, H264Profile.MAIN]
-      const list = issueList(position)
+    ] as const) {
+      it(`puts 320x240 at 15 in the part a device reads of the issue's list with it at position ${position} over ${named}`, () => {
+        const profiles = high
+          ? EVERY_PROFILE
+          : [H264Profile.BASELINE, H264Profile.MAIN]
+        const list = issueList(position)
 
-      expect(list).toHaveLength(26)
-      expect(list[position - 1]).toEqual(WATCH)
-      expect(deviceRead(stream(streaming(list, profiles)).supportedVideoStreamConfiguration)).toContainEqual(WATCH)
-    })
+        assert.equal(list.length, 26)
+        assert.deepEqual(list[position - 1], WATCH)
+        assert.ok(deviceRead(stream(streaming(list, profiles)).supportedVideoStreamConfiguration).some(item => isDeepStrictEqual(item, WATCH)))
+      })
+    }
 
     it('sends a list whose Supported Video Stream Configuration is exactly 255 bytes as the encoder before the shared module did, in the plugin\'s order', () => {
       const list = issueList(26).slice(0, 15)
@@ -208,13 +211,13 @@ describe('video codec configuration', () => {
         resolutions: list,
       })
 
-      expect(Buffer.from(management.supportedVideoStreamConfiguration, 'base64')).toHaveLength(255)
-      expect(management.supportedVideoStreamConfiguration).toBe(STREAM_OF_255_BYTES)
-      expect(deviceRead(management.supportedVideoStreamConfiguration)).toEqual(list)
-      expect(management.unreadVideoResolutions).toEqual([])
+      assert.equal(Buffer.from(management.supportedVideoStreamConfiguration, 'base64').length, 255)
+      assert.equal(management.supportedVideoStreamConfiguration, STREAM_OF_255_BYTES)
+      assert.deepEqual(deviceRead(management.supportedVideoStreamConfiguration), list)
+      assert.deepEqual(management.unreadVideoResolutions, [])
     })
 
-    it.each([
+    for (const [what, list, profiles] of [
       [
         'the issue\'s 26',
         issueList(24),
@@ -231,17 +234,19 @@ describe('video codec configuration', () => {
         atRates(REQUIRED_VIDEO_RESOLUTIONS, [30, 15]),
         [H264Profile.BASELINE, H264Profile.MAIN],
       ],
-    ])('holds every size of the table it offers, 320x240 at 15 and its own largest size in the part a device reads: %s', (_, list, profiles) => {
-      const read = deviceRead(stream(streaming(list, profiles)).supportedVideoStreamConfiguration)
-      const largest = list.reduce((held, resolution) => (resolution[0] * resolution[1] > held[0] * held[1])
-        ? resolution
-        : held)
-      const offered = REQUIRED_VIDEO_RESOLUTIONS.filter(([width, height]) => list.some(resolution => sizeOf(resolution) === `${width}x${height}`))
+    ] as [string, Resolution[], H264Profile[]][]) {
+      it(`holds every size of the table it offers, 320x240 at 15 and its own largest size in the part a device reads: ${what}`, () => {
+        const read = deviceRead(stream(streaming(list, profiles)).supportedVideoStreamConfiguration)
+        const largest = list.reduce((held, resolution) => (resolution[0] * resolution[1] > held[0] * held[1])
+          ? resolution
+          : held)
+        const offered = REQUIRED_VIDEO_RESOLUTIONS.filter(([width, height]) => list.some(resolution => sizeOf(resolution) === `${width}x${height}`))
 
-      expect(offered.filter(([width, height]) => !read.some(resolution => sizeOf(resolution) === `${width}x${height}`))).toEqual([])
-      expect(read).toContainEqual(WATCH)
-      expect(read.map(sizeOf)).toContain(sizeOf(largest))
-    })
+        assert.deepEqual(offered.filter(([width, height]) => !read.some(resolution => sizeOf(resolution) === `${width}x${height}`)), [])
+        assert.ok(read.some(item => isDeepStrictEqual(item, WATCH)))
+        assert.ok(read.map(sizeOf).includes(sizeOf(largest)))
+      })
+    }
 
     it('leads with the whole table and 320x240 at 15 inside the part a device reads, with every profile, every level and a CVO ID', () => {
       const list = [
@@ -258,8 +263,8 @@ describe('video codec configuration', () => {
         cvoId: 14,
       }).supportedVideoStreamConfiguration)
 
-      expect(read.slice(0, REQUIRED_VIDEO_RESOLUTIONS.length).map(sizeOf)).toEqual(REQUIRED_VIDEO_RESOLUTIONS.map(([width, height]) => `${width}x${height}`))
-      expect(read[REQUIRED_VIDEO_RESOLUTIONS.length]).toEqual(WATCH)
+      assert.deepEqual(read.slice(0, REQUIRED_VIDEO_RESOLUTIONS.length).map(sizeOf), REQUIRED_VIDEO_RESOLUTIONS.map(([width, height]) => `${width}x${height}`))
+      assert.deepEqual(read[REQUIRED_VIDEO_RESOLUTIONS.length], WATCH)
     })
 
     it('keeps the order of a list too long to be read whole that offers no size of the table', () => {
@@ -276,8 +281,8 @@ describe('video codec configuration', () => {
       ], [15, 30])
       const management = stream(streaming(list))
 
-      expect(sentWhole(management.supportedVideoStreamConfiguration)).toEqual(list)
-      expect(management.unreadVideoResolutions).toEqual(list.slice(15))
+      assert.deepEqual(sentWhole(management.supportedVideoStreamConfiguration), list)
+      assert.deepEqual(management.unreadVideoResolutions, list.slice(15))
     })
 
     it('neither adds nor loses an entry, read as a multiset, moves the first statement alone of an entry stated twice and leaves the plugin\'s list as it '
@@ -292,17 +297,17 @@ describe('video codec configuration', () => {
       const sent = sentWhole(stream(streaming(list)).supportedVideoStreamConfiguration)
       const sorted = (resolutions: Resolution[]): string[] => resolutions.map(resolution => resolution.join('x')).sort()
 
-      expect(sorted(sent)).toEqual(sorted(list))
-      expect(list).toEqual(kept)
-      expect(list.every((resolution, index) => resolution === entries[index])).toBe(true)
-      expect(readableOrder([
+      assert.deepEqual(sorted(sent), sorted(list))
+      assert.deepEqual(list, kept)
+      assert.equal(list.every((resolution, index) => resolution === entries[index]), true)
+      assert.deepEqual(readableOrder([
         [2560, 1440, 30],
         [320, 240, 15],
         [1280, 720, 15],
         [1280, 720, 30],
         [320, 240, 15],
         [1280, 720, 30],
-      ])).toEqual([
+      ]), [
         [320, 240, 15],
         [1280, 720, 30],
         [2560, 1440, 30],
@@ -317,8 +322,8 @@ describe('video codec configuration', () => {
       const sent = sentWhole(management.supportedVideoStreamConfiguration)
       const read = deviceRead(management.supportedVideoStreamConfiguration)
 
-      expect(sent.slice(0, read.length)).toEqual(read)
-      expect(management.unreadVideoResolutions).toEqual(sent.slice(read.length))
+      assert.deepEqual(sent.slice(0, read.length), read)
+      assert.deepEqual(management.unreadVideoResolutions, sent.slice(read.length))
     })
   })
 
@@ -345,10 +350,10 @@ describe('video codec configuration', () => {
         resolutions: ISSUE_33,
       })
 
-      expect([short.value, short.hash, short.unread]).toEqual([RECORDING_SHORT, RECORDING_SHORT_HASH, []])
-      expect([long.value, long.hash]).toEqual([RECORDING_LONG, RECORDING_LONG_HASH])
-      expect(sentWhole(long.value)).toEqual(ISSUE_33)
-      expect(long.unread).toEqual(ISSUE_33.slice(deviceRead(long.value).length))
+      assert.deepEqual([short.value, short.hash, short.unread], [RECORDING_SHORT, RECORDING_SHORT_HASH, []])
+      assert.deepEqual([long.value, long.hash], [RECORDING_LONG, RECORDING_LONG_HASH])
+      assert.deepEqual(sentWhole(long.value), ISSUE_33)
+      assert.deepEqual(long.unread, ISSUE_33.slice(deviceRead(long.value).length))
     })
   })
 })

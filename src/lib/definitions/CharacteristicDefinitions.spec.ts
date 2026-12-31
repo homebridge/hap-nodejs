@@ -1,5 +1,6 @@
 // THIS FILE IS AUTO-GENERATED - DO NOT MODIFY
-import { describe, expect, it } from 'vitest'
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
 
 import { Characteristic } from '../Characteristic.js'
 
@@ -8,1741 +9,1741 @@ import './index.js'
 describe('CharacteristicDefinitions', () => {
   describe('AccessCodeControlPoint', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AccessCodeControlPoint()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AccessCodeControlPoint())
     })
   })
 
   describe('AccessCodeSupportedConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AccessCodeSupportedConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AccessCodeSupportedConfiguration())
     })
   })
 
   describe('AccessControlLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AccessControlLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AccessControlLevel())
     })
   })
 
   describe('AccessoryFlags', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AccessoryFlags()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AccessoryFlags())
     })
   })
 
   describe('AccessoryIdentifier', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AccessoryIdentifier()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AccessoryIdentifier())
     })
   })
 
   describe('Active', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Active()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Active())
     })
   })
 
   describe('ActiveIdentifier', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ActiveIdentifier()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ActiveIdentifier())
     })
   })
 
   describe('ActivityInterval', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ActivityInterval()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ActivityInterval())
     })
   })
 
   describe('AdministratorOnlyAccess', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AdministratorOnlyAccess()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AdministratorOnlyAccess())
     })
   })
 
   describe('AirParticulateDensity', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AirParticulateDensity()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AirParticulateDensity())
     })
   })
 
   describe('AirParticulateSize', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AirParticulateSize()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AirParticulateSize())
     })
   })
 
   describe('AirPlayEnable', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AirPlayEnable()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AirPlayEnable())
     })
   })
 
   describe('AirQuality', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AirQuality()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AirQuality())
     })
   })
 
   describe('AppMatchingIdentifier', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AppMatchingIdentifier()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AppMatchingIdentifier())
     })
   })
 
   describe('AssetUpdateReadiness', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AssetUpdateReadiness()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AssetUpdateReadiness())
     })
   })
 
   describe('AudioFeedback', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AudioFeedback()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AudioFeedback())
     })
   })
 
   describe('AVCStreamingControl', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AVCStreamingControl()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AVCStreamingControl())
     })
   })
 
   describe('AVCStreamNegotiation', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AVCStreamNegotiation()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AVCStreamNegotiation())
     })
   })
 
   describe('AVCViewerRegistration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.AVCViewerRegistration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.AVCViewerRegistration())
     })
   })
 
   describe('BatteryLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.BatteryLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.BatteryLevel())
     })
   })
 
   describe('Brightness', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Brightness()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Brightness())
     })
   })
 
   describe('BufferActivityCommand', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.BufferActivityCommand()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.BufferActivityCommand())
     })
   })
 
   describe('BufferEventCommand', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.BufferEventCommand()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.BufferEventCommand())
     })
   })
 
   describe('BufferEventSequenceNumber', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.BufferEventSequenceNumber()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.BufferEventSequenceNumber())
     })
   })
 
   describe('BufferUploadCommand', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.BufferUploadCommand()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.BufferUploadCommand())
     })
   })
 
   describe('ButtonEvent', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ButtonEvent()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ButtonEvent())
     })
   })
 
   describe('CameraCapabilitiesData', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraCapabilitiesData()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraCapabilitiesData())
     })
   })
 
   describe('CameraClientCertificate', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraClientCertificate()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraClientCertificate())
     })
   })
 
   describe('CameraClientCertificateStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraClientCertificateStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraClientCertificateStatus())
     })
   })
 
   describe('CameraClientCSR', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraClientCSR()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraClientCSR())
     })
   })
 
   describe('CameraICECandidates', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraICECandidates()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraICECandidates())
     })
   })
 
   describe('CameraKey', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraKey()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraKey())
     })
   })
 
   describe('CameraKeyID', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraKeyID()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraKeyID())
     })
   })
 
   describe('CameraOperatingModeIndicator', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraOperatingModeIndicator()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraOperatingModeIndicator())
     })
   })
 
   describe('CameraRecordingPublishingPoint', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraRecordingPublishingPoint()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraRecordingPublishingPoint())
     })
   })
 
   describe('CameraZones', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CameraZones()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CameraZones())
     })
   })
 
   describe('CarbonDioxideDetected', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CarbonDioxideDetected()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CarbonDioxideDetected())
     })
   })
 
   describe('CarbonDioxideLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CarbonDioxideLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CarbonDioxideLevel())
     })
   })
 
   describe('CarbonDioxidePeakLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CarbonDioxidePeakLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CarbonDioxidePeakLevel())
     })
   })
 
   describe('CarbonMonoxideDetected', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CarbonMonoxideDetected()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CarbonMonoxideDetected())
     })
   })
 
   describe('CarbonMonoxideLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CarbonMonoxideLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CarbonMonoxideLevel())
     })
   })
 
   describe('CarbonMonoxidePeakLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CarbonMonoxidePeakLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CarbonMonoxidePeakLevel())
     })
   })
 
   describe('CCAEnergyDetectThreshold', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CCAEnergyDetectThreshold()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CCAEnergyDetectThreshold())
     })
   })
 
   describe('CCASignalDetectThreshold', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CCASignalDetectThreshold()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CCASignalDetectThreshold())
     })
   })
 
   describe('CharacteristicValueActiveTransitionCount', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CharacteristicValueActiveTransitionCount()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CharacteristicValueActiveTransitionCount())
     })
   })
 
   describe('CharacteristicValueTransitionControl', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CharacteristicValueTransitionControl()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CharacteristicValueTransitionControl())
     })
   })
 
   describe('ChargingState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ChargingState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ChargingState())
     })
   })
 
   describe('ClosedCaptions', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ClosedCaptions()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ClosedCaptions())
     })
   })
 
   describe('ColorTemperature', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ColorTemperature()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ColorTemperature())
     })
   })
 
   describe('ConfigurationState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ConfigurationState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ConfigurationState())
     })
   })
 
   describe('ConfiguredName', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ConfiguredName()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ConfiguredName())
     })
   })
 
   describe('ConnectionHealthMonitor', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ConnectionHealthMonitor()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ConnectionHealthMonitor())
     })
   })
 
   describe('ContactSensorState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ContactSensorState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ContactSensorState())
     })
   })
 
   describe('ContributingSensors', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ContributingSensors()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ContributingSensors())
     })
   })
 
   describe('CoolingThresholdTemperature', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CoolingThresholdTemperature()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CoolingThresholdTemperature())
     })
   })
 
   describe('CryptoHash', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CryptoHash()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CryptoHash())
     })
   })
 
   describe('CurrentAirPurifierState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentAirPurifierState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentAirPurifierState())
     })
   })
 
   describe('CurrentAmbientLightLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentAmbientLightLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentAmbientLightLevel())
     })
   })
 
   describe('CurrentDoorState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentDoorState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentDoorState())
     })
   })
 
   describe('CurrentFanState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentFanState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentFanState())
     })
   })
 
   describe('CurrentHeaterCoolerState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentHeaterCoolerState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentHeaterCoolerState())
     })
   })
 
   describe('CurrentHeatingCoolingState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentHeatingCoolingState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentHeatingCoolingState())
     })
   })
 
   describe('CurrentHorizontalTiltAngle', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentHorizontalTiltAngle()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentHorizontalTiltAngle())
     })
   })
 
   describe('CurrentHumidifierDehumidifierState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentHumidifierDehumidifierState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentHumidifierDehumidifierState())
     })
   })
 
   describe('CurrentMediaState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentMediaState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentMediaState())
     })
   })
 
   describe('CurrentPosition', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentPosition()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentPosition())
     })
   })
 
   describe('CurrentRelativeHumidity', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentRelativeHumidity()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentRelativeHumidity())
     })
   })
 
   describe('CurrentSlatState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentSlatState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentSlatState())
     })
   })
 
   describe('CurrentTemperature', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentTemperature()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentTemperature())
     })
   })
 
   describe('CurrentTiltAngle', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentTiltAngle()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentTiltAngle())
     })
   })
 
   describe('CurrentTransport', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentTransport()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentTransport())
     })
   })
 
   describe('CurrentVerticalTiltAngle', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentVerticalTiltAngle()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentVerticalTiltAngle())
     })
   })
 
   describe('CurrentVisibilityState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.CurrentVisibilityState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.CurrentVisibilityState())
     })
   })
 
   describe('DataStreamHAPTransport', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.DataStreamHAPTransport()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.DataStreamHAPTransport())
     })
   })
 
   describe('DataStreamHAPTransportInterrupt', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.DataStreamHAPTransportInterrupt()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.DataStreamHAPTransportInterrupt())
     })
   })
 
   describe('Dewarp', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Dewarp()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Dewarp())
     })
   })
 
   describe('DiagonalFieldOfView', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.DiagonalFieldOfView()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.DiagonalFieldOfView())
     })
   })
 
   describe('DigitalZoom', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.DigitalZoom()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.DigitalZoom())
     })
   })
 
   describe('DisplayOrder', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.DisplayOrder()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.DisplayOrder())
     })
   })
 
   describe('ErrorStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ErrorStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ErrorStatus())
     })
   })
 
   describe('EventRetransmissionMaximum', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.EventRetransmissionMaximum()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.EventRetransmissionMaximum())
     })
   })
 
   describe('EventSnapshotsActive', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.EventSnapshotsActive()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.EventSnapshotsActive())
     })
   })
 
   describe('EventTransmissionCounters', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.EventTransmissionCounters()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.EventTransmissionCounters())
     })
   })
 
   describe('FilterChangeIndication', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.FilterChangeIndication()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.FilterChangeIndication())
     })
   })
 
   describe('FilterLifeLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.FilterLifeLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.FilterLifeLevel())
     })
   })
 
   describe('FirmwareRevision', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.FirmwareRevision()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.FirmwareRevision())
     })
   })
 
   describe('FirmwareUpdateEnabled', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.FirmwareUpdateEnabled()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.FirmwareUpdateEnabled())
     })
   })
 
   describe('FirmwareUpdateProtocolList', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.FirmwareUpdateProtocolList()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.FirmwareUpdateProtocolList())
     })
   })
 
   describe('FirmwareUpdateReadiness', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.FirmwareUpdateReadiness()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.FirmwareUpdateReadiness())
     })
   })
 
   describe('FirmwareUpdateStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.FirmwareUpdateStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.FirmwareUpdateStatus())
     })
   })
 
   describe('HardwareFinish', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.HardwareFinish()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.HardwareFinish())
     })
   })
 
   describe('HardwareRevision', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.HardwareRevision()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.HardwareRevision())
     })
   })
 
   describe('HeartBeat', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.HeartBeat()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.HeartBeat())
     })
   })
 
   describe('HeatingThresholdTemperature', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.HeatingThresholdTemperature()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.HeatingThresholdTemperature())
     })
   })
 
   describe('HoldPosition', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.HoldPosition()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.HoldPosition())
     })
   })
 
   describe('HomeKitCameraActive', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.HomeKitCameraActive()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.HomeKitCameraActive())
     })
   })
 
   describe('Hue', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Hue()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Hue())
     })
   })
 
   describe('Identifier', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Identifier()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Identifier())
     })
   })
 
   describe('Identify', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Identify()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Identify())
     })
   })
 
   describe('ImageMirroring', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ImageMirroring()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ImageMirroring())
     })
   })
 
   describe('ImageRotation', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ImageRotation()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ImageRotation())
     })
   })
 
   describe('InputDeviceType', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.InputDeviceType()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.InputDeviceType())
     })
   })
 
   describe('InputSourceType', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.InputSourceType()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.InputSourceType())
     })
   })
 
   describe('InUse', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.InUse()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.InUse())
     })
   })
 
   describe('IsConfigured', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.IsConfigured()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.IsConfigured())
     })
   })
 
   describe('LeakDetected', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.LeakDetected()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.LeakDetected())
     })
   })
 
   describe('ListPairings', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ListPairings()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ListPairings())
     })
   })
 
   describe('LockControlPoint', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.LockControlPoint()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.LockControlPoint())
     })
   })
 
   describe('LockCurrentState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.LockCurrentState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.LockCurrentState())
     })
   })
 
   describe('LockLastKnownAction', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.LockLastKnownAction()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.LockLastKnownAction())
     })
   })
 
   describe('LockManagementAutoSecurityTimeout', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.LockManagementAutoSecurityTimeout()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.LockManagementAutoSecurityTimeout())
     })
   })
 
   describe('LockPhysicalControls', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.LockPhysicalControls()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.LockPhysicalControls())
     })
   })
 
   describe('LockTargetState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.LockTargetState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.LockTargetState())
     })
   })
 
   describe('Logs', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Logs()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Logs())
     })
   })
 
   describe('MACRetransmissionMaximum', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MACRetransmissionMaximum()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MACRetransmissionMaximum())
     })
   })
 
   describe('MACTransmissionCounters', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MACTransmissionCounters()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MACTransmissionCounters())
     })
   })
 
   describe('ManagedNetworkEnable', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ManagedNetworkEnable()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ManagedNetworkEnable())
     })
   })
 
   describe('ManuallyDisabled', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ManuallyDisabled()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ManuallyDisabled())
     })
   })
 
   describe('Manufacturer', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Manufacturer()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Manufacturer())
     })
   })
 
   describe('MatterFirmwareRevisionNumber', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MatterFirmwareRevisionNumber()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MatterFirmwareRevisionNumber())
     })
   })
 
   describe('MatterFirmwareUpdateStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MatterFirmwareUpdateStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MatterFirmwareUpdateStatus())
     })
   })
 
   describe('MaximumTransmitPower', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MaximumTransmitPower()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MaximumTransmitPower())
     })
   })
 
   describe('MediaAccessControlLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MediaAccessControlLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MediaAccessControlLevel())
     })
   })
 
   describe('MetricsBufferFullState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MetricsBufferFullState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MetricsBufferFullState())
     })
   })
 
   describe('Model', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Model()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Model())
     })
   })
 
   describe('MotionDetected', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MotionDetected()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MotionDetected())
     })
   })
 
   describe('MotionEnabled', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MotionEnabled()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MotionEnabled())
     })
   })
 
   describe('MultifunctionButton', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.MultifunctionButton()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.MultifunctionButton())
     })
   })
 
   describe('Mute', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Mute()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Mute())
     })
   })
 
   describe('Name', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Name()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Name())
     })
   })
 
   describe('NetworkAccessViolationControl', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.NetworkAccessViolationControl()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.NetworkAccessViolationControl())
     })
   })
 
   describe('NetworkClientProfileControl', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.NetworkClientProfileControl()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.NetworkClientProfileControl())
     })
   })
 
   describe('NetworkClientStatusControl', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.NetworkClientStatusControl()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.NetworkClientStatusControl())
     })
   })
 
   describe('NFCAccessControlPoint', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.NFCAccessControlPoint()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.NFCAccessControlPoint())
     })
   })
 
   describe('NFCAccessSupportedConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.NFCAccessSupportedConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.NFCAccessSupportedConfiguration())
     })
   })
 
   describe('NightVision', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.NightVision()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.NightVision())
     })
   })
 
   describe('NitrogenDioxideDensity', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.NitrogenDioxideDensity()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.NitrogenDioxideDensity())
     })
   })
 
   describe('ObstructionDetected', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ObstructionDetected()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ObstructionDetected())
     })
   })
 
   describe('OccupancyDetected', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.OccupancyDetected()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.OccupancyDetected())
     })
   })
 
   describe('On', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.On()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.On())
     })
   })
 
   describe('OperatingStateResponse', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.OperatingStateResponse()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.OperatingStateResponse())
     })
   })
 
   describe('OpticalZoom', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.OpticalZoom()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.OpticalZoom())
     })
   })
 
   describe('OutletInUse', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.OutletInUse()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.OutletInUse())
     })
   })
 
   describe('OzoneDensity', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.OzoneDensity()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.OzoneDensity())
     })
   })
 
   describe('PairingFeatures', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PairingFeatures()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PairingFeatures())
     })
   })
 
   describe('PairSetup', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PairSetup()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PairSetup())
     })
   })
 
   describe('PairVerify', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PairVerify()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PairVerify())
     })
   })
 
   describe('PasswordSetting', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PasswordSetting()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PasswordSetting())
     })
   })
 
   describe('PeriodicSnapshotsActive', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PeriodicSnapshotsActive()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PeriodicSnapshotsActive())
     })
   })
 
   describe('PictureMode', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PictureMode()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PictureMode())
     })
   })
 
   describe('Ping', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Ping()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Ping())
     })
   })
 
   describe('PM10Density', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PM10Density()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PM10Density())
     })
   })
 
   describe('PM2_5Density', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PM2_5Density()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PM2_5Density())
     })
   })
 
   describe('PositionState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PositionState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PositionState())
     })
   })
 
   describe('PowerModeSelection', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PowerModeSelection()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PowerModeSelection())
     })
   })
 
   describe('PreferredWiFiList', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.PreferredWiFiList()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.PreferredWiFiList())
     })
   })
 
   describe('ProductData', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ProductData()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ProductData())
     })
   })
 
   describe('ProgrammableSwitchEvent', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ProgrammableSwitchEvent()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ProgrammableSwitchEvent())
     })
   })
 
   describe('ProgrammableSwitchOutputState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ProgrammableSwitchOutputState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ProgrammableSwitchOutputState())
     })
   })
 
   describe('ProgramMode', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ProgramMode()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ProgramMode())
     })
   })
 
   describe('ProximityControlEnabled', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ProximityControlEnabled()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ProximityControlEnabled())
     })
   })
 
   describe('ReceivedSignalStrengthIndication', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ReceivedSignalStrengthIndication()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ReceivedSignalStrengthIndication())
     })
   })
 
   describe('ReceiverSensitivity', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ReceiverSensitivity()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ReceiverSensitivity())
     })
   })
 
   describe('RecordingAudioActive', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RecordingAudioActive()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RecordingAudioActive())
     })
   })
 
   describe('RelativeHumidityDehumidifierThreshold', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RelativeHumidityDehumidifierThreshold()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RelativeHumidityDehumidifierThreshold())
     })
   })
 
   describe('RelativeHumidityHumidifierThreshold', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RelativeHumidityHumidifierThreshold()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RelativeHumidityHumidifierThreshold())
     })
   })
 
   describe('RelayControlPoint', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RelayControlPoint()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RelayControlPoint())
     })
   })
 
   describe('RelayEnabled', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RelayEnabled()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RelayEnabled())
     })
   })
 
   describe('RelayState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RelayState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RelayState())
     })
   })
 
   describe('RemainingDuration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RemainingDuration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RemainingDuration())
     })
   })
 
   describe('RemoteKey', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RemoteKey()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RemoteKey())
     })
   })
 
   describe('ResetFilterIndication', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ResetFilterIndication()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ResetFilterIndication())
     })
   })
 
   describe('RotationDirection', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RotationDirection()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RotationDirection())
     })
   })
 
   describe('RotationSpeed', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RotationSpeed()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RotationSpeed())
     })
   })
 
   describe('RouterStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RouterStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RouterStatus())
     })
   })
 
   describe('RTPStreamingControl', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.RTPStreamingControl()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.RTPStreamingControl())
     })
   })
 
   describe('Saturation', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Saturation()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Saturation())
     })
   })
 
   describe('SecuritySystemAlarmType', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SecuritySystemAlarmType()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SecuritySystemAlarmType())
     })
   })
 
   describe('SecuritySystemCurrentState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SecuritySystemCurrentState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SecuritySystemCurrentState())
     })
   })
 
   describe('SecuritySystemTargetState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SecuritySystemTargetState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SecuritySystemTargetState())
     })
   })
 
   describe('SelectedAudioStreamConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SelectedAudioStreamConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SelectedAudioStreamConfiguration())
     })
   })
 
   describe('SelectedCameraRecordingConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SelectedCameraRecordingConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SelectedCameraRecordingConfiguration())
     })
   })
 
   describe('SelectedDiagnosticsModes', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SelectedDiagnosticsModes()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SelectedDiagnosticsModes())
     })
   })
 
   describe('SelectedRTPStreamConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SelectedRTPStreamConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SelectedRTPStreamConfiguration())
     })
   })
 
   describe('SelectedSessionKeepaliveConfigurationList', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SelectedSessionKeepaliveConfigurationList()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SelectedSessionKeepaliveConfigurationList())
     })
   })
 
   describe('SelectedSleepConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SelectedSleepConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SelectedSleepConfiguration())
     })
   })
 
   describe('SensorUUID', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SensorUUID()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SensorUUID())
     })
   })
 
   describe('SerialNumber', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SerialNumber()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SerialNumber())
     })
   })
 
   describe('ServiceLabelIndex', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ServiceLabelIndex()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ServiceLabelIndex())
     })
   })
 
   describe('ServiceLabelNamespace', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ServiceLabelNamespace()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ServiceLabelNamespace())
     })
   })
 
   describe('SessionTransportEndpointList', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SessionTransportEndpointList()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SessionTransportEndpointList())
     })
   })
 
   describe('SetDuration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SetDuration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SetDuration())
     })
   })
 
   describe('SetupDataStreamTransport', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SetupDataStreamTransport()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SetupDataStreamTransport())
     })
   })
 
   describe('SetupEndpoints', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SetupEndpoints()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SetupEndpoints())
     })
   })
 
   describe('SetupTransferTransport', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SetupTransferTransport()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SetupTransferTransport())
     })
   })
 
   describe('SignalToNoiseRatio', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SignalToNoiseRatio()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SignalToNoiseRatio())
     })
   })
 
   describe('SiriEnable', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SiriEnable()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SiriEnable())
     })
   })
 
   describe('SiriEndpointSessionStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SiriEndpointSessionStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SiriEndpointSessionStatus())
     })
   })
 
   describe('SiriEngineVersion', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SiriEngineVersion()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SiriEngineVersion())
     })
   })
 
   describe('SiriInputType', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SiriInputType()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SiriInputType())
     })
   })
 
   describe('SiriLightOnUse', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SiriLightOnUse()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SiriLightOnUse())
     })
   })
 
   describe('SiriListening', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SiriListening()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SiriListening())
     })
   })
 
   describe('SiriTouchToUse', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SiriTouchToUse()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SiriTouchToUse())
     })
   })
 
   describe('SlatType', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SlatType()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SlatType())
     })
   })
 
   describe('SleepDiscoveryMode', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SleepDiscoveryMode()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SleepDiscoveryMode())
     })
   })
 
   describe('SleepInterval', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SleepInterval()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SleepInterval())
     })
   })
 
   describe('SmokeDetected', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SmokeDetected()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SmokeDetected())
     })
   })
 
   describe('SoftwareRevision', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SoftwareRevision()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SoftwareRevision())
     })
   })
 
   describe('StagedFirmwareVersion', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.StagedFirmwareVersion()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.StagedFirmwareVersion())
     })
   })
 
   describe('StatusActive', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.StatusActive()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.StatusActive())
     })
   })
 
   describe('StatusFault', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.StatusFault()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.StatusFault())
     })
   })
 
   describe('StatusJammed', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.StatusJammed()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.StatusJammed())
     })
   })
 
   describe('StatusLowBattery', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.StatusLowBattery()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.StatusLowBattery())
     })
   })
 
   describe('StatusTampered', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.StatusTampered()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.StatusTampered())
     })
   })
 
   describe('StreamingEnabled', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.StreamingEnabled()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.StreamingEnabled())
     })
   })
 
   describe('StreamingStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.StreamingStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.StreamingStatus())
     })
   })
 
   describe('SulphurDioxideDensity', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SulphurDioxideDensity()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SulphurDioxideDensity())
     })
   })
 
   describe('SupportedAssetTypes', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedAssetTypes()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedAssetTypes())
     })
   })
 
   describe('SupportedAudioRecordingConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedAudioRecordingConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedAudioRecordingConfiguration())
     })
   })
 
   describe('SupportedAudioStreamConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedAudioStreamConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedAudioStreamConfiguration())
     })
   })
 
   describe('SupportedAudioStreamTiers', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedAudioStreamTiers()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedAudioStreamTiers())
     })
   })
 
   describe('SupportedCameraRecordingConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedCameraRecordingConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedCameraRecordingConfiguration())
     })
   })
 
   describe('SupportedCharacteristicValueTransitionConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedCharacteristicValueTransitionConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedCharacteristicValueTransitionConfiguration())
     })
   })
 
   describe('SupportedDataStreamTransportConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedDataStreamTransportConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedDataStreamTransportConfiguration())
     })
   })
 
   describe('SupportedDiagnosticsModes', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedDiagnosticsModes()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedDiagnosticsModes())
     })
   })
 
   describe('SupportedDiagnosticsSnapshot', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedDiagnosticsSnapshot()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedDiagnosticsSnapshot())
     })
   })
 
   describe('SupportedFirmwareUpdateConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedFirmwareUpdateConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedFirmwareUpdateConfiguration())
     })
   })
 
   describe('SupportedMetrics', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedMetrics()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedMetrics())
     })
   })
 
   describe('SupportedRouterConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedRouterConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedRouterConfiguration())
     })
   })
 
   describe('SupportedRTPConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedRTPConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedRTPConfiguration())
     })
   })
 
   describe('SupportedSessionKeepaliveConfigurationList', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedSessionKeepaliveConfigurationList()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedSessionKeepaliveConfigurationList())
     })
   })
 
   describe('SupportedSleepConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedSleepConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedSleepConfiguration())
     })
   })
 
   describe('SupportedTransferTransportConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedTransferTransportConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedTransferTransportConfiguration())
     })
   })
 
   describe('SupportedVideoRecordingConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedVideoRecordingConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedVideoRecordingConfiguration())
     })
   })
 
   describe('SupportedVideoStreamConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedVideoStreamConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedVideoStreamConfiguration())
     })
   })
 
   describe('SupportedVideoStreamTiers', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SupportedVideoStreamTiers()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SupportedVideoStreamTiers())
     })
   })
 
   describe('SwingMode', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.SwingMode()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.SwingMode())
     })
   })
 
   describe('TapType', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TapType()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TapType())
     })
   })
 
   describe('TargetAirPurifierState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetAirPurifierState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetAirPurifierState())
     })
   })
 
   describe('TargetControlList', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetControlList()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetControlList())
     })
   })
 
   describe('TargetControlSupportedConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetControlSupportedConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetControlSupportedConfiguration())
     })
   })
 
   describe('TargetDoorState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetDoorState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetDoorState())
     })
   })
 
   describe('TargetFanState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetFanState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetFanState())
     })
   })
 
   describe('TargetHeaterCoolerState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetHeaterCoolerState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetHeaterCoolerState())
     })
   })
 
   describe('TargetHeatingCoolingState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetHeatingCoolingState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetHeatingCoolingState())
     })
   })
 
   describe('TargetHorizontalTiltAngle', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetHorizontalTiltAngle()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetHorizontalTiltAngle())
     })
   })
 
   describe('TargetHumidifierDehumidifierState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetHumidifierDehumidifierState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetHumidifierDehumidifierState())
     })
   })
 
   describe('TargetMediaState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetMediaState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetMediaState())
     })
   })
 
   describe('TargetPosition', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetPosition()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetPosition())
     })
   })
 
   describe('TargetRelativeHumidity', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetRelativeHumidity()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetRelativeHumidity())
     })
   })
 
   describe('TargetTemperature', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetTemperature()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetTemperature())
     })
   })
 
   describe('TargetTiltAngle', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetTiltAngle()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetTiltAngle())
     })
   })
 
   describe('TargetVerticalTiltAngle', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetVerticalTiltAngle()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetVerticalTiltAngle())
     })
   })
 
   describe('TargetVisibilityState', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TargetVisibilityState()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TargetVisibilityState())
     })
   })
 
   describe('TemperatureDisplayUnits', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TemperatureDisplayUnits()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TemperatureDisplayUnits())
     })
   })
 
   describe('ThirdPartyCameraActive', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ThirdPartyCameraActive()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ThirdPartyCameraActive())
     })
   })
 
   describe('ThirdPartyCameraInUse', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ThirdPartyCameraInUse()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ThirdPartyCameraInUse())
     })
   })
 
   describe('ThirdPartyEcosystemEnabled', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ThirdPartyEcosystemEnabled()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ThirdPartyEcosystemEnabled())
     })
   })
 
   describe('ThreadControlPoint', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ThreadControlPoint()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ThreadControlPoint())
     })
   })
 
   describe('ThreadNodeCapabilities', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ThreadNodeCapabilities()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ThreadNodeCapabilities())
     })
   })
 
   describe('ThreadOpenThreadVersion', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ThreadOpenThreadVersion()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ThreadOpenThreadVersion())
     })
   })
 
   describe('ThreadStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ThreadStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ThreadStatus())
     })
   })
 
   describe('Token', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Token()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Token())
     })
   })
 
   describe('TransmitPower', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TransmitPower()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TransmitPower())
     })
   })
 
   describe('TunnelConnectionTimeout', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TunnelConnectionTimeout()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TunnelConnectionTimeout())
     })
   })
 
   describe('TunneledAccessoryAdvertising', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TunneledAccessoryAdvertising()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TunneledAccessoryAdvertising())
     })
   })
 
   describe('TunneledAccessoryConnected', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TunneledAccessoryConnected()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TunneledAccessoryConnected())
     })
   })
 
   describe('TunneledAccessoryStateNumber', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.TunneledAccessoryStateNumber()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.TunneledAccessoryStateNumber())
     })
   })
 
   describe('ValveType', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.ValveType()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.ValveType())
     })
   })
 
   describe('Version', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Version()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Version())
     })
   })
 
   describe('VideoAnalysisActive', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.VideoAnalysisActive()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.VideoAnalysisActive())
     })
   })
 
   describe('VOCDensity', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.VOCDensity()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.VOCDensity())
     })
   })
 
   describe('Volume', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.Volume()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.Volume())
     })
   })
 
   describe('VolumeControlType', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.VolumeControlType()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.VolumeControlType())
     })
   })
 
   describe('VolumeSelector', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.VolumeSelector()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.VolumeSelector())
     })
   })
 
   describe('WakeConfiguration', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WakeConfiguration()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WakeConfiguration())
     })
   })
 
   describe('WANConfigurationList', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WANConfigurationList()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WANConfigurationList())
     })
   })
 
   describe('WANStatusList', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WANStatusList()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WANStatusList())
     })
   })
 
   describe('WaterLevel', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WaterLevel()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WaterLevel())
     })
   })
 
   describe('WebRTCNumberOfActiveSessions', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WebRTCNumberOfActiveSessions()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WebRTCNumberOfActiveSessions())
     })
   })
 
   describe('WebRTCProvideAnswer', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WebRTCProvideAnswer()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WebRTCProvideAnswer())
     })
   })
 
   describe('WebRTCReoffer', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WebRTCReoffer()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WebRTCReoffer())
     })
   })
 
   describe('WebRTCSolicitOffer', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WebRTCSolicitOffer()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WebRTCSolicitOffer())
     })
   })
 
   describe('WebRTCStreamingControl', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WebRTCStreamingControl()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WebRTCStreamingControl())
     })
   })
 
   describe('WebRTCSupportedAudioStreamTiers', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WebRTCSupportedAudioStreamTiers()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WebRTCSupportedAudioStreamTiers())
     })
   })
 
   describe('WebRTCSupportedVideoStreamTiers', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WebRTCSupportedVideoStreamTiers()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WebRTCSupportedVideoStreamTiers())
     })
   })
 
   describe('WebRTCUpdateSession', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WebRTCUpdateSession()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WebRTCUpdateSession())
     })
   })
 
   describe('WiFiCapabilities', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WiFiCapabilities()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WiFiCapabilities())
     })
   })
 
   describe('WiFiConfigurationControl', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WiFiConfigurationControl()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WiFiConfigurationControl())
     })
   })
 
   describe('WiFiSatelliteStatus', () => {
     it('should be able to construct', () => {
-      expect(() => new Characteristic.WiFiSatelliteStatus()).not.toThrow()
+      assert.doesNotThrow(() => new Characteristic.WiFiSatelliteStatus())
     })
   })
 })

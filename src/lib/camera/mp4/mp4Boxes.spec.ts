@@ -1,8 +1,9 @@
 import type { Mp4SampleOptions, Mp4TrackSamples } from './mp4Boxes.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 
 import {
   audioSampleEntry,
@@ -58,7 +59,7 @@ describe('mp4Boxes', () => {
         openBox('mdat', Buffer.alloc(5)),
       ])
 
-      expect(walkBoxes(packet)).toEqual({
+      assert.deepEqual(walkBoxes(packet), {
         boxes: [
           {
             end: 12,
@@ -84,10 +85,10 @@ describe('mp4Boxes', () => {
     })
 
     it('reads an empty packet as complete and holding no box', () => {
-      expect(walkBoxes(Buffer.alloc(0))).toEqual({ boxes: [], complete: true })
+      assert.deepEqual(walkBoxes(Buffer.alloc(0)), { boxes: [], complete: true })
     })
 
-    it.each([
+    for (const [where, packet] of [
       [
         'a size under its header\'s',
         Buffer.concat([
@@ -130,29 +131,31 @@ describe('mp4Boxes', () => {
           Buffer.from('000000016672656500', 'hex'),
         ]),
       ],
-    ])('ends the walk short at %s, keeping the boxes before it', (_name, packet) => {
-      expect(walkBoxes(packet)).toEqual({
-        boxes: [
-          {
-            end: 8,
-            payload: 8,
-            start: 0,
-            type: 'free',
-          },
-        ],
-        complete: false,
+    ] as const) {
+      it(`ends the walk short at ${where}, keeping the boxes before it`, () => {
+        assert.deepEqual(walkBoxes(packet), {
+          boxes: [
+            {
+              end: 8,
+              payload: 8,
+              start: 0,
+              type: 'free',
+            },
+          ],
+          complete: false,
+        })
       })
-    })
+    }
 
     it('reads the one-byte end marker as no box', () => {
-      expect(walkBoxes(Buffer.alloc(1))).toEqual({ boxes: [], complete: false })
+      assert.deepEqual(walkBoxes(Buffer.alloc(1)), { boxes: [], complete: false })
     })
 
     it('walks one stretch of a buffer', () => {
       const packet = box('moof', box('mfhd', Buffer.alloc(8)), box('traf'))
       const moof = only(packet, 'moof')
 
-      expect(walkBoxes(packet, moof.payload, moof.end).boxes.map(({ type }) => type)).toEqual(['mfhd', 'traf'])
+      assert.deepEqual(walkBoxes(packet, moof.payload, moof.end).boxes.map(({ type }) => type), ['mfhd', 'traf'])
     })
   })
 
@@ -168,7 +171,7 @@ describe('mp4Boxes', () => {
         },
       )
 
-      expect(readTrackBoxes(packet, only(packet, 'moov')).map(({ track }) => track)).toEqual([
+      assert.deepEqual(readTrackBoxes(packet, only(packet, 'moov')).map(({ track }) => track), [
         { handler: 'soun', id: 1, timescale: 16000 },
         { handler: 'vide', id: 2, timescale: 90000 },
       ])
@@ -183,19 +186,19 @@ describe('mp4Boxes', () => {
 
       const trackBoxes = readTrackBoxes(packet, only(packet, 'moov'))
 
-      expect(readVideoTrackBox(trackBoxes)).toBe(trackBoxes[1])
-      expect(trackBoxes[1].track).toEqual({ handler: 'vide', id: 2, timescale: 90000 })
+      assert.equal(readVideoTrackBox(trackBoxes), trackBoxes[1])
+      assert.deepEqual(trackBoxes[1].track, { handler: 'vide', id: 2, timescale: 90000 })
     })
 
     it('reads no video track from a movie of audio alone, or from a video track of timescale 0', () => {
       const audio = initializationSegment({ handler: 'soun', id: 1, timescale: 16000 })
       const stopped = initializationSegment({ handler: 'vide', id: 1, timescale: 0 })
 
-      expect(readVideoTrackBox(readTrackBoxes(audio, only(audio, 'moov')))).toBeUndefined()
-      expect(readVideoTrackBox(readTrackBoxes(stopped, only(stopped, 'moov')))).toBeUndefined()
+      assert.equal(readVideoTrackBox(readTrackBoxes(audio, only(audio, 'moov'))), undefined)
+      assert.equal(readVideoTrackBox(readTrackBoxes(stopped, only(stopped, 'moov'))), undefined)
     })
 
-    it.each([
+    for (const [what, packet] of [
       [
         'a track with no header',
         box('moov', box('trak', box('mdia'))),
@@ -208,9 +211,11 @@ describe('mp4Boxes', () => {
         'a malformed box inside the movie',
         box('moov', Buffer.from('0000004074726166', 'hex')),
       ],
-    ])('refuses %s', (_name, packet) => {
-      expect(() => readTrackBoxes(packet, only(packet, 'moov'))).toThrow(RangeError)
-    })
+    ] as const) {
+      it(`refuses ${what}`, () => {
+        assert.throws(() => readTrackBoxes(packet, only(packet, 'moov')), RangeError)
+      })
+    }
 
     // A track header with its two times and no identifier, followed inside the track by its media box. A read past the header would land in that box.
     it('refuses a track header too short for its identifier', () => {
@@ -221,7 +226,9 @@ describe('mp4Boxes', () => {
       )
       const packet = box('moov', box('trak', fullBox('tkhd', 0, 0, Buffer.alloc(8)), mdia))
 
-      expect(() => readTrackBoxes(packet, only(packet, 'moov'))).toThrow(new RangeError('An MP4 tkhd box is too short for its fields.'))
+      assert.throws(() => readTrackBoxes(packet, only(packet, 'moov')), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+        'An MP4 tkhd box is too short for its fields.',
+      )))
     })
   })
 
@@ -233,14 +240,14 @@ describe('mp4Boxes', () => {
         { trackId: 3 },
       )
 
-      expect(readTrackFragments(packet, only(packet, 'moof'))).toEqual([
+      assert.deepEqual(readTrackFragments(packet, only(packet, 'moof')), [
         { baseMediaDecodeTime: 4294967295n, trackId: 1 },
         { baseMediaDecodeTime: 2n ** 64n - 1n, trackId: 2 },
         { trackId: 3 },
       ])
     })
 
-    it.each([
+    for (const [what, packet] of [
       [
         'a run with no header',
         box('moof', box('traf')),
@@ -253,9 +260,11 @@ describe('mp4Boxes', () => {
         'a malformed box inside the run',
         box('moof', box('traf', Buffer.from('0000000474666864', 'hex'))),
       ],
-    ])('refuses %s', (_name, packet) => {
-      expect(() => readTrackFragments(packet, only(packet, 'moof'))).toThrow(RangeError)
-    })
+    ] as const) {
+      it(`refuses ${what}`, () => {
+        assert.throws(() => readTrackFragments(packet, only(packet, 'moof')), RangeError)
+      })
+    }
 
     // A version 1 decode time of 32 bits, followed in the fragment by another run. A 64-bit read would take its low half from that run's header.
     it('refuses a version 1 decode time of 32 bits', () => {
@@ -265,7 +274,9 @@ describe('mp4Boxes', () => {
         box('traf', fullBox('tfhd', 0, 0, Buffer.from('00000002', 'hex'))),
       )
 
-      expect(() => readTrackFragments(packet, only(packet, 'moof'))).toThrow(new RangeError('An MP4 tfdt box is too short for its fields.'))
+      assert.throws(() => readTrackFragments(packet, only(packet, 'moof')), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+        'An MP4 tfdt box is too short for its fields.',
+      )))
     })
   })
 
@@ -286,14 +297,14 @@ describe('mp4Boxes', () => {
         }),
       ]
 
-      expect([first, second].map(packet => packet.length)).toEqual([28, 32])
-      expect(readProducerReferenceTime(first, only(first, 'prft'))).toEqual({
+      assert.deepEqual([first, second].map(packet => packet.length), [28, 32])
+      assert.deepEqual(readProducerReferenceTime(first, only(first, 'prft')), {
         mediaTime: 0x89ABCDEFn,
         ntpTime: 0xEE9F800000000000n,
         trackId: 2,
         version: 0,
       })
-      expect(readProducerReferenceTime(second, only(second, 'prft'))).toEqual({
+      assert.deepEqual(readProducerReferenceTime(second, only(second, 'prft')), {
         mediaTime: 0x123456789ABCDEFn,
         ntpTime: 0xFFFFFFFFFFBE76C8n,
         trackId: 1,
@@ -301,7 +312,7 @@ describe('mp4Boxes', () => {
       })
     })
 
-    it.each([
+    for (const [how, packet] of [
       [
         'of version 2',
         fullBox('prft', 2, 24, uint32(1), uint64(0xEE9F800000000000n), uint64(1234n)),
@@ -318,9 +329,11 @@ describe('mp4Boxes', () => {
         'of version 1 holding a 32-bit media time',
         fullBox('prft', 1, 24, uint32(1), uint64(0xEE9F800000000000n), uint32(1234)),
       ],
-    ])('reads nothing from a prft box %s, and throws nothing', (_name, packet) => {
-      expect(readProducerReferenceTime(packet, only(packet, 'prft'))).toBeUndefined()
-    })
+    ] as const) {
+      it(`reads nothing from a prft box ${how}, and throws nothing`, () => {
+        assert.equal(readProducerReferenceTime(packet, only(packet, 'prft')), undefined)
+      })
+    }
   })
 
   describe('durations', () => {
@@ -330,13 +343,13 @@ describe('mp4Boxes', () => {
       const packet = box('moof', box('traf', fullBox('tfhd', 0, 0x20008, Buffer.from('0000000100000001', 'hex')), trun([3000, 3003]), trun([2997])))
       const bare = mediaFragment({ trackId: 1 })
 
-      expect(readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS)).toEqual([
+      assert.deepEqual(readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS), [
         { duration: 9000n, trackId: 1 },
       ])
-      expect(readTrackFragments(bare, only(bare, 'moof'), NO_DEFAULTS)).toStrictEqual([
+      assert.deepEqual(readTrackFragments(bare, only(bare, 'moof'), NO_DEFAULTS), [
         { trackId: 1 },
       ])
-      expect(readTrackFragments(packet, only(packet, 'moof'))).toStrictEqual([
+      assert.deepEqual(readTrackFragments(packet, only(packet, 'moof')), [
         { duration: 9000n, trackId: 1 },
       ])
     })
@@ -344,7 +357,7 @@ describe('mp4Boxes', () => {
     it('reads a run\'s duration from its tfhd default with no track defaults passed, and none for a run whose samples have neither source then', () => {
       const packet = mediaFragment({ defaultDuration: 3000, samples: 5, trackId: 1 }, { samples: 4, trackId: 2 })
 
-      expect(readTrackFragments(packet, only(packet, 'moof'))).toStrictEqual([
+      assert.deepEqual(readTrackFragments(packet, only(packet, 'moof')), [
         { duration: 15000n, trackId: 1 },
         { trackId: 2 },
       ])
@@ -353,9 +366,9 @@ describe('mp4Boxes', () => {
     it('takes a run\'s default sample duration from its tfhd before its track\'s default', () => {
       const packet = mediaFragment({ defaultDuration: 3000, samples: 5, trackId: 1 })
 
-      expect(readTrackFragments(packet, only(packet, 'moof'), new Map([
+      assert.deepEqual(readTrackFragments(packet, only(packet, 'moof'), new Map([
         [1, 1],
-      ]))).toEqual([
+      ])), [
         { duration: 15000n, trackId: 1 },
       ])
     })
@@ -373,10 +386,10 @@ describe('mp4Boxes', () => {
       const packet = mediaFragment({ samples: 4, trackId: 1 }, { samples: 4, trackId: 2 })
       const defaults = readTrackDefaults(initialization, only(initialization, 'moov'))
 
-      expect(defaults).toEqual(new Map([
+      assert.deepEqual(defaults, new Map([
         [1, 3000],
       ]))
-      expect(readTrackFragments(packet, only(packet, 'moof'), defaults)).toStrictEqual([
+      assert.deepEqual(readTrackFragments(packet, only(packet, 'moof'), defaults), [
         { duration: 12000n, trackId: 1 },
         { trackId: 2 },
       ])
@@ -389,10 +402,10 @@ describe('mp4Boxes', () => {
       const offsets = fullBox('trun', 0, 0xB05, uint32(2), uint32(0), uint32(0x02000000), uint32(3000), uint32(16), uint32(0), uint32(3003), uint32(16), uint32(1000))
       const packet = box('moof', box('traf', described, trun(5)), box('traf', fullBox('tfhd', 0, 0x20000, uint32(2)), offsets))
 
-      expect(readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS).map(({ duration }) => duration)).toEqual([15000n, 6003n])
+      assert.deepEqual(readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS).map(({ duration }) => duration), [15000n, 6003n])
     })
 
-    it.each([
+    for (const [what, packet, message] of [
       [
         'a trun whose sample count runs past its box',
         box('moof', box('traf', fullBox('tfhd', 0, 0, Buffer.alloc(4)), fullBox('trun', 0, 0x100, Buffer.from('00000003', 'hex'), Buffer.alloc(8)))),
@@ -403,14 +416,18 @@ describe('mp4Boxes', () => {
         box('moof', box('traf', fullBox('tfhd', 0, 0x8, Buffer.alloc(4)), trun(1))),
         'An MP4 tfhd box is too short for its fields.',
       ],
-    ])('refuses %s', (_name, packet, message) => {
-      expect(() => readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS)).toThrow(new RangeError(message))
-    })
+    ] as const) {
+      it(`refuses ${what}`, () => {
+        assert.throws(() => readTrackFragments(packet, only(packet, 'moof'), NO_DEFAULTS), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(message)))
+      })
+    }
 
     it('refuses a trex too short for its default duration', () => {
       const packet = box('moov', box('mvex', fullBox('trex', 0, 0, Buffer.alloc(8))))
 
-      expect(() => readTrackDefaults(packet, only(packet, 'moov'))).toThrow(new RangeError('An MP4 trex box is too short for its fields.'))
+      assert.throws(() => readTrackDefaults(packet, only(packet, 'moov')), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+        'An MP4 trex box is too short for its fields.',
+      )))
     })
   })
 
@@ -428,7 +445,7 @@ describe('mp4Boxes', () => {
     }
 
     it('reads an avc1 entry\'s size and its codec from its avcC', () => {
-      expect(entryOf(avc1SampleEntry(1920, 1080, 0x4D, 0x00, 0x28))).toStrictEqual({
+      assert.deepEqual(entryOf(avc1SampleEntry(1920, 1080, 0x4D, 0x00, 0x28)), {
         codec: 'avc1.4d0028',
         height: 1080,
         type: 'avc1',
@@ -437,7 +454,7 @@ describe('mp4Boxes', () => {
     })
 
     it('reads an hvc1 entry\'s size and its codec from its hvcC', () => {
-      expect(entryOf(hvc1SampleEntry(1920, 1080))).toStrictEqual({
+      assert.deepEqual(entryOf(hvc1SampleEntry(1920, 1080)), {
         codec: 'hvc1.1.6.L120.90',
         height: 1080,
         type: 'hvc1',
@@ -446,7 +463,7 @@ describe('mp4Boxes', () => {
     })
 
     it('reads an hev1 entry\'s codec from its hvcC as it reads an hvc1 entry\'s, under the entry\'s own type', () => {
-      expect(entryOf(visualSampleEntry('hev1', 1920, 1080, box('hvcC', Buffer.from('01016000000090000000000078', 'hex'))))).toStrictEqual({
+      assert.deepEqual(entryOf(visualSampleEntry('hev1', 1920, 1080, box('hvcC', Buffer.from('01016000000090000000000078', 'hex')))), {
         codec: 'hev1.1.6.L120.90',
         height: 1080,
         type: 'hev1',
@@ -456,19 +473,21 @@ describe('mp4Boxes', () => {
 
     // The records libx265 and VideoToolbox wrote for test patterns, each beside the label FFmpeg derives from the same bytes: the high tier, the Main 10
     // profile and a constraint byte written with a letter among them.
-    it.each([
+    for (const [head, codec] of [
       ['01216000000090000000000078', 'hvc1.1.6.H120.90'],
       ['0122200000009000000000007b', 'hvc1.2.4.H123.90'],
       ['01216000000090000000000099', 'hvc1.1.6.H153.90'],
       ['010160000000b0000000000078', 'hvc1.1.6.L120.b0'],
       ['010220000000b0000000000078', 'hvc1.2.4.L120.b0'],
-    ])('reads an hvcC opening %s as %s', (head, codec) => {
-      expect(entryOf(hvc1SampleEntry(1920, 1080, Buffer.from(head, 'hex')))?.codec).toBe(codec)
-    })
+    ]) {
+      it(`reads an hvcC opening ${head} as ${codec}`, () => {
+        assert.equal(entryOf(hvc1SampleEntry(1920, 1080, Buffer.from(head, 'hex')))?.codec, codec)
+      })
+    }
 
     it('reads an mp4a entry\'s codec from its esds, an escaped audio object type among them', () => {
-      expect(entryOf(mp4aSampleEntry(2), 'soun')).toStrictEqual({ codec: 'mp4a.40.2', type: 'mp4a' })
-      expect(entryOf(mp4aSampleEntry(42), 'soun')).toStrictEqual({ codec: 'mp4a.40.42', type: 'mp4a' })
+      assert.deepEqual(entryOf(mp4aSampleEntry(2), 'soun'), { codec: 'mp4a.40.2', type: 'mp4a' })
+      assert.deepEqual(entryOf(mp4aSampleEntry(42), 'soun'), { codec: 'mp4a.40.42', type: 'mp4a' })
     })
 
     it('reads an mp4a entry\'s codec past its ES descriptor\'s dependency, URL and OCR stream fields', () => {
@@ -479,27 +498,27 @@ describe('mp4Boxes', () => {
         Buffer.from([0, 3]),
       ])
 
-      expect(entryOf(mp4aSampleEntry(2, flagged), 'soun')).toStrictEqual({ codec: 'mp4a.40.2', type: 'mp4a' })
+      assert.deepEqual(entryOf(mp4aSampleEntry(2, flagged), 'soun'), { codec: 'mp4a.40.2', type: 'mp4a' })
     })
 
     it('reads an Opus entry\'s codec as the entry\'s own type', () => {
       // An Opus Specific Box: its version, channel count, pre-skip, input sample rate, output gain and channel mapping family.
       const opus = audioSampleEntry('Opus', box('dOps', Buffer.from([0, 1, 0x01, 0x38]), uint32(16000), Buffer.from([0, 0, 0])))
 
-      expect(entryOf(opus, 'soun')).toStrictEqual({ channels: 1, codec: 'Opus', type: 'Opus' })
+      assert.deepEqual(entryOf(opus, 'soun'), { channels: 1, codec: 'Opus', type: 'Opus' })
     })
 
     it('reads an Opus entry\'s output channel count from its dOps, the octet after the box\'s version, and none from an entry holding no dOps', () => {
       const stereo = audioSampleEntry('Opus', box('dOps', Buffer.from([0, 2, 0x01, 0x38]), uint32(48000), Buffer.from([0, 0, 0])))
 
-      expect(entryOf(stereo, 'soun')).toStrictEqual({ channels: 2, codec: 'Opus', type: 'Opus' })
-      expect(entryOf(audioSampleEntry('Opus'), 'soun')).toStrictEqual({ codec: 'Opus', type: 'Opus' })
+      assert.deepEqual(entryOf(stereo, 'soun'), { channels: 2, codec: 'Opus', type: 'Opus' })
+      assert.deepEqual(entryOf(audioSampleEntry('Opus'), 'soun'), { codec: 'Opus', type: 'Opus' })
     })
 
     it('reads an entry of another type with its size and no codec', () => {
       const hevc = visualSampleEntry('hvc1', 1920, 1080, box('hvcC', Buffer.alloc(23)))
 
-      expect(entryOf(hevc)).toStrictEqual({ height: 1080, type: 'hvc1', width: 1920 })
+      assert.deepEqual(entryOf(hevc), { height: 1080, type: 'hvc1', width: 1920 })
     })
 
     it('reads a track\'s first sample entry whole as a view of the segment, and none from a track holding no entry', () => {
@@ -521,12 +540,12 @@ describe('mp4Boxes', () => {
       const [video, empty] = readTrackBoxes(packet, only(packet, 'moov'))
       const bytes = readTrackBoxEntryBytes(packet, video)
 
-      expect(bytes).toEqual(sampleEntry)
-      expect(bytes?.buffer).toBe(packet.buffer)
-      expect(readTrackBoxEntryBytes(packet, empty)).toBeUndefined()
+      assert.deepEqual(bytes, sampleEntry)
+      assert.equal(bytes?.buffer, packet.buffer)
+      assert.equal(readTrackBoxEntryBytes(packet, empty), undefined)
     })
 
-    it.each([
+    for (const [what, sampleEntry, handler, message] of [
       [
         'a video entry too short for its fields',
         box('avc1', Buffer.alloc(40)),
@@ -557,9 +576,11 @@ describe('mp4Boxes', () => {
         'soun',
         'An MP4 dOps box is too short for its fields.',
       ],
-    ])('refuses %s', (_name, sampleEntry, handler, message) => {
-      expect(() => entryOf(sampleEntry, handler)).toThrow(new RangeError(message))
-    })
+    ] as const) {
+      it(`refuses ${what}`, () => {
+        assert.throws(() => entryOf(sampleEntry, handler), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(message)))
+      })
+    }
   })
 
   describe('parameter sets', () => {
@@ -650,7 +671,7 @@ describe('mp4Boxes', () => {
         ['hvc1', [], 'An MP4 hvc1 box holds no hvcC box.'],
       ]
 
-      expect(setsOf(visualSampleEntry('hvc1', 64, 36, hvcC(arrays)))).toEqual({
+      assert.deepEqual(setsOf(visualSampleEntry('hvc1', 64, 36, hvcC(arrays))), {
         nalLengthSize: 4,
         units: [
           VPS,
@@ -660,18 +681,18 @@ describe('mp4Boxes', () => {
           SEI,
         ],
       })
-      expect(setsOf(visualSampleEntry('hev1', 64, 36, hvcC(arrays.slice(0, 1), 2)))).toEqual({
+      assert.deepEqual(setsOf(visualSampleEntry('hev1', 64, 36, hvcC(arrays.slice(0, 1), 2))), {
         nalLengthSize: 2,
         units: [VPS],
       })
       // An avc3 entry carrying a well-formed avcC holds no HEVC parameter sets.
-      expect(setsOf(visualSampleEntry('avc3', 64, 36, avcC([AVC_SEQUENCE], [AVC_PICTURE])))).toBeUndefined()
+      assert.equal(setsOf(visualSampleEntry('avc3', 64, 36, avcC([AVC_SEQUENCE], [AVC_PICTURE]))), undefined)
       // The skeleton's video entry is avc1, whose avcC the box reader reads for its codec alone, and its audio track is AAC, whose entry holds no parameter
       // sets.
-      expect(skeletonTracks.map(trackBox => readTrackBoxParameterSets(initialization, trackBox, BOUND))).toEqual([undefined, undefined])
+      assert.deepEqual(skeletonTracks.map(trackBox => readTrackBoxParameterSets(initialization, trackBox, BOUND)), [undefined, undefined])
 
       for (const [type, boxes, message] of refusals) {
-        expect(() => setsOf(visualSampleEntry(type, 64, 36, ...boxes))).toThrow(new RangeError(message))
+        assert.throws(() => setsOf(visualSampleEntry(type, 64, 36, ...boxes)), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(message)))
       }
     })
 
@@ -687,15 +708,19 @@ describe('mp4Boxes', () => {
 
       record.writeUInt16BE(10000, 32)
 
-      expect(() => setsOf(visualSampleEntry('hvc1', 64, 36, record)))
-        .toThrow(new RangeError('An MP4 hvcC box holds parameter sets that take more than the 16384 octets its reader puts in a keyframe.'))
+      assert.throws(
+        () => setsOf(visualSampleEntry('hvc1', 64, 36, record)),
+        (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+          'An MP4 hvcC box holds parameter sets that take more than the 16384 octets its reader puts in a keyframe.',
+        )),
+      )
     })
 
     // A version 1 record one octet short of its fixed fields, its entry's last box, which means a read past its end meets the buffer's end.
     it('refuses an hvcC too short for its fixed fields with the box module\'s message', () => {
       const sampleEntry = visualSampleEntry('hvc1', 64, 36, box('hvcC', Buffer.from('01016000000090000000000078f000fcfdf8f800000f', 'hex')))
 
-      expect(() => setsOf(sampleEntry)).toThrow(new RangeError('An MP4 hvcC box is too short for its fields.'))
+      assert.throws(() => setsOf(sampleEntry), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError('An MP4 hvcC box is too short for its fields.')))
     })
   })
 
@@ -751,7 +776,7 @@ describe('mp4Boxes', () => {
       const unflagged = box('moof', box('traf', fullBox('tfhd', 0, 0x20018, uint32(1), uint32(3000), uint32(4)), fullBox('trun', 0, 0, uint32(2))))
       const [, skeleton] = skeletonPackets()
 
-      expect(samplesIn(own)).toStrictEqual({
+      assert.deepEqual(samplesIn(own), {
         decodeTime: 15003n,
         samples: [
           {
@@ -772,14 +797,14 @@ describe('mp4Boxes', () => {
           },
         ],
       })
-      expect(samplesIn(runDefaults, {
+      assert.deepEqual(samplesIn(runDefaults, {
         defaults: new Map([
           [
             1,
             { duration: 1, flags: 0, size: 1 },
           ],
         ]),
-      })).toStrictEqual({
+      }), {
         decodeTime: 6000n,
         samples: [
           {
@@ -800,13 +825,13 @@ describe('mp4Boxes', () => {
           },
         ],
       })
-      expect(trackDefaults).toEqual(new Map([
+      assert.deepEqual(trackDefaults, new Map([
         [
           1,
           { duration: 1024, flags: NON_SYNC, size: 7 },
         ],
       ]))
-      expect(samplesIn(bare, { defaults: trackDefaults })).toStrictEqual({
+      assert.deepEqual(samplesIn(bare, { defaults: trackDefaults }), {
         decodeTime: 2048n,
         samples: [
           {
@@ -827,11 +852,10 @@ describe('mp4Boxes', () => {
           },
         ],
       })
-      expect(samplesIn(first).samples.map(({ sync }) => sync)).toEqual([true, false])
+      assert.deepEqual(samplesIn(first).samples.map(({ sync }) => sync), [true, false])
       // The skeleton's video run names its first sample flags, a sync sample's, over its tfhd's default flags, which name no sync sample.
-      expect(readTrackSamples(skeleton, only(skeleton, 'moof'), { limit: LIMIT, trackId: 1 }).samples.slice(0, 3).map(({ sync }) => sync))
-        .toEqual([true, false, false])
-      expect(samplesIn(unflagged, { decodeTime: 90000n })).toStrictEqual({
+      assert.deepEqual(readTrackSamples(skeleton, only(skeleton, 'moof'), { limit: LIMIT, trackId: 1 }).samples.slice(0, 3).map(({ sync }) => sync), [true, false, false])
+      assert.deepEqual(samplesIn(unflagged, { decodeTime: 90000n }), {
         decodeTime: 96000n,
         samples: [
           {
@@ -866,30 +890,31 @@ describe('mp4Boxes', () => {
         trunVersion,
       })
 
-      expect(samplesIn(negative(1)).samples[0].compositionOffset).toBe(-3003)
-      expect(samplesIn(negative(0)).samples[0].compositionOffset).toBe(2 ** 32 - 3003)
+      assert.equal(samplesIn(negative(1)).samples[0].compositionOffset, -3003)
+      assert.equal(samplesIn(negative(0)).samples[0].compositionOffset, 2 ** 32 - 3003)
 
       // A trex too short for its default size and flags names neither, and a run it sizes has no size.
       const short = box('moov', box('mvex', fullBox('trex', 0, 0, uint32(1), uint32(1), uint32(1024))))
 
-      expect(readSampleDefaults(short, only(short, 'moov'))).toStrictEqual(new Map([
+      assert.deepEqual(readSampleDefaults(short, only(short, 'moov')), new Map([
         [
           1,
           { duration: 1024 },
         ],
       ]))
-      expect(() => samplesIn(bare)).toThrow(new RangeError('An MP4 trun box holds a sample with no size.'))
-      expect(() => samplesIn(bare, {
+      assert.throws(() => samplesIn(bare), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError('An MP4 trun box holds a sample with no size.')))
+      assert.throws(() => samplesIn(bare, {
         defaults: readSampleDefaults(short, only(short, 'moov')),
-      })).toThrow(new RangeError('An MP4 trun box holds a sample with no size.'))
+      }), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError('An MP4 trun box holds a sample with no size.')))
 
       // Two samples with no duration anywhere: the second's decode time has no source, and a run of one sample ends with no decode time.
       const untimed = box('moof', box('traf', fullBox('tfhd', 0, 0x20010, uint32(1), uint32(4)), fullBox('tfdt', 0, 0, uint32(0)), fullBox('trun', 0, 0, uint32(2))))
       const single = box('moof', box('traf', fullBox('tfhd', 0, 0x20010, uint32(1), uint32(4)), fullBox('tfdt', 0, 0, uint32(0)), fullBox('trun', 0, 0, uint32(1))))
 
-      expect(() => samplesIn(untimed)).toThrow(new RangeError('An MP4 fragment holds a sample whose decode time has no source, neither a tfdt box nor the duration '
-        + 'of the sample before it.'))
-      expect(samplesIn(single)).toStrictEqual({
+      assert.throws(() => samplesIn(untimed), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+        'An MP4 fragment holds a sample whose decode time has no source, neither a tfdt box nor the duration of the sample before it.',
+      )))
+      assert.deepEqual(samplesIn(single), {
         samples: [
           {
             compositionOffset: 0,
@@ -900,7 +925,7 @@ describe('mp4Boxes', () => {
           },
         ],
       })
-      expect(() => samplesIn(unflagged)).toThrow(RangeError)
+      assert.throws(() => samplesIn(unflagged), RangeError)
     })
 
     it('reads a sample\'s size, duration and flags from a trun carrying each beside a tfhd naming other defaults', () => {
@@ -912,7 +937,7 @@ describe('mp4Boxes', () => {
         fullBox('trun', 0, 0x701, uint32(2), int32(100), uint32(1000), uint32(3), uint32(SYNC), uint32(2000), uint32(6), uint32(SYNC)),
       ))
 
-      expect(samplesIn(packet)).toStrictEqual({
+      assert.deepEqual(samplesIn(packet), {
         decodeTime: 3000n,
         samples: [
           {
@@ -943,7 +968,7 @@ describe('mp4Boxes', () => {
         fullBox('trun', 0, 0x401, uint32(2), int32(0), uint32(0x01000000), uint32(0x00010000)),
       ))
 
-      expect(samplesIn(packet).samples.map(({ sync }) => sync)).toEqual([true, false])
+      assert.deepEqual(samplesIn(packet).samples.map(({ sync }) => sync), [true, false])
     })
 
     it('reads a sample whose duration has no source with none, and one whose trun states a duration of zero with that duration', () => {
@@ -955,8 +980,8 @@ describe('mp4Boxes', () => {
       const [none] = samplesIn(unstated).samples
       const [stated] = samplesIn(zero).samples
 
-      expect(none).not.toHaveProperty('duration')
-      expect(stated).toHaveProperty('duration', 0)
+      assert.ok(!('duration' in none))
+      assert.equal(stated.duration, 0)
     })
 
     it('continues a traf of the track with no tfdt from the decode time handed in, though another track\'s traf before it carries one', () => {
@@ -966,7 +991,7 @@ describe('mp4Boxes', () => {
         box('traf', fullBox('tfhd', 0, 0x20018, uint32(1), uint32(1), uint32(4)), fullBox('trun', 0, 0, uint32(2))),
       )
 
-      expect(samplesIn(packet, { decodeTime: 90000n })).toStrictEqual({
+      assert.deepEqual(samplesIn(packet, { decodeTime: 90000n }), {
         decodeTime: 90002n,
         samples: [
           {
@@ -994,13 +1019,13 @@ describe('mp4Boxes', () => {
       const defaults = readSampleDefaults(sized, only(sized, 'moov'))
       const bare = box('moof', box('traf', fullBox('tfhd', 0, 0x20000, uint32(1)), fullBox('tfdt', 0, 0, uint32(0)), fullBox('trun', 0, 0x1, uint32(2), int32(100))))
 
-      expect(defaults).toStrictEqual(new Map([
+      assert.deepEqual(defaults, new Map([
         [
           1,
           { duration: 1024, size: 7 },
         ],
       ]))
-      expect(samplesIn(bare, { defaults }).samples.map(({ offset, size }) => [offset, size])).toEqual([
+      assert.deepEqual(samplesIn(bare, { defaults }).samples.map(({ offset, size }) => [offset, size]), [
         [100, 7],
         [107, 7],
       ])
@@ -1042,15 +1067,19 @@ describe('mp4Boxes', () => {
       const absolute = box('moof', box('traf', absoluteHeader, decodeTime, fullBox('trun', 0, 0x201, uint32(1), int32(0), uint32(4))))
       const offsets = (packet: Buffer): number[] => samplesIn(packet).samples.map(({ offset }) => offset)
 
-      expect(samplesIn(placed).samples.map(({ offset, size }) => placed.subarray(offset, offset + size).toString('hex'))).toEqual(['aabbcc', 'dd'])
-      expect(offsets(following)).toEqual([336, 340, 344])
-      expect(offsets(fromMoof)).toEqual([6, 10, 14])
-      expect(offsets(first)).toEqual([0, 4])
-      expect(() => offsets(unsized)).toThrow(new RangeError('An MP4 traf box follows a run whose sample sizes have no source.'))
-      expect(readTrackSamples(unsized, only(unsized, 'moof'), { limit: LIMIT, trackId: 3 })).toStrictEqual({ samples: [] })
-      expect(() => offsets(absolute)).toThrow(new RangeError('An MP4 fragment places its data by an absolute file offset, which a stream cannot follow, and ffmpeg '
-        + 'writes the layout a stream needs under its default_base_moof muxer flag.'))
-      expect(() => offsets(absolute)).toThrow(/default_base_moof/)
+      assert.deepEqual(samplesIn(placed).samples.map(({ offset, size }) => placed.subarray(offset, offset + size).toString('hex')), ['aabbcc', 'dd'])
+      assert.deepEqual(offsets(following), [336, 340, 344])
+      assert.deepEqual(offsets(fromMoof), [6, 10, 14])
+      assert.deepEqual(offsets(first), [0, 4])
+      assert.throws(() => offsets(unsized), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+        'An MP4 traf box follows a run whose sample sizes have no source.',
+      )))
+      assert.deepEqual(readTrackSamples(unsized, only(unsized, 'moof'), { limit: LIMIT, trackId: 3 }), { samples: [] })
+      assert.throws(() => offsets(absolute), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError(
+        'An MP4 fragment places its data by an absolute file offset, which a stream cannot follow, and ffmpeg '
+        + 'writes the layout a stream needs under its default_base_moof muxer flag.',
+      )))
+      assert.throws(() => offsets(absolute), { message: /default_base_moof/ })
     })
 
     describe('refuses a sample count past a trun\'s fields or past the limit across its fragment, and places another track\'s run of one sample size with no '
@@ -1079,7 +1108,7 @@ describe('mp4Boxes', () => {
         // A trun announcing more sizes than it holds.
         const fields = box('moof', box('traf', fullBox('tfhd', 0, 0x20000, uint32(1)), decodeTime, fullBox('trun', 0, 0x200, uint32(3), uint32(4), uint32(4))))
 
-        expect(() => samplesIn(fields)).toThrow(new RangeError('An MP4 trun box is too short for its fields.'))
+        assert.throws(() => samplesIn(fields), (thrown: unknown) => isDeepStrictEqual(thrown, new RangeError('An MP4 trun box is too short for its fields.')))
       })
 
       it('reads runs of the track holding as many samples as the limit and refuses one sample more, in one traf and across two', () => {
@@ -1088,10 +1117,10 @@ describe('mp4Boxes', () => {
           run(second)))
         const times = (packet: Buffer): bigint[] => samplesIn(packet, { limit: 4 }).samples.map(sample => sample.decodeTime)
 
-        expect(times(oneTraf(2, 2))).toEqual([0n, 1n, 2n, 3n])
-        expect(times(twoTrafs(2, 2))).toEqual([0n, 1n, 2n, 3n])
-        expect(() => times(oneTraf(2, 3))).toThrow(limitError(4))
-        expect(() => times(twoTrafs(2, 3))).toThrow(limitError(4))
+        assert.deepEqual(times(oneTraf(2, 2)), [0n, 1n, 2n, 3n])
+        assert.deepEqual(times(twoTrafs(2, 2)), [0n, 1n, 2n, 3n])
+        assert.throws(() => times(oneTraf(2, 3)), (thrown: unknown) => isDeepStrictEqual(thrown, limitError(4)))
+        assert.throws(() => times(twoTrafs(2, 3)), (thrown: unknown) => isDeepStrictEqual(thrown, limitError(4)))
       })
 
       it('refuses a run of the track announcing more samples than the limit, though its samples hold no octets', () => {
@@ -1102,15 +1131,15 @@ describe('mp4Boxes', () => {
         // limit's refusal says the run was refused before any of its samples was read.
         const beforeWalk = box('moof', box('traf', emptyHeader, decodeTime, run(LIMIT + 1), fullBox('trun', 0, 0x200, uint32(3), uint32(4))))
 
-        expect(() => samplesIn(empty)).toThrow(limitError(LIMIT))
-        expect(() => samplesIn(beforeWalk)).toThrow(limitError(LIMIT))
+        assert.throws(() => samplesIn(empty), (thrown: unknown) => isDeepStrictEqual(thrown, limitError(LIMIT)))
+        assert.throws(() => samplesIn(beforeWalk), (thrown: unknown) => isDeepStrictEqual(thrown, limitError(LIMIT)))
       })
 
       it('places the track\'s samples where another track\'s run of the most samples a count holds begins, its samples holding no octets, without walking '
         + 'it', () => {
         const packet = box('moof', otherTraf(0xFFFFFFFF, 0), box('traf', followingHeader, decodeTime, run(2)))
 
-        expect(samplesIn(packet).samples.map(({ offset }) => offset)).toEqual([300, 304])
+        assert.deepEqual(samplesIn(packet).samples.map(({ offset }) => offset), [300, 304])
       })
 
       it('places the track\'s traf after another track\'s run carrying no sizes at its count times the size its tfhd gives', () => {
@@ -1128,17 +1157,17 @@ describe('mp4Boxes', () => {
         // Another track's run of three samples sized 5 by its trex alone.
         const unsized = box('traf', fullBox('tfhd', 0, 0x20000, uint32(2)), fullBox('trun', 0, 0x1, uint32(3), int32(300)))
 
-        expect(samplesIn(packet).samples.map(({ offset }) => offset)).toEqual([315, 319])
-        expect(offsets(sized)).toEqual([316, 320])
-        expect(offsets(none)).toEqual([300, 304])
-        expect(offsets(unsized, {
+        assert.deepEqual(samplesIn(packet).samples.map(({ offset }) => offset), [315, 319])
+        assert.deepEqual(offsets(sized), [316, 320])
+        assert.deepEqual(offsets(none), [300, 304])
+        assert.deepEqual(offsets(unsized, {
           defaults: new Map([
             [
               2,
               { duration: 1, size: 5 },
             ],
           ]),
-        })).toEqual([315, 319])
+        }), [315, 319])
       })
     })
   })
@@ -1147,20 +1176,20 @@ describe('mp4Boxes', () => {
     it('walks the skeleton\'s packets and reads its tracks, their decode times and the muxer\'s own boxes', () => {
       const [initialization, first, second] = skeletonPackets()
 
-      expect([initialization, first, second].map(types)).toEqual([
+      assert.deepEqual([initialization, first, second].map(types), [
         ['ftyp', 'moov', 'prft'],
         ['moof', 'mdat'],
         ['prft', 'moof', 'mdat'],
       ])
-      expect(readTrackBoxes(initialization, only(initialization, 'moov')).map(({ track }) => track)).toEqual([
+      assert.deepEqual(readTrackBoxes(initialization, only(initialization, 'moov')).map(({ track }) => track), [
         { handler: 'vide', id: 1, timescale: 15360 },
         { handler: 'soun', id: 2, timescale: 16000 },
       ])
-      expect(readTrackFragments(first, only(first, 'moof'))).toEqual([
+      assert.deepEqual(readTrackFragments(first, only(first, 'moof')), [
         { baseMediaDecodeTime: 0n, duration: 62424n, trackId: 1 },
         { baseMediaDecodeTime: 0n, duration: 65536n, trackId: 2 },
       ])
-      expect(readTrackFragments(second, only(second, 'moof'))).toEqual([
+      assert.deepEqual(readTrackFragments(second, only(second, 'moof')), [
         { baseMediaDecodeTime: 62424n, duration: 60n * 1024n, trackId: 1 },
         { baseMediaDecodeTime: 65536n, duration: 62n * 1024n, trackId: 2 },
       ])
@@ -1168,9 +1197,9 @@ describe('mp4Boxes', () => {
       for (const packet of [initialization, second]) {
         const muxerBox = only(packet, 'prft')
 
-        expect(muxerBox.end - muxerBox.start).toBe(32)
-        expect(packet.readUInt32BE(muxerBox.payload)).toBe(0x01000018)
-        expect(packet.readUInt32BE(muxerBox.payload + 4)).toBe(1)
+        assert.equal(muxerBox.end - muxerBox.start, 32)
+        assert.equal(packet.readUInt32BE(muxerBox.payload), 0x01000018)
+        assert.equal(packet.readUInt32BE(muxerBox.payload + 4), 1)
       }
     })
 
@@ -1180,21 +1209,21 @@ describe('mp4Boxes', () => {
       const moov = only(initialization, 'moov')
       const defaults = readTrackDefaults(initialization, moov)
 
-      expect(readTrackFragments(first, only(first, 'moof'), defaults)).toEqual([
+      assert.deepEqual(readTrackFragments(first, only(first, 'moof'), defaults), [
         { baseMediaDecodeTime: 0n, duration: 62424n, trackId: 1 },
         { baseMediaDecodeTime: 0n, duration: 65536n, trackId: 2 },
       ])
       // The last runs have no next decode time: sixty video samples and sixty-two AAC frames, each at the 1024 its tfhd gives.
-      expect(readTrackFragments(second, only(second, 'moof'), defaults).map(({ duration }) => duration)).toEqual([60n * 1024n, 62n * 1024n])
+      assert.deepEqual(readTrackFragments(second, only(second, 'moof'), defaults).map(({ duration }) => duration), [60n * 1024n, 62n * 1024n])
       const [video, audio] = readTrackBoxes(initialization, moov)
 
-      expect(readTrackBoxEntry(initialization, video)).toStrictEqual({
+      assert.deepEqual(readTrackBoxEntry(initialization, video), {
         codec: 'avc1.4d400a',
         height: 36,
         type: 'avc1',
         width: 64,
       })
-      expect(readTrackBoxEntry(initialization, audio)).toStrictEqual({ codec: 'mp4a.40.2', type: 'mp4a' })
+      assert.deepEqual(readTrackBoxEntry(initialization, audio), { codec: 'mp4a.40.2', type: 'mp4a' })
     })
   })
 })

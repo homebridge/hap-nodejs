@@ -1,12 +1,8 @@
-import type { BoxKeyPair } from 'tweetnacl'
-
-import type { EncryptedData } from '../lib/util/hapCrypto.js'
+import type { Curve25519KeyPair, EncryptedData } from '../lib/util/hapCrypto.js'
 import type { HAPHTTPClient, HTTPResponse } from './HAPHTTPClient.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import tweetnacl from 'tweetnacl'
-import { expect } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, TLVValues } from '../internal-types.js'
 import { HAPPairingHTTPCode } from '../lib/HAPServer.js'
@@ -47,9 +43,9 @@ export interface PairVerifyClientInfo {
 export class PairVerifyClient {
   private readonly client: HAPHTTPClient
 
-  readonly ephemeralKeyPair: BoxKeyPair
+  readonly ephemeralKeyPair: Curve25519KeyPair
 
-  constructor(client: HAPHTTPClient, ephemeralKeyPair?: BoxKeyPair) {
+  constructor(client: HAPHTTPClient, ephemeralKeyPair?: Curve25519KeyPair) {
     this.client = client
 
     this.ephemeralKeyPair = ephemeralKeyPair ?? hapCrypto.generateCurve25519KeyPair()
@@ -60,7 +56,7 @@ export class PairVerifyClient {
     // parse steps do not pin the HTTP status on their own.
     // M1
     const responseM1 = await this.sendM1()
-    expect(responseM1.statusCode).toBe(HAPPairingHTTPCode.OK)
+    assert.equal(responseM1.statusCode, HAPPairingHTTPCode.OK)
 
     // M2
     const M2 = this.parseM2(responseM1.body, serverInfo)
@@ -70,7 +66,7 @@ export class PairVerifyClient {
 
     // step 11 & 12
     const responseM3 = await this.sendM3(M3)
-    expect(responseM3.statusCode).toBe(HAPPairingHTTPCode.OK)
+    assert.equal(responseM3.statusCode, HAPPairingHTTPCode.OK)
 
     // M4
     const M4 = this.parseM4(responseM3.body, M2)
@@ -106,8 +102,8 @@ export class PairVerifyClient {
 
   parseM2(responseM1: Buffer, serverInfo: PairVerifyServerInfo): PairVerifyM2 {
     const objectsM2 = tlv.decode(responseM1)
-    expect(objectsM2[TLVValues.ERROR_CODE]).toBeUndefined()
-    expect(objectsM2[TLVValues.STATE].readUInt8(0)).toBe(PairingStates.M2)
+    assert.equal(objectsM2[TLVValues.ERROR_CODE], undefined)
+    assert.equal(objectsM2[TLVValues.STATE].readUInt8(0), PairingStates.M2)
 
     const serverPublicKey_M2 = objectsM2[TLVValues.PUBLIC_KEY]
     const encryptedDataM2 = objectsM2[TLVValues.ENCRYPTED_DATA]
@@ -131,7 +127,7 @@ export class PairVerifyClient {
     const authTagM2 = encryptedDataM2.subarray(-16)
 
     let plaintextM2: Buffer
-    expect(() => {
+    assert.doesNotThrow(() => {
       const result = hapCrypto.chacha20_poly1305_decryptAndVerify(
         sessionKey,
         Buffer.from('PV-Msg02'),
@@ -140,13 +136,13 @@ export class PairVerifyClient {
         authTagM2,
       )
       plaintextM2 = Buffer.from(result)
-    }).not.toThrow()
+    })
 
     // step 5
     const dataM2 = tlv.decode(plaintextM2!)
     const accessoryIdentifier = dataM2[TLVValues.IDENTIFIER]
     const accessorySignature = dataM2[TLVValues.SIGNATURE]
-    expect(accessoryIdentifier.toString()).toEqual(serverInfo.username)
+    assert.equal(accessoryIdentifier.toString(), serverInfo.username)
 
     // step 6
     const accessoryInfo = Buffer.concat([
@@ -155,9 +151,7 @@ export class PairVerifyClient {
       this.ephemeralKeyPair.publicKey,
     ])
 
-    expect(
-      tweetnacl.sign.detached.verify(accessoryInfo, accessorySignature, serverInfo.publicKey),
-    ).toBeTruthy()
+    assert.ok(hapCrypto.ed25519Verify(accessoryInfo, accessorySignature, serverInfo.publicKey))
 
     return {
       sharedSecret,
@@ -175,9 +169,7 @@ export class PairVerifyClient {
     ])
 
     // step 8
-    const iOSDeviceSignature = Buffer.from(
-      tweetnacl.sign.detached(iOSDeviceInfo, clientInfo.privateKey),
-    )
+    const iOSDeviceSignature = hapCrypto.ed25519Sign(iOSDeviceInfo, clientInfo.privateKey)
 
     // step 9
     const plainTextTLV_M3 = tlv.encode(
@@ -212,8 +204,8 @@ export class PairVerifyClient {
 
   parseM4(responseM3: Buffer, m2: PairVerifyM2): PairVerifyM4 {
     const objectsM4 = tlv.decode(responseM3)
-    expect(objectsM4[TLVValues.ERROR_CODE]).toBeUndefined()
-    expect(objectsM4[TLVValues.STATE].readUInt8(0)).toBe(PairingStates.M4)
+    assert.equal(objectsM4[TLVValues.ERROR_CODE], undefined)
+    assert.equal(objectsM4[TLVValues.STATE].readUInt8(0), PairingStates.M4)
 
     const salt = Buffer.from('Control-Salt')
     const accessoryToControllerKey = hapCrypto.HKDF(

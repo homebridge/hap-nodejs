@@ -14,12 +14,10 @@ import type {
 import type { HTTPResponse } from './httpResponse.js'
 
 /* global NodeJS */
-import assert from 'node:assert'
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createConnection } from 'node:net'
-
-import { expect } from 'vitest'
 
 import { HAPMimeTypes, PairingStates, PairMethods, TLVValues } from '../internal-types.js'
 import { HAPHTTPCode, HAPPairingHTTPCode } from '../lib/HAPServer.js'
@@ -43,21 +41,24 @@ export interface HTTPRequestOptions {
   headers?: Record<string, string>
 }
 
+// The absolute epoch-milliseconds time at which a wait given a time runs out. A wait given no time has no deadline.
+function deadlineAfter(timeoutMs?: number): number | undefined {
+  return timeoutMs === undefined
+    ? undefined
+    : Date.now() + timeoutMs
+}
+
 /**
  * A HAP HTTP client backed by a raw TCP connection it owns for the connection's entire lifetime - the client-side mirror
  * of the server's HAPConnection. Owning the socket end-to-end is what allows a single connection to carry the pairing
  * handshakes, the encrypted session traffic whose keys are bound to that exact connection, and unsolicited EVENT messages
  * the server pushes. A pooled http.Agent socket cannot serve this role: the agent's free-socket read guard destroys a
  * pooled connection the moment the server sends unsolicited data.
+ *
+ * A wait on the connection has no deadline of the client's own. The test runner's timeout bounds a row, and a second clock
+ * here would fail a healthy row that a loaded machine only slows. A caller whose row checks a time gives the wait that time.
  */
 export class HAPHTTPClient {
-  /**
-   * Upper bound in milliseconds for awaiting received bytes before failing. Generous relative to the real loopback
-   * round-trip so it never trips on a healthy connection, while still turning a genuinely absent response into a loud
-   * timeout instead of a silent empty buffer.
-   */
-  private static readonly RECEIVE_TIMEOUT = 2000
-
   private readonly address: string
   private readonly port: number
 
@@ -88,14 +89,15 @@ export class HAPHTTPClient {
     // One client instance models one connection for its entire lifetime - the client-side mirror of the server's
     // per-connection HAPConnection - so a client is never reconnected after use. A test needing a fresh connection
     // constructs a fresh client, which also keeps all receive state trivially clean.
-    expect(this.everConnected).toBe(false)
+    assert.equal(this.everConnected, false)
     this.everConnected = true
 
     const socket = createConnection(this.port, this.address)
     socket.setNoDelay(true)
 
     // A permanent error listener must exist for the socket's lifetime: without one, a late ECONNRESET (e.g. the server
-    // tearing down first in afterEach) would crash the process. Failures surface loudly through receive timeouts instead.
+    // tearing down first in afterEach) would crash the process. The socket closes after an error, and a read still awaiting
+    // bytes fails at that close.
     socket.on('error', () => {})
     this.socketClosePromise = new Promise((resolve) => {
       socket.once('close', () => {
@@ -138,12 +140,18 @@ export class HAPHTTPClient {
   }
 
   /**
-   * Resolves once the underlying socket has fully closed, rejecting after {@link timeoutMs} if it never does. Close
-   * observation is anchored to the promise captured at {@link connect}, so it is valid at any point in the client's
-   * lifetime - including immediately after {@link destroy} - regardless of which side initiates the teardown.
+   * Resolves once the underlying socket has fully closed. Given a {@link timeoutMs}, it rejects at that time if the socket is
+   * still open, and given none, it waits with no deadline. Close observation is anchored to the promise captured at
+   * {@link connect}, so it is valid at any point in the client's lifetime - including immediately after {@link destroy} -
+   * regardless of which side initiates the teardown.
    */
-  async waitForClose(timeoutMs = HAPHTTPClient.RECEIVE_TIMEOUT): Promise<void> {
-    expect(this.socketClosePromise).toBeDefined()
+  async waitForClose(timeoutMs?: number): Promise<void> {
+    assert.notEqual(this.socketClosePromise, undefined)
+
+    if (timeoutMs === undefined) {
+      await this.socketClosePromise
+      return
+    }
 
     let timeoutId: NodeJS.Timeout | undefined
 
@@ -171,13 +179,13 @@ export class HAPHTTPClient {
   }
 
   popReceiveBuffer(): Buffer {
-    expect(this.currentSocket).toBeDefined()
+    assert.notEqual(this.currentSocket, undefined)
     if (this.leftoverPlaintext) {
       const buffer = this.leftoverPlaintext
       this.leftoverPlaintext = undefined
       return buffer
     }
-    expect(this.dataQueue.length > 0).toBeTruthy()
+    assert.ok(this.dataQueue.length > 0)
     const buffer = this.dataQueue.splice(0, 1)[0]
     if (this.encryption) {
       return hapCrypto.layerDecrypt(buffer, this.encryption)
@@ -186,15 +194,15 @@ export class HAPHTTPClient {
   }
 
   /**
-   * Waits for the next TCP segment to arrive, rejecting once {@link deadline} (an absolute epoch-milliseconds timestamp)
-   * passes or the connection closes. A closed socket can never deliver the awaited bytes, so failing fast on close beats
-   * stalling out the timeout and obscuring the real cause.
+   * Waits for the next TCP segment to arrive, rejecting once the connection closes or a given {@link deadline} (an absolute
+   * epoch-milliseconds timestamp) passes. A closed socket can never deliver the awaited bytes, so failing fast on close
+   * beats waiting out a deadline and obscuring the real cause.
    */
-  private awaitIncomingData(deadline: number): Promise<void> {
-    expect(this.currentSocket).toBeDefined()
+  private awaitIncomingData(deadline?: number): Promise<void> {
+    assert.notEqual(this.currentSocket, undefined)
 
-    // A connection that has already closed can never deliver the awaited bytes - reject immediately rather than riding
-    // out the deadline only to fail with the less specific timeout error.
+    // A connection that has already closed can never deliver the awaited bytes and emits no second close, which would leave a
+    // wait without a deadline pending forever. The wait is refused here, with its real cause named.
     if (this.socketClosed) {
       return Promise.reject(new Error('Connection closed while awaiting incoming data.'))
     }
@@ -206,8 +214,8 @@ export class HAPHTTPClient {
 
       const cleanups: (() => void)[] = []
 
-      // Whichever of the three outcomes settles first tears down the other two registrations, so no timer or listener
-      // outlives the wait.
+      // Whichever outcome settles first tears down every registration the wait made, which leaves no timer or listener to
+      // outlive it.
       const settle = (error?: Error) => {
         if (settled) {
           return
@@ -223,11 +231,15 @@ export class HAPHTTPClient {
         }
       }
 
-      const timeoutId = setTimeout(() => settle(new Error('Timed out awaiting incoming data on the connection.')), Math.max(0, deadline - Date.now()))
+      if (deadline !== undefined) {
+        const timeoutId = setTimeout(() => settle(new Error('Timed out awaiting incoming data on the connection.')), Math.max(0, deadline - Date.now()))
+
+        cleanups.push(() => clearTimeout(timeoutId))
+      }
+
       const onData = () => settle()
       const onClose = () => settle(new Error('Connection closed while awaiting incoming data.'))
 
-      cleanups.push(() => clearTimeout(timeoutId))
       cleanups.push(() => socket.removeListener('data', onData))
       cleanups.push(() => socket.removeListener('close', onClose))
 
@@ -238,13 +250,14 @@ export class HAPHTTPClient {
 
   /**
    * Resolves once at least {@link count} buffers have arrived - immediately if they already have - and rejects once
-   * {@link timeoutMs} has elapsed overall or the connection closes while waiting. Callers await the genuine arrival of
-   * bytes instead of sleeping for a fixed interval and hoping the loopback encrypt/decrypt round-trip has completed by
-   * then; that is what keeps the suite robust across Node major versions whose event-loop scheduling differs, and it lets
-   * a genuinely missing response fail loudly instead of silently reading an empty buffer.
+   * the connection closes while waiting or a given {@link timeoutMs} has elapsed overall. Given none, it waits with no
+   * deadline. Callers await the genuine arrival of bytes instead of sleeping for a fixed interval and hoping the loopback
+   * encrypt/decrypt round-trip has completed by then; that is what keeps the suite robust across Node major versions whose
+   * event-loop scheduling differs, and a genuinely missing response fails the row at the runner's timeout instead of
+   * silently reading an empty buffer.
    */
-  async waitForData(count = 1, timeoutMs = HAPHTTPClient.RECEIVE_TIMEOUT): Promise<void> {
-    const deadline = Date.now() + timeoutMs
+  async waitForData(count = 1, timeoutMs?: number): Promise<void> {
+    const deadline = deadlineAfter(timeoutMs)
 
     while (this.receiveBufferCount < count) {
       await this.awaitIncomingData(deadline)
@@ -253,13 +266,14 @@ export class HAPHTTPClient {
 
   /**
    * Drains and returns every buffered message as one string once the received data contains {@link marker}, awaiting
-   * further TCP segments until it does (rejecting once {@link timeoutMs} has elapsed overall or the connection closes).
+   * further TCP segments until it does (rejecting once the connection closes or a given {@link timeoutMs} has elapsed
+   * overall, and waiting with no deadline where none is given).
    * HomeKit may coalesce an HTTP response and a trailing EVENT message into a single TCP segment or split them across
    * two, so matching on content rather than on a fixed segment count keeps event assertions independent of that
    * nondeterminism.
    */
-  async readUntil(marker: string, timeoutMs = HAPHTTPClient.RECEIVE_TIMEOUT): Promise<string> {
-    const deadline = Date.now() + timeoutMs
+  async readUntil(marker: string, timeoutMs?: number): Promise<string> {
+    const deadline = deadlineAfter(timeoutMs)
 
     let received = ''
     while (this.receiveBufferCount > 0) {
@@ -321,19 +335,20 @@ export class HAPHTTPClient {
     if (this.encryption) {
       data = hapCrypto.layerEncrypt(data, this.encryption)
     }
-    expect(this.currentSocket).toBeDefined()
+    assert.notEqual(this.currentSocket, undefined)
     this.currentSocket!.write(data)
   }
 
   /**
    * Reads exactly one complete HTTP response off the connection, appending each segment to the bytes held so far and
-   * parsing them after every append until they hold a whole response (rejecting once {@link timeoutMs} has elapsed overall
-   * or the connection closes). Parsing after every append removes any assumption about how the runtime segments the
-   * response across TCP packets - segmentation is exactly the kind of behavior that shifts between Node major versions.
+   * parsing them after every append until they hold a whole response (rejecting once the connection closes or a given
+   * {@link timeoutMs} has elapsed overall, and waiting with no deadline where none is given). Parsing after every append
+   * removes any assumption about how the runtime segments the response across TCP packets - segmentation is exactly the kind
+   * of behavior that shifts between Node major versions.
    * Bytes trailing the parsed message (e.g. a coalesced EVENT notification) are retained for the next read rather than lost.
    */
-  async readHTTPResponse(timeoutMs = HAPHTTPClient.RECEIVE_TIMEOUT): Promise<HTTPResponse> {
-    const deadline = Date.now() + timeoutMs
+  async readHTTPResponse(timeoutMs?: number): Promise<HTTPResponse> {
+    const deadline = deadlineAfter(timeoutMs)
     let received = Buffer.alloc(0)
 
     for (;;) {
@@ -406,11 +421,11 @@ export class HAPHTTPClient {
     const httpResponse = await this.writeHTTPRequest('POST', '/pairings', requestTLV, { contentType: HAPMimeTypes.PAIRING_TLV8 })
 
     // `/pairings` errors are transported via the tlv8 record
-    expect(httpResponse.statusCode).toEqual(HAPPairingHTTPCode.OK)
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.PAIRING_TLV8)
+    assert.equal(httpResponse.statusCode, HAPPairingHTTPCode.OK)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.PAIRING_TLV8)
 
     const tlvData = tlv.decode(httpResponse.body)
-    expect(tlvData[TLVValues.STATE].readUInt8(0)).toEqual(PairingStates.M2)
+    assert.equal(tlvData[TLVValues.STATE].readUInt8(0), PairingStates.M2)
 
     if (tlvData[TLVValues.ERROR_CODE]) {
       throw new TLVError(tlvData[TLVValues.ERROR_CODE].readUInt8(0))
@@ -422,7 +437,7 @@ export class HAPHTTPClient {
 
   public async sendAccessoriesRequest(): Promise<AccessoriesResponse> {
     const httpResponse = await this.writeHTTPRequest('GET', '/accessories')
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
     const jsonBody = JSON.parse(httpResponse.body.toString())
 
     if (httpResponse.statusCode !== HAPPairingHTTPCode.OK) {
@@ -456,7 +471,7 @@ export class HAPHTTPClient {
     }
 
     const httpResponse = await this.writeHTTPRequest('GET', `/characteristics${query}`)
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
 
     const body = JSON.parse(httpResponse.body.toString())
     if (!httpResponse.statusCode.toString().startsWith('2')) {
@@ -474,7 +489,7 @@ export class HAPHTTPClient {
       'PUT', '/characteristics', Buffer.from(JSON.stringify(writeRequest)), { contentType: HAPMimeTypes.HAP_JSON },
     )
     if (httpResponse.statusCode !== HAPHTTPCode.NO_CONTENT) {
-      expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+      assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
     }
 
     if (!httpResponse.statusCode.toString().startsWith('2')) {
@@ -494,7 +509,7 @@ export class HAPHTTPClient {
     const httpResponse = await this.writeHTTPRequest(
       'PUT', '/prepare', Buffer.from(JSON.stringify(prepareWrite)), { contentType: HAPMimeTypes.HAP_JSON },
     )
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
 
     if (httpResponse.statusCode !== HAPHTTPCode.OK) {
       const jsonBody = JSON.parse(httpResponse.body.toString())
@@ -508,12 +523,12 @@ export class HAPHTTPClient {
     )
 
     if (httpResponse.statusCode !== HAPHTTPCode.OK) {
-      expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.HAP_JSON)
+      assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.HAP_JSON)
       const jsonBody = JSON.parse(httpResponse.body.toString())
       throw new HAPHTTPError(httpResponse.statusCode, jsonBody.status)
     }
 
-    expect(httpResponse.headers['Content-Type']).toEqual(HAPMimeTypes.IMAGE_JPEG)
+    assert.equal(httpResponse.headers['Content-Type'], HAPMimeTypes.IMAGE_JPEG)
     return httpResponse.body
   }
 }

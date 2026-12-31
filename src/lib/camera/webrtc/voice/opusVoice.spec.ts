@@ -1,6 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import { readOpusVoice } from './opusVoice.js'
 
@@ -506,11 +506,11 @@ describe('readOpusVoice', () => {
     for (const { frames, name, packet, voice } of CASES) {
       const read = readOpusVoice(Buffer.from(packet))
 
-      expect({
+      assert.deepEqual({
         frames: read.frames.map(frame => [...frame]),
         name,
-      }).toEqual({ frames, name })
-      expect({ name, voice: read.voice }).toEqual({ name, voice })
+      }, { frames, name })
+      assert.deepEqual({ name, voice: read.voice }, { name, voice })
     }
   })
 
@@ -529,7 +529,7 @@ describe('readOpusVoice', () => {
       }
     }
 
-    expect(silent).toEqual(['fffe', 'ffff'])
+    assert.deepEqual(silent, ['fffe', 'ffff'])
   })
 
   it('reads a first frame whose length takes two octets', () => {
@@ -544,9 +544,9 @@ describe('readOpusVoice', () => {
       Buffer.from([0x80, 0x09]),
     ]))
 
-    expect(read.frames.map(frame => frame.length)).toEqual([260, 2])
-    expect(read.frames[1][0]).toBe(0x80)
-    expect(read.voice).toBe(true)
+    assert.deepEqual(read.frames.map(frame => frame.length), [260, 2])
+    assert.equal(read.frames[1][0], 0x80)
+    assert.equal(read.voice, true)
   })
 
   it('reads a packet\'s duration as its frame count times its configuration\'s frame time, for every configuration and frame count code, and none for no '
@@ -588,7 +588,7 @@ describe('readOpusVoice', () => {
       },
     ]
 
-    expect(frameTimes).toHaveLength(32)
+    assert.equal(frameTimes.length, 32)
 
     for (const [config, time] of frameTimes.entries()) {
       for (const { after, code, frames } of packings) {
@@ -597,7 +597,7 @@ describe('readOpusVoice', () => {
           ...after,
         ])
 
-        expect(readOpusVoice(packet).duration, `configuration ${config}, code ${code}`).toBe(frames * time * 48)
+        assert.equal(readOpusVoice(packet).duration, frames * time * 48, `configuration ${config}, code ${code}`)
       }
     }
 
@@ -617,7 +617,7 @@ describe('readOpusVoice', () => {
     ]
 
     for (const packet of unread) {
-      expect(readOpusVoice(Buffer.from(packet)).duration).toBe(0)
+      assert.equal(readOpusVoice(Buffer.from(packet)).duration, 0)
     }
   })
 
@@ -633,6 +633,6 @@ describe('readOpusVoice', () => {
 
     packet[1] = 0x00
 
-    expect(first[0]).toBe(0x00)
+    assert.equal(first[0], 0x00)
   })
 })

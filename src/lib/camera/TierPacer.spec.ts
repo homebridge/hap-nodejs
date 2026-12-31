@@ -1,4 +1,4 @@
-import type { Mock, MockInstance } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { FrameOptions, ScriptedTierDelegate } from '../../test-utils/cameraFixtures.js'
 import type { Deferred } from '../../test-utils/settle.js'
@@ -8,10 +8,11 @@ import type { Mp4StreamSample } from './mp4/Mp4StreamReader.js'
 import type { CameraKeyframe, MultiTierStreamingDelegate, SensorStreamTiers, StreamTierMedium, TierDemandReason, TierStream } from './StreamingOptions.js'
 import type { KeyframeAnswer, PacketConsumer, StartAnswer, Tier, TierDemand, TierHold, TierHolder } from './TierTable.js'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
+import { afterEach, describe, it, mock } from 'node:test'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import {
   disposableFor,
   disposedOf,
@@ -28,6 +29,7 @@ import {
   streamsOf,
   tierSetOf,
 } from '../../test-utils/cameraFixtures.js'
+import { fakeTime } from '../../test-utils/clock/fakeTime.js'
 import { buildEmitterConnection } from '../../test-utils/connectionFixtures.js'
 import { captureDebug } from '../../test-utils/engineDebug.js'
 import {
@@ -39,6 +41,7 @@ import {
   tierStreamInitialization,
 } from '../../test-utils/mp4Fixtures.js'
 import { detachedReporter, problemsOf } from '../../test-utils/reporterFixtures.js'
+import { titleValue } from '../../test-utils/runner/titleValue.js'
 import { deferred, fakeTimeoutSignals, settle } from '../../test-utils/settle.js'
 import { ntpTime } from '../util/ntp.js'
 import { TierBuffer } from './buffer/CameraBuffer.js'
@@ -110,7 +113,7 @@ interface Rig {
 
 function scriptedHolder(): TierHolder & { tierFailed: Mock<() => void> } {
   return {
-    tierFailed: vi.fn<() => void>(),
+    tierFailed: mock.fn<() => void>(),
   }
 }
 
@@ -118,8 +121,8 @@ function scriptedHolder(): TierHolder & { tierFailed: Mock<() => void> } {
 // delegate unless a row hands one of its own, made from the fixture's tier set unless a row hands one of its own, and reporting its problems through a
 // reporter of no camera unless a row hands one of its own.
 function rig(delegate: ScriptedTierDelegate = scriptedTierDelegate(), tiers: SensorStreamTiers = TIERS, reporter: CameraReporter = detachedReporter()): Rig {
-  vi.useFakeTimers({
-    toFake: ['setTimeout', 'clearTimeout', 'performance'],
+  fakeTime.install({
+    fake: ['setTimeout', 'performance'],
   })
 
   const table = new TierTable(delegate, tiers, options => new TierBuffer(options), reporter)
@@ -128,10 +131,10 @@ function rig(delegate: ScriptedTierDelegate = scriptedTierDelegate(), tiers: Sen
 
   return {
     at: async (moment) => {
-      await vi.advanceTimersByTimeAsync(zero + moment - performance.now())
+      await fakeTime.advanceAsync(zero + moment - performance.now())
     },
     delegate,
-    stream: () => delegate.tierDemandStarted.mock.calls.at(-1)![0],
+    stream: () => delegate.tierDemandStarted.mock.calls.at(-1)!.arguments[0],
     table,
     tier,
     view: (medium = 'video') => {
@@ -189,7 +192,7 @@ async function delaysOver(arrivals: readonly (readonly [number, number] | null)[
 
   await at(moment + 1000)
 
-  expect(releases).toHaveLength(arrived.length)
+  assert.equal(releases.length, arrived.length)
 
   return releases.map(({ at: released }, index) => released - arrived[index])
 }
@@ -325,8 +328,8 @@ function stretch(live: readonly Release[], highest: number, from: number, to: nu
 }
 
 afterEach(() => {
-  vi.restoreAllMocks()
-  vi.useRealTimers()
+  mock.reset()
+  fakeTime.uninstall()
 })
 
 describe('tierPacer', () => {
@@ -334,32 +337,32 @@ describe('tierPacer', () => {
     it('holds each fragment\'s first picture to a target that rises at once to a later arrival, and holds the fragments after it as it falls', async () => {
       // A 500 ms picture on its own time, then a 600 ms picture arriving 100 ms late, which raises the target to 100 at once, and then 500 ms pictures on
       // their own time again, each held to the target as it falls 1 ms in each half second between arrivals.
-      expect(await delaysOver([
+      assert.deepEqual(await delaysOver([
         [0, 500],
         [600, 600],
         [1100, 500],
         [1600, 500],
-      ])).toEqual([0, 0, 99, 98])
+      ]), [0, 0, 99, 98])
     })
 
     it('lets the target fall 2 ms for each second between arrivals and never below the arrival in hand', async () => {
       // A picture arriving 100 ms late raises the target to 100. The next two, on their own time a second apart, are held to 98 and 96. The one after
       // arrives 95 ms late, above the 94 the target would fall to, which means it is held to nothing and sets 95. The next is held to 93.
-      expect(await delaysOver([
+      assert.deepEqual(await delaysOver([
         [100, 1100],
         [1100, 1000],
         [2100, 905],
         [3100, 1095],
         [4100, 1000],
-      ])).toEqual([0, 98, 96, 0, 93])
+      ]), [0, 98, 96, 0, 93])
     })
 
     it('holds no picture of a stall past the ceiling, and holds the next to the ceiling, a second above the floor, less a second\'s fall', async () => {
-      expect(await delaysOver([
+      assert.deepEqual(await delaysOver([
         [0, 500],
         [1700, 1900],
         [2700, 1000],
-      ])).toEqual([0, 0, 698])
+      ]), [0, 0, 698])
     })
 
     it('fades a target the ceiling holds back to the arrivals\' own lateness at its rate of fall', async () => {
@@ -369,45 +372,47 @@ describe('tierPacer', () => {
         ...Array.from({ length: 351 }, (_, second): [number, number] => [2700 + 1000 * second, 1000]),
       ])
 
-      expect(delays).toEqual([
+      assert.deepEqual(delays, [
         0,
         0,
         ...Array.from({ length: 351 }, (_, second) => Math.max(698 - 2 * second, 0)),
       ])
     })
 
-    it.each([
+    for (const { counted, delay, gap } of [
       { counted: 'still sets the floor', delay: 100, gap: 1999 },
       { counted: 'has left the floor\'s window', delay: 399, gap: 2000 },
-    ])('reads an arrival $gap ms before the newest as one that $counted', async ({ delay, gap }) => {
-      // A picture on its own time, then a stall the gap after it, 1299 ms late at 1999 ms and 1300 ms late at 2000 ms, and half a second on a picture 899 or
-      // 900 ms late, held to the target the stall left less half a second's fall.
-      expect(await delaysOver([
-        [0, 700],
-        [gap, 900],
-        [gap + 500, 500],
-      ])).toEqual([0, 0, delay])
-    })
+    ]) {
+      it(`reads an arrival ${gap} ms before the newest as one that ${counted}`, async () => {
+        // A picture on its own time, then a stall the gap after it, 1299 ms late at 1999 ms and 1300 ms late at 2000 ms, and half a second on a picture 899 or
+        // 900 ms late, held to the target the stall left less half a second's fall.
+        assert.deepEqual(await delaysOver([
+          [0, 700],
+          [gap, 900],
+          [gap + 500, 500],
+        ]), [0, 0, delay])
+      })
+    }
 
     it('starts the target, the floor and the run\'s first decode time afresh at an initialization segment', async () => {
       // A second-long picture on its own time and a new initialization segment after it; 1200 ms later a picture 1200 ms late on the new stream's time; and
       // a second after it a picture 50 ms less late, held to that picture's lateness less a second's fall. A rule kept across the segment would hold the
       // target to the ceiling above the first arrival, and the last picture would be held to nothing.
-      expect(await delaysOver([
+      assert.deepEqual(await delaysOver([
         [0, 1000],
         null,
         [1200, 1050],
         [2200, 1000],
-      ])).toEqual([0, 0, 48])
+      ]), [0, 0, 48])
     })
 
     it('starts the floor afresh at an initialization segment after a quiet gap', async () => {
-      expect(await delaysOver([
+      assert.deepEqual(await delaysOver([
         [0, 100],
         null,
         [1050, 550],
         [1550, 550],
-      ])).toEqual([0, 0, 49])
+      ]), [0, 0, 49])
     })
 
     it('reads every fragment the plugin\'s stream delivers into the target and the floor, a hold of 299.5 ms read at the next whole millisecond', async () => {
@@ -416,7 +421,7 @@ describe('tierPacer', () => {
       // holds the picture the whole second. Half a second on the fifth, 1100 ms early, is held to that target less half a second's fall. The sixth, 350 ms
       // early, arrives past the ceiling. The seventh, 700 ms early a quarter second on, is held to the ceiling the fourth's lateness still sets, less a
       // quarter second's fall.
-      expect(await delaysOver([
+      assert.deepEqual(await delaysOver([
         [0, 1000],
         [1100, 1200],
         [1600, 1300],
@@ -424,15 +429,15 @@ describe('tierPacer', () => {
         [2600, 100],
         [3450, 600],
         [3700, 500],
-      ])).toEqual([0, 0, 699, 1000, 699, 0, 300])
+      ]), [0, 0, 699, 1000, 699, 0, 300])
     })
 
     it('paces a pile within the ceiling whole, and holds the stream after it that far behind', async () => {
-      expect(await releasesOverPile(7)).toEqual([0, 100, 200, 300, 400, 500, 600, 700])
+      assert.deepEqual(await releasesOverPile(7), [0, 100, 200, 300, 400, 500, 600, 700])
     })
 
     it('paces a pile past the ceiling for its first second, and sends each picture past it a second after it arrived', async () => {
-      expect(await releasesOverPile(15)).toEqual([
+      assert.deepEqual(await releasesOverPile(15), [
         0,
         100,
         200,
@@ -485,14 +490,14 @@ describe('tierPacer', () => {
       }))
       await at(2900)
 
-      expect(pictures.map(({ at: released, time }) => [time, released])).toEqual([
+      assert.deepEqual(pictures.map(({ at: released, time }) => [time, released]), [
         [1000, 0],
         [1100, 1900],
         [1133, 1934],
         [1167, 1950],
         [1200, 1950],
       ])
-      expect(sounds.map(({ at: released, time }) => [time, released])).toEqual([
+      assert.deepEqual(sounds.map(({ at: released, time }) => [time, released]), [
         [1000, 0],
         [1080, 1900],
         [1100, 1900],
@@ -521,7 +526,7 @@ describe('tierPacer', () => {
       stream().write(spread.subarray(0, spread.length - SOUND.length))
       await at(132)
 
-      expect(releases.map(({ at: released }) => released)).toEqual([0])
+      assert.deepEqual(releases.map(({ at: released }) => released), [0])
 
       await at(133)
       stream().write(spread.subarray(spread.length - SOUND.length))
@@ -534,69 +539,71 @@ describe('tierPacer', () => {
 
       // The spread fragment's end arrived 99.7 ms late: the next picture, arriving 73.3 ms late 7 ms after it, is held to that target less what it
       // falls in those 7 ms, and leaves at 166.3 ms.
-      expect(releases.map(({ at: released }) => released)).toEqual([0, 133, 167])
+      assert.deepEqual(releases.map(({ at: released }) => released), [0, 133, 167])
     })
 
-    it.each([
+    for (const { end, marked } of [
       { end: 'an initialization segment', marked: false },
       { end: 'a mark inside a fragment\'s media', marked: true },
-    ])('starts the rule afresh at $end, what the ended run left leaving first in the next turn and none of it lost', async ({ marked }) => {
-      const { at, stream, view } = rig()
-      const { releases } = view()
-      const cut = fragment({
-        pictureAt: 1000,
-        pictures: [1000 / 3, 1000 / 3],
-      })
+    ]) {
+      it(`starts the rule afresh at ${end}, what the ended run left leaving first in the next turn and none of it lost`, async () => {
+        const { at, stream, view } = rig()
+        const { releases } = view()
+        const cut = fragment({
+          pictureAt: 1000,
+          pictures: [1000 / 3, 1000 / 3],
+        })
 
-      // A fragment of pictures a third of a second apart from a keyframe, whose last is due at 667 ms when its run ends at 500 ms. With the mark, the next
-      // fragment has handed on its first picture alone when the plugin marks the discontinuity inside its media data.
-      stream().write(tierStreamInitialization())
-      stream().write(fragment({
-        keyframe: true,
-        pictures: [1000 / 3, 1000 / 3, 1000 / 3],
-      }))
-
-      if (marked) {
-        await at(400)
-        stream().write(cut.subarray(0, cut.length - tierPicture().data.length))
-      }
-
-      await at(500)
-
-      if (marked) {
-        stream().discontinuity()
-      } else {
+        // A fragment of pictures a third of a second apart from a keyframe, whose last is due at 667 ms when its run ends at 500 ms. With the mark, the next
+        // fragment has handed on its first picture alone when the plugin marks the discontinuity inside its media data.
         stream().write(tierStreamInitialization())
-      }
+        stream().write(fragment({
+          keyframe: true,
+          pictures: [1000 / 3, 1000 / 3, 1000 / 3],
+        }))
 
-      // The new run opens with a keyframe 1200 ms late on its own time, and a second later a picture 50 ms less late is held to that lateness less a
-      // second's fall. A rule kept across the run's end would hold the target to the ceiling above the ended run's first arrival, and the last picture
-      // would be held to nothing.
-      await at(1200)
-      stream().write(fragment({
-        keyframe: true,
-        pictures: [1050],
-      }))
-      await at(2200)
-      stream().write(fragment({
-        pictureAt: 1050,
-        pictures: [1000],
-      }))
-      await at(3000)
+        if (marked) {
+          await at(400)
+          stream().write(cut.subarray(0, cut.length - tierPicture().data.length))
+        }
 
-      expect(releases.map(({ at: released, opensRun, time }) => [time, released, opensRun])).toEqual([
-        [0, 0, true],
-        [333, 334, false],
-        [667, 500, false],
-        ...(marked
-          ? [
-              [1000, 500, false],
-            ]
-          : []),
-        [0, 1200, true],
-        [1050, 2248, false],
-      ])
-    })
+        await at(500)
+
+        if (marked) {
+          stream().discontinuity()
+        } else {
+          stream().write(tierStreamInitialization())
+        }
+
+        // The new run opens with a keyframe 1200 ms late on its own time, and a second later a picture 50 ms less late is held to that lateness less a
+        // second's fall. A rule kept across the run's end would hold the target to the ceiling above the ended run's first arrival, and the last picture
+        // would be held to nothing.
+        await at(1200)
+        stream().write(fragment({
+          keyframe: true,
+          pictures: [1050],
+        }))
+        await at(2200)
+        stream().write(fragment({
+          pictureAt: 1050,
+          pictures: [1000],
+        }))
+        await at(3000)
+
+        assert.deepEqual(releases.map(({ at: released, opensRun, time }) => [time, released, opensRun]), [
+          [0, 0, true],
+          [333, 334, false],
+          [667, 500, false],
+          ...(marked
+            ? [
+                [1000, 500, false],
+              ]
+            : []),
+          [0, 1200, true],
+          [1050, 2248, false],
+        ])
+      })
+    }
 
     it('sends a viewer the samples a mark inside a fragment\'s media cuts and what their run has left in the next turn after the mark, with nothing '
       + 'written after it, and opens a run at a fragment written later', async () => {
@@ -620,7 +627,7 @@ describe('tierPacer', () => {
       stream().discontinuity()
       await at(1500)
 
-      expect(releases.map(({ at: released, opensRun, time }) => [time, released, opensRun])).toEqual([
+      assert.deepEqual(releases.map(({ at: released, opensRun, time }) => [time, released, opensRun]), [
         [0, 0, true],
         [333, 334, false],
         [667, 500, false],
@@ -634,7 +641,7 @@ describe('tierPacer', () => {
       }))
       await at(2100)
 
-      expect(releases.slice(4).map(({ at: released, opensRun, time }) => [time, released, opensRun])).toEqual([
+      assert.deepEqual(releases.slice(4).map(({ at: released, opensRun, time }) => [time, released, opensRun]), [
         [0, 2000, true],
       ])
     })
@@ -654,7 +661,7 @@ describe('tierPacer', () => {
       stream().write(tierStreamInitialization())
       await at(600)
 
-      expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
+      assert.deepEqual(releases.map(({ at: released, time }) => [time, released]), [
         [0, 0],
         [333, 334],
         [667, 500],
@@ -685,7 +692,7 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
+      assert.deepEqual(releases.map(({ at: released, time }) => [time, released]), [
         [0, 100],
         [100, 200],
         [100, 200],
@@ -730,12 +737,12 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect(pictures.map(({ at: released, time }) => [time, released])).toEqual([
+      assert.deepEqual(pictures.map(({ at: released, time }) => [time, released]), [
         [0, 0],
         [33, 40],
         [1000, 110],
       ])
-      expect(sounds.map(({ at: released, opensRun, time }) => [time, released, opensRun])).toEqual([
+      assert.deepEqual(sounds.map(({ at: released, opensRun, time }) => [time, released, opensRun]), [
         [0, 30, true],
         [20, 30, false],
         [40, 47, false],
@@ -745,7 +752,7 @@ describe('tierPacer', () => {
 
     it('answers the buffer where the pictures it holds back begin, its first picture not yet due, and Infinity where it waits on nothing and once halted',
       async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        mock.method(console, 'warn', () => undefined)
         const { at, stream, tier, view } = rig()
 
         view()
@@ -785,7 +792,7 @@ describe('tierPacer', () => {
         stream().fail('a synthetic failure')
         answers.push(pacer.heldFrom())
 
-        expect(answers).toEqual([
+        assert.deepEqual(answers, [
           Number.POSITIVE_INFINITY,
           orders[1],
           orders[2],
@@ -800,7 +807,7 @@ describe('tierPacer', () => {
     it('ends the demand\'s run once at a restart that opens with a fragment of sound alone where the buffer holds no run of sound, and hands a viewer '
       + 'joining before the restart\'s keyframe is released no keyframe of the run before it', async () => {
       const { at, stream, view } = rig()
-      const ends = vi.spyOn(ClockRun.prototype, 'end')
+      const ends = mock.method(ClockRun.prototype, 'end')
 
       view()
       stream().write(tierStreamInitialization())
@@ -828,8 +835,8 @@ describe('tierPacer', () => {
       }))
       await at(300)
 
-      expect(ends).toHaveBeenCalledOnce()
-      expect(late.releases.map(({ at: released, opensRun, time }) => [time, released, opensRun])).toEqual([
+      assert.equal(ends.mock.callCount(), 1)
+      assert.deepEqual(late.releases.map(({ at: released, opensRun, time }) => [time, released, opensRun]), [
         [0, 120, true],
       ])
     })
@@ -868,8 +875,8 @@ describe('tierPacer', () => {
         ],
       }))
 
-      expect(told).toEqual(['end', 'picture 33'])
-      expect(tier.buffer.samples).toEqual([])
+      assert.deepEqual(told, ['end', 'picture 33'])
+      assert.deepEqual(tier.buffer.samples, [])
     })
   })
 
@@ -891,19 +898,19 @@ describe('tierPacer', () => {
         pictures: [100 / 3],
       }))
 
-      expect(vi.getTimerCount()).toBe(silence)
+      assert.equal(fakeTime.pending, silence)
 
       await at(10)
       const { releases } = view()
 
-      expect(vi.getTimerCount()).toBe(silence + 1)
+      assert.equal(fakeTime.pending, silence + 1)
 
       await at(100)
 
-      expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
+      assert.deepEqual(releases.map(({ at: released, time }) => [time, released]), [
         [33, 34],
       ])
-      expect(vi.getTimerCount()).toBe(silence)
+      assert.equal(fakeTime.pending, silence)
     })
 
     it('lets each sample of a tier only the library holds go at a fragment\'s end as it falls due: a viewer that joins later is handed the next picture '
@@ -938,7 +945,7 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect(stamps).toEqual([
+      assert.deepEqual(stamps, [
         tier.context.clock.timestamp('video', zero) + 60000,
       ])
     })
@@ -968,7 +975,7 @@ describe('tierPacer', () => {
       }))
       await at(3000)
 
-      expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
+      assert.deepEqual(releases.map(({ at: released, time }) => [time, released]), [
         [2000, 2099],
       ])
     })
@@ -1003,10 +1010,10 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect({
+      assert.deepEqual({
         pictures: pictures.map(({ time }) => time),
         sounds: sounds.map(({ time }) => time),
-      }).toEqual({
+      }, {
         pictures: [67],
         sounds: [67],
       })
@@ -1028,7 +1035,7 @@ describe('tierPacer', () => {
       const second = view('audio')
       await at(1000)
 
-      expect([first, second].map(({ releases }) => releases.map(({ at: released, time }) => [time, released]))).toEqual([
+      assert.deepEqual([first, second].map(({ releases }) => releases.map(({ at: released, time }) => [time, released])), [
         [
           [0, 0],
           [20, 20],
@@ -1043,12 +1050,12 @@ describe('tierPacer', () => {
     })
 
     it('takes off a packet consumer whose send throws in a release, ending its holder alone, logging it once and throwing nothing from the turn', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { at, stream, table, tier } = rig()
       const throwing = scriptedHolder()
       const sending = scriptedHolder()
       const sent: number[] = []
-      const send = vi.fn((): boolean => {
+      const send = mock.fn((): boolean => {
         throw new Error('The session\'s socket failed.')
       })
 
@@ -1077,12 +1084,12 @@ describe('tierPacer', () => {
       }))
       await at(100)
 
-      expect(send).toHaveBeenCalledOnce()
-      expect(sent).toHaveLength(2)
-      expect(throwing.tierFailed).toHaveBeenCalledOnce()
-      expect(sending.tierFailed).not.toHaveBeenCalled()
-      expect(error).toHaveBeenCalledOnce()
-      expect(error.mock.calls[0][0]).toContain('A packet consumer of the picture of the video tier 1')
+      assert.equal(send.mock.callCount(), 1)
+      assert.equal(sent.length, 2)
+      assert.equal(throwing.tierFailed.mock.callCount(), 1)
+      assert.equal(sending.tierFailed.mock.callCount(), 0)
+      assert.equal(error.mock.callCount(), 1)
+      assert.ok(error.mock.calls[0].arguments[0].includes('A packet consumer of the picture of the video tier 1'))
     })
 
     it('sends a viewer nothing after its hold\'s release, and leaves no timer after the demand\'s end', async () => {
@@ -1103,74 +1110,76 @@ describe('tierPacer', () => {
       hold.release()
 
       // The pacer arms nothing for the library's hold, and the one timer left is the demand's silence clock, which the demand's end stops.
-      expect(vi.getTimerCount()).toBe(1)
+      assert.equal(fakeTime.pending, 1)
 
       await at(100)
       library.release()
       await at(200)
 
-      expect(releases.map(({ time }) => time)).toEqual([0])
-      expect(endsOf(delegate)).toBe(1)
-      expect(vi.getTimerCount()).toBe(0)
+      assert.deepEqual(releases.map(({ time }) => time), [0])
+      assert.equal(endsOf(delegate), 1)
+      assert.equal(fakeTime.pending, 0)
     })
 
-    it.each([
+    for (const { end } of [
       { end: 'a withdrawal of its pending start' },
       { end: 'a start refused after a write inside' },
-    ])('leaves no timer and no place on the tier\'s buffer after $end', async ({ end }) => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const { at, delegate, stream, table, tier, view } = rig()
-      const pending = deferred()
-      const fragmentEnds = vi.spyOn(TierPacer.prototype, 'fragmentEnd')
+    ]) {
+      it(`leaves no timer and no place on the tier's buffer after ${end}`, async () => {
+        mock.method(console, 'warn', () => undefined)
+        mock.method(console, 'error', () => undefined)
+        const { at, delegate, stream, table, tier, view } = rig()
+        const pending = deferred()
+        const fragmentEnds = mock.method(TierPacer.prototype, 'fragmentEnd')
 
-      delegate.tierDemandStarted.mockImplementationOnce(async (written) => {
-        written.write(tierStreamInitialization())
-        written.write(fragment({
-          pictures: [100 / 3],
-        }))
-        written.write(fragment({
-          pictureAt: 100 / 3,
-          pictures: [100 / 3],
-        }))
+        delegate.tierDemandStarted.mock.mockImplementationOnce(async (written) => {
+          written.write(tierStreamInitialization())
+          written.write(fragment({
+            pictures: [100 / 3],
+          }))
+          written.write(fragment({
+            pictureAt: 100 / 3,
+            pictures: [100 / 3],
+          }))
+
+          if (end.startsWith('a withdrawal')) {
+            return pending.promise
+          }
+
+          throw new Error('The plugin refused the tier.')
+        })
+
+        const { hold, releases } = view()
+        const first = stream()
 
         if (end.startsWith('a withdrawal')) {
-          return pending.promise
+          table.withdraw('so the row withdraws it')
         }
 
-        throw new Error('The plugin refused the tier.')
+        await settle()
+
+        assert.equal(tier.demand, undefined)
+        assert.equal(fakeTime.pending, 0)
+
+        await at(100)
+        hold.release()
+
+        // A later demand on the tier finds no place of the pacer before it on the tier's buffer, and that pacer is told of nothing more.
+        view()
+        stream().write(tierStreamInitialization())
+        stream().write(fragment({
+          pictures: [100 / 3],
+        }))
+
+        assert.notEqual(stream(), first)
+        assert.equal(fragmentEnds.mock.callCount(), 3)
+        assert.notEqual(fragmentEnds.mock.calls[2].this, fragmentEnds.mock.calls[0].this)
+        assert.deepEqual(releases, [])
       })
-
-      const { hold, releases } = view()
-      const first = stream()
-
-      if (end.startsWith('a withdrawal')) {
-        table.withdraw('so the row withdraws it')
-      }
-
-      await settle()
-
-      expect(tier.demand).toBeUndefined()
-      expect(vi.getTimerCount()).toBe(0)
-
-      await at(100)
-      hold.release()
-
-      // A later demand on the tier finds no place of the pacer before it on the tier's buffer, and that pacer is told of nothing more.
-      view()
-      stream().write(tierStreamInitialization())
-      stream().write(fragment({
-        pictures: [100 / 3],
-      }))
-
-      expect(stream()).not.toBe(first)
-      expect(fragmentEnds.mock.contexts).toHaveLength(3)
-      expect(fragmentEnds.mock.contexts[2]).not.toBe(fragmentEnds.mock.contexts[0])
-      expect(releases).toEqual([])
-    })
+    }
 
     it('releases nothing from its demand\'s failure on, letting go what waits, and keeps nothing the plugin writes after its own fail', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const { at, stream, tier, view } = rig()
       const { holder, releases } = view()
 
@@ -1192,13 +1201,13 @@ describe('tierPacer', () => {
         pictures: [100 / 3],
       }))
 
-      expect(vi.getTimerCount()).toBe(0)
+      assert.equal(fakeTime.pending, 0)
 
       await at(200)
 
-      expect(holder.tierFailed).toHaveBeenCalledOnce()
-      expect(releases.map(({ time }) => time)).toEqual([0])
-      expect(tier.buffer.samples.map(({ time }) => Math.round(time / 1000))).toEqual([33])
+      assert.equal(holder.tierFailed.mock.callCount(), 1)
+      assert.deepEqual(releases.map(({ time }) => time), [0])
+      assert.deepEqual(tier.buffer.samples.map(({ time }) => Math.round(time / 1000)), [33])
     })
 
     it('fails its demand once the tier\'s buffer takes its place off at a throw, ending each view through its route with no stream-failed problem, and '
@@ -1207,7 +1216,8 @@ describe('tierPacer', () => {
       const { at, delegate, stream, tier, view } = rig(scriptedTierDelegate(), TIERS, reporter)
       const first = view()
       const second = view()
-      const fragmentEnd = vi.spyOn(tier.demand!.pacer, 'fragmentEnd').mockImplementationOnce(() => {
+      const fragmentEnd = mock.method(tier.demand!.pacer, 'fragmentEnd')
+      fragmentEnd.mock.mockImplementationOnce(() => {
         throw new Error('The pacer failed to take the buffer\'s step.')
       })
 
@@ -1218,16 +1228,19 @@ describe('tierPacer', () => {
       }))
       await at(100)
 
-      expect(fragmentEnd).toHaveBeenCalledOnce()
-      expect([first.holder.tierFailed.mock.calls.length, second.holder.tierFailed.mock.calls.length]).toEqual([1, 1])
-      expect(tier.demand?.serving).toBe(false)
-      expect(problems.map(({ kind }) => kind)).toEqual(['library-failure'])
+      assert.equal(fragmentEnd.mock.callCount(), 1)
+      assert.deepEqual([
+        first.holder.tierFailed.mock.callCount(),
+        second.holder.tierFailed.mock.callCount(),
+      ], [1, 1])
+      assert.equal(tier.demand?.serving, false)
+      assert.deepEqual(problems.map(({ kind }) => kind), ['library-failure'])
 
       first.hold.release()
       second.hold.release()
       view()
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 2)
     })
   })
 
@@ -1237,16 +1250,14 @@ describe('tierPacer', () => {
      * the picture the demand placed at each packet's timestamp, live or in the opening the frame consumer was handed.
      */
     function viewers({ table, tier, view }: Rig): () => { readonly frames: number[], readonly packets: number[] } {
-      const place = vi.spyOn(ClockRun.prototype, 'place')
+      const place = mock.method(ClockRun.prototype, 'place')
       const away = view()
       const home = session(table, tier, Number.POSITIVE_INFINITY)
 
       return () => {
         const times = new Map<number, number>()
 
-        for (const [index, [medium, time]] of place.mock.calls.entries()) {
-          const timestamp = place.mock.results[index].value
-
+        for (const { arguments: [medium, time], result: timestamp } of place.mock.calls) {
           if ((medium === 'video') && (timestamp !== undefined)) {
             times.set(timestamp >>> 0, Math.round(time / 1000))
           }
@@ -1280,7 +1291,7 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect(handed()).toEqual({
+      assert.deepEqual(handed(), {
         frames: [67, 100],
         packets: [67, 100],
       })
@@ -1306,53 +1317,55 @@ describe('tierPacer', () => {
       const handed = viewers(held)
       await at(1000)
 
-      expect(handed()).toEqual({
+      assert.deepEqual(handed(), {
         frames: [133, 167],
         packets: [133, 167],
       })
     })
 
-    it.each([
+    for (const { restart, start } of [
       { restart: 'a mark', start: 0 },
       { restart: 'an initialization segment', start: 0 },
       { restart: 'a jump', start: 10000 },
-    ])('hands a live viewer none of a restart\'s pictures before its keyframe at $restart, and every picture from that keyframe on', async ({ restart, start }) => {
-      const live = rig()
-      const { at, stream } = live
-      const handed = viewers(live)
+    ]) {
+      it(`hands a live viewer none of a restart's pictures before its keyframe at ${restart}, and every picture from that keyframe on`, async () => {
+        const live = rig()
+        const { at, stream } = live
+        const handed = viewers(live)
 
-      stream().write(tierStreamInitialization())
-      stream().write(fragment({
-        keyframe: true,
-        pictures: [100 / 3, 100 / 3],
-      }))
-      await at(100)
-
-      if (restart === 'a mark') {
-        stream().discontinuity()
-      } else if (restart === 'an initialization segment') {
         stream().write(tierStreamInitialization())
-      }
+        stream().write(fragment({
+          keyframe: true,
+          pictures: [100 / 3, 100 / 3],
+        }))
+        await at(100)
 
-      // The restart's run opens on pictures that are no keyframe, behind the keyframe the viewers were sent in the run before.
-      stream().write(fragment({
-        pictureAt: start,
-        pictures: [100 / 3, 100 / 3],
-      }))
-      stream().write(fragment({
-        keyframe: true,
-        pictureAt: start + 200 / 3,
-        pictures: [100 / 3, 100 / 3],
-      }))
-      await at(1000)
+        if (restart === 'a mark') {
+          stream().discontinuity()
+        } else if (restart === 'an initialization segment') {
+          stream().write(tierStreamInitialization())
+        }
 
-      const restarted = [start + 200 / 3, start + 100].map(time => Math.round(time))
+        // The restart's run opens on pictures that are no keyframe, behind the keyframe the viewers were sent in the run before.
+        stream().write(fragment({
+          pictureAt: start,
+          pictures: [100 / 3, 100 / 3],
+        }))
+        stream().write(fragment({
+          keyframe: true,
+          pictureAt: start + 200 / 3,
+          pictures: [100 / 3, 100 / 3],
+        }))
+        await at(1000)
 
-      expect(handed()).toEqual({
-        frames: [0, 33, ...restarted],
-        packets: [0, 33, ...restarted],
+        const restarted = [start + 200 / 3, start + 100].map(time => Math.round(time))
+
+        assert.deepEqual(handed(), {
+          frames: [0, 33, ...restarted],
+          packets: [0, 33, ...restarted],
+        })
       })
-    })
+    }
 
     it('hands a viewer joining in the middle of a run whose buffer keeps no keyframe the pacer has released none of the run\'s pictures before its next '
       + 'keyframe', async () => {
@@ -1376,7 +1389,7 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect(handed()).toEqual({
+      assert.deepEqual(handed(), {
         frames: [67],
         packets: [67],
       })
@@ -1405,8 +1418,8 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect(away.map(({ time }) => time)).toEqual([0, 20, 40, 60, 80])
-      expect(home.audio.stamps).toEqual(away.map(({ timestamp }) => timestamp >>> 0))
+      assert.deepEqual(away.map(({ time }) => time), [0, 20, 40, 60, 80])
+      assert.deepEqual(home.audio.stamps, away.map(({ timestamp }) => timestamp >>> 0))
     })
 
     it('hands a viewer opened from the buffer and level with the live releases each live picture after its opening, none withheld', async () => {
@@ -1430,7 +1443,7 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect(handed()).toEqual({
+      assert.deepEqual(handed(), {
         frames: [0, 33, 67, 100, 133],
         packets: [0, 33, 67, 100, 133],
       })
@@ -1463,10 +1476,10 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect({
+      assert.deepEqual({
         answer,
         handed: viewer.releases.map(({ time }) => time),
-      }).toEqual({
+      }, {
         answer: 'answered',
         handed: [67, 100, 133, 167],
       })
@@ -1501,7 +1514,7 @@ describe('tierPacer', () => {
       }))
       await at(1000)
 
-      expect(viewer.releases.map(({ time }) => time)).toEqual([0, 33, 107])
+      assert.deepEqual(viewer.releases.map(({ time }) => time), [0, 33, 107])
     })
   })
 
@@ -1546,13 +1559,13 @@ describe('tierPacer', () => {
 
       await at(1000)
 
-      expect(sounds.map(({ time }) => time)).toEqual([0, 20, 40, 60, 80])
-      expect(table.videoTiers.get(1)!.buffer.tracks?.audio).toBeDefined()
-      expect(ignored).toEqual([])
-      expect(home.stamps).toEqual([])
-      expect(other.buffer.tracks?.video).toBeDefined()
-      expect(other.buffer.tracks?.audio).toBeUndefined()
-      expect(streamsOf(delegate, 2)[0].statistics()).toEqual({
+      assert.deepEqual(sounds.map(({ time }) => time), [0, 20, 40, 60, 80])
+      assert.notEqual(table.videoTiers.get(1)!.buffer.tracks?.audio, undefined)
+      assert.deepEqual(ignored, [])
+      assert.deepEqual(home.stamps, [])
+      assert.notEqual(other.buffer.tracks?.video, undefined)
+      assert.equal(other.buffer.tracks?.audio, undefined)
+      assert.deepEqual(streamsOf(delegate, 2)[0].statistics(), {
         bytes: 0,
         consumers: 2,
         drops: 0,
@@ -1563,50 +1576,52 @@ describe('tierPacer', () => {
     it('raises one stream-fault problem for a demand of the sound tier whose stream carries no Opus track, none at a second such initialization segment '
       + 'of that demand, and one again for its next demand', async () => {
       const { problems, reporter } = problemsOf()
-      const delegate = scriptedTierDelegate()
-      const table = new TierTable(delegate, SHARED_TIERS, options => new TierBuffer(options), reporter)
+      const { delegate, table } = rig(scriptedTierDelegate(), SHARED_TIERS, reporter)
       const soundTier = table.videoTiers.get(1)!
       const silent = tierStreamInitialization({ sound: false })
       const { sensorUUID } = SHARED_TIERS
-      const fault = expect.objectContaining({
+      const fault = {
         kind: 'stream-fault',
         level: 'warning',
         sensorUUID,
         sentence: `The stream of the video tier 1 of the video sensor "${sensorUUID}" carries no Opus track, though every view of its sensor takes its sound `
           + 'from that stream: no view of its sensor and no recording of the tier has sound.',
         tierId: 1,
-      })
+      }
       const first = table.hold(soundTier, scriptedHolder(), 'recording')
 
       await settle()
       streamsOf(delegate, 1)[0].write(silent)
       streamsOf(delegate, 1)[0].write(silent)
 
-      expect(problems).toEqual([fault])
+      assert.equal(problems.length, 1)
+      assert.partialDeepStrictEqual(problems, [fault])
 
       first.release()
       table.hold(soundTier, scriptedHolder(), 'recording')
       await settle()
       streamsOf(delegate, 1)[1].write(silent)
 
-      expect(problems).toEqual([fault, fault])
+      assert.equal(problems.length, 2)
+      assert.partialDeepStrictEqual(problems, [fault, fault])
     })
 
-    it.each([
+    for (const { tier, tierId, tiers } of [
       { tier: 'the shared sensor\'s other tier', tierId: 2, tiers: SHARED_TIERS },
       { tier: 'a tier of a sensor stating \'tier\'', tierId: 1, tiers: TIERS },
-    ])('raises no problem for $tier whose stream carries no Opus track', async ({ tierId, tiers }) => {
-      const { problems, reporter } = problemsOf()
-      const delegate = scriptedTierDelegate()
-      const table = new TierTable(delegate, tiers, options => new TierBuffer(options), reporter)
+    ]) {
+      it(`raises no problem for ${tier} whose stream carries no Opus track`, async () => {
+        const { problems, reporter } = problemsOf()
+        const { delegate, table } = rig(scriptedTierDelegate(), tiers, reporter)
 
-      table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording')
-      await settle()
-      streamsOf(delegate, tierId)[0].write(tierStreamInitialization({ sound: false }))
-      await settle()
+        table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording')
+        await settle()
+        streamsOf(delegate, tierId)[0].write(tierStreamInitialization({ sound: false }))
+        await settle()
 
-      expect(problems).toEqual([])
-    })
+        assert.deepEqual(problems, [])
+      })
+    }
   })
 
   it('reads no sound from the stream of a tier whose use is \'record\' and which is not served under a sensor whose audio states \'tier\', its buffer '
@@ -1632,7 +1647,7 @@ describe('tierPacer', () => {
       streamsOf(delegate, tierId)[0].write(tierStreamInitialization({ parameterSets: TIER_STREAM_PARAMETER_SETS, sound: true }))
     }
 
-    expect([2, 4].map(tierId => table.videoTiers.get(tierId)!.buffer.tracks?.audio === undefined)).toEqual([false, true])
+    assert.deepEqual([2, 4].map(tierId => table.videoTiers.get(tierId)!.buffer.tracks?.audio === undefined), [false, true])
   })
 
   describe('a view opening from the buffer', () => {
@@ -1670,10 +1685,10 @@ describe('tierPacer', () => {
         // each at its distance from the keyframe over the opening's speed and with the run-opening flag unset.
         const highest = tier.context.clock.timestamp('video', zero) + Math.round(100 / 3 * PICTURE_TICKS)
 
-        expect({
+        assert.deepEqual({
           held,
           releases: releases.map(({ at: released, opensRun, time, timestamp }) => [time, released, opensRun, timestamp]),
-        }).toEqual({
+        }, {
           held,
           releases: [0, 100 / 3, 200 / 3].map(time => [
             Math.round(time),
@@ -1711,7 +1726,7 @@ describe('tierPacer', () => {
         const { releases } = view()
         await at(2200)
 
-        expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
+        assert.deepEqual(releases.map(({ at: released, time }) => [time, released]), [
           [2000, 2099],
         ])
       })
@@ -1749,13 +1764,13 @@ describe('tierPacer', () => {
       // pictures released by then among them, past which the consumer is level and is handed the live releases.
       const opened = stretch(live.releases, highestBy(live.releases, 2981), 30, 92)
 
-      expect(releases).toEqual([
+      assert.deepEqual(releases, [
         ...opened,
         ...live.releases.slice(92),
       ])
-      expect([
+      assert.deepEqual([
         ...new Set(opened.map(({ at: released }) => Math.round(released))),
-      ]).toEqual([3000, 3034])
+      ], [3000, 3034])
     })
 
     it('joins a frame consumer of the sound to the live releases while one of the picture opens behind, and the sound meets the pictures at the live edge',
@@ -1790,8 +1805,8 @@ describe('tierPacer', () => {
 
         // The pictures open from the keyframe at the release of the picture written after the join, the stretch with it, and the sound takes only what
         // falls due from its join on, the sounds from 960 ms.
-        expect(pictures.releases.map(({ at: released, time }) => [time, released])).toEqual(Array.from({ length: 11 }, (_picture, index) => [index * 100, 1000]))
-        expect(sounds.releases.map(({ at: released, time }) => [time, released])).toEqual([
+        assert.deepEqual(pictures.releases.map(({ at: released, time }) => [time, released]), Array.from({ length: 11 }, (_picture, index) => [index * 100, 1000]))
+        assert.deepEqual(sounds.releases.map(({ at: released, time }) => [time, released]), [
           [960, 960],
           [980, 980],
           [1000, 1000],
@@ -1828,8 +1843,8 @@ describe('tierPacer', () => {
       await at(3100)
 
       // The picture written after the join moves the live edge, whose release hands the opening its keyframe and that picture.
-      expect(Math.round(tier.buffer.head!.time / 1000)).toBe(0)
-      expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
+      assert.equal(Math.round(tier.buffer.head!.time / 1000), 0)
+      assert.deepEqual(releases.map(({ at: released, time }) => [time, released]), [
         [2000, 3000],
         [3000, 3000],
       ])
@@ -1861,7 +1876,7 @@ describe('tierPacer', () => {
 
       // Each opening takes its start in the turn a millisecond after the joins, and the release of the last picture reaches the whole stretch.
       for (const { releases } of views) {
-        expect(releases.map(({ at: released, time }) => [time, released])).toEqual([
+        assert.deepEqual(releases.map(({ at: released, time }) => [time, released]), [
           [0, 67],
           [33, 67],
           [67, 67],
@@ -1895,7 +1910,7 @@ describe('tierPacer', () => {
       }))
       await at(70)
 
-      expect(behind.stamps).toEqual([])
+      assert.deepEqual(behind.stamps, [])
 
       // The opening took its start afresh past the new keyframe as it carried on to it: the picture written after it moves the live edge past the keyframe and itself.
       behind.consumer.free = 10
@@ -1906,7 +1921,7 @@ describe('tierPacer', () => {
       }))
       await at(110)
 
-      expect(behind.stamps).toEqual([200 / 3, 100].map(time => openingStamp(stampOf(placed, 67), time - 200 / 3) % 0x100000000))
+      assert.deepEqual(behind.stamps, [200 / 3, 100].map(time => openingStamp(stampOf(placed, 67), time - 200 / 3) % 0x100000000))
     })
 
     it('keeps a session behind the live releases on its keyframe as the head moves past it to one not yet released, and given room before that '
@@ -1941,7 +1956,7 @@ describe('tierPacer', () => {
       behind.consumer.free = 10
       await at(66)
 
-      expect(behind.stamps).toEqual([])
+      assert.deepEqual(behind.stamps, [])
 
       // The new keyframe's release at 67 ms moves the live edge past the whole stretch, which the walk from the session's keyframe reads through that new
       // keyframe: the opening is handed the three pictures on its own timestamps and is level, and the picture written after it is sent among the live
@@ -1953,7 +1968,7 @@ describe('tierPacer', () => {
       }))
       await at(110)
 
-      expect(behind.stamps).toEqual([
+      assert.deepEqual(behind.stamps, [
         ...[0, 100 / 3, 200 / 3].map(time => openingStamp(stampOf(placed, 33), time) % 0x100000000),
         stampOf(placed, 100),
       ])
@@ -2015,12 +2030,12 @@ describe('tierPacer', () => {
       }))
       await at(200)
 
-      expect(behind.video.stamps).toEqual([
+      assert.deepEqual(behind.video.stamps, [
         ...[0, 100 / 3, 200 / 3].map(time => openingStamp(stampOf(pictures, 33), time) % 0x100000000),
         stampOf(pictures, 100),
         stampOf(pictures, 133),
       ])
-      expect(behind.audio.stamps.map(stamp => sounds.get(stamp))).toEqual([80, 100, 120])
+      assert.deepEqual(behind.audio.stamps.map(stamp => sounds.get(stamp)), [80, 100, 120])
     })
 
     it('runs no turn of its own for a session that has its start before the release that reaches its stretch, and a turn a millisecond on from that '
@@ -2065,16 +2080,16 @@ describe('tierPacer', () => {
       const turns: number[] = []
 
       while (performance.now() - zero < 100) {
-        await vi.advanceTimersToNextTimerAsync()
+        await fakeTime.advanceToNextAsync()
         turns.push(Math.round(performance.now() - zero))
       }
 
-      expect(turns).toEqual(Array.from({ length: 34 }, (_turn, index) => 67 + index))
+      assert.deepEqual(turns, Array.from({ length: 34 }, (_turn, index) => 67 + index))
     })
 
     it('sends a session nothing after it leaves between two turns of its opening, nor after a failure, and at a mark until the restart\'s first keyframe opens it',
       async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        mock.method(console, 'warn', () => undefined)
 
         for (const cut of ['a leave', 'a failure', 'a mark'] as const) {
           const { at, stream, table, tier } = rig()
@@ -2103,7 +2118,7 @@ describe('tierPacer', () => {
           }))
           await at(101)
 
-          expect(behind.stamps).toEqual([opened])
+          assert.deepEqual(behind.stamps, [opened])
 
           if (cut === 'a leave') {
             behind.hold.release()
@@ -2148,12 +2163,12 @@ describe('tierPacer', () => {
             reopened = [0, 100 / 3].map(distance => openingStamp(stampOf(placed, 1067), distance) % 0x100000000)
           }
 
-          expect({
+          assert.deepEqual({
             cut,
             waiting,
             sent: behind.stamps,
-            failed: behind.holder.tierFailed.mock.calls.length,
-          }).toEqual({
+            failed: behind.holder.tierFailed.mock.callCount(),
+          }, {
             cut,
             waiting: (cut === 'a mark')
               ? [opened]
@@ -2164,7 +2179,7 @@ describe('tierPacer', () => {
               : 0,
           })
           // The pacer leaves no timer, and the demand's silence clock stands while it serves the viewer it keeps, a failure stopping it.
-          expect(vi.getTimerCount()).toBe((cut === 'a failure')
+          assert.equal(fakeTime.pending, (cut === 'a failure')
             ? 0
             : 1)
         }
@@ -2206,7 +2221,7 @@ describe('tierPacer', () => {
         await picture(time)
       }
 
-      expect(tier.buffer.samples).toEqual([])
+      assert.deepEqual(tier.buffer.samples, [])
 
       behind.video.consumer.free = 10
       behind.audio.consumer.free = 10
@@ -2221,10 +2236,10 @@ describe('tierPacer', () => {
       // Each sound the session was sent from its join on, by its time in milliseconds.
       const sent = (until: number): number[] => Array.from({ length: (until - 1500) / 500 + 1 }, (_sound, index) => 1500 + index * 500)
 
-      expect([
+      assert.deepEqual([
         behind.video.stamps,
         behind.audio.stamps.map(stamp => sounds.get(stamp)),
-      ]).toEqual([
+      ], [
         [opened],
         sent(12000),
       ])
@@ -2242,10 +2257,10 @@ describe('tierPacer', () => {
       await picture(13000)
       await at(13100)
 
-      expect([
+      assert.deepEqual([
         behind.video.stamps,
         behind.audio.stamps.map(stamp => sounds.get(stamp)),
-      ]).toEqual([
+      ], [
         [
           opened,
           ...[0, 500].map(distance => openingStamp(stampOf(pictures, 12500), distance) % 0x100000000),
@@ -2256,7 +2271,7 @@ describe('tierPacer', () => {
 
     it('takes off a packet consumer and a frame consumer that each throw in an opening, ending each holder alone, logging each once, handing the '
       + 'consumers beside them their openings and throwing nothing from the turn', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { at, stream, table, tier, view } = rig()
       const placed = placements(table, tier)
       const packets = scriptedHolder()
@@ -2298,16 +2313,19 @@ describe('tierPacer', () => {
         pictures: [100 / 3],
       }))
 
-      await expect(at(200)).resolves.toBeUndefined()
+      assert.equal(await at(200), undefined)
 
-      expect([packets.tierFailed.mock.calls.length, frames.tierFailed.mock.calls.length]).toEqual([1, 1])
-      expect(error.mock.calls.map(([line]) => String(line).split(' of the ')[0])).toEqual(['A packet consumer', 'A frame consumer'])
-      expect(beside.stamps).toEqual([0, 100 / 3, 200 / 3, 150].map(time => openingStamp(stampOf(placed, 67), time) % 0x100000000))
-      expect(releases.map(({ time }) => time)).toEqual([0, 33, 67, 150])
+      assert.deepEqual([
+        packets.tierFailed.mock.callCount(),
+        frames.tierFailed.mock.callCount(),
+      ], [1, 1])
+      assert.deepEqual(callArguments(error).map(([line]) => String(line).split(' of the ')[0]), ['A packet consumer', 'A frame consumer'])
+      assert.deepEqual(beside.stamps, [0, 100 / 3, 200 / 3, 150].map(time => openingStamp(stampOf(placed, 67), time) % 0x100000000))
+      assert.deepEqual(releases.map(({ time }) => time), [0, 33, 67, 150])
     })
 
     it('opens nothing for a session joining a failed demand its viewers still hold, sending it nothing', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const { at, stream, table, tier, view } = rig()
       const { holder } = view()
 
@@ -2323,15 +2341,15 @@ describe('tierPacer', () => {
       await at(50)
       stream().fail('a synthetic failure')
 
-      expect(holder.tierFailed).toHaveBeenCalledOnce()
+      assert.equal(holder.tierFailed.mock.callCount(), 1)
 
       const late = session(table, tier, 10)
       const frames = view()
       await at(200)
 
-      expect(await late.hold.answer()).toBe('refused')
-      expect(late.stamps).toEqual([])
-      expect(frames.releases).toEqual([])
+      assert.equal(await late.hold.answer(), 'refused')
+      assert.deepEqual(late.stamps, [])
+      assert.deepEqual(frames.releases, [])
     })
 
     it('stamps a view\'s opening past the highest timestamp its tier has placed, at home and from away, each picture at its distance from the keyframe '
@@ -2398,10 +2416,10 @@ describe('tierPacer', () => {
       })
       const following = live.releases[5]
 
-      expect(releases).toEqual([...opened, following])
-      expect(sent).toEqual([...opened, following].map(({ at: released, timestamp }) => ({ at: released, stamp: timestamp % 0x100000000 })))
-      expect(releases.slice(0, opened.length).every(({ at: released, timestamp }) => timestamp <= highestBy(live.releases, released))).toBe(true)
-      expect(following.timestamp).toBeGreaterThan(Math.max(...opened.map(({ timestamp }) => timestamp)))
+      assert.deepEqual(releases, [...opened, following])
+      assert.deepEqual(sent, [...opened, following].map(({ at: released, timestamp }) => ({ at: released, stamp: timestamp % 0x100000000 })))
+      assert.equal(releases.slice(0, opened.length).every(({ at: released, timestamp }) => timestamp <= highestBy(live.releases, released)), true)
+      assert.ok(following.timestamp > Math.max(...opened.map(({ timestamp }) => timestamp)))
     })
 
     it('joins the sound of a session of both media and a frame consumer of the sound to the live releases at once while the session\'s picture opens, '
@@ -2440,9 +2458,9 @@ describe('tierPacer', () => {
       // picture opens from the keyframe at the release of the picture written after the joins.
       const fromJoin = [960, 980, 1000, 1020, 1040, 1060, 1080]
 
-      expect(both.audio.stamps.map(stamp => sounds.get(stamp))).toEqual(fromJoin)
-      expect(frames.releases.map(({ time }) => time)).toEqual(fromJoin)
-      expect(both.video.stamps).toEqual(Array.from({ length: 11 }, (_picture, index) => openingStamp(stampOf(pictures, 900), index * 100) % 0x100000000))
+      assert.deepEqual(both.audio.stamps.map(stamp => sounds.get(stamp)), fromJoin)
+      assert.deepEqual(frames.releases.map(({ time }) => time), fromJoin)
+      assert.deepEqual(both.video.stamps, Array.from({ length: 11 }, (_picture, index) => openingStamp(stampOf(pictures, 900), index * 100) % 0x100000000))
     })
 
     it('carries an opening on from a keyframe that arrives inside it on a tier with no prebuffer, at that keyframe\'s release, its timestamps starting '
@@ -2490,8 +2508,8 @@ describe('tierPacer', () => {
         }
       })
 
-      expect(older.length).toBeGreaterThan(0)
-      expect(releases).toEqual([
+      assert.ok(older.length > 0)
+      assert.deepEqual(releases, [
         ...older,
         ...newer,
         live.releases[62],
@@ -2543,8 +2561,8 @@ describe('tierPacer', () => {
       const restart = live.releases.findLast(({ time }) => time === 500)!
       const carried = highestBy(live.releases, restart.at)
 
-      expect(older.length).toBeGreaterThan(0)
-      expect(releases.map(({ at: released, time, timestamp }) => [time, timestamp, released >= 1980])).toEqual([
+      assert.ok(older.length > 0)
+      assert.deepEqual(releases.map(({ at: released, time, timestamp }) => [time, timestamp, released >= 1980]), [
         ...older.map(({ time, timestamp }) => [time, timestamp, false]),
         [
           500,
@@ -2557,18 +2575,18 @@ describe('tierPacer', () => {
           true,
         ],
       ])
-      expect(releases.every(({ timestamp }, index) => (index === 0) || (timestamp > releases[index - 1].timestamp))).toBe(true)
+      assert.equal(releases.every(({ timestamp }, index) => (index === 0) || (timestamp > releases[index - 1].timestamp)), true)
     })
 
     it('runs one turn a millisecond after an opening is made and no other for a frame consumer\'s, its turns after it at the samples\' due moments alone, '
       + 'and a turn a millisecond on after each of a session\'s that its room holds back', async () => {
-      const opens = vi.spyOn(DemandHalf.prototype, 'open')
+      const opens = mock.method(DemandHalf.prototype, 'open')
 
       for (const kind of ['frames', 'packets'] as const) {
         const { at, stream, table, tier, view } = rig()
         const zero = performance.now()
 
-        opens.mockClear()
+        opens.mock.resetCalls()
         table.hold(tier, scriptedHolder(), 'recording')
         stream().write(tierStreamInitialization())
         stream().write(fragment({
@@ -2608,13 +2626,13 @@ describe('tierPacer', () => {
         await at(400)
 
         // The moment of each turn that handed the picture's openings, read from the half's calls.
-        const turns = opens.mock.contexts.flatMap((half, index) => (half === video)
+        const turns = opens.mock.calls.flatMap(({ arguments: [now], this: half }) => (half === video)
           ? [
-              Math.round(opens.mock.calls[index][0] - zero),
+              Math.round(now - zero),
             ]
           : [])
 
-        expect({ kind, turns }).toEqual({
+        assert.deepEqual({ kind, turns }, {
           kind,
           turns: (kind === 'packets')
             ? [
@@ -2654,8 +2672,8 @@ describe('tierPacer', () => {
       }))
       await at(100)
 
-      expect(second.releases.every(({ timestamp }) => Number.isFinite(timestamp))).toBe(true)
-      expect(second.releases.map(({ time, timestamp }) => [time, timestamp])).toEqual([
+      assert.equal(second.releases.every(({ timestamp }) => Number.isFinite(timestamp)), true)
+      assert.deepEqual(second.releases.map(({ time, timestamp }) => [time, timestamp]), [
         [
           0,
           openingStamp(first.releases[0].timestamp, 0),
@@ -2695,10 +2713,10 @@ describe('tierPacer', () => {
 
         await at(200)
 
-        expect({
+        assert.deepEqual({
           written,
           first: releases.slice(0, 1).map(({ at: released, time, timestamp }) => [time, released, timestamp]),
-        }).toEqual({
+        }, {
           written,
           first: written
             ? [
@@ -2746,10 +2764,10 @@ describe('tierPacer', () => {
       // arrives at 2614 ms, moves the head past it and falls due at 3609 ms. The join at 2950 ms finds that newest keyframe held back and the one before it
       // kept apart before the head, and opens from it, its start a step past the picture at 3.3 seconds. The release of the picture at 3.4 seconds at
       // 3010 ms reaches the stretch up to it, which the opening is handed whole, level, and the picture at 3.5 seconds comes at its release.
-      expect([
+      assert.deepEqual([
         head,
         releases.slice(0, 6).map(({ at: released, time }) => [time, released]),
-      ]).toEqual([
+      ], [
         4000,
         [
           [3000, 3010],
@@ -2800,7 +2818,7 @@ describe('tierPacer', () => {
       // opening is handed on its own timestamps; the picture at 300 ms comes at its release.
       const highest = highestBy(live.releases, 170)
 
-      expect(releases.map(({ at: released, time, timestamp }) => [time, released, timestamp])).toEqual([
+      assert.deepEqual(releases.map(({ at: released, time, timestamp }) => [time, released, timestamp]), [
         [
           0,
           200,
@@ -2846,7 +2864,7 @@ describe('tierPacer', () => {
       // of the picture at 100 ms reaches both, handed on the opening's timestamps; the second keyframe and the picture after it come at their releases.
       const highest = highestBy(first.releases, 50)
 
-      expect(second.releases.map(({ at: released, time, timestamp }) => [time, released, timestamp])).toEqual([
+      assert.deepEqual(second.releases.map(({ at: released, time, timestamp }) => [time, released, timestamp]), [
         [
           0,
           100,
@@ -2866,12 +2884,12 @@ describe('tierPacer', () => {
   describe('a viewer\'s keyframe request', () => {
     it('opens nothing, adds nothing and throws nothing at a hold\'s keyframe entry after the hold\'s release, after its demand\'s failure, or for a '
       + 'consumer taken off after a throw whose hold is not yet released', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
 
       for (const cut of ['a release', 'a failure', 'a throw'] as const) {
         const { at, stream, table, tier } = rig()
-        const take = vi.fn((): void => {
+        const take = mock.fn((): void => {
           if (cut === 'a throw') {
             throw new Error('The viewer\'s stream failed.')
           }
@@ -2897,9 +2915,9 @@ describe('tierPacer', () => {
         // The consumer took the keyframe live, or threw at it and was taken off, before the entry is called, and a picture written after it would move the
         // live edge past an opening the entry made.
         const consumers = tier.demand?.statistics().consumers
-        const taken = take.mock.calls.length
+        const taken = take.mock.callCount()
 
-        expect(() => hold.answerKeyframeRequest()).not.toThrow()
+        assert.doesNotThrow(() => hold.answerKeyframeRequest())
 
         stream().write(fragment({
           pictureAt: 100,
@@ -2907,7 +2925,7 @@ describe('tierPacer', () => {
         }))
         await at(200)
 
-        expect({ cut, consumers: tier.demand?.statistics().consumers, taken: take.mock.calls.length - taken }).toEqual({ cut, consumers, taken: 0 })
+        assert.deepEqual({ cut, consumers: tier.demand?.statistics().consumers, taken: take.mock.callCount() - taken }, { cut, consumers, taken: 0 })
       }
     })
 
@@ -2916,7 +2934,7 @@ describe('tierPacer', () => {
     async () => {
       for (const cut of ['a join', 'an opening', 'a request'] as const) {
         // A delegate that still carries a requestKeyframe method, held as a plain object, since the delegate's interface names none.
-        const requestKeyframe = vi.fn<(sensorUUID: string, tierId: number) => void>()
+        const requestKeyframe = mock.fn<(sensorUUID: string, tierId: number) => void>()
         const delegate = {
           ...scriptedTierDelegate(),
           requestKeyframe,
@@ -3008,14 +3026,18 @@ describe('tierPacer', () => {
           expected = [33, 67]
         }
 
-        expect({ cut, asked: requestKeyframe.mock.calls.length, handed }).toEqual({ cut, asked: 0, handed: expected })
+        assert.deepEqual({
+          cut,
+          asked: requestKeyframe.mock.callCount(),
+          handed,
+        }, { cut, asked: 0, handed: expected })
       }
     })
 
     it('answers what each request came to: answered, answered from this keyframe already, in an opening, no keyframe kept, and stopped for a released '
       + 'hold, a hold with no picture join, a consumer taken off and a stopped pacer', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
 
       // A viewer of the live releases, joined while the buffer keeps nothing, a hold alone, a consumer of the picture that throws at the first picture it
       // takes, which takes it off with its hold left unreleased, and a viewer whose hold is released.
@@ -3060,10 +3082,10 @@ describe('tierPacer', () => {
 
       stream().fail('a synthetic failure')
 
-      expect({
+      assert.deepEqual({
         ...answers,
         failed: behind.hold.answerKeyframeRequest(),
-      }).toEqual({
+      }, {
         alone: 'stopped',
         behind: 'in an opening',
         failed: 'stopped',
@@ -3114,11 +3136,11 @@ describe('tierPacer', () => {
 
       const highest = highestBy(live.releases, 170)
 
-      expect([
+      assert.deepEqual([
         answer,
         live.releases.map(({ at: released, time }) => [time, released]),
         live.releases.slice(2, 5).map(({ timestamp }) => timestamp),
-      ]).toEqual([
+      ], [
         'answered',
         [
           [0, 0],
@@ -3140,7 +3162,7 @@ describe('tierPacer', () => {
     const END_FAILURE = 'MultiTierStreamingDelegate failed to end a tier demand: '
 
     // The lines a log took under a sentence.
-    const linesUnder = (log: MockInstance, sentence: string): number => log.mock.calls.filter(([line]) => String(line).startsWith(sentence)).length
+    const linesUnder = (log: Mock<(...args: any[]) => any>, sentence: string): number => callArguments(log).filter(([line]) => String(line).startsWith(sentence)).length
 
     // A start that answers a value, which the delegate's type refuses and a plugin written in JavaScript can still do.
     const answering = (value: unknown): MultiTierStreamingDelegate['tierDemandStarted'] => (async () => value) as MultiTierStreamingDelegate['tierDemandStarted']
@@ -3150,7 +3172,7 @@ describe('tierPacer', () => {
       const { delegate, stream, table, tier, view } = rig()
       const inside: unknown[] = []
 
-      delegate.tierDemandStarted.mockImplementationOnce(async (written) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async (written) => {
         written.defer(() => {
           inside.push([(written as TierDemand).state, tier.demand === written, tier.buffer.samples.length])
         })
@@ -3165,11 +3187,11 @@ describe('tierPacer', () => {
         pictures: [100 / 3],
       }))
 
-      expect(tier.buffer.samples).toHaveLength(1)
+      assert.equal(tier.buffer.samples.length, 1)
 
       hold.release()
 
-      expect(inside).toEqual([
+      assert.deepEqual(inside, [
         [
           'ended',
           true,
@@ -3182,7 +3204,7 @@ describe('tierPacer', () => {
       table.withdraw(WITHDRAWAL)
       await settle()
 
-      expect([inside.length, tier.demand, tier.buffer.samples.length]).toEqual([1, undefined, 0])
+      assert.deepEqual([inside.length, tier.demand, tier.buffer.samples.length], [1, undefined, 0])
     })
 
     it('releases what a pending start registered once its holds have all left and it settles, and nothing for an ending demand a join takes back until '
@@ -3199,12 +3221,12 @@ describe('tierPacer', () => {
       view().hold.release()
       await settle()
 
-      expect(read()).toEqual(['ending', 0])
+      assert.deepEqual(read(), ['ending', 0])
 
       ending.resolve()
       await settle()
 
-      expect(read()).toEqual(['ended', 1])
+      assert.deepEqual(read(), ['ended', 1])
 
       // An ending demand a join takes back, which starts and then ends at that join's release.
       const pending = pendingStart(delegate)
@@ -3216,115 +3238,121 @@ describe('tierPacer', () => {
       pending.resolve()
       await settle()
 
-      expect(read()).toEqual(['started', 0])
+      assert.deepEqual(read(), ['started', 0])
 
       joining.hold.release()
       await settle()
 
-      expect(read()).toEqual(['ended', 1])
+      assert.deepEqual(read(), ['ended', 1])
     })
 
-    it.each([
+    for (const { refusal } of [
       { refusal: 'rejects' },
       { refusal: 'throws' },
-    ])('releases what a start registered before it $refusal once, in its refusal, the demand ended in the cleanup while its tier still holds it, and refuses '
-      + 'its hold', async ({ refusal }) => {
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const { delegate, stream, tier, view } = rig()
-      const inside: unknown[] = []
-      const failing = deferred()
+    ]) {
+      it(`releases what a start registered before it ${refusal} once, in its refusal, the demand ended in the cleanup while its tier still holds it, and refuses `
+        + 'its hold', async () => {
+        mock.method(console, 'error', () => undefined)
+        const { delegate, stream, tier, view } = rig()
+        const inside: unknown[] = []
+        const failing = deferred()
 
-      // A start that throws does so in its own call, before any wait, and one that rejects does so once the row rejects its wait.
-      delegate.tierDemandStarted.mockImplementationOnce((written) => {
-        written.defer(() => {
-          inside.push([(written as TierDemand).state, tier.demand === written])
+        // A start that throws does so in its own call, before any wait, and one that rejects does so once the row rejects its wait.
+        delegate.tierDemandStarted.mock.mockImplementationOnce((written) => {
+          written.defer(() => {
+            inside.push([(written as TierDemand).state, tier.demand === written])
+          })
+
+          if (refusal === 'throws') {
+            throw new Error('The encoder would not start.')
+          }
+
+          return failing.promise
         })
 
-        if (refusal === 'throws') {
-          throw new Error('The encoder would not start.')
+        const { hold } = view()
+
+        if (refusal === 'rejects') {
+          failing.reject(new Error('The encoder would not start.'))
         }
 
-        return failing.promise
-      })
+        await settle()
 
-      const { hold } = view()
-
-      if (refusal === 'rejects') {
-        failing.reject(new Error('The encoder would not start.'))
-      }
-
-      await settle()
-
-      expect([
-        inside,
-        hold.started,
-        (stream() as TierDemand).state,
-        tier.demand,
-      ]).toEqual([
-        [
+        assert.deepEqual([
+          inside,
+          hold.started,
+          (stream() as TierDemand).state,
+          tier.demand,
+        ], [
           [
-            'ended',
-            true,
+            [
+              'ended',
+              true,
+            ],
           ],
-        ],
-        false,
-        'ended',
-        undefined,
-      ])
-    })
+          false,
+          'ended',
+          undefined,
+        ])
+      })
+    }
 
-    it.each([
+    for (const { cut } of [
       { cut: 'its bound' },
       { cut: 'a reset' },
-    ])('aborts a start still pending at $cut and then releases what it registered, in that one withdrawal, the abort before the release', async ({ cut }) => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const { at, delegate, stream, table, view } = rig()
+    ]) {
+      it(`aborts a start still pending at ${cut} and then releases what it registered, in that one withdrawal, the abort before the release`, async () => {
+        mock.method(console, 'warn', () => undefined)
+        const { at, delegate, stream, table, view } = rig()
 
-      fakeTimeoutSignals()
-      pendingStart(delegate)
-      view()
+        fakeTimeoutSignals()
+        pendingStart(delegate)
+        view()
 
-      const withdrawn = stream()
+        const withdrawn = stream()
 
-      await at(DELEGATE_CALL_TIMEOUT - 1)
+        await at(DELEGATE_CALL_TIMEOUT - 1)
 
-      expect([
-        disposedOf(delegate, withdrawn),
-        signalOf(delegate, withdrawn).aborted,
-      ]).toEqual([0, false])
+        assert.deepEqual([
+          disposedOf(delegate, withdrawn),
+          signalOf(delegate, withdrawn).aborted,
+        ], [0, false])
 
-      if (cut === 'a reset') {
-        table.withdraw(WITHDRAWAL)
-      } else {
-        await at(DELEGATE_CALL_TIMEOUT)
-      }
+        if (cut === 'a reset') {
+          table.withdraw(WITHDRAWAL)
+        } else {
+          await at(DELEGATE_CALL_TIMEOUT)
+        }
 
-      const [aborted] = delegate.aborts.get(withdrawn)!.mock.invocationCallOrder
-      const [released] = delegate.disposals.get(withdrawn)!.mock.invocationCallOrder
-
-      expect([
-        (withdrawn as TierDemand).state,
-        delegate.aborts.get(withdrawn)!.mock.calls.length,
-        disposedOf(delegate, withdrawn),
-        aborted < released,
-      ]).toEqual(['ended', 1, 1, true])
-    })
+        assert.deepEqual([
+          (withdrawn as TierDemand).state,
+          delegate.aborts.get(withdrawn)!.mock.callCount(),
+          disposedOf(delegate, withdrawn),
+          delegate.calls.map(({ name }) => name),
+        ], [
+          'ended',
+          1,
+          1,
+          ['start', 'abort', 'end'],
+        ])
+      })
+    }
 
     it('releases in a microtask of its own what a start withdrawn while pending registers after, the line after the registration first, releases nothing '
       + 'more at its settling, and logs the value it settles with once', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, table, view } = rig()
       const pending = deferred()
       const order: string[] = []
-      const early = vi.fn<() => void>(() => {
+      const early = mock.fn<() => void>(() => {
         order.push('early released')
       })
-      const late = vi.fn<() => void>(() => {
+      const late = mock.fn<() => void>(() => {
         order.push('late released')
       })
 
-      delegate.tierDemandStarted.mockImplementationOnce((async (written: TierStream) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce((async (written: TierStream) => {
         written.defer(early)
         await pending.promise
         written.defer(late)
@@ -3335,17 +3363,17 @@ describe('tierPacer', () => {
       view()
       table.withdraw(WITHDRAWAL)
 
-      expect(order).toEqual(['early released'])
+      assert.deepEqual(order, ['early released'])
 
       pending.resolve()
       await settle()
 
-      expect([
+      assert.deepEqual([
         order,
-        early.mock.calls.length,
-        late.mock.calls.length,
-        error.mock.calls,
-      ]).toEqual([
+        early.mock.callCount(),
+        late.mock.callCount(),
+        callArguments(error),
+      ], [
         ['early released', 'late registered', 'late released'],
         1,
         1,
@@ -3356,72 +3384,74 @@ describe('tierPacer', () => {
     })
 
     it('releases nothing more for a start that rejects after its withdrawal released what it registered', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
       const { delegate, stream, table, view } = rig()
       const pending = pendingStart(delegate)
 
       view()
       table.withdraw(WITHDRAWAL)
 
-      expect(disposedOf(delegate, stream())).toBe(1)
+      assert.equal(disposedOf(delegate, stream()), 1)
 
       pending.reject(new Error('The encoder would not start.'))
       await settle()
 
-      expect([
+      assert.deepEqual([
         (stream() as TierDemand).state,
         disposedOf(delegate, stream()),
-      ]).toEqual(['ended', 1])
+      ], ['ended', 1])
     })
 
-    it.each([
+    for (const { cut } of [
       { cut: 'its bound' },
       { cut: 'a reset' },
-    ])('releases once what a start withdrawn at $cut registered, its later settling releasing nothing more and touching no later start of the tier', async ({ cut }) => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const { at, delegate, stream, table, tier, view } = rig()
+    ]) {
+      it(`releases once what a start withdrawn at ${cut} registered, its later settling releasing nothing more and touching no later start of the tier`, async () => {
+        mock.method(console, 'warn', () => undefined)
+        const { at, delegate, stream, table, tier, view } = rig()
 
-      fakeTimeoutSignals()
+        fakeTimeoutSignals()
 
-      const pending = pendingStart(delegate)
-      const { hold } = view()
-      const withdrawn = stream()
+        const pending = pendingStart(delegate)
+        const { hold } = view()
+        const withdrawn = stream()
 
-      if (cut === 'a reset') {
-        table.withdraw(WITHDRAWAL)
-      } else {
-        await at(DELEGATE_CALL_TIMEOUT)
-      }
+        if (cut === 'a reset') {
+          table.withdraw(WITHDRAWAL)
+        } else {
+          await at(DELEGATE_CALL_TIMEOUT)
+        }
 
-      hold.release()
+        hold.release()
 
-      // A later start of the tier, made before the withdrawn start's answer arrives.
-      view()
-      await settle()
+        // A later start of the tier, made before the withdrawn start's answer arrives.
+        view()
+        await settle()
 
-      const later = stream()
+        const later = stream()
 
-      expect(later).not.toBe(withdrawn)
+        assert.notEqual(later, withdrawn)
 
-      pending.resolve()
-      await settle()
+        pending.resolve()
+        await settle()
 
-      expect([
-        (withdrawn as TierDemand).state,
-        disposedOf(delegate, withdrawn),
-        signalOf(delegate, withdrawn).aborted,
-      ]).toEqual(['ended', 1, true])
-      expect([
-        (later as TierDemand).state,
-        tier.demand,
-        disposedOf(delegate, later),
-        signalOf(delegate, later).aborted,
-      ]).toEqual(['started', later, 0, false])
-    })
+        assert.deepEqual([
+          (withdrawn as TierDemand).state,
+          disposedOf(delegate, withdrawn),
+          signalOf(delegate, withdrawn).aborted,
+        ], ['ended', 1, true])
+        assert.deepEqual([
+          (later as TierDemand).state,
+          tier.demand,
+          disposedOf(delegate, later),
+          signalOf(delegate, later).aborted,
+        ], ['started', later, 0, false])
+      })
+    }
 
     it('releases nothing at a stream\'s failure and what its start registered once the last of its holds releases', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
       const { delegate, stream, view } = rig()
       const first = view()
       const second = view()
@@ -3430,27 +3460,27 @@ describe('tierPacer', () => {
       stream().fail('The encoder crashed.')
       await settle()
 
-      expect(disposedOf(delegate, stream())).toBe(0)
+      assert.equal(disposedOf(delegate, stream()), 0)
 
       first.hold.release()
       await settle()
 
-      expect(disposedOf(delegate, stream())).toBe(0)
+      assert.equal(disposedOf(delegate, stream()), 0)
 
       second.hold.release()
       await settle()
 
-      expect([
+      assert.deepEqual([
         (stream() as TierDemand).state,
         disposedOf(delegate, stream()),
-      ]).toEqual(['ended', 1])
+      ], ['ended', 1])
     })
 
     it('logs a start\'s settled value of null, 7, a plain object or a disposable once each as its call\'s one argument, starts and serves each demand and '
       + 'releases nothing for the value, and logs nothing for a start that answers undefined', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { at, delegate, stream, view } = rig()
-      const dispose = vi.fn<() => void>()
+      const dispose = mock.fn<() => void>()
       let moment = 0
 
       for (const answer of [
@@ -3460,13 +3490,13 @@ describe('tierPacer', () => {
         { [Symbol.dispose]: dispose },
         undefined,
       ]) {
-        delegate.tierDemandStarted.mockImplementationOnce(answering(answer))
+        delegate.tierDemandStarted.mock.mockImplementationOnce(answering(answer))
 
         const { hold, releases } = view()
 
         await settle()
 
-        expect(hold.started).toBe(true)
+        assert.equal(hold.started, true)
 
         stream().write(tierStreamInitialization())
         stream().write(fragment({
@@ -3476,13 +3506,16 @@ describe('tierPacer', () => {
         moment += 1000
         await at(moment)
 
-        expect(releases).toHaveLength(1)
+        assert.equal(releases.length, 1)
 
         hold.release()
         await settle()
       }
 
-      expect([error.mock.calls, dispose.mock.calls.length]).toEqual([
+      assert.deepEqual([
+        callArguments(error),
+        dispose.mock.callCount(),
+      ], [
         [
           [VALUE_LINE],
           [VALUE_LINE],
@@ -3495,11 +3528,11 @@ describe('tierPacer', () => {
 
     it('awaits a start\'s answer that has a then as the start\'s promise, logs the value it settles with once, and releases what the start registered at '
       + 'the demand\'s end', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, stream, view } = rig()
       const settling = deferred()
 
-      delegate.tierDemandStarted.mockImplementationOnce(((written: TierStream) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(((written: TierStream) => {
         written.use(disposableFor(delegate, written))
 
         return {
@@ -3513,16 +3546,19 @@ describe('tierPacer', () => {
 
       await settle()
 
-      expect([hold.waiting, error.mock.calls.length]).toEqual([true, 0])
+      assert.deepEqual([
+        hold.waiting,
+        error.mock.callCount(),
+      ], [true, 0])
 
       settling.resolve()
       await settle()
 
-      expect([
+      assert.deepEqual([
         hold.started,
-        error.mock.calls,
+        callArguments(error),
         disposedOf(delegate, stream()),
-      ]).toEqual([
+      ], [
         true,
         [
           [VALUE_LINE],
@@ -3533,7 +3569,7 @@ describe('tierPacer', () => {
       hold.release()
       await settle()
 
-      expect(disposedOf(delegate, stream())).toBe(1)
+      assert.equal(disposedOf(delegate, stream()), 1)
     })
 
     it('meets the ended demand in a cleanup that holds the same tier through the table, its hold settled and not serving, calling no start during the '
@@ -3542,14 +3578,18 @@ describe('tierPacer', () => {
       const inside: unknown[] = []
       const order: string[] = []
 
-      delegate.tierDemandStarted.mockImplementationOnce(async (written) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async (written) => {
         written.defer(() => {
           order.push('older')
         })
         written.defer(() => {
           const held = table.hold(tier, scriptedHolder(), 'recording')
 
-          inside.push([held.waiting, held.started, delegate.tierDemandStarted.mock.calls.length])
+          inside.push([
+            held.waiting,
+            held.started,
+            delegate.tierDemandStarted.mock.callCount(),
+          ])
           order.push('newer')
           held.release()
         })
@@ -3560,12 +3600,12 @@ describe('tierPacer', () => {
       await settle()
       hold.release()
 
-      expect([
+      assert.deepEqual([
         inside,
         order,
-        delegate.tierDemandStarted.mock.calls.length,
+        delegate.tierDemandStarted.mock.callCount(),
         tier.demand,
-      ]).toEqual([
+      ], [
         [
           [
             false,
@@ -3580,10 +3620,10 @@ describe('tierPacer', () => {
     })
 
     it('logs a cleanup that throws and one that rejects once each, and starts and ends the tier\'s next demand as before', async () => {
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, stream, view } = rig()
 
-      delegate.tierDemandStarted.mockImplementationOnce(async (written) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async (written) => {
         written.defer(async () => {
           throw new Error('The feed would not close.')
         })
@@ -3598,22 +3638,22 @@ describe('tierPacer', () => {
       first.hold.release()
       await settle()
 
-      expect(linesUnder(error, END_FAILURE)).toBe(2)
+      assert.equal(linesUnder(error, END_FAILURE), 2)
 
       const { hold } = view()
 
       await settle()
 
-      expect(hold.started).toBe(true)
+      assert.equal(hold.started, true)
 
       hold.release()
       await settle()
 
-      expect([
+      assert.deepEqual([
         disposedOf(delegate, stream()),
         linesUnder(error, END_FAILURE),
-        error.mock.calls.length,
-      ]).toEqual([1, 2, 2])
+        error.mock.callCount(),
+      ], [1, 2, 2])
     })
 
     it('hands each demand\'s stream its tier\'s settled entry, its sensor\'s UUID in lowercase and frozen, the same object for two demands of one tier',
@@ -3630,29 +3670,29 @@ describe('tierPacer', () => {
         view()
         await settle()
 
-        expect(entry).toEqual({
+        assert.deepEqual(entry, {
           ...TIERS.tiers.get(1),
           sensorUUID: FIRST_VIDEO_SENSOR.uuid.toLowerCase(),
         })
-        expect(entry.sensorUUID).toBe(FIRST_VIDEO_SENSOR.uuid.toLowerCase())
-        expect(Object.isFrozen(entry)).toBe(true)
-        expect(stream().tier).toBe(entry)
-        expect(entry).toBe(tier.entry)
+        assert.equal(entry.sensorUUID, FIRST_VIDEO_SENSOR.uuid.toLowerCase())
+        assert.equal(Object.isFrozen(entry), true)
+        assert.equal(stream().tier, entry)
+        assert.equal(entry, tier.entry)
       })
 
     it('aborts a pending start\'s signal once at a reset, its listener reading the demand ended and still its tier\'s and changing nothing by a write or a '
       + 'fail, and never a resolved or a rejected start\'s', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
       const { delegate, stream, table, tier, view } = rig()
       const inside: unknown[] = []
 
       pendingStart(delegate)
 
       const { holder } = view()
-      const listener = vi.fn<() => void>(() => {
+      const listener = mock.fn<() => void>(() => {
         const written = stream() as TierDemand
-        const warned = warn.mock.calls.length
+        const warned = warn.mock.callCount()
 
         written.write(tierStreamInitialization())
         written.write(fragment({
@@ -3664,8 +3704,8 @@ describe('tierPacer', () => {
           written.state,
           tier.demand === written,
           tier.buffer.samples.length,
-          warn.mock.calls.length - warned,
-          holder.tierFailed.mock.calls.length,
+          warn.mock.callCount() - warned,
+          holder.tierFailed.mock.callCount(),
         ])
       })
 
@@ -3674,8 +3714,8 @@ describe('tierPacer', () => {
       table.withdraw(WITHDRAWAL)
       await settle()
 
-      expect(listener).toHaveBeenCalledOnce()
-      expect(inside).toEqual([
+      assert.equal(listener.mock.callCount(), 1)
+      assert.deepEqual(inside, [
         [
           'ended',
           true,
@@ -3688,7 +3728,7 @@ describe('tierPacer', () => {
       // A start that resolved and one that rejected, each through its demand's end, a reset and a destroy, each of which withdraws through the table.
       for (const settles of ['resolves', 'rejects'] as const) {
         if (settles === 'rejects') {
-          delegate.tierDemandStarted.mockImplementationOnce(async () => {
+          delegate.tierDemandStarted.mock.mockImplementationOnce(async () => {
             throw new Error('The plugin refused the tier.')
           })
         }
@@ -3701,13 +3741,13 @@ describe('tierPacer', () => {
         table.withdraw(WITHDRAWAL)
         await settle()
 
-        expect({ settles, aborted: signalOf(delegate, stream()).aborted }).toEqual({ settles, aborted: false })
+        assert.deepEqual({ settles, aborted: signalOf(delegate, stream()).aborted }, { settles, aborted: false })
       }
     })
 
     it('logs a start that rejects before any withdrawal once, and one that rejects after its withdrawal not at all', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
+      const error = mock.method(console, 'error', () => undefined)
       const { delegate, table, view } = rig()
       const failure = 'MultiTierStreamingDelegate failed to start a tier demand: '
 
@@ -3724,10 +3764,10 @@ describe('tierPacer', () => {
         hold.release()
         await settle()
 
-        expect({
+        assert.deepEqual({
           withdrawn,
           lines: linesUnder(error, failure),
-        }).toEqual({ withdrawn, lines: 1 })
+        }, { withdrawn, lines: 1 })
       }
     })
   })
@@ -3739,8 +3779,8 @@ describe('tierPacer', () => {
 
     it('withdraws a start still pending 30 seconds from its call once, its signal aborted and each of two holds joined 20 seconds apart refused then and '
       + 'not before, and no start that resolves or rejects at 29 seconds', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
       const { at, delegate, stream, view } = rig()
 
       fakeTimeoutSignals()
@@ -3757,15 +3797,19 @@ describe('tierPacer', () => {
       void second.hold.answer().then(answer => answers.push(answer))
       await at(29999)
 
-      expect([answers, warn.mock.calls.length, signalOf(delegate, stream()).aborted]).toEqual([[], 0, false])
+      assert.deepEqual([
+        answers,
+        warn.mock.callCount(),
+        signalOf(delegate, stream()).aborted,
+      ], [[], 0, false])
 
       await at(30000)
 
-      expect([
+      assert.deepEqual([
         answers,
-        warn.mock.calls.map(([line]) => line),
-        delegate.aborts.get(stream())!.mock.calls.length,
-      ]).toEqual([
+        callArguments(warn).map(([line]) => line),
+        delegate.aborts.get(stream())!.mock.callCount(),
+      ], [
         ['cut', 'cut'],
         [BOUND_WARNING],
         1,
@@ -3795,12 +3839,12 @@ describe('tierPacer', () => {
         now += 2000
         await at(now)
 
-        expect({
+        assert.deepEqual({
           settles,
           started: hold.started,
-          warnings: warn.mock.calls.length,
+          warnings: warn.mock.callCount(),
           aborted: signalOf(delegate, settling).aborted,
-        }).toEqual({
+        }, {
           settles,
           started: settles === 'resolves',
           warnings: 1,
@@ -3814,7 +3858,7 @@ describe('tierPacer', () => {
 
     it('withdraws at 30 seconds a pending start whose last hold left at 10 seconds, releasing at once what it registers after, and one whose stream '
       + 'failed while it was pending, its hold released, beside the failure\'s own warning', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { at, delegate, stream, view } = rig()
 
       fakeTimeoutSignals()
@@ -3822,7 +3866,7 @@ describe('tierPacer', () => {
       // The start registers once its wait is over, which the row ends after the withdrawal.
       const pending = deferred()
 
-      delegate.tierDemandStarted.mockImplementationOnce(async (written) => {
+      delegate.tierDemandStarted.mock.mockImplementationOnce(async (written) => {
         await pending.promise
         written.use(disposableFor(delegate, written))
       })
@@ -3834,16 +3878,20 @@ describe('tierPacer', () => {
       left.hold.release()
       await at(29999)
 
-      expect([ending.state, warn.mock.calls.length, signalOf(delegate, ending).aborted]).toEqual(['ending', 0, false])
+      assert.deepEqual([
+        ending.state,
+        warn.mock.callCount(),
+        signalOf(delegate, ending).aborted,
+      ], ['ending', 0, false])
 
       await at(30000)
 
-      expect([
+      assert.deepEqual([
         ending.state,
-        warn.mock.calls.map(([line]) => line),
+        callArguments(warn).map(([line]) => line),
         signalOf(delegate, ending).aborted,
         disposedOf(delegate, ending),
-      ]).toEqual([
+      ], [
         'ended',
         [BOUND_WARNING],
         true,
@@ -3853,7 +3901,7 @@ describe('tierPacer', () => {
       pending.resolve()
       await settle()
 
-      expect(disposedOf(delegate, ending)).toBe(1)
+      assert.equal(disposedOf(delegate, ending), 1)
 
       // A start called at 30 seconds whose stream fails at 40 seconds, its hold released after the failure.
       pendingStart(delegate)
@@ -3866,15 +3914,19 @@ describe('tierPacer', () => {
       failing.hold.release()
       await at(59999)
 
-      expect([failed.state, warn.mock.calls.length, signalOf(delegate, failed).aborted]).toEqual(['ending', 2, false])
+      assert.deepEqual([
+        failed.state,
+        warn.mock.callCount(),
+        signalOf(delegate, failed).aborted,
+      ], ['ending', 2, false])
 
       await at(60000)
 
-      expect([
+      assert.deepEqual([
         failed.state,
-        warn.mock.calls.slice(1).map(([line]) => line),
+        callArguments(warn).slice(1).map(([line]) => line),
         signalOf(delegate, failed).aborted,
-      ]).toEqual([
+      ], [
         'ended',
         [
           `The plugin failed the stream of ${failed.tierName} (The encoder crashed.), and HAP-NodeJS asks for it again.`,
@@ -3886,11 +3938,13 @@ describe('tierPacer', () => {
 
     it('ends a failed stream\'s sentence at its reason for a demand that holds no hold as it fails, its only hold having left while its start pends',
       async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const delegate = scriptedTierDelegate()
+        mock.method(console, 'warn', () => undefined)
         const { problems, reporter } = problemsOf()
-        const table = new TierTable(delegate, TIERS, tier => new TierBuffer(tier), reporter)
+        const { delegate, table } = rig(scriptedTierDelegate(), TIERS, reporter)
 
+        // The start is still pending as the row ends, and its bound with it, a timeout signal. Faked, the fake clock drops it, where on real time it would end in a
+        // later row.
+        fakeTimeoutSignals()
         pendingStart(delegate)
 
         const hold = table.hold(table.videoTiers.get(1)!, {
@@ -3901,10 +3955,10 @@ describe('tierPacer', () => {
         hold.release()
         failed.fail('The encoder crashed.')
 
-        expect([
+        assert.deepEqual([
           failed.state,
           problems.map(({ kind, sentence }) => [kind, sentence]),
-        ]).toEqual([
+        ], [
           'ending',
           [
             ['stream-failed', `The plugin failed the stream of ${failed.tierName} (The encoder crashed.).`],
@@ -3914,7 +3968,7 @@ describe('tierPacer', () => {
 
     it('withdraws at 30 seconds from its call a demand a join at 20 seconds took back from ending at 10 seconds, refusing that join then and not at 50',
       async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const warn = mock.method(console, 'warn', () => undefined)
         const { at, delegate, stream, view } = rig()
 
         fakeTimeoutSignals()
@@ -3932,25 +3986,25 @@ describe('tierPacer', () => {
         void joining.hold.answer().then(answer => answers.push(answer))
         await at(29999)
 
-        expect([answers, (stream() as TierDemand).state]).toEqual([[], 'starting'])
+        assert.deepEqual([answers, (stream() as TierDemand).state], [[], 'starting'])
 
         await at(30000)
 
-        expect([
+        assert.deepEqual([
           answers,
-          warn.mock.calls.map(([line]) => line),
-        ]).toEqual([
+          callArguments(warn).map(([line]) => line),
+        ], [
           ['cut'],
           [BOUND_WARNING],
         ])
 
         await at(50000)
 
-        expect([
+        assert.deepEqual([
           answers,
-          warn.mock.calls.length,
-          delegate.tierDemandStarted.mock.calls.length,
-        ]).toEqual([
+          warn.mock.callCount(),
+          delegate.tierDemandStarted.mock.callCount(),
+        ], [
           ['cut'],
           1,
           1,
@@ -3959,7 +4013,7 @@ describe('tierPacer', () => {
 
     it('withdraws a start pending at a reset with one debug event and no warning, and no second time as its bound passes after, with no second abort and '
       + 'no hold read as cut at its bound', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const lines = captureDebug('HAP-NodeJS:Camera:Tier')
       const { at, delegate, stream, table, view } = rig()
 
@@ -3972,18 +4026,18 @@ describe('tierPacer', () => {
       table.withdraw(WITHDRAWAL)
       await at(40000)
 
-      expect([
-        warn.mock.calls.length,
+      assert.deepEqual([
+        warn.mock.callCount(),
         lines.filter(line => line.startsWith('HAP-NodeJS withdrew the pending start')).length,
-        delegate.aborts.get(stream())!.mock.calls.length,
+        delegate.aborts.get(stream())!.mock.callCount(),
         await hold.answer(),
-      ]).toEqual([0, 1, 1, 'refused'])
+      ], [0, 1, 1, 'refused'])
     })
 
     it('answers each hold started for a started demand, refused for a rejected start, a failed stream and a withdrawal at a reset, and cut at the start\'s '
       + 'bound', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
 
       const answers: StartAnswer[] = []
       // Each way a pending start ends for the hold that waits on it, each over a table of its own, a stream failed while its start is pending among them.
@@ -4011,7 +4065,7 @@ describe('tierPacer', () => {
         await settle()
       }
 
-      expect(answers).toEqual([
+      assert.deepEqual(answers, [
         'started',
         'refused',
         'refused',
@@ -4041,62 +4095,67 @@ describe('tierPacer', () => {
         : undefined,
     ])
 
-    it.each([
+    for (const { written } of [
       { written: 'after its start settled' },
       { written: 'while its start is pending' },
-    ])('fails a demand a viewer alone holds whose pictures, written $written, stop for 10 seconds, with one stream-failed problem and its holder\'s '
-      + 'route called once, and the first join after the release raises a fresh demand', async ({ written }) => {
-      const { problems, reporter } = problemsOf()
-      const delegate = scriptedTierDelegate()
-      const pending = (written === 'while its start is pending')
-        ? pendingStart(delegate)
-        : undefined
-      const { at, stream, view } = rig(delegate, TIERS, reporter)
-      const { hold, holder } = view()
-      const answer = hold.answer()
+    ]) {
+      it(`fails a demand a viewer alone holds whose pictures, written ${written}, stop for 10 seconds, with one stream-failed problem and its holder's `
+        + 'route called once, and the first join after the release raises a fresh demand', async () => {
+        const { problems, reporter } = problemsOf()
+        const delegate = scriptedTierDelegate()
+        const pending = (written === 'while its start is pending')
+          ? pendingStart(delegate)
+          : undefined
+        const { at, stream, view } = rig(delegate, TIERS, reporter)
+        const { hold, holder } = view()
+        const answer = hold.answer()
 
-      // The scripted start settles here, where the row does not hold it pending.
-      await settle()
+        // The scripted start settles here, where the row does not hold it pending.
+        await settle()
 
-      // A keyframe, a picture five seconds on that moves the clock on, and then nothing.
-      stream().write(tierStreamInitialization())
-      stream().write(fragment({
-        keyframe: true,
-        pictures: [100 / 3],
-      }))
-      await at(5000)
-      stream().write(fragment({
-        pictureAt: 5000,
-        pictures: [100 / 3],
-      }))
-      await at(14999)
+        // A keyframe, a picture five seconds on that moves the clock on, and then nothing.
+        stream().write(tierStreamInitialization())
+        stream().write(fragment({
+          keyframe: true,
+          pictures: [100 / 3],
+        }))
+        await at(5000)
+        stream().write(fragment({
+          pictureAt: 5000,
+          pictures: [100 / 3],
+        }))
+        await at(14999)
 
-      expect([problems, holder.tierFailed.mock.calls.length]).toEqual([[], 0])
+        assert.deepEqual([
+          problems,
+          holder.tierFailed.mock.callCount(),
+        ], [[], 0])
 
-      await at(15000)
+        await at(15000)
 
-      // A demand whose start is still pending ends its waiting holder through its route, its answer read as refused.
-      expect([
-        told(problems),
-        holder.tierFailed.mock.calls.length,
-        await answer,
-      ]).toEqual([
-        [
-          ['stream-failed', LONG_GAP],
-        ],
-        1,
-        (written === 'while its start is pending')
-          ? 'refused'
-          : 'started',
-      ])
+        // A demand whose start is still pending ends its waiting holder through its route, its answer read as refused.
+        assert.deepEqual([
+          told(problems),
+          holder.tierFailed.mock.callCount(),
+          await answer,
+        ], [
+          [
+            ['stream-failed', LONG_GAP],
+          ],
+          1,
+          (written === 'while its start is pending')
+            ? 'refused'
+            : 'started',
+        ])
 
-      hold.release()
-      pending?.resolve()
-      await settle()
-      view()
+        hold.release()
+        pending?.resolve()
+        await settle()
+        view()
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
-    })
+        assert.equal(delegate.tierDemandStarted.mock.callCount(), 2)
+      })
+    }
 
     it('fails a started demand a viewer alone holds that hands over no picture within 30 seconds of its start\'s settling, with one stream-failed problem '
       + 'and its holder\'s route called once, and the first join after the release raises a fresh demand', async () => {
@@ -4111,14 +4170,17 @@ describe('tierPacer', () => {
       start.resolve()
       await at(34999)
 
-      expect([problems, holder.tierFailed.mock.calls.length]).toEqual([[], 0])
+      assert.deepEqual([
+        problems,
+        holder.tierFailed.mock.callCount(),
+      ], [[], 0])
 
       await at(35000)
 
-      expect([
+      assert.deepEqual([
         told(problems),
-        holder.tierFailed.mock.calls.length,
-      ]).toEqual([
+        holder.tierFailed.mock.callCount(),
+      ], [
         [
           ['stream-failed', FIRST_PICTURE],
         ],
@@ -4129,7 +4191,7 @@ describe('tierPacer', () => {
       await settle()
       view()
 
-      expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 2)
     })
 
     it('holds a demand a viewer alone holds for 30 seconds from a reconnect\'s statement, once, a second statement stretching nothing, and fails it then '
@@ -4149,14 +4211,17 @@ describe('tierPacer', () => {
       table.sourceRecovering()
       await at(34999)
 
-      expect([problems, holder.tierFailed.mock.calls.length]).toEqual([[], 0])
+      assert.deepEqual([
+        problems,
+        holder.tierFailed.mock.callCount(),
+      ], [[], 0])
 
       await at(35000)
 
-      expect([
+      assert.deepEqual([
         told(problems),
-        holder.tierFailed.mock.calls.length,
-      ]).toEqual([
+        holder.tierFailed.mock.callCount(),
+      ], [
         [
           ['stream-failed', RECONNECT],
         ],
@@ -4201,17 +4266,17 @@ describe('tierPacer', () => {
         table.sourceRecovering()
         await at(34999)
 
-        const held = holder.tierFailed.mock.calls.length
+        const held = holder.tierFailed.mock.callCount()
 
         await at(35000)
 
-        expect([
+        assert.deepEqual([
           signal.aborted,
           table.offeredTiers.has(4),
           held,
           told(problems),
-          holder.tierFailed.mock.calls.length,
-        ]).toEqual([
+          holder.tierFailed.mock.callCount(),
+        ], [
           true,
           false,
           0,
@@ -4244,14 +4309,17 @@ describe('tierPacer', () => {
       }))
       await at(14999)
 
-      expect([problems, holder.tierFailed.mock.calls.length]).toEqual([[], 0])
+      assert.deepEqual([
+        problems,
+        holder.tierFailed.mock.callCount(),
+      ], [[], 0])
 
       await at(15000)
 
-      expect([
+      assert.deepEqual([
         told(problems),
-        holder.tierFailed.mock.calls.length,
-      ]).toEqual([
+        holder.tierFailed.mock.callCount(),
+      ], [
         [
           ['stream-failed', LONG_GAP],
         ],
@@ -4268,11 +4336,11 @@ describe('tierPacer', () => {
       table.sourceRecovering()
       await at(29999)
 
-      expect(problems).toEqual([])
+      assert.deepEqual(problems, [])
 
       await at(30000)
 
-      expect(told(problems)).toEqual([
+      assert.deepEqual(told(problems), [
         ['stream-failed', FIRST_PICTURE],
       ])
     })
@@ -4290,83 +4358,91 @@ describe('tierPacer', () => {
       await settle()
       stream().fail('a synthetic failure')
 
-      expect(vi.getTimerCount()).toBe(0)
+      assert.equal(fakeTime.pending, 0)
 
       table.sourceRecovering()
 
-      expect(vi.getTimerCount()).toBe(0)
+      assert.equal(fakeTime.pending, 0)
 
       await at(70000)
 
-      expect([
+      assert.deepEqual([
         problems.map(({ kind }) => kind),
-        holder.tierFailed.mock.calls.length,
-      ]).toEqual([
+        holder.tierFailed.mock.callCount(),
+      ], [
         ['stream-failed'],
         1,
       ])
     })
 
-    it.each([
+    for (const { end } of [
       { end: 'the plugin\'s fail' },
       { end: 'the last release' },
       { end: 'a withdrawal' },
       { end: 'a refused start' },
       { end: 'a fail inside a pending start that then resolves' },
-    ])('runs no silence clock past $end, raising no stream-failed problem and calling no route past every bound', async ({ end }) => {
-      const { problems, reporter } = problemsOf()
-      const delegate = scriptedTierDelegate()
-      const pending = ['a withdrawal', 'a refused start', 'a fail inside a pending start that then resolves'].includes(end)
-        ? pendingStart(delegate)
-        : undefined
-      const { at, stream, table, view } = rig(delegate, TIERS, reporter)
-      const { hold, holder } = view()
+    ]) {
+      it(`runs no silence clock past ${titleValue(end)}, raising no stream-failed problem and calling no route past every bound`, async () => {
+        const { problems, reporter } = problemsOf()
+        const delegate = scriptedTierDelegate()
+        const pending = ['a withdrawal', 'a refused start', 'a fail inside a pending start that then resolves'].includes(end)
+          ? pendingStart(delegate)
+          : undefined
+        const { at, stream, table, view } = rig(delegate, TIERS, reporter)
+        const { hold, holder } = view()
 
-      stream().write(tierStreamInitialization())
-      stream().write(fragment({
-        keyframe: true,
-        pictures: [100 / 3],
-      }))
-      await settle()
+        stream().write(tierStreamInitialization())
+        stream().write(fragment({
+          keyframe: true,
+          pictures: [100 / 3],
+        }))
+        await settle()
 
-      switch (end) {
-        case 'the plugin\'s fail': {
-          stream().fail('a synthetic failure')
-          break
+        switch (end) {
+          case 'the plugin\'s fail': {
+            stream().fail('a synthetic failure')
+            break
+          }
+
+          case 'the last release': {
+            hold.release()
+            break
+          }
+
+          case 'a withdrawal': {
+            table.withdraw(WITHDRAWAL)
+            break
+          }
+
+          case 'a refused start': {
+            pending!.reject(new Error('The encoder would not start.'))
+            break
+          }
+
+          default: {
+            stream().fail('a synthetic failure')
+            pending!.resolve()
+          }
         }
 
-        case 'the last release': {
-          hold.release()
-          break
-        }
+        await settle()
 
-        case 'a withdrawal': {
-          table.withdraw(WITHDRAWAL)
-          break
-        }
+        const ended = [
+          problems.length,
+          holder.tierFailed.mock.callCount(),
+        ]
 
-        case 'a refused start': {
-          pending!.reject(new Error('The encoder would not start.'))
-          break
-        }
+        // Every timeout signal is real here, which is why each timer counted is a fake one the demand or its pacer armed.
+        assert.equal(fakeTime.pending, 0)
 
-        default: {
-          stream().fail('a synthetic failure')
-          pending!.resolve()
-        }
-      }
+        await at(70000)
 
-      await settle()
-
-      const ended = [problems.length, holder.tierFailed.mock.calls.length]
-
-      // Every timeout signal is real here, which is why each timer counted is a fake one the demand or its pacer armed.
-      expect(vi.getTimerCount()).toBe(0)
-
-      await at(70000)
-
-      expect([problems.length, holder.tierFailed.mock.calls.length]).toEqual(ended)
-    })
+        assert.deepEqual([
+          problems.length,
+          holder.tierFailed.mock.callCount(),
+        ], ended)
+      })
+    }
 
     it('tells a tier\'s silence once however many of its demands fall silent, and again once the tier has handed over a picture', async () => {
       const { problems, reporter } = problemsOf()
@@ -4389,7 +4465,10 @@ describe('tierPacer', () => {
       second.hold.release()
       await settle()
 
-      const silent = [problems.length, second.holder.tierFailed.mock.calls.length]
+      const silent = [
+        problems.length,
+        second.holder.tierFailed.mock.callCount(),
+      ]
 
       // A fresh demand that hands over a picture and then falls silent tells the tier's silence again.
       view()
@@ -4401,10 +4480,10 @@ describe('tierPacer', () => {
       }))
       await at(50000)
 
-      expect([
+      assert.deepEqual([
         silent,
         told(problems),
-      ]).toEqual([
+      ], [
         [1, 1],
         [
           ['stream-failed', LONG_GAP],
@@ -4415,10 +4494,10 @@ describe('tierPacer', () => {
 
     it('counts the first-sample bound, the long-gap time and a reconnect\'s hold each on a timer that keeps no process alive', async () => {
       const { at, stream, table, view } = rig()
-      const timers = vi.spyOn(globalThis, 'setTimeout')
+      const timers = mock.method(globalThis, 'setTimeout')
       // The handles setTimeout answered for a delay, read in the order made.
-      const handles = (delay: number): ReturnType<typeof setTimeout>[] => timers.mock.calls.flatMap(([, made], index) => (made === delay)
-        ? [timers.mock.results[index].value as ReturnType<typeof setTimeout>]
+      const handles = (delay: number): ReturnType<typeof setTimeout>[] => callArguments(timers).flatMap(([, made], index) => (made === delay)
+        ? [timers.mock.calls[index].result as ReturnType<typeof setTimeout>]
         : [])
 
       view()
@@ -4431,7 +4510,7 @@ describe('tierPacer', () => {
       }))
       table.sourceRecovering()
 
-      expect(handles(30000).concat(handles(10000)).map(handle => handle.hasRef())).toEqual([false, false, false])
+      assert.deepEqual(handles(30000).concat(handles(10000)).map(handle => handle.hasRef()), [false, false, false])
     })
 
     it('fails a demand a viewer alone holds whose stream hands over sound and no picture for 10 seconds, its sound moving no clock on', async () => {
@@ -4457,14 +4536,17 @@ describe('tierPacer', () => {
 
       await at(9999)
 
-      expect([problems, holder.tierFailed.mock.calls.length]).toEqual([[], 0])
+      assert.deepEqual([
+        problems,
+        holder.tierFailed.mock.callCount(),
+      ], [[], 0])
 
       await at(10000)
 
-      expect([
+      assert.deepEqual([
         told(problems),
-        holder.tierFailed.mock.calls.length,
-      ]).toEqual([
+        holder.tierFailed.mock.callCount(),
+      ], [
         [
           ['stream-failed', LONG_GAP],
         ],
@@ -4472,58 +4554,60 @@ describe('tierPacer', () => {
       ])
     })
 
-    it.each([
+    for (const { cause } of [
       { cause: 'plugin' },
       { cause: 'refused' },
       { cause: 'silent-start' },
       { cause: 'silent-gap' },
       { cause: 'silent-reconnect' },
-    ] as const)('names the cause $cause on the one stream-failed problem of a demand a viewer alone holds', async ({ cause }) => {
-      const { problems, reporter } = problemsOf()
-      const { at, stream, table, view } = rig(scriptedTierDelegate(), TIERS, reporter)
+    ] as const) {
+      it(`names the cause ${cause} on the one stream-failed problem of a demand a viewer alone holds`, async () => {
+        const { problems, reporter } = problemsOf()
+        const { at, stream, table, view } = rig(scriptedTierDelegate(), TIERS, reporter)
 
-      view()
-      await settle()
+        view()
+        await settle()
 
-      switch (cause) {
-        case 'plugin': {
-          stream().fail('a synthetic failure')
-          break
-        }
-
-        case 'refused': {
-          // A box whose size is under its header's, which the stream reader refuses.
-          stream().write(tierStreamInitialization())
-          stream().write(Buffer.from('0000000466726565', 'hex'))
-          break
-        }
-
-        case 'silent-start': {
-          await at(30000)
-          break
-        }
-
-        default: {
-          stream().write(tierStreamInitialization())
-          stream().write(fragment({
-            keyframe: true,
-            pictures: [100 / 3],
-          }))
-
-          if (cause === 'silent-reconnect') {
-            table.sourceRecovering()
+        switch (cause) {
+          case 'plugin': {
+            stream().fail('a synthetic failure')
+            break
           }
 
-          await at((cause === 'silent-gap')
-            ? 10000
-            : 30000)
-        }
-      }
+          case 'refused': {
+            // A box whose size is under its header's, which the stream reader refuses.
+            stream().write(tierStreamInitialization())
+            stream().write(Buffer.from('0000000466726565', 'hex'))
+            break
+          }
 
-      expect(caused(problems)).toEqual([
-        ['stream-failed', cause],
-      ])
-    })
+          case 'silent-start': {
+            await at(30000)
+            break
+          }
+
+          default: {
+            stream().write(tierStreamInitialization())
+            stream().write(fragment({
+              keyframe: true,
+              pictures: [100 / 3],
+            }))
+
+            if (cause === 'silent-reconnect') {
+              table.sourceRecovering()
+            }
+
+            await at((cause === 'silent-gap')
+              ? 10000
+              : 30000)
+          }
+        }
+
+        assert.deepEqual(caused(problems), [
+          ['stream-failed', cause],
+        ])
+      })
+    }
   })
 
   describe('the opening\'s speed', () => {
@@ -4570,10 +4654,10 @@ describe('tierPacer', () => {
 
         await at(2100)
 
-        expect({
+        assert.deepEqual({
           rate,
           stamps: stamps(releases),
-        }).toEqual({
+        }, {
           rate,
           stamps: Array.from({ length: 21 }, (_picture, index) => openingStamp(stampOf(placed, 1900), index * 100) % 0x100000000),
         })
@@ -4596,7 +4680,7 @@ describe('tierPacer', () => {
       }))
       await at(2100)
 
-      expect(stamps(releases)).toEqual(Array.from({ length: 21 }, (_picture, index) => openingStamp(stampOf(placed, 1900), index * 100) % 0x100000000))
+      assert.deepEqual(stamps(releases), Array.from({ length: 21 }, (_picture, index) => openingStamp(stampOf(placed, 1900), index * 100) % 0x100000000))
     })
 
     it('stamps at twenty an opening whose stretch runs at 12500 kbit/s over two seconds, fifty times 5000 over 12500', async () => {
@@ -4609,7 +4693,7 @@ describe('tierPacer', () => {
       await at(2100)
 
       // The held picture's own timestamp at twenty stands past the live edge its release moves, and the opening waits on it.
-      expect(stamps(releases)).toEqual(Array.from({ length: 20 }, (_picture, index) => openingStamp(stampOf(placed, 1900), index * 100, 20) % 0x100000000))
+      assert.deepEqual(stamps(releases), Array.from({ length: 20 }, (_picture, index) => openingStamp(stampOf(placed, 1900), index * 100, 20) % 0x100000000))
     })
 
     it('reads a stretch of its keyframe alone as a second long, stamping one of 625000 octets at fifty and one of 1250000 at twenty-five', async () => {
@@ -4638,10 +4722,10 @@ describe('tierPacer', () => {
         }))
         await at(150)
 
-        expect({
+        assert.deepEqual({
           octets,
           stamps: stamps(releases),
-        }).toEqual({
+        }, {
           octets,
           stamps: [0, 100].map(distance => openingStamp(stampOf(placed, 0), distance, speed) % 0x100000000),
         })
@@ -4672,7 +4756,7 @@ describe('tierPacer', () => {
       }))
       await at(2100)
 
-      expect(stamps(releases)).toEqual([0, 1000].map(distance => openingStamp(stampOf(placed, 1000), distance, 20) % 0x100000000))
+      assert.deepEqual(stamps(releases), [0, 1000].map(distance => openingStamp(stampOf(placed, 1000), distance, 20) % 0x100000000))
     })
 
     it('measures no picture the pacer still holds, stamping at fifty a keyframe at 5000 kbit/s read as a second ahead of heavy pictures held', async () => {
@@ -4693,7 +4777,7 @@ describe('tierPacer', () => {
 
       await at(150)
 
-      expect(stamps(releases)).toEqual([0, 100].map(distance => openingStamp(stampOf(placed, 0), distance) % 0x100000000))
+      assert.deepEqual(stamps(releases), [0, 100].map(distance => openingStamp(stampOf(placed, 0), distance) % 0x100000000))
     })
   })
 
@@ -4704,7 +4788,7 @@ describe('tierPacer', () => {
 
     it('writes one debug line naming both rates for a demand whose stretch runs past twice its tier\'s peak, none at its second opening and one for a new '
       + 'demand, and none for a stretch between the peak and twice it', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const lines = captureDebug('HAP-NodeJS:Camera:Tier')
       const { at, stream, view } = rig()
 
@@ -4804,12 +4888,12 @@ describe('tierPacer', () => {
       const answer = await answerOnce(6000)
 
       // A camera not given strict warns of none of them.
-      expect({
+      assert.deepEqual({
         answer,
         later,
         lines,
-        warned: warn.mock.calls,
-      }).toEqual({
+        warned: callArguments(warn),
+      }, {
         answer: 'answered',
         later: [2, 3],
         lines: [
@@ -4855,7 +4939,7 @@ describe('tierPacer', () => {
         tracks: () => undefined,
       }).write(movie)
 
-      expect(samples).toHaveLength(1)
+      assert.equal(samples.length, 1)
 
       return samples[0]
     }
@@ -4870,17 +4954,17 @@ describe('tierPacer', () => {
 
         const lesser = startStream(streamsOf(delegate, 2)[0], 120)
 
-        expect(bestStreamTier(table.streamTiers.videoStreamTiers.tiers)).toBe(best.encoding)
-        expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(lesser)
-        expect(best.demand).toBeUndefined()
-        expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(1)
+        assert.equal(bestStreamTier(table.streamTiers.videoStreamTiers.tiers), best.encoding)
+        assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, lesser)
+        assert.equal(best.demand, undefined)
+        assert.equal(delegate.tierDemandStarted.mock.callCount(), 1)
 
         table.hold(best, scriptedHolder(), 'recording')
         await at(0)
 
         const bestKeyframe = startStream(streamsOf(delegate, 1)[0], 140)
 
-        expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(bestKeyframe)
+        assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, bestKeyframe)
       })
 
     it('answers the newest keyframe of a tier no viewer is offered where it is the best tier that serves', async () => {
@@ -4901,17 +4985,17 @@ describe('tierPacer', () => {
 
       const recorded = startStream(streamsOf(delegate, 4)[0], 140)
 
-      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(recorded)
+      assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, recorded)
     })
 
     it('passes over a tier whose stream failed for the next tier that serves, and answers nothing and starts nothing while no tier runs', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      mock.method(console, 'warn', () => undefined)
+      mock.method(console, 'error', () => undefined)
 
       const { at, delegate, table } = rig()
 
-      expect(table.latestKeyframe()).toBeUndefined()
-      expect(delegate.tierDemandStarted).not.toHaveBeenCalled()
+      assert.equal(table.latestKeyframe(), undefined)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 0)
 
       const holds = [1, 2].map(tierId => table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording'))
 
@@ -4920,11 +5004,11 @@ describe('tierPacer', () => {
       const best = startStream(streamsOf(delegate, 1)[0], 140)
       const lesser = startStream(streamsOf(delegate, 2)[0], 120)
 
-      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(best)
+      assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, best)
 
       streamsOf(delegate, 1)[0].fail('a synthetic failure')
 
-      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(lesser)
+      assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, lesser)
 
       for (const hold of holds) {
         hold.release()
@@ -4932,8 +5016,8 @@ describe('tierPacer', () => {
 
       await at(100)
 
-      expect(table.latestKeyframe()).toBeUndefined()
-      expect(delegate.tierDemandStarted).toHaveBeenCalledTimes(2)
+      assert.equal(table.latestKeyframe(), undefined)
+      assert.equal(delegate.tierDemandStarted.mock.callCount(), 2)
     })
 
     it('answers a newer keyframe the pacer still holds in place of the latest keyframe released, before any viewer is handed it', async () => {
@@ -4946,8 +5030,8 @@ describe('tierPacer', () => {
 
       await at(100)
 
-      expect(releases).toHaveLength(1)
-      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(released)
+      assert.equal(releases.length, 1)
+      assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, released)
 
       // A newer keyframe half a second on in the stream's time, written at once, which the pacer holds until its release falls due.
       const newer = tierPicture({ inBand: true, keyframe: true, octets: 120 })
@@ -4958,12 +5042,12 @@ describe('tierPacer', () => {
       }))
       await at(200)
 
-      expect(releases).toHaveLength(1)
-      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(newer.data)
+      assert.equal(releases.length, 1)
+      assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, newer.data)
 
       await at(1000)
 
-      expect(releases.map(({ time }) => time)).toEqual([0, 500])
+      assert.deepEqual(releases.map(({ time }) => time), [0, 500])
     })
 
     it('hands the same movie while one keyframe is the newest and a new one for a newer keyframe, with the stream\'s width and height and the keyframe\'s '
@@ -4980,9 +5064,9 @@ describe('tierPacer', () => {
 
       const again = table.latestKeyframe()!
 
-      expect(first).toMatchObject({ age: 0, height: 36, width: 64 })
-      expect(again.movie).toBe(first.movie)
-      expect(again.age).toBe(250)
+      assert.partialDeepStrictEqual(first, { age: 0, height: 36, width: 64 })
+      assert.equal(again.movie, first.movie)
+      assert.equal(again.age, 250)
 
       const newer = tierPicture({ inBand: true, keyframe: true, octets: 120 })
 
@@ -4993,9 +5077,9 @@ describe('tierPacer', () => {
 
       const latest = table.latestKeyframe()!
 
-      expect(latest.movie).not.toBe(first.movie)
-      expect(movieSample(latest.movie).data).toEqual(newer.data)
-      expect(latest.age).toBe(0)
+      assert.notEqual(latest.movie, first.movie)
+      assert.deepEqual(movieSample(latest.movie).data, newer.data)
+      assert.equal(latest.age, 0)
     })
 
     it('writes a run\'s first keyframe that states no duration with its tier\'s frame interval in its track\'s timescale, and a keyframe that states one '
@@ -5015,7 +5099,7 @@ describe('tierPacer', () => {
         ],
       }))
 
-      expect(movieSample(table.latestKeyframe()!.movie).duration).toBe(6000)
+      assert.equal(movieSample(table.latestKeyframe()!.movie).duration, 6000)
 
       stream.write(tierStreamFragment({
         picture: [
@@ -5027,10 +5111,10 @@ describe('tierPacer', () => {
         pictureTime: 6000n,
       }))
 
-      expect(movieSample(table.latestKeyframe()!.movie).duration).toBe(4500)
+      assert.equal(movieSample(table.latestKeyframe()!.movie).duration, 4500)
     })
 
-    it.each([
+    for (const [how, description, inBand] of [
       ['its description holding none and its keyframe carrying none in band', [], []],
       [
         'its description holding none and its keyframe carrying its sequence and picture parameter sets alone',
@@ -5042,63 +5126,65 @@ describe('tierPacer', () => {
         [SPS, PPS],
         [],
       ],
-    ])('passes over a serving tier whose newest keyframe lacks a parameter set, %s, for the next tier that serves, and answers nothing while that '
-      + 'tier alone serves, each lookup throwing nothing and writing no line', async (_, description, inBand) => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const lines = captureDebug('HAP-NodeJS:*')
-      const { at, delegate, table } = rig()
-      const [, lesserHold] = [1, 2].map(tierId => table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording'))
+    ] as [string, Buffer[], Buffer[]][]) {
+      it(`passes over a serving tier whose newest keyframe lacks a parameter set, ${how}, for the next tier that serves, and answers nothing while that `
+        + 'tier alone serves, each lookup throwing nothing and writing no line', async () => {
+        const warn = mock.method(console, 'warn', () => undefined)
+        const error = mock.method(console, 'error', () => undefined)
+        const lines = captureDebug('HAP-NodeJS:*')
+        const { at, delegate, table } = rig()
+        const [, lesserHold] = [1, 2].map(tierId => table.hold(table.videoTiers.get(tierId)!, scriptedHolder(), 'recording'))
 
-      await at(0)
+        await at(0)
 
-      // The best tier's description and keyframe hold between them the parameter sets the case gives, which lack at least one.
-      const lacking = streamsOf(delegate, 1)[0]
+        // The best tier's description and keyframe hold between them the parameter sets the case gives, which lack at least one.
+        const lacking = streamsOf(delegate, 1)[0]
 
-      lacking.write(tierStreamInitialization({ parameterSets: description }))
-      lacking.write(tierStreamFragment({
-        picture: [
-          tierPicture({ inBand, keyframe: true, octets: 140 }),
-        ],
-      }))
+        lacking.write(tierStreamInitialization({ parameterSets: description }))
+        lacking.write(tierStreamFragment({
+          picture: [
+            tierPicture({ inBand, keyframe: true, octets: 140 }),
+          ],
+        }))
 
-      const lesser = startStream(streamsOf(delegate, 2)[0], 120)
+        const lesser = startStream(streamsOf(delegate, 2)[0], 120)
 
-      // A lookup's answer, read with the lines the lookup itself writes, which are none.
-      const lookup = (): CameraKeyframe | undefined => {
-        const written = lines.length
-        const answer = table.latestKeyframe()
+        // A lookup's answer, read with the lines the lookup itself writes, which are none.
+        const lookup = (): CameraKeyframe | undefined => {
+          const written = lines.length
+          const answer = table.latestKeyframe()
 
-        expect(lines).toHaveLength(written)
+          assert.equal(lines.length, written)
 
-        return answer
-      }
+          return answer
+        }
 
-      expect(movieSample(lookup()!.movie).data).toEqual(lesser)
+        assert.deepEqual(movieSample(lookup()!.movie).data, lesser)
 
-      // Each pacer releases its keyframe, and the best tier's demand warns of its stream once.
-      await at(100)
+        // Each pacer releases its keyframe, and the best tier's demand warns of its stream once.
+        await at(100)
 
-      expect(movieSample(lookup()!.movie).data).toEqual(lesser)
+        assert.deepEqual(movieSample(lookup()!.movie).data, lesser)
 
-      lesserHold.release()
-      await at(200)
+        lesserHold.release()
+        await at(200)
 
-      expect(table.videoTiers.get(1)!.demand?.serving).toBe(true)
-      expect(lookup()).toBeUndefined()
-      expect(warn.mock.calls).toEqual([
-        [
-          `The stream of the video tier 1 of the video sensor "${FIRST_VIDEO_SENSOR.uuid.toLowerCase()}" carries a keyframe without its video, `
-          + 'sequence and picture parameter sets, in its sample or its initialization segment, which a viewer needs to decode it, and the keyframe is sent '
-          + 'as it stands.',
-        ],
-      ])
-      expect(error).not.toHaveBeenCalled()
-    })
+        assert.equal(table.videoTiers.get(1)!.demand?.serving, true)
+        assert.equal(lookup(), undefined)
+        assert.deepEqual(callArguments(warn), [
+          [
+            `The stream of the video tier 1 of the video sensor "${FIRST_VIDEO_SENSOR.uuid.toLowerCase()}" carries a keyframe without its video, `
+            + 'sequence and picture parameter sets, in its sample or its initialization segment, which a viewer needs to decode it, and the keyframe is sent '
+            + 'as it stands.',
+          ],
+        ])
+        assert.equal(error.mock.callCount(), 0)
+      })
+    }
 
     it('answers a serving tier whose description holds its sequence and picture parameter sets and whose newest keyframe carries its video parameter set, '
       + 'its demand warning of nothing', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const warn = mock.method(console, 'warn', () => undefined)
       const { at, delegate, table } = rig()
 
       table.hold(table.videoTiers.get(1)!, scriptedHolder(), 'recording')
@@ -5118,12 +5204,12 @@ describe('tierPacer', () => {
         picture: [keyframe],
       }))
 
-      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(keyframe.data)
+      assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, keyframe.data)
 
       await at(100)
 
-      expect(movieSample(table.latestKeyframe()!.movie).data).toEqual(keyframe.data)
-      expect(warn).not.toHaveBeenCalled()
+      assert.deepEqual(movieSample(table.latestKeyframe()!.movie).data, keyframe.data)
+      assert.equal(warn.mock.callCount(), 0)
     })
   })
 
@@ -5165,11 +5251,11 @@ describe('tierPacer', () => {
       table.hold(tier(3), scriptedHolder(), 'keepRunning')
       await at(0)
 
-      expect([
+      assert.deepEqual([
         raised,
         joined,
         reasons(),
-      ]).toEqual([
+      ], [
         ['1 view', '2 view', '3 recording'],
         ['1 view', '2 view', '3 recording'],
         [
@@ -5217,11 +5303,10 @@ describe('tierPacer', () => {
      * reason given before anything is written: by a hold that states it for recording and keepRunning, and by the row's first view for view.
      */
     function leadUpRig(raised: TierDemandReason = 'recording'): LeadUpRig {
-      vi.useFakeTimers({
+      fakeTime.install({
         now: START,
-        toFake: [
+        fake: [
           'setTimeout',
-          'clearTimeout',
           'performance',
           'Date',
         ],
@@ -5238,9 +5323,9 @@ describe('tierPacer', () => {
 
       return {
         at: async (moment) => {
-          await vi.advanceTimersByTimeAsync(zero + moment - performance.now())
+          await fakeTime.advanceAsync(zero + moment - performance.now())
         },
-        stream: () => delegate.tierDemandStarted.mock.calls.at(-1)![0],
+        stream: () => delegate.tierDemandStarted.mock.calls.at(-1)!.arguments[0],
         table,
         tier,
         view: (medium = 'video') => {
@@ -5306,7 +5391,7 @@ describe('tierPacer', () => {
         clock: clockFor(90),
       })
 
-      expect(handed[0].time).toBe(3000)
+      assert.equal(handed[0].time, 3000)
     })
 
     it('opens the run at the first live picture after a recording\'s lead-up, placing it at the sensor\'s clock as it is released', async () => {
@@ -5323,7 +5408,7 @@ describe('tierPacer', () => {
       // The first live picture, frame 90, is read by its time whatever the viewer was handed ahead of it.
       const first = handed.find(({ time }) => time === 3000)!
 
-      expect(first.timestamp).toBe(r.tier.context.clock.timestamp('video', first.at))
+      assert.equal(first.timestamp, r.tier.context.clock.timestamp('video', first.at))
     })
 
     it('opens a viewer joining after a recording\'s lead-up and before the first live keyframe from no keyframe of the lead-up, its first picture that '
@@ -5343,7 +5428,7 @@ describe('tierPacer', () => {
         },
       })
 
-      expect(handed[0].time).toBe(3000)
+      assert.equal(handed[0].time, 3000)
     })
 
     it('opens a viewer joining after the first live keyframe that follows a recording\'s lead-up from that keyframe, its pictures standing on the '
@@ -5365,8 +5450,8 @@ describe('tierPacer', () => {
 
       const last = handed.at(-1)!
 
-      expect(handed[0].time).toBe(3000)
-      expect(Math.abs(last.timestamp - r.tier.context.clock.timestamp('video', last.at))).toBeLessThan(250 * PICTURE_TICKS)
+      assert.equal(handed[0].time, 3000)
+      assert.ok(Math.abs(last.timestamp - r.tier.context.clock.timestamp('video', last.at)) < (250 * PICTURE_TICKS))
     })
 
     it('answers a viewer\'s keyframe request with no keyframe kept while the tier holds a recording\'s lead-up alone', async () => {
@@ -5378,7 +5463,7 @@ describe('tierPacer', () => {
       })
       await r.at(300)
 
-      expect(hold.answerKeyframeRequest()).toBe('no keyframe kept')
+      assert.equal(hold.answerKeyframeRequest(), 'no keyframe kept')
     })
 
     it('answers no newest keyframe for a snapshot while the tier holds a recording\'s lead-up alone', async () => {
@@ -5389,7 +5474,7 @@ describe('tierPacer', () => {
       })
       await r.at(300)
 
-      expect(r.table.latestKeyframe()).toBeUndefined()
+      assert.equal(r.table.latestKeyframe(), undefined)
     })
 
     it('sends a session at home no packet of a recording\'s lead-up and counts none', async () => {
@@ -5401,7 +5486,7 @@ describe('tierPacer', () => {
       })
       await r.at(300)
 
-      expect(r.stream().statistics().packets).toBe(0)
+      assert.equal(r.stream().statistics().packets, 0)
     })
 
     it('reads a first keyframe stated at the start\'s moment as live, its viewer sent the stream from it', async () => {
@@ -5413,7 +5498,7 @@ describe('tierPacer', () => {
         clock: clockFor(0),
       })
 
-      expect(handed[0].time).toBe(0)
+      assert.equal(handed[0].time, 0)
     })
 
     it('reads a first keyframe stated a millisecond before the start\'s moment as lead-up, its viewer\'s first picture the next keyframe', async () => {
@@ -5425,7 +5510,7 @@ describe('tierPacer', () => {
         clock: clockFor(0, -1),
       })
 
-      expect(handed[0].time).toBe(1000)
+      assert.equal(handed[0].time, 1000)
     })
 
     it('latches a stream live at its first picture that states no time, sending every picture it later states as taken before the start', async () => {
@@ -5439,7 +5524,7 @@ describe('tierPacer', () => {
         first: 30 * FRAME + 500,
       })
 
-      expect(handed).toHaveLength(60)
+      assert.equal(handed.length, 60)
     })
 
     it('sends a sound stated after the start ahead of the first live picture, and no sound of the lead-up stated before it', async () => {
@@ -5459,7 +5544,7 @@ describe('tierPacer', () => {
         retimeSound,
       })
 
-      expect(handed[0].time).toBe(3020)
+      assert.equal(handed[0].time, 3020)
     })
 
     it('reads a recording\'s lead-up across a discontinuity up to the first live video', async () => {
@@ -5478,7 +5563,7 @@ describe('tierPacer', () => {
         clock: clockFor(45),
       })
 
-      expect(handed[0].time).toBe(2000)
+      assert.equal(handed[0].time, 2000)
     })
 
     it('places the first live keyframe after a recording\'s lead-up and a gap of more than a second at the sensor\'s clock as it is released', async () => {
@@ -5494,7 +5579,7 @@ describe('tierPacer', () => {
 
       const [first] = handed
 
-      expect([first.time, first.timestamp]).toEqual([
+      assert.deepEqual([first.time, first.timestamp], [
         5000,
         r.tier.context.clock.timestamp('video', first.at),
       ])
@@ -5509,24 +5594,24 @@ describe('tierPacer', () => {
       leadUp(r, 0, 1, { clock })
       await live(r, 1, 360, { clock, first: FRAME + 10 })
 
-      expect(handed[0].time).toBe(10000)
+      assert.equal(handed[0].time, 10000)
     })
 
-    it.each(['view', 'keepRunning'] as const)('reads no lead-up on a demand raised for %s, its viewer sent the stream from its first keyframe', async (
-      raised,
-    ) => {
-      const r = leadUpRig(raised)
-      const { handed } = r.view()
+    for (const raised of ['view', 'keepRunning'] as const) {
+      it(`reads no lead-up on a demand raised for ${raised}, its viewer sent the stream from its first keyframe`, async () => {
+        const r = leadUpRig(raised)
+        const { handed } = r.view()
 
-      leadUp(r, 0, 90, {
-        clock: clockFor(90),
-      })
-      await live(r, 90, 120, {
-        clock: clockFor(90),
-      })
+        leadUp(r, 0, 90, {
+          clock: clockFor(90),
+        })
+        await live(r, 90, 120, {
+          clock: clockFor(90),
+        })
 
-      expect(handed[0].time).toBe(0)
-    })
+        assert.equal(handed[0].time, 0)
+      })
+    }
 
     it('counts the window from the stream\'s first sample, a stream whose first bytes come 12 seconds after its start bringing its lead-up then', async () => {
       const r = leadUpRig()
@@ -5541,7 +5626,7 @@ describe('tierPacer', () => {
         first: 12000,
       })
 
-      expect(handed[0].time).toBe(15000)
+      assert.equal(handed[0].time, 15000)
     })
 
     it('takes a sound that states no time for lead-up once the lead-up has begun, the run opening at the first live picture', async () => {
@@ -5566,12 +5651,12 @@ describe('tierPacer', () => {
 
       const [first] = pictures
 
-      expect({
+      assert.deepEqual({
         ahead: first.timestamp - r.tier.context.clock.timestamp('video', first.at),
         firstPicture: first.time,
         firstSound: sounds[0].time,
         soundsBefore: sounds.filter(({ time }) => time < 3000).length,
-      }).toEqual({
+      }, {
         ahead: 0,
         firstPicture: 3000,
         firstSound: 3000,
@@ -5597,10 +5682,10 @@ describe('tierPacer', () => {
 
       // The sound written ahead of frame 0 is timed at 0 and 20 ms, and the sound written ahead of frame 1 opens at 40 ms, every later sound following
       // 20 ms apart up to the last frame's at 980 ms.
-      expect({
+      assert.deepEqual({
         firstPicture: pictures[0].time,
         sounds: sounds.map(({ time }) => time),
-      }).toEqual({
+      }, {
         firstPicture: 0,
         sounds: Array.from({ length: 48 }, (_, index) => 40 + index * 20),
       })
@@ -5628,12 +5713,12 @@ describe('tierPacer', () => {
 
       const [first] = pictures
 
-      expect({
+      assert.deepEqual({
         ahead: first.timestamp - r.tier.context.clock.timestamp('video', first.at),
         firstPicture: first.time,
         firstSound: sounds[0].time,
         soundsBefore: sounds.filter(({ time }) => time < 3000).length,
-      }).toEqual({
+      }, {
         ahead: 0,
         firstPicture: 3000,
         firstSound: 3000,
@@ -5665,8 +5750,8 @@ describe('tierPacer', () => {
         first: 12000,
       })
 
-      expect(sounds.map(({ time }) => time)).toEqual(Array.from({ length: 150 }, (_, index) => 10000 + index * 20))
-      expect(sounds[0].at).toBeLessThan(picturesFrom)
+      assert.deepEqual(sounds.map(({ time }) => time), Array.from({ length: 150 }, (_, index) => 10000 + index * 20))
+      assert.ok(sounds[0].at < picturesFrom)
     })
   })
 
@@ -5674,7 +5759,7 @@ describe('tierPacer', () => {
     // The failure a session's packet consumer throws as it is sent a picture.
     const SEND_FAILURE = new Error('The session\'s socket failed.')
 
-    it.each([
+    for (const { site, fields, kind, level, raise, strict } of [
       {
         fields: { sensorUUID: TIERS.sensorUUID, tierId: 1 },
         kind: 'stream-fault',
@@ -5732,21 +5817,27 @@ describe('tierPacer', () => {
         site: 'a consumer taken off as its send throws',
         strict: false,
       },
-    ])('raises one problem of its kind and level with the demand\'s fields for $site', async ({ fields, kind, level, raise, strict }) => {
-      const { problems, reporter } = problemsOf()
+    ]) {
+      it(`raises one problem of its kind and level with the demand's fields for ${site}`, async () => {
+        const { problems, reporter } = problemsOf()
 
-      await raise(rig(scriptedTierDelegate(), { ...TIERS, strict }, reporter))
+        await raise(rig(scriptedTierDelegate(), { ...TIERS, strict }, reporter))
 
-      // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
-      expect(problems).toEqual([
-        {
-          ...fields,
-          accessoryUUID: expect.any(String),
-          kind,
-          level,
-          sentence: expect.any(String),
-        },
-      ])
-    })
+        // Each problem is read whole, its sentence's wording aside, and a field it gains or loses is read too.
+        assert.deepEqual(problems.map(({ accessoryUUID, sentence, ...rest }) => ({
+          ...rest,
+          accessoryUUID: typeof accessoryUUID,
+          sentence: typeof sentence,
+        })), [
+          {
+            ...fields,
+            accessoryUUID: 'string',
+            kind,
+            level,
+            sentence: 'string',
+          },
+        ])
+      })
+    }
   })
 })

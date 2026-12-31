@@ -1,6 +1,6 @@
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'node:test'
 
 import { Characteristic } from '../Characteristic.js'
 import { Service } from '../Service.js'
@@ -10,17 +10,17 @@ const hex = (value: string) => Buffer.from(value, 'base64').toString('hex')
 
 describe('error-status', () => {
   it('should encode no faults as an empty value', () => {
-    expect(encodeErrorStatus([])).toBe('')
-    expect(decodeErrorStatus('')).toEqual([])
+    assert.equal(encodeErrorStatus([]), '')
+    assert.deepEqual(decodeErrorStatus(''), [])
   })
 
   it('should encode one fault', () => {
-    expect(hex(encodeErrorStatus([
+    assert.equal(hex(encodeErrorStatus([
       { code: ErrorStatusCode.JAMMED },
-    ]))).toBe('0103010108')
-    expect(encodeErrorStatus([
+    ])), '0103010108')
+    assert.equal(encodeErrorStatus([
       { code: ErrorStatusCode.JAMMED },
-    ])).toBe('AQMBAQg=')
+    ]), 'AQMBAQg=')
   })
 
   it('should split several faults by an empty entry, and put the manufacturer text in the second field', () => {
@@ -30,35 +30,37 @@ describe('error-status', () => {
     ]
 
     const value = encodeErrorStatus(faults)
-    expect(hex(value)).toBe('0108010109' + '0203453432' + '0000' + '010301010c')
-    expect(decodeErrorStatus(value)).toEqual(faults)
+    assert.equal(hex(value), '0108010109' + '0203453432' + '0000' + '010301010c')
+    assert.deepEqual(decodeErrorStatus(value), faults)
   })
 
   it('should number the 15 faults 0 to 14, in the order of Apple\'s own list', () => {
     const codes = Object.values(ErrorStatusCode).filter(value => typeof value === 'number')
 
-    expect(codes).toEqual([
+    assert.deepEqual(codes, [
       ...Array.from({ length: 15 }).keys(),
     ])
-    expect(ErrorStatusCode[8]).toBe('JAMMED')
-    expect(ErrorStatusCode[12]).toBe('FREEZE_RISK')
+    assert.equal(ErrorStatusCode[8], 'JAMMED')
+    assert.equal(ErrorStatusCode[12], 'FREEZE_RISK')
   })
 
   it('should read an error code written in three bytes', () => {
-    expect(decodeErrorStatus(Buffer.from('01050103080000', 'hex').toString('base64'))).toEqual([
+    assert.deepEqual(decodeErrorStatus(Buffer.from('01050103080000', 'hex').toString('base64')), [
       { code: ErrorStatusCode.JAMMED },
     ])
   })
 
   // No controller writes this characteristic, and a plugin may hand over a value it kept in a form of its own.
-  it.each(['AQMBAQg', 'AQMBAQg=\n', ' AQMBAQg='])('should read %j, a value that is not canonical base64', (value) => {
-    expect(decodeErrorStatus(value)).toEqual([
-      { code: ErrorStatusCode.JAMMED },
-    ])
-  })
+  for (const value of ['AQMBAQg', 'AQMBAQg=\n', ' AQMBAQg=']) {
+    it(`should read ${JSON.stringify(value)}, a value that is not canonical base64`, () => {
+      assert.deepEqual(decodeErrorStatus(value), [
+        { code: ErrorStatusCode.JAMMED },
+      ])
+    })
+  }
 
   it('should refuse an entry without an error code', () => {
-    expect(() => decodeErrorStatus(Buffer.from('010302014f', 'hex').toString('base64'))).toThrow('without an error code')
+    assert.throws(() => decodeErrorStatus(Buffer.from('010302014f', 'hex').toString('base64')), (error: Error) => error.message.includes('without an error code'))
   })
 
   it('should be accepted as the value of the characteristic on any service', () => {
@@ -68,8 +70,8 @@ describe('error-status', () => {
     ])
 
     characteristic.updateValue(value)
-    expect(characteristic.value).toBe(value)
-    expect(decodeErrorStatus(characteristic.value as string)).toEqual([
+    assert.equal(characteristic.value, value)
+    assert.deepEqual(decodeErrorStatus(characteristic.value as string), [
       { code: ErrorStatusCode.JAMMED },
     ])
   })

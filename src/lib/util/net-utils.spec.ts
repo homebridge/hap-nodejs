@@ -1,15 +1,15 @@
+import assert from 'node:assert/strict'
 import os from 'node:os'
-
-import { describe, expect, it, vi } from 'vitest'
+import { describe, it, mock } from 'node:test'
 
 import { findLoopbackAddress } from './net-utils.js'
 
-const mock = vi.spyOn(os, 'networkInterfaces')
+const networkInterfaces = mock.method(os, 'networkInterfaces')
 
 describe('net-utils', () => {
   describe('findLoopbackAddress', () => {
     it('should find ipv4 only loopback address', () => {
-      mock.mockImplementationOnce(() => ({
+      networkInterfaces.mock.mockImplementationOnce(() => ({
         lo: [
           {
             address: '127.0.0.1',
@@ -32,11 +32,11 @@ describe('net-utils', () => {
         ],
       }))
 
-      expect(findLoopbackAddress()).toBe('127.0.0.1')
+      assert.equal(findLoopbackAddress(), '127.0.0.1')
     })
 
     it('should properly format ipv6 link local loopback address', () => {
-      mock.mockImplementationOnce(() => ({
+      networkInterfaces.mock.mockImplementationOnce(() => ({
         lo: [
           {
             address: 'fe80::1',
@@ -50,11 +50,11 @@ describe('net-utils', () => {
         ],
       }))
 
-      expect(findLoopbackAddress()).toBe('fe80::1%lo')
+      assert.equal(findLoopbackAddress(), 'fe80::1%lo')
     })
 
     it('should prioritize ipv6 loopback address', () => {
-      mock.mockImplementationOnce(() => ({
+      networkInterfaces.mock.mockImplementationOnce(() => ({
         lo: [
           {
             address: '::1',
@@ -77,11 +77,11 @@ describe('net-utils', () => {
         ],
       }))
 
-      expect(findLoopbackAddress()).toBe('::1')
+      assert.equal(findLoopbackAddress(), '::1')
     })
 
     it('should prioritize ipv4 loopback address', () => {
-      mock.mockImplementationOnce(() => ({
+      networkInterfaces.mock.mockImplementationOnce(() => ({
         lo: [
           {
             address: '127.0.0.1',
@@ -112,11 +112,11 @@ describe('net-utils', () => {
         ],
       }))
 
-      expect(findLoopbackAddress()).toBe('127.0.0.1')
+      assert.equal(findLoopbackAddress(), '127.0.0.1')
     })
 
     it('should throw an error if it can\'t find one', () => {
-      mock.mockImplementationOnce(() => ({
+      networkInterfaces.mock.mockImplementationOnce(() => ({
         eth0: [
           {
             address: '192.168.0.3',
@@ -129,7 +129,7 @@ describe('net-utils', () => {
         ],
       }))
 
-      expect(() => findLoopbackAddress()).toThrow()
+      assert.throws(() => findLoopbackAddress())
     })
   })
 })

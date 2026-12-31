@@ -1,11 +1,13 @@
 import type { Socket } from 'node:dgram'
+import type { Mock } from 'node:test'
 
+import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import dgram from 'node:dgram'
 import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-
+import { callArguments } from '../../test-utils/callArguments.js'
 import RTPProxy from './RTPProxy.js'
 
 describe('RTPProxy', () => {
@@ -28,9 +30,9 @@ describe('RTPProxy', () => {
     await setup
 
     for (const socket of [proxy.incomingRTPSocket, proxy.incomingRTCPSocket, proxy.outgoingSocket]) {
-      expect(() => socket.address()).toThrow() // a closed socket has no address
+      assert.throws(() => socket.address()) // a closed socket has no address
     }
-    expect(() => proxy!.destroy()).not.toThrow()
+    assert.doesNotThrow(() => proxy!.destroy())
   })
 
   describe('binds which always fail', () => {
@@ -42,7 +44,7 @@ describe('RTPProxy', () => {
     // a socket which can never be bound, like when the system forbids it
     class FailingSocket extends EventEmitter {
       port?: number
-      close = vi.fn()
+      close = mock.fn()
 
       bind(port: number): void {
         this.port = port
@@ -57,7 +59,7 @@ describe('RTPProxy', () => {
     beforeEach(() => {
       sockets = []
       gaveUp = new Promise(resolve => stopTest = resolve)
-      vi.spyOn(dgram, 'createSocket').mockImplementation(() => {
+      mock.method(dgram, 'createSocket', () => {
         const socket = new FailingSocket()
         sockets.push(socket)
         return socket as unknown as Socket
@@ -65,7 +67,7 @@ describe('RTPProxy', () => {
     })
 
     afterEach(() => {
-      vi.restoreAllMocks()
+      mock.reset()
     })
 
     function failingProxy(): RTPProxy {
@@ -87,41 +89,41 @@ describe('RTPProxy', () => {
     it('should reject the single socket once every port was tried', async () => {
       const result = await outcome(failingProxy().createSocket('udp4'))
 
-      expect(result).toBeInstanceOf(Error)
-      expect((result as Error).message).toContain(bindError.message)
-      expect(sockets).toHaveLength(65535 - 10000 + 1)
-      expect(new Set(sockets.map(socket => socket.port)).size).toBe(sockets.length) // no port was tried twice
-      expect(sockets.every(socket => socket.close.mock.calls.length === 1)).toBe(true)
+      assert.ok(result instanceof Error)
+      assert.ok((result as Error).message.includes(bindError.message))
+      assert.equal(sockets.length, 65535 - 10000 + 1)
+      assert.equal(new Set(sockets.map(socket => socket.port)).size, sockets.length) // no port was tried twice
+      assert.equal(sockets.every(socket => socket.close.mock.callCount() === 1), true)
     })
 
     it('should reject the socket pair once every pair of ports was tried', async () => {
       const result = await outcome(failingProxy().createSocketPair('udp4'))
 
-      expect(result).toBeInstanceOf(Error)
-      expect((result as Error).message).toContain(bindError.message)
-      expect(sockets).toHaveLength(2 * (65535 - 10000))
-      expect(Math.min(...sockets.map(socket => socket.port!))).toBe(10000)
-      expect(Math.max(...sockets.map(socket => socket.port!))).toBe(65535)
-      expect(sockets.every(socket => socket.close.mock.calls.length === 1)).toBe(true)
+      assert.ok(result instanceof Error)
+      assert.ok((result as Error).message.includes(bindError.message))
+      assert.equal(sockets.length, 2 * (65535 - 10000))
+      assert.equal(sockets.reduce((lowest, socket) => Math.min(lowest, socket.port!), Infinity), 10000)
+      assert.equal(sockets.reduce((highest, socket) => Math.max(highest, socket.port!), -Infinity), 65535)
+      assert.equal(sockets.every(socket => socket.close.mock.callCount() === 1), true)
     })
 
     it('should reject the setup', async () => {
       const result = await outcome(failingProxy().setup())
 
-      expect(result).toBeInstanceOf(Error)
-      expect((result as Error).message).toContain(bindError.message)
+      assert.ok(result instanceof Error)
+      assert.ok((result as Error).message.includes(bindError.message))
     })
   })
 
   describe('packets', () => {
-    function boundProxy(): { proxy: RTPProxy, send: ReturnType<typeof vi.fn> } {
+    function boundProxy(): { proxy: RTPProxy, send: Mock<(...args: any[]) => any> } {
       const instance = new RTPProxy({
         outgoingAddress: '127.0.0.1',
         outgoingPort: 5000,
         outgoingSSRC: 0x0A0B0C0D,
         disabled: false,
       })
-      const send = vi.fn()
+      const send = mock.fn()
       instance.outgoingSocket = { send } as unknown as RTPProxy['outgoingSocket']
       return { proxy: instance, send }
     }
@@ -134,9 +136,11 @@ describe('RTPProxy', () => {
 
       instance.rtpMessage(packet)
 
-      expect(instance.incomingSSRC).toBe(0x22222222)
-      expect(send).toHaveBeenCalledExactlyOnceWith(packet, 5000, '127.0.0.1')
-      expect(packet.readUInt32BE(8)).toBe(0x0A0B0C0D)
+      assert.equal(instance.incomingSSRC, 0x22222222)
+      assert.deepEqual(callArguments(send), [
+        [packet, 5000, '127.0.0.1'],
+      ])
+      assert.equal(packet.readUInt32BE(8), 0x0A0B0C0D)
     })
 
     it('should pass RTCP from the controller on to the server', () => {
@@ -154,9 +158,9 @@ describe('RTPProxy', () => {
 
       instance.rtcpReply(report)
 
-      expect(send).toHaveBeenCalledTimes(1)
-      expect(send.mock.calls[0].slice(1)).toEqual([6001, '10.0.0.1'])
-      expect((send.mock.calls[0][0] as Buffer).readUInt32BE(8)).toBe(0x22222222)
+      assert.equal(send.mock.callCount(), 1)
+      assert.deepEqual(send.mock.calls[0].arguments.slice(1), [6001, '10.0.0.1'])
+      assert.equal((send.mock.calls[0].arguments[0] as Buffer).readUInt32BE(8), 0x22222222)
     })
   })
 
@@ -172,13 +176,13 @@ describe('RTPProxy', () => {
     const sockets = [proxy.incomingRTPSocket, proxy.incomingRTCPSocket, proxy.outgoingSocket]
     for (const socket of sockets) {
       // e.g. a send to a controller which left the network. The second error would have no listener left.
-      expect(() => socket.emit('error', new Error('EHOSTUNREACH'))).not.toThrow()
-      expect(() => socket.emit('error', new Error('EHOSTUNREACH'))).not.toThrow()
-      expect(() => socket.address()).not.toThrow() // throws if the socket was closed
+      assert.doesNotThrow(() => socket.emit('error', new Error('EHOSTUNREACH')))
+      assert.doesNotThrow(() => socket.emit('error', new Error('EHOSTUNREACH')))
+      assert.doesNotThrow(() => socket.address()) // throws if the socket was closed
     }
 
-    expect(proxy.incomingRTPSocket).toBe(sockets[0])
-    expect(proxy.incomingRTCPSocket).toBe(sockets[1])
-    expect(proxy.outgoingSocket).toBe(sockets[2])
+    assert.equal(proxy.incomingRTPSocket, sockets[0])
+    assert.equal(proxy.incomingRTCPSocket, sockets[1])
+    assert.equal(proxy.outgoingSocket, sockets[2])
   })
 })

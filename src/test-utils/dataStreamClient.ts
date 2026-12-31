@@ -3,7 +3,7 @@
  * Every byte passes through the accessory's own decoding, decryption, dispatch, encoding and encryption; only the TCP transport is in memory, and a row's
  * fake timers drive every timer of the session exactly.
  */
-import type { Mock } from 'vitest'
+import type { Mock } from 'node:test'
 
 import type { DataStreamManagement } from '../lib/datastream/DataStreamManagement.js'
 import type { DataStreamConnection, DataStreamServer, PreparedDataStreamSession } from '../lib/datastream/DataStreamServer.js'
@@ -14,25 +14,25 @@ import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
 import process from 'node:process'
-
-import { vi } from 'vitest'
+import { mock } from 'node:test'
 
 import { Characteristic } from '../lib/Characteristic.js'
 import { DataStreamParser, DataStreamReader, DataStreamWriter } from '../lib/datastream/DataStreamParser.js'
 import * as hapCrypto from '../lib/util/hapCrypto.js'
 import * as tlv from '../lib/util/tlv.js'
 import { buildEmitterConnection } from './connectionFixtures.js'
+import { afterRow } from './runner/afterRow.js'
 
 /* Stands in for a TCP socket as a real one behaves where a row reads it: a write is taken with room to spare and answers true unless the row fills the
  * socket, and a destroy emits the socket's close once, on the next tick, however often it is called.
  */
 export class FakeSocket extends EventEmitter {
   remoteAddress = '192.0.2.1'
-  setNoDelay: Mock<() => void> = vi.fn()
-  setKeepAlive: Mock<() => void> = vi.fn()
-  write: Mock<(data: Buffer) => boolean> = vi.fn(() => true)
-  end: Mock<() => void> = vi.fn()
-  destroy: Mock<() => void> = vi.fn(() => {
+  setNoDelay: Mock<() => void> = mock.fn()
+  setKeepAlive: Mock<() => void> = mock.fn()
+  write: Mock<(data: Buffer) => boolean> = mock.fn(() => true)
+  end: Mock<() => void> = mock.fn()
+  destroy: Mock<() => void> = mock.fn(() => {
     if (this.destroyed) {
       return
     }
@@ -48,9 +48,9 @@ export const FAKE_SERVER_PORT = 49152
 
 // Stands in for the TCP server. A row or the client emits its listening, connection and close events itself: every order the row reads is forced.
 export class FakeServer extends EventEmitter {
-  listen: Mock<() => void> = vi.fn()
-  close: Mock<() => void> = vi.fn()
-  address: Mock<() => { address: string, family: string, port: number }> = vi.fn(() => ({ address: '0.0.0.0', family: 'IPv4', port: FAKE_SERVER_PORT }))
+  listen: Mock<() => void> = mock.fn()
+  close: Mock<() => void> = mock.fn()
+  address: Mock<() => { address: string, family: string, port: number }> = mock.fn(() => ({ address: '0.0.0.0', family: 'IPv4', port: FAKE_SERVER_PORT }))
 }
 
 // The keys of one data stream session, each named for the direction it encrypts.
@@ -122,7 +122,7 @@ export function messagePayload(header: Record<string, unknown>, message: unknown
 // Decrypts the n-th frame the accessory wrote and decodes its header and message. The accessory takes one nonce per frame from 0, which means the frame's index
 // among the socket's writes is its nonce.
 export function sentFrame(session: FrameReader, index: number): WrittenMessage {
-  const frame: Buffer = session.socket.write.mock.calls[index][0]
+  const frame: Buffer = session.socket.write.mock.calls[index].arguments[0]
   const header = frame.subarray(0, 4)
   const ciphertext = frame.subarray(4, frame.length - 16)
   const authTag = frame.subarray(frame.length - 16)
@@ -172,6 +172,22 @@ export function setupAnswer(value: string): SetupAnswer {
   }
 }
 
+// The stand-in for net.createServer made last, which tells whether it is still on.
+let createServerStandIn: typeof net.createServer | undefined
+
+// Makes every TCP server created until the row ends a fake one. A call made while the stand-in is on makes no second one. A second would wrap the first, and a
+// restore of them in the order they were made would leave the first in place for the rest of the file.
+function fakeServers(): void {
+  if (net.createServer === createServerStandIn) {
+    return
+  }
+
+  const standIn = mock.method(net, 'createServer', () => new FakeServer() as unknown as net.Server)
+
+  createServerStandIn = standIn
+  afterRow(() => standIn.mock.restore())
+}
+
 // The TCP server a management's data stream server holds, read through private access.
 function tcpServerOf(management: DataStreamManagement): FakeServer {
   const server = (management as unknown as { dataStreamServer: DataStreamServer }).dataStreamServer
@@ -214,7 +230,7 @@ export class DataStreamClient implements FrameReader, FrameWriter {
    * @returns The client, its hello answered.
    */
   static async connect(management: DataStreamManagement, hapConnection: HAPConnection = verifiedConnection()): Promise<DataStreamClient> {
-    vi.spyOn(net, 'createServer').mockImplementation(() => new FakeServer() as unknown as net.Server)
+    fakeServers()
 
     const controllerKeySalt = crypto.randomBytes(32)
     const characteristic = management.getService().getCharacteristic(Characteristic.SetupDataStreamTransport)
