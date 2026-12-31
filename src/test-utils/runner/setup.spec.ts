@@ -4,10 +4,7 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname } from 'node:path'
-import process from 'node:process'
 import { describe, it } from 'node:test'
-
-import { expect } from 'vitest'
 
 import { Service } from '../../lib/Service.js'
 import { storeDirectory } from '../storeFixtures.js'
@@ -51,27 +48,6 @@ describe('the setup', () => {
   it('keeps the store\'s records in a folder of the process\'s own, in the system\'s temporary one', () => {
     assert.equal(dirname(storeDirectory()), tmpdir())
     assert.ok(existsSync(storeDirectory()))
-  })
-
-  it('tells expect the file it runs, which expect.toSatisfy reads', () => {
-    assert.equal(expect.getState().testPath, process.argv[1])
-    expect({ length: 2 }).toEqual({
-      length: expect.toSatisfy((length: number) => length > 1),
-    })
-  })
-})
-
-describe('the setup - the start of a row', () => {
-  it('has cleared every mock of the calls the row before made', async () => {
-    assert.deepEqual(await logOf([
-      'import { vi } from \'vitest\'',
-      'const mock = vi.fn()',
-      'it(\'calls the mock\', () => { mock(); log.push({ calls: mock.mock.calls.length }) })',
-      'it(\'calls nothing\', () => { log.push({ calls: mock.mock.calls.length }) })',
-    ]), [
-      { calls: 1 },
-      { calls: 0 },
-    ])
   })
 })
 

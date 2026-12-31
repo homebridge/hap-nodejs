@@ -11,8 +11,6 @@ import { after, beforeEach } from 'node:test'
 // The platform's own timer, which a clock a row installs behind the global ones never holds still.
 import { setTimeout as platformTimeout } from 'node:timers'
 
-import { expect, vi } from 'vitest'
-
 import { HAPStorage } from '../../lib/model/HAPStorage.js'
 import { beginRow, endRow } from './afterRow.js'
 import { installAssertBound } from './assertBound.js'
@@ -35,16 +33,10 @@ HAPStorage.setCustomStoragePath(storageDir)
 // With the bound in place a failing check ends its row and never its machine: without it, one that compares an accessory prints gigabytes and outlasts every timeout.
 installAssertBound()
 
-// Vitest's `expect` asks Vitest's own runner for the file it runs, which `expect.toSatisfy` reads, and throws where that runner is not the one running. The file
-// is stated to it here instead.
-expect.setState({ testPath: process.argv[1] })
-
-// A root `beforeEach` runs ahead of a suite's own. It first clears the calls of every mock of Vitest's, because Node's runner leaves a suite's mock those of the
-// rows before. A mock of Node's made outside a row keeps them, as Node has no call that clears every mock, and the spec that reads it resets it. The row's
-// finishers run through its own context, whose `after` comes once every `afterEach` has run, one a spec writes outside its suites among them, and comes though
-// one of them threw.
+// A root `beforeEach` runs ahead of a suite's own. A mock made outside a row keeps the calls of the rows before, because Node has no call that clears every mock,
+// and a spec that reads one resets it or reads its last call alone. The row's finishers run through its own context, whose `after` comes once every `afterEach`
+// has run, one a spec writes outside its suites among them, and comes though one of them threw.
 beforeEach(async (context) => {
-  vi.clearAllMocks()
   await beginRow()
 
   // The typings give a hook a suite's context as well as a row's, and a `beforeEach` is handed the row's alone.
