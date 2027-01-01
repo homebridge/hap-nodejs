@@ -23,16 +23,18 @@ function jsonOf(value: unknown): string | undefined {
 /**
  * The library's store over a store an application gave it through `HAPStorage.setStore`: the memory, the background writer, the retry and the handled
  * promises every store of the library shares, with the application's store's methods as the place each record is kept. The application's store has no
- * listing, which is why a record is asked of it at the first read of its key alone, and memory holds the record from then on. A save or a removal asks
- * it for nothing: a record saved or removed before any read of it is in a state this store does not know, which the save or the removal reaches, and
- * memory holds it from then on as well. A key the library's own records use goes to the application's store as it is.
+ * listing, which is why a record is asked of it at the first read of its key alone, and memory holds the record from then on. A save, a removal or an
+ * erase asks it for nothing: a record saved or removed before any read of it is in a state this store does not know, which the save or the removal
+ * reaches, and memory holds it from then on as well. An erase reaches the application's store whatever this store knows, and for the same want of a
+ * listing leaves the copies kept there of a damaged record. A key the library's own records use goes to the application's store as it is.
  */
 export class ApplicationRecordStore extends RecordStore {
-  // the keys memory holds for the rest of the process, each read from the application's store, a key it holds nothing for among them, or saved or
-  // removed before any read: none is asked for again
+  // the keys memory holds for the rest of the process, each read from the application's store, a key it holds nothing for among them, or saved, removed or
+  // erased before any read: none is asked for again
   private readonly held = new Set<string>()
 
-  // each marked key's damaged value, which the key's next write saves under a key of its own before it saves over the record
+  // each marked key's damaged value, which the key's next write saves under a key of its own before it saves over or removes the record, and which an
+  // erase of the key drops
   private readonly damaged = new Map<string, unknown>()
 
   protected readonly retried: string = 'the record\'s next save, or when its accessory is unpublished'
@@ -63,6 +65,14 @@ export class ApplicationRecordStore extends RecordStore {
     return super.removeItem(key)
   }
 
+  // An erase holds its key as a removal does, which means no later read asks for it, and drops its damaged value, of which no copy is then saved.
+  override erase(key: string): Promise<void> {
+    this.holdUnread(key)
+    this.damaged.delete(key)
+
+    return super.erase(key)
+  }
+
   // A value marked as no record of its kind is kept as a copy only the library holds, which its next write saves under a key of its own. The library
   // marks a key only after reading it, which is why the mark asks the application's store for nothing.
   override markUnreadable(key: string): void {
@@ -89,9 +99,15 @@ export class ApplicationRecordStore extends RecordStore {
     }
   }
 
+  // An erase removes the record from the application's store whatever this store knows of it. A throw from the application's method fails the erase, as its
+  // rejection does.
+  protected async removeKept({ key }: Flight): Promise<void> {
+    await this.store.removeItem(key)
+  }
+
   /* The application's store has no synchronous save, which is why the exit warns once of every record not yet saved, naming each by its key: the record
-   * whose call is in the store's hands whatever memory holds at the exit, since that call can still land, and each other record whose state in memory is
-   * not the one saved.
+   * whose call is in the store's hands whatever memory holds at the exit, since that call can still land, each record an erase of which waits, whatever
+   * this store read of it, and each other record whose state in memory is not the one saved.
    */
   protected flushNow(): void {
     const keys = new Set<string>()
@@ -108,7 +124,7 @@ export class ApplicationRecordStore extends RecordStore {
       keys.add(key)
     }
 
-    const unsaved = [...keys].filter(key => key === this.flight?.key || !this.matchesSaved(key))
+    const unsaved = [...keys].filter(key => key === this.flight?.key || this.erasing.has(key) || !this.matchesSaved(key))
     if (unsaved.length === 0) {
       return
     }
@@ -158,8 +174,8 @@ export class ApplicationRecordStore extends RecordStore {
     this.saved.set(key, text)
   }
 
-  // A key saved or removed before any read of it is held without asking the application's store, its saved state one this store does not know, which no
-  // wanted state equals: the save or the removal reaches the store whatever the store held.
+  // A key saved, removed or erased before any read of it is held without asking the application's store, its saved state one this store does not know,
+  // which no wanted state equals: the save or the removal reaches the store whatever the store held.
   private holdUnread(key: string): void {
     if (this.held.has(key)) {
       return

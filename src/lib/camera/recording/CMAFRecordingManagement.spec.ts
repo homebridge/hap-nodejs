@@ -10489,7 +10489,8 @@ describe('cMAFRecordingManagement', () => {
       const storage = HAPStorage.storage()
       const setItem = storage.setItem.bind(storage)
       const removeItem = storage.removeItem.bind(storage)
-      const calls: [call: 'removeItem' | 'setItem', record: string, value?: unknown][] = []
+      const erase = storage.erase.bind(storage)
+      const calls: [call: 'erase' | 'removeItem' | 'setItem', record: string, value?: unknown][] = []
 
       nodeMock.method(storage, 'setItem', async (record: string, value: unknown) => {
         calls.push(['setItem', record, value])
@@ -10499,15 +10500,19 @@ describe('cMAFRecordingManagement', () => {
         calls.push(['removeItem', record])
         await removeItem(record)
       })
+      nodeMock.method(storage, 'erase', async (record: string) => {
+        calls.push(['erase', record])
+        await erase(record)
+      })
 
       await clip.accessory.destroy()
       await sleep(100)
 
       // The destroy's unpublish takes the camera out of service, and the clip's end that causes saves a sequence mark past the one the record held, before
       // the data's removal deletes the record, which nothing writes after it.
-      const saves = calls.filter(([call, record]) => (call === 'setItem') || (record === key)).map(([call, record, value]) => (call === 'removeItem'
-        ? [call, record]
-        : [call, record, BigInt((value as { accessories: Record<string, { sequenceMark: string }> }).accessories[ACCESSORY_UUID].sequenceMark) > held]))
+      const saves = calls.filter(([call, record]) => (call === 'setItem') || (record === key)).map(([call, record, value]) => (call === 'setItem'
+        ? [call, record, BigInt((value as { accessories: Record<string, { sequenceMark: string }> }).accessories[ACCESSORY_UUID].sequenceMark) > held]
+        : [call, record]))
 
       // @ts-expect-error: private access
       assert.equal(clip.camera.accessoryContext.username, undefined)
@@ -10516,7 +10521,7 @@ describe('cMAFRecordingManagement', () => {
       await assert.rejects(queried(clip.management, clip.connection), (reason: unknown) => reason === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE)
       assert.deepEqual(saves, [
         ['setItem', key, true],
-        ['removeItem', key],
+        ['erase', key],
       ])
       assert.equal(RecordingProvisioning.load(USERNAME, ACCESSORY_UUID), undefined)
       assert.equal(storedText(key), undefined)

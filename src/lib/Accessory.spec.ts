@@ -151,7 +151,7 @@ describe('Accessory', () => {
     accessoryInfoPaired.save = saveMock
 
     // ensure we start with a clean Accessory for every test
-    Accessory.cleanupAccessoryData(serverUsername)
+    void Accessory.cleanupAccessoryData(serverUsername)
     accessory = new Accessory(TEST_DISPLAY_NAME, TEST_UUID)
 
     connection = {
@@ -796,7 +796,7 @@ describe('Accessory', () => {
     }
 
     for (const username of usernames.splice(0)) {
-      Accessory.cleanupAccessoryData(username)
+      void Accessory.cleanupAccessoryData(username)
     }
   })
 
@@ -805,6 +805,16 @@ describe('Accessory', () => {
 
     usernames.push(name)
     return name
+  }
+
+  // The persist key of each record the library stores under a username.
+  function recordKeys(name: string): string[] {
+    return [
+      AccessoryInfo,
+      IdentifierCache,
+      ControllerStorage,
+      RecordingProvisioning,
+    ].map(record => record.persistKey(name))
   }
 
   // Publishes an accessory through an advertiser the suite mocks, and nothing is announced.
@@ -1149,6 +1159,7 @@ describe('Accessory', () => {
       const load = mock.method(RecordingProvisioning, 'load')
       const setItem = mock.method(HAPStorage.storage(), 'setItem')
       const removeItem = mock.method(HAPStorage.storage(), 'removeItem')
+      const erase = mock.method(HAPStorage.storage(), 'erase')
       const moved = { ...held, published: !held.published }
 
       camera.handleAccessoryContext(moved)
@@ -1159,6 +1170,7 @@ describe('Accessory', () => {
       assert.equal(load.mock.callCount(), 0)
       assert.deepEqual(callArguments(setItem).filter(([key]) => key.startsWith('RecordingProvisioning.')), [])
       assert.deepEqual(callArguments(removeItem).filter(([key]) => key.startsWith('RecordingProvisioning.')), [])
+      assert.deepEqual(callArguments(erase).filter(([key]) => key.startsWith('RecordingProvisioning.')), [])
     })
 
     it('logs a controller\'s failure to take its accessory\'s context and goes on with the hand and its caller, a bridge\'s unpublish destroying its '
@@ -1529,6 +1541,146 @@ describe('Accessory', () => {
     })
   })
 
+  describe('cleanupAccessoryData', () => {
+    afterEach(() => {
+      mock.reset()
+    })
+
+    // Writes each record of the username to the store's folder as another process would, which the store, having read its folder before, learns nothing of.
+    function leaveRecords(name: string): void {
+      const directory = storeDirectory()
+
+      for (const key of recordKeys(name)) {
+        fs.writeFileSync(path.join(directory, key), '{"a":1}')
+      }
+    }
+
+    for (const [described, earlier] of [
+      ['after this process read its folder', false],
+      ['after an earlier cleanup of the username', true],
+    ] as [string, boolean][]) {
+      it(`should settle once every record of the username another process saved ${described} is removed`, async () => {
+        const name = username(earlier ? 61 : 60)
+
+        if (earlier) {
+          leaveRecords(name)
+          await Accessory.cleanupAccessoryData(name)
+        }
+
+        leaveRecords(name)
+
+        assert.equal(await Accessory.cleanupAccessoryData(name), undefined)
+        assert.deepEqual(recordKeys(name).filter(key => storedText(key) !== undefined), [])
+      })
+    }
+
+    it('should reject with the identifier cache\'s failure, the first in the records\' order, once every removal has ended, where the pairing record\'s failed '
+      + 'before it', async () => {
+      const name = username(62)
+      const store = HAPStorage.storage()
+      const pairing = AccessoryInfo.persistKey(name)
+      const identifiers = IdentifierCache.persistKey(name)
+      const warn = mock.method(console, 'warn', () => undefined)
+      leaveRecords(name)
+      const failing = failWrites([identifiers, pairing], 'EIO')
+      let left: string[] | undefined
+
+      try {
+        // the save takes the pairing record's place in the writer's queue ahead of every other record of the cleanup, which makes its erase the first to run
+        void store.setItem(pairing, { a: 2 })
+
+        const cleaned = Accessory.cleanupAccessoryData(name).finally(() => {
+          left = recordKeys(name).filter(key => storedText(key) !== undefined)
+        })
+
+        await assert.rejects(cleaned, (error: Error) => error.message.endsWith(`${identifiers}'`))
+      } finally {
+        failing.restore()
+      }
+
+      const warned = callArguments(warn).map(([line]) => [identifiers, pairing].find(key => String(line).startsWith(failedWriteWarning(key, 'erased'))))
+
+      assert.deepEqual(warned, [pairing, identifiers])
+      assert.deepEqual(left, [pairing, identifiers])
+    })
+
+    it('should reject with the pairing record\'s failure where that record\'s removal alone fails, the others gone', async () => {
+      const name = username(66)
+      const key = AccessoryInfo.persistKey(name)
+      mock.method(console, 'warn', () => undefined)
+      leaveRecords(name)
+      const failing = failWrites(key, 'EIO')
+
+      try {
+        await assert.rejects(Accessory.cleanupAccessoryData(name), (error: Error) => error.message.endsWith(`${key}'`))
+      } finally {
+        failing.restore()
+      }
+
+      assert.deepEqual(recordKeys(name).filter(left => storedText(left) !== undefined), [key])
+    })
+
+    it('should raise no unhandled rejection where a cleanup nobody waits on fails', async () => {
+      const name = username(63)
+      const key = AccessoryInfo.persistKey(name)
+      const unhandled = mock.fn()
+      const warn = mock.method(console, 'warn', () => undefined)
+      leaveRecords(name)
+      const failing = failWrites(key, 'EIO')
+      process.on('unhandledRejection', unhandled)
+
+      try {
+        void Accessory.cleanupAccessoryData(name)
+        await HAPStorage.storage().idle()
+        await settle()
+        await settle()
+      } finally {
+        process.off('unhandledRejection', unhandled)
+        failing.restore()
+      }
+
+      assert.equal(failing.attempts(), 1)
+      assert.equal(warn.mock.callCount(), 1)
+      assert.equal(unhandled.mock.callCount(), 0)
+    })
+
+    it('should reject, and throw nothing at the call, where the store fails at its first use or refuses the username\'s keys', async () => {
+      const failure = new Error('The folder could not be read.')
+      const records = mock.method(HAPStorage, 'records', () => {
+        throw failure
+      })
+      const unread = Accessory.cleanupAccessoryData(username(64))
+      records.mock.restore()
+
+      await assert.rejects(unread, (reason: unknown) => reason === failure)
+
+      const refused = Accessory.cleanupAccessoryData('../AB')
+
+      await assert.rejects(refused, { message: /plain filename/ })
+    })
+
+    it('should let a destroy settle where a removal of its data fails, the store warning of it', async () => {
+      const name = username(65)
+      const key = AccessoryInfo.persistKey(name)
+      const target = new Accessory('Destroyed', uuid.generate('destroy removal fails'))
+      await publish(target, name)
+      await HAPStorage.storage().idle()
+      const warn = mock.method(console, 'warn', () => undefined)
+      const failing = failWrites(key, 'EIO')
+
+      try {
+        assert.equal(await target.destroy(), undefined)
+      } finally {
+        failing.restore()
+      }
+
+      assert.equal(failing.attempts(), 1)
+      assert.equal(warn.mock.callCount(), 1)
+      assert.ok(String(warn.mock.calls[0].arguments[0]).startsWith(`${failedWriteWarning(key, 'erased')}EIO: `))
+      assert.deepEqual(recordKeys(name).filter(left => storedText(left) !== undefined), [key])
+    })
+  })
+
   describe('publish', () => {
     // A service HomeKit is never served: without a name it does not even get a Name characteristic.
     const emptyService = (): Service => new Service('', uuid.generate('a service without characteristics'))
@@ -1713,14 +1865,6 @@ describe('Accessory', () => {
     }
 
     describe('the records it waits for', () => {
-      // The persist key of each record the library stores under a username.
-      const recordKeys = (name: string): string[] => [
-        AccessoryInfo,
-        IdentifierCache,
-        ControllerStorage,
-        RecordingProvisioning,
-      ].map(record => record.persistKey(name))
-
       it('should start no server while the identity record\'s write is held, and reject when that write fails', async () => {
         const name = username(40)
         const target = new Accessory('Identity', uuid.generate('identity held'))

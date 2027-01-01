@@ -6,26 +6,27 @@ import { errorMessage } from '../util/errors.js'
 // was kept as.
 const NO_RECORD = 'holds no record HAP-NodeJS can use'
 
-// One save's wait for the write that covers it.
+// One caller's wait for the write or the erase that covers what it asked for.
 export interface Waiter {
   readonly reject: (error: unknown) => void
   readonly resolve: () => void
 }
 
-// The write the background writer has in flight: its record, the text it writes or undefined for a removal, its temporary file once named where its
-// write makes one, the signal a released method aborts it by, and the waiters it settles.
+// What the background writer has in flight, a write or an erase, which `erases` tells apart: its record, the text it writes or undefined where it leaves
+// no record, its temporary file once named where its write makes one, the signal a released method aborts it by, and the waiters it settles.
 export interface Flight {
   readonly abort: AbortController
+  readonly erases: boolean
   readonly key: string
   temporary?: string
   readonly text: string | undefined
   readonly waiters: Waiter[]
 }
 
-/* Each store while one of its records is not saved as wanted, a record whose write failed among them, as the function its exit runs. The process's
- * exit runs each one, which does with those records what the store's subclass does at the exit. The listener runs nothing where nothing waits and
- * never throws, since a throw there would stop every exit listener after it. The library installs no signal handler, which would change how a
- * consumer's process ends.
+/* Each store while one of its records is not saved as wanted, a record whose write failed among them, or an erase of one is not made, as the function
+ * its exit runs. The process's exit runs each one, which does with those records what the store's subclass does at the exit. The listener runs nothing
+ * where nothing waits and never throws, since a throw there would stop every exit listener after it. The library installs no signal handler, which would
+ * change how a consumer's process ends.
  */
 const unsettled = new Set<() => void>()
 
@@ -43,25 +44,35 @@ process.on('exit', () => {
  * covered it failed, marked handled. A failed write is warned of once for its record until a write of it succeeds, and is tried again at the record's
  * next save and at its settlement. What the process's exit does with a record not yet saved is the subclass's.
  *
- * A subclass supplies the steps that touch where the records are kept: the write of one record, what the process's exit does with the records not yet
- * saved, how a warning names a record, and when a failed write is tried again, as its warning says.
+ * A save and a removal are compared with what this store knows is saved, which another process sharing the place can have changed since. An erase is
+ * compared with nothing: it removes what is kept of its record as it runs, whichever process saved it. The same writer runs it, in the record's place in
+ * the queue and ahead of any state wanted of the record since, and its promise settles by its own outcome. A failed erase is warned of each time and is
+ * never tried again: what it left stays until the record is erased again or saved over.
+ *
+ * A subclass supplies the steps that touch where the records are kept: the write of one record, the erase of one record, what the process's exit does
+ * with the records not yet saved or erased, how a warning names a record, and when a failed write is tried again, as its warning says.
  */
 export abstract class RecordStore {
   // each record's wanted state as its text, which a read parses afresh: the store hands out nothing it keeps and keeps nothing a caller holds
   protected readonly data = new Map<string, string>()
 
-  // the text each record holds where it is kept, as far as this store knows, from what it read and its own writes: a wanted state equal to it writes
-  // nothing. No entry is no record. Null, which no wanted state equals, marks a record whose state the store does not know
+  // the text each record holds where it is kept, as far as this store knows, from what it read and its own writes and erases: a wanted state equal to it
+  // writes nothing. No entry is no record. Null, which no wanted state equals, marks a record whose state the store does not know
   protected readonly saved = new Map<string, string | null>()
 
   // keys whose record could not be read, or held no record of its kind when a record loaded it, each with what the store says of the record. Such a
-  // record is only warned about when HAP-NodeJS reads its key, and only set aside when it saves or removes that key: a record HAP-NodeJS never uses
-  // stays where it is, untouched and unmentioned
+  // record is only warned about when HAP-NodeJS reads its key, and only set aside when it saves or removes that key, where an erase drops the mark and
+  // keeps no copy: a record HAP-NodeJS never uses stays where it is, untouched and unmentioned
   protected readonly unreadable = new Map<string, string>()
   private readonly warned = new Set<string>()
 
-  // the records waiting for the writer, each with the waiters its next write settles, in the order their wanted states first arose
+  // the records waiting for the writer, in the order their wanted states or erases first arose, each with the waiters of the state wanted of it. Where an
+  // erase of the record waits and memory holds no state of it, the erase settles those waiters, and the record's next write settles them otherwise
   protected readonly queued = new Map<string, Waiter[]>()
+
+  // the records an erase of which waits for the writer, each with the waiters it settles, those of the states it covers among them. Each has its entry in
+  // the queue, which is the erase's place there
+  protected readonly erasing = new Map<string, Waiter[]>()
 
   // the records whose last write failed, kept in memory as wanted and written again at their next save or settlement: what the exit does with them is
   // the subclass's
@@ -122,8 +133,39 @@ export abstract class RecordStore {
   }
 
   /**
-   * Settles once each record's state that is waiting to be saved at this call is saved, or its write has failed. It retries nothing and never rejects.
-   * It serves the library's destroy, and the suites, which await it before they remove a storage directory.
+   * Removes everything kept of the given key's record in the background, whichever process saved it and whatever this store knows of it.
+   * Memory drops the key from this call on, any mark of a damaged record with it, and the removal keeps no copy of such a record. A state of the key saved
+   * after this call is written after the erase, and one that waits for the writer at this call is covered by it.
+   *
+   * @returns A promise which settles once nothing of the record is kept, and rejects with the failure where the erase failed, which is warned of and not
+   * tried again. It is marked handled: an erase nobody waits on never ends the process.
+   *
+   * @private
+   */
+  erase(key: string): Promise<void> {
+    this.data.delete(key)
+    this.unreadable.delete(key)
+    this.warned.delete(key)
+
+    // the erase is the later state of every one that waits for the writer, and settles their waiters in place of a write
+    const waiters = (this.erasing.get(key) ?? []).concat(this.queued.get(key)?.splice(0) ?? [])
+    const promise = RecordStore.wait(waiters)
+
+    this.erasing.set(key, waiters)
+
+    if (!this.queued.has(key)) {
+      this.queued.set(key, [])
+    }
+
+    this.wake()
+
+    return promise
+  }
+
+  /**
+   * Settles once each record's state that is waiting to be saved at this call is saved, or its write has failed, and each erase that waits or runs at this
+   * call has ended, landed or failed. It retries nothing and never rejects. It serves the library's destroy, and the suites, which await it before they
+   * remove a storage directory.
    */
   idle(): Promise<void> {
     const keys = new Set(this.queued.keys())
@@ -136,9 +178,9 @@ export abstract class RecordStore {
   }
 
   /**
-   * The record's pending settlement: settled at once with nothing pending, and otherwise the write that covers the record's present state. Asked of a
-   * record whose last write failed, it wakes the writer for that record again and answers that write, which is how a caller's unchanged save tries a
-   * failed write again. It is marked handled, as every promise the store hands out is.
+   * The record's pending settlement: settled at once with nothing pending, and otherwise the write or the erase that covers the record's present state.
+   * Asked of a record whose last write failed, it wakes the writer for that record again and answers that write, which is how a caller's unchanged save
+   * tries a failed write again. A failed erase is not pending, and is not tried again here. It is marked handled, as every promise the store hands out is.
    */
   settled(key: string): Promise<void> {
     return this.join(key) ?? (this.failed.has(key)
@@ -166,7 +208,12 @@ export abstract class RecordStore {
    */
   protected abstract write(flight: Flight): Promise<void>
 
-  // What the process's exit does with every record not yet saved as wanted. It never throws.
+  /* The background step of one record's erase: it removes everything the place keeps of the record, whatever this store knows of it. It settles once
+   * nothing is kept and throws where a step fails. An erase a released method abandons sees the flight's signal aborted.
+   */
+  protected abstract removeKept(flight: Flight): Promise<void>
+
+  // What the process's exit does with every record not yet saved as wanted and every erase not yet made. It never throws.
   protected abstract flushNow(): void
 
   // How a warning names a record: its file, or its key in an application's store.
@@ -191,7 +238,7 @@ export abstract class RecordStore {
     return !this.unreadable.has(key) && this.saved.get(key) === this.data.get(key)
   }
 
-  // The answer to a save whose state is in memory: settled at once where the record already holds it and no write of the record is waiting or in
+  // The answer to a save whose state is in memory: settled at once where the record already holds it and no write or erase of the record is waiting or in
   // flight, and otherwise the write that covers it.
   private want(key: string): Promise<void> {
     if (!this.queued.has(key) && this.flight?.key !== key && this.matchesSaved(key)) {
@@ -218,7 +265,8 @@ export abstract class RecordStore {
     return promise
   }
 
-  // The write a waiter joins: the record's next write where it waits for the writer, the write in flight where that is the record's, or none.
+  // What a waiter joins: the record's place in the queue where it has one, whose state or erase the writer reaches next, the write or erase in flight
+  // where that is the record's, or none.
   private join(key: string): Promise<void> | undefined {
     const waiters = this.queued.get(key)
     if (waiters) {
@@ -232,7 +280,7 @@ export abstract class RecordStore {
     return undefined
   }
 
-  // A promise settled by the write the waiter list belongs to, marked handled at once on that same promise.
+  // A promise settled by the write or the erase the waiter list belongs to, marked handled at once on that same promise.
   private static wait(waiters: Waiter[]): Promise<void> {
     const promise = new Promise<void>((resolve, reject) => {
       waiters.push({ reject, resolve })
@@ -263,12 +311,42 @@ export abstract class RecordStore {
   private async drain(): Promise<void> {
     for (let next = this.queued.entries().next(); !next.done; next = this.queued.entries().next()) {
       const [key, waiters] = next.value
-      this.queued.delete(key)
-      await this.writeRecord(key, waiters)
+      const erasing = this.takeErase(key)
+
+      if (erasing) {
+        await this.eraseRecord(key, erasing)
+      } else {
+        this.queued.delete(key)
+        await this.writeRecord(key, waiters)
+      }
     }
 
     this.draining = false
     this.track()
+  }
+
+  /* Takes the record's place in the queue for the erase that waits there, and answers the waiters the erase settles, or nothing where no erase of the
+   * record waits. A state wanted since, which memory holds, goes back to the queue with its waiters, behind every other record that waits, and is written
+   * after the erase. Where memory holds none, the erase leaves what its entry's waiters asked for, and settles them too.
+   */
+  protected takeErase(key: string): Waiter[] | undefined {
+    const waiters = this.erasing.get(key)
+    if (!waiters) {
+      return undefined
+    }
+
+    const waiting = this.queued.get(key) ?? []
+
+    this.erasing.delete(key)
+    this.queued.delete(key)
+
+    if (!this.data.has(key)) {
+      return waiters.concat(waiting)
+    }
+
+    this.queued.set(key, waiting)
+
+    return waiters
   }
 
   // One record's write in the background, its waiters settled by its outcome. It never throws: a failure is warned of and rejects the waiters.
@@ -281,27 +359,59 @@ export abstract class RecordStore {
       return
     }
 
-    const flight: Flight = {
+    await this.runFlight({
       abort: new AbortController(),
+      erases: false,
       key,
       text: this.data.get(key),
       waiters,
-    }
+    })
+  }
+
+  // One record's erase in the background, its waiters settled by its outcome. Nothing is compared first, since what this store knows is kept can be out of
+  // date. It never throws: a failure is warned of and rejects the waiters.
+  private async eraseRecord(key: string, waiters: Waiter[]): Promise<void> {
+    await this.runFlight({
+      abort: new AbortController(),
+      erases: true,
+      key,
+      text: undefined,
+      waiters,
+    })
+  }
+
+  // The run of one write or one erase in the background: it is the flight until it ends, and its outcome is recorded and settles its waiters. A released
+  // method that took the record over meanwhile has settled them itself, and what the record holds is its own.
+  private async runFlight(flight: Flight): Promise<void> {
+    const { abort: { signal }, erases, key, text, waiters } = flight
     this.flight = flight
 
     try {
-      await this.write(flight)
+      await (erases
+        ? this.removeKept(flight)
+        : this.write(flight))
 
-      // a released method that took the record over during the write settles its waiters itself, and what the record holds is its own
-      if (!flight.abort.signal.aborted) {
-        this.wrote(key, flight.text)
-        RecordStore.resolve(flight.waiters)
+      if (signal.aborted) {
+        return
+      }
+
+      if (erases) {
+        this.erased(key, waiters)
+      } else {
+        this.wrote(key, text)
+        RecordStore.resolve(waiters)
       }
     } catch (error) {
-      if (!flight.abort.signal.aborted) {
+      if (signal.aborted) {
+        return
+      }
+
+      if (erases) {
+        this.eraseFailed(key, waiters, error)
+      } else {
         this.failed.add(key)
-        this.warnFailure(key, flight.text, error)
-        RecordStore.reject(flight.waiters, error)
+        this.warnFailure(key, text, error)
+        RecordStore.reject(waiters, error)
       }
     } finally {
       this.flight = undefined
@@ -321,6 +431,25 @@ export abstract class RecordStore {
     this.failureWarned.delete(key)
   }
 
+  // The end of an erase that landed, in the background or on the calling thread: nothing of the record is kept, and its waiters settle.
+  protected erased(key: string, waiters: Waiter[]): void {
+    this.wrote(key, undefined)
+    RecordStore.resolve(waiters)
+  }
+
+  /* The end of an erase that failed, in the background or on the calling thread. What is left of the record is not known, which the next save of any state
+   * then reaches, and nothing is owed: a write that failed before the erase was covered by it, and the erase itself is never tried again. It is warned of
+   * each time, naming the record and the failure, and its waiters reject with the failure.
+   */
+  protected eraseFailed(key: string, waiters: Waiter[], error: unknown): void {
+    this.saved.set(key, null)
+    this.failed.delete(key)
+    this.failureWarned.delete(key)
+    console.warn(`HAP-NodeJS WARNING: The ${this.describe(key)} could not be erased (${errorMessage(error)}). What is left of it stays until it is erased `
+      + 'again or saved over.')
+    RecordStore.reject(waiters, error)
+  }
+
   // A failed write is warned of once for its record until a write of it succeeds, naming the record and the failure and never the value.
   private warnFailure(key: string, text: string | undefined, error: unknown): void {
     if (this.failureWarned.has(key)) {
@@ -335,7 +464,8 @@ export abstract class RecordStore {
     console.warn(`HAP-NodeJS WARNING: The ${this.describe(key)} could not be ${act} (${errorMessage(error)}). It is written again at ${this.retried}.`)
   }
 
-  // Holds this store in the exit's set while one of its records is not saved as wanted, and takes it out once none is.
+  // Holds this store in the exit's set while one of its records is not saved as wanted or its erase is not made, and takes it out once none is. An erase
+  // that waits has its entry in the queue.
   protected track(): void {
     if (this.queued.size > 0 || this.flight !== undefined || this.failed.size > 0) {
       unsettled.add(this.flushAtExit)

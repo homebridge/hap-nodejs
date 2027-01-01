@@ -519,11 +519,11 @@ export class ControllerStorage {
   }
 
   /**
-   * Removes a username's controller file in the background.
+   * Removes everything kept of a username's controller record in the background, whichever process saved it.
    * @param username - The publishing username.
-   * @returns The store's promise for the removal.
+   * @returns The store's promise for the removal, rejected where it failed, which the store warns of and does not try again.
    */
   static remove(username: MacAddress): Promise<void> {
-    return HAPStorage.records().removeItem(ControllerStorage.persistKey(username))
+    return HAPStorage.records().erase(ControllerStorage.persistKey(username))
   }
 }

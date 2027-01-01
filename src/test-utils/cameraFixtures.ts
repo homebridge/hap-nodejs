@@ -823,7 +823,7 @@ export function restartHarness(): RestartHarness {
       camera.handleControllerRemoved()
     }
 
-    Accessory.cleanupAccessoryData(username)
+    void Accessory.cleanupAccessoryData(username)
   })
 
   return {

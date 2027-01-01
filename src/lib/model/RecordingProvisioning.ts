@@ -393,11 +393,11 @@ export class RecordingProvisioning {
   }
 
   /**
-   * Removes a username's whole record, every camera's entry with it, in the background.
+   * Removes everything kept of a username's record, every camera's entry with it, in the background, whichever process saved it.
    * @param username - The publishing username.
-   * @returns The store's promise for the removal.
+   * @returns The store's promise for the removal, rejected where it failed, which the store warns of and does not try again.
    */
   static remove(username: MacAddress): Promise<void> {
-    return HAPStorage.records().removeItem(RecordingProvisioning.persistKey(username))
+    return HAPStorage.records().erase(RecordingProvisioning.persistKey(username))
   }
 }
