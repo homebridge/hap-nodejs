@@ -653,8 +653,7 @@ describe('HAPStorage', () => {
       ])))
       useStore(store)
 
-      Accessory.cleanupAccessoryData(USERNAME)
-      await HAPStorage.records().idle()
+      await Accessory.cleanupAccessoryData(USERNAME)
 
       assert.deepEqual(callArguments(store.removeItem).map(([key]) => key).sort(), [...USERNAME_KEYS].sort())
       assert.equal(store.getItem.mock.callCount(), 0)

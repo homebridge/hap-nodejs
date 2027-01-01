@@ -31,6 +31,9 @@ const NO_RECORD = 'holds no record HAP-NodeJS can use'
 const FAILED_WRITE = `HAP-NodeJS WARNING: The entry '${KEY}' of the application's store could not be written (The store is full.). It is written again at the `
   + 'record\'s next save, or when its accessory is unpublished.'
 
+const FAILED_ERASE = `HAP-NodeJS WARNING: The entry '${KEY}' of the application's store could not be erased (The store is busy.). What is left of it stays `
+  + 'until it is erased again or saved over.'
+
 function ignored(unusable: string): string {
   return `HAP-NodeJS WARNING: The entry '${KEY}' of the application's store ${unusable} and was ignored. What it stored is treated as missing. It is kept `
     + 'under a new name before anything is saved in its place.'
@@ -459,6 +462,76 @@ describe('ApplicationRecordStore', () => {
     })
   })
 
+  describe('an erase', () => {
+    for (const [described, read] of [
+      ['never read', false],
+      ['read as nothing', true],
+    ] as [string, boolean][]) {
+      it(`should reach the store once for a key ${described}, asking the store for nothing at the erase or at a later read`, async () => {
+        const store = memoryStore()
+        const records = new ApplicationRecordStore(store)
+
+        if (read) {
+          assert.equal(records.getItem(KEY), undefined)
+          store.getItem.mock.resetCalls()
+        }
+
+        // another process saves the record once this one has asked for it
+        store.values.set(KEY, STORED)
+
+        assert.equal(await records.erase(KEY), undefined)
+        assert.equal(records.getItem(KEY), undefined)
+        assert.deepEqual(callArguments(store.removeItem), [
+          [KEY],
+        ])
+        assert.equal(store.getItem.mock.callCount(), 0)
+        assert.equal(store.values.has(KEY), false)
+      })
+    }
+
+    it('should save no copy of a damaged value, at the erase or at a later save', async () => {
+      const warn = mock.method(console, 'warn', () => undefined)
+      const store = holding(DAMAGED)
+      const records = new ApplicationRecordStore(store)
+      records.getItem(KEY)
+      records.markUnreadable(KEY)
+      warn.mock.resetCalls()
+
+      await records.erase(KEY)
+
+      assert.equal(store.setItem.mock.callCount(), 0)
+      assert.equal(store.values.size, 0)
+
+      await records.setItem(KEY, FRESH)
+
+      assert.deepEqual(callArguments(store.setItem), [
+        [KEY, FRESH],
+      ])
+      assert.equal(warn.mock.callCount(), 0)
+    })
+
+    it('should reject with the store\'s failure, warn of it once and try nothing again at a settlement', async () => {
+      const warn = mock.method(console, 'warn', () => undefined)
+      const store = holding(STORED)
+      const records = new ApplicationRecordStore(store)
+      const refused = new Error('The store is busy.')
+      store.removeItem.mock.mockImplementation(async () => {
+        throw refused
+      })
+
+      await assert.rejects(records.erase(KEY), (reason: unknown) => reason === refused)
+      await records.settled(KEY)
+      await records.idle()
+
+      assert.deepEqual(callArguments(warn), [
+        [FAILED_ERASE],
+      ])
+      assert.equal(store.removeItem.mock.callCount(), 1)
+      assert.equal(records.getItem(KEY), undefined)
+      assert.equal(store.getItem.mock.callCount(), 0)
+    })
+  })
+
   describe('the exit', () => {
     // The repository's root, where the child process resolves the compiled suite.
     const ROOT = fileURLToPath(new URL('../../../', import.meta.url))
@@ -515,6 +588,18 @@ describe('ApplicationRecordStore', () => {
       '    records.setItem(\'key.json\', 1)',
       '    process.exit(0)',
       '  }',
+      '  case \'erased\': {',
+      '    const records = new ApplicationRecordStore(store)',
+      '    records.getItem(\'key.json\')',
+      '    records.erase(\'key.json\')',
+      '    process.exit(0)',
+      '  }',
+      '  case \'erase-failed\': {',
+      '    store.removeItem = async () => { throw new Error(\'The store is busy.\') }',
+      '    const records = new ApplicationRecordStore(store)',
+      '    await records.erase(\'key.json\').catch(() => undefined)',
+      '    process.exit(0)',
+      '  }',
       '}',
     ].join('\n')
 
@@ -555,6 +640,18 @@ describe('ApplicationRecordStore', () => {
       const { stderr } = await run('failed')
 
       assert.ok(stderr.includes('The process exited before the record \'key.json\' was saved in the store given to HAPStorage.setStore().'))
+    })
+
+    it('should warn at an exit in the turn of an erase of its key, which the store had answered as holding nothing', { timeout: 30000 }, async () => {
+      const { stderr } = await run('erased')
+
+      assert.equal(stderr, exitWarning('record \'key.json\' was'))
+    })
+
+    it('should owe an erase that failed nothing at the exit, its own warning the one line printed', { timeout: 30000 }, async () => {
+      const { stderr } = await run('erase-failed')
+
+      assert.equal(stderr, `${FAILED_ERASE}\n`)
     })
 
     it('should print nothing at an exit with every record saved', { timeout: 30000 }, async () => {

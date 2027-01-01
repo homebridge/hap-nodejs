@@ -27,10 +27,14 @@ const METHOD_LIST = new Intl.ListFormat('en', { type: 'conjunction' })
  * back every later save. Saves of one record reach the store in the order they were made, and a burst of them reaches it as its newest state alone. A
  * save that rejects is warned of once, and tried again at the record's next save and when its accessory is unpublished.
  *
+ * The removal of an accessory's data, at its `destroy()` or through `Accessory.cleanupAccessoryData()`, asks {@link removeItem} for each record the library
+ * keeps under the accessory's username, whether the store holds it or not. One of these that rejects is warned of each time, and is not tried again.
+ *
  * Keys are opaque strings the library chooses. A value is a JSON value, which the store may keep as given, since the library keeps nothing of it.
  * Where the value the store holds for an accessory's pairing record or its identifier cache is no record of its kind, or a value the library reads has
  * no JSON form, the library starts the record anew and, before it saves over it, saves a copy under one more key, a dot, the record's key, `.corrupt-`
- * and the time in milliseconds, which it never reads. The copy is the value's JSON form, or the value itself where it has none.
+ * and the time in milliseconds, which it never reads. The copy is the value's JSON form, or the value itself where it has none. The copies are the
+ * application's to remove: the library removes none, the removal of the accessory's data leaves them, and a copy can hold the accessory's keys.
  *
  * Nothing can be saved at the process's exit, which is why an application that gives the library a store awaits the `unpublish()` of each accessory it
  * published before it exits. The library warns at the exit of every record still waiting to be saved.
@@ -58,10 +62,10 @@ export interface HAPStore {
   setItem(key: string, value: unknown): Promise<void>
 
   /**
-   * Removes the value saved under the key, where one is.
+   * Removes the value saved under the key, where one is. The library also asks it for a key with no value, which is already as asked and settles.
    *
    * @param key - The record's key.
-   * @returns A promise which settles once no value is saved under the key and rejects where it could not be removed.
+   * @returns A promise which settles once no value is saved under the key, one that held none among them, and rejects where a value could not be removed.
    */
   removeItem(key: string): Promise<void>
 }

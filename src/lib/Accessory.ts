@@ -1643,7 +1643,8 @@ export class Accessory extends EventEmitter {
 
     if (this.lastKnownUsername && this.lastKnownUsername !== info.username) { // username changed since last publish
       hksvDebug('[%s] publish: wiping data for previous username %s', this.displayName, this.lastKnownUsername)
-      Accessory.cleanupAccessoryData(this.lastKnownUsername) // delete old Accessory data
+      // the store warns of a removal that fails, which holds up nothing of this publish
+      void Accessory.cleanupAccessoryData(this.lastKnownUsername)
     }
 
     if (!this.initialized && !this.identifyingMaterialAdded && (info.addIdentifyingMaterial ?? true)) {
@@ -1841,9 +1842,11 @@ export class Accessory extends EventEmitter {
    * A bridged accessory first leaves its bridge, as {@link removeBridgedAccessory} takes it off. Its controllers, and those of each accessory bridged to
    * it, hear that it is not published, and a camera ends its own streams within the call.
    *
-   * The promise settles once the unpublish has and each removal or clear the destroy made has reached the place the library keeps its records, or has
-   * failed, which the store warns of, and rejects with the unpublish's failure only then. An advertisement that an earlier {@link unpublish} is ending is
-   * that call's alone to wait for: a destroy made meanwhile settles without its end.
+   * A published accessory's data is removed as {@link cleanupAccessoryData} removes it, whichever process saved it. The promise settles once the unpublish
+   * has and each removal or clear the destroy made has reached the place the library keeps its records, or has failed, which the store warns of, and
+   * rejects with the unpublish's failure only then. It never rejects for a removal of the accessory's data that failed, which is not tried again: a caller
+   * that has to know of one awaits {@link cleanupAccessoryData}. An advertisement that an earlier {@link unpublish} is ending is that call's alone to wait
+   * for: a destroy made meanwhile settles without its end.
    */
   public destroy(): Promise<void> {
     // a bridge that published holds a username, under which the removal below clears this accessory's recording provisioning entry
@@ -1854,7 +1857,8 @@ export class Accessory extends EventEmitter {
     const removesRecords = this._accessoryInfo != null
 
     if (this._accessoryInfo) {
-      Accessory.cleanupAccessoryData(this._accessoryInfo.username)
+      // the store's idle below waits for the removal, and the store warns of one that fails
+      void Accessory.cleanupAccessoryData(this._accessoryInfo.username)
 
       this._accessoryInfo = undefined
       this._identifierCache = undefined
@@ -2993,11 +2997,33 @@ export class Accessory extends EventEmitter {
     return accessory
   }
 
-  public static cleanupAccessoryData(username: MacAddress): void {
-    // a destroy that calls this waits for the removals to reach the disk
-    for (const record of Accessory.usernameRecords()) {
-      void record.remove(username)
-    }
+  /**
+   * Removes everything HAP-NodeJS keeps under a username: the identifier cache, the pairing record, the state of the accessory's controllers and its
+   * cameras' recording provisioning. It removes what is kept as it runs, whichever process saved it, and in HAP-NodeJS's own files each record's temporary
+   * files and the copies kept of a damaged record go with it. A store an application gave through {@link HAPStorage.setStore} is asked to remove each
+   * record and keeps its copies, which are the application's to remove.
+   *
+   * It holds off no later save: an accessory still published under the username in this process saves its records again.
+   *
+   * @param username - The username the accessory is or was published under.
+   * @returns A promise which settles once all of it is removed. Where a removal fails, it rejects once every removal has ended, with the failure of the
+   * first record in the order above that could not be removed. Each failure is warned of and is not tried again. The promise is marked handled: a cleanup
+   * nobody waits on never ends the process.
+   */
+  public static cleanupAccessoryData(username: MacAddress): Promise<void> {
+    // the arrow is async for its throw: a store that fails at its first use, or refuses the username's key, rejects the cleanup as a failed removal does
+    const removals = Accessory.usernameRecords().map(async record => record.remove(username))
+    const cleanup = Promise.allSettled(removals).then((outcomes) => {
+      const failed = outcomes.find(outcome => outcome.status === 'rejected')
+
+      if (failed) {
+        throw failed.reason
+      }
+    })
+
+    cleanup.catch(() => undefined)
+
+    return cleanup
   }
 
   private static serializeServiceMap(serviceMap: ControllerServiceMap): SerializedServiceMap {

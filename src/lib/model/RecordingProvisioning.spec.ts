@@ -347,7 +347,7 @@ describe('recordingProvisioning', () => {
     assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
 
     RecordingProvisioning.save(USERNAME, FIRST_CAMERA, { sequenceMark: 1n })
-    Accessory.cleanupAccessoryData(USERNAME)
+    void Accessory.cleanupAccessoryData(USERNAME)
 
     assert.equal(RecordingProvisioning.load(USERNAME, FIRST_CAMERA), undefined)
   })

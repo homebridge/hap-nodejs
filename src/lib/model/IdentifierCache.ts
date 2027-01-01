@@ -173,12 +173,13 @@ export class IdentifierCache {
   }
 
   /**
-   * Removes the cache in the background.
+   * Removes everything kept of the cache in the background, whichever process saved it.
    *
-   * @returns The store's promise for the removal, settled once the disk holds no file for the cache, marked handled as every save's is.
+   * @returns The store's promise for the removal, settled once nothing of the cache is kept and rejected where the removal failed, which the store warns of
+   * and does not try again. It is marked handled as every save's is.
    */
   static remove(username: MacAddress): Promise<void> {
     const key = this.persistKey(username)
-    return HAPStorage.records().removeItem(key)
+    return HAPStorage.records().erase(key)
   }
 }

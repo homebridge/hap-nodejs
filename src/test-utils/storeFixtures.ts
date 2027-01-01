@@ -56,9 +56,9 @@ export function storedText(key: string, directory: string = storeDirectory()): s
   }
 }
 
-// The opening of the store's own warning that a record's background write failed, naming the record's file and the act that failed, which the failure
-// it names follows.
-export function failedWriteWarning(key: string, act: 'removed' | 'written' = 'written'): string {
+// The opening of the store's own warning that a record's write, removal or erase failed, naming the record's file and the act that failed, which the
+// failure it names follows.
+export function failedWriteWarning(key: string, act: 'erased' | 'removed' | 'written' = 'written'): string {
   return `HAP-NodeJS WARNING: The storage file '${path.join(storeDirectory(), key)}' could not be ${act} (`
 }
 
@@ -148,8 +148,9 @@ export function holdWrites(key: string): HeldWrites {
 }
 
 /**
- * A stand-in that holds each background step that changes one record's own file, its removal and its rename to a set-aside name, until the row
- * releases it. Such a step is one a released method's abort cannot stop once it is on Node's file threads.
+ * A stand-in that holds each background step that changes one record's own file, its removal, an erase's among them, and its rename to a set-aside name,
+ * until the row releases it. Such a step is one a released method's abort cannot stop once it is on Node's file threads. Given the name of a file beside
+ * the record in the key's place, it holds the removal of that file.
  */
 export interface HeldFileSteps {
   // Settles once a step reaches the record's file.
@@ -195,7 +196,7 @@ export function holdFileSteps(key: string): HeldFileSteps {
 
 /**
  * A stand-in that fails each background write of the given records with an error of the given code: a value's write at the creation of its temporary
- * file, and a removal at the removal of the record's file. It counts the writes it failed. One stand-in takes every record a row fails, as a second on the
+ * file, and a removal or an erase at the removal of the record's file. It counts the writes it failed. One stand-in takes every record a row fails, as a second on the
  * same file call would wrap the first, and the two would come off clean only with the second restored first.
  */
 export interface FailedWrites {

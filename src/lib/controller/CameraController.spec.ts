@@ -860,11 +860,13 @@ describe('CameraController', () => {
         const key = RecordingProvisioning.persistKey(harness.username)
         const setItem = mock.method(storage, 'setItem')
         const removeItem = mock.method(storage, 'removeItem')
+        const erase = mock.method(storage, 'erase')
 
         // The storage is the suite's one store, which is why its spies go with the row.
         afterRow(() => {
           setItem.mock.restore()
           removeItem.mock.restore()
+          erase.mock.restore()
         })
 
         await harness.run(legacyCamera(false), configure)
@@ -873,6 +875,7 @@ describe('CameraController', () => {
         assert.deepEqual([
           ...callArguments(setItem),
           ...callArguments(removeItem),
+          ...callArguments(erase),
         ].filter(([written]) => written === key), [])
       })
     }
@@ -1938,7 +1941,7 @@ describe('CameraController', () => {
       }
 
       for (const username of [USERNAME, BRIDGE_USERNAME]) {
-        Accessory.cleanupAccessoryData(username)
+        void Accessory.cleanupAccessoryData(username)
       }
     })
 
@@ -2483,7 +2486,7 @@ describe('CameraController', () => {
         camera.handleControllerRemoved()
       }
 
-      Accessory.cleanupAccessoryData(USERNAME)
+      void Accessory.cleanupAccessoryData(USERNAME)
       mock.reset()
     })
 

@@ -35,6 +35,26 @@ const NOT_JSON = 'does not hold valid JSON'
 // The count of this process's writes, which names each temporary file apart from every other one the process makes.
 let temporaryCount = 0
 
+// What the name of a file the store keeps beside a record's own holds after the dot, the record's key and another dot. A temporary file's is the id of the
+// process that made it, a write count where the name carries one and the closing `.tmp`. That of a copy kept of a file that did not parse is `corrupt-` and
+// the time in milliseconds.
+const TEMPORARY_FILE = /^\d+(?:\.\d+)?\.tmp$/
+const KEPT_COPY = /^corrupt-\d+$/
+
+// Every form of file the store keeps beside a record's own, all of which an erase of the record removes.
+const BESIDE_A_RECORD = [TEMPORARY_FILE, KEPT_COPY]
+
+// What a step over a file or a directory answers where none stands there, in place of the step's failure. Any other failure is thrown on.
+function orWhereMissing<T>(answer: T): (error: unknown) => T {
+  return (error) => {
+    if ((error as { code?: unknown }).code === 'ENOENT') {
+      return answer
+    }
+
+    throw error
+  }
+}
+
 /**
  * Every method of node-persist 0.0.12's `LocalStorage` prototype which {@link HAPFileStorage} does not implement.
  * They are assigned as throwing stubs in the constructor, so code depending on the removed node-persist API
@@ -97,6 +117,10 @@ const UNSUPPORTED_METHODS = [
  * out is marked handled, which means a save nobody waits on never ends the process. A failed write is warned of once for its record until a write of it
  * succeeds, and is tried again at the record's next save. The process's exit writes, synchronously, every record whose state is not yet on disk.
  *
+ * {@link removeItem} goes by what this store has read and written, which another process sharing the directory can have changed since. The removal of an
+ * accessory's data, {@link Accessory.cleanupAccessoryData}, goes by the directory as it stands when it runs: it removes each record's file, its temporary
+ * files and the copies kept of a file that did not parse, whichever process made them.
+ *
  * Writes are atomic, which node-persist's were not: see {@link setItemSync}.
  *
  * The library keeps its records in one of these, which {@link HAPStorage.storage} answers, unless the application gave it a store of its own through
@@ -108,7 +132,8 @@ export class HAPFileStorage extends RecordStore {
   // node-persist 0.0.12 default: the relative directory "persist", resolved against the current working directory
   private dir = 'persist'
 
-  // the records this store has written in this process: the first write of each removes the temporary files earlier processes left for it
+  // the records this store has written in this process since any erase of them: the first write of each removes the temporary files earlier processes left
+  // for it. An erase takes its record off, as a failed one can leave such a file and another process can leave one after it
   private readonly written = new Set<string>()
 
   protected readonly retried: string = 'the record\'s next save, or at the process\'s exit'
@@ -231,6 +256,18 @@ export class HAPFileStorage extends RecordStore {
   }
 
   /**
+   * Removes everything the storage directory keeps of the key's record in the background, as the base states it, refusing a key which is not a plain
+   * filename at the call.
+   *
+   * @private
+   */
+  override erase(key: string): Promise<void> {
+    HAPFileStorage.assertPlainKey(key)
+
+    return super.erase(key)
+  }
+
+  /**
    * Persists the given value synchronously, and the value is safe on disk at the return: it is written to a new temporary file readable by its owner
    * alone, its bytes synced before the file is renamed over the target, and the storage directory synced after. An interrupted write or a power loss
    * leaves the previous contents intact instead of a truncated file, which matters because a truncated `AccessoryInfo` file reads back as an accessory
@@ -240,12 +277,13 @@ export class HAPFileStorage extends RecordStore {
    * reads as paired while the process runs and unpaired after a restart.
    *
    * A background write of the same key that is in flight is abandoned, its temporary file removed first, and a state of the key that is waiting for
-   * the background writer is taken as this call's own: every save of the key that waits settles once this write returns. HAP-NodeJS itself calls
-   * neither this nor {@link removeItemSync}: its saves go through {@link setItem} and {@link removeItem}, which wait for the drive off the calling thread.
+   * the background writer is taken as this call's own: every save of the key that waits settles once this write returns. The removal of an accessory's
+   * data that waits or is in flight over the key is first finished within this call, and settles by its own outcome. HAP-NodeJS itself calls neither this
+   * nor {@link removeItemSync}: its saves go through {@link setItem} and {@link removeItem}, which wait for the drive off the calling thread.
    *
-   * A step of that background write already on Node's file threads, the removal of the key's file or the set-aside of a file that did not parse,
-   * cannot be stopped: the value is safe on disk at the return, can be lost to that step a moment later, and is written again once that write ends,
-   * as is the value memory keeps where this call throws. A file being set aside at that moment may not be kept, as this call's value can be set aside
+   * A step of what was in flight already on Node's file threads, the removal of the key's file or the set-aside of a file that did not parse, cannot be
+   * stopped: the value is safe on disk at the return, can be lost to that step a moment later, and is written again once that background work ends, as
+   * is the value memory keeps where this call throws. A file being set aside at that moment may not be kept, as this call's value can be set aside
    * under the same name. At the process's exit the flush writes such a key, which a step still on the file threads can still take.
    */
   // eslint-disable-next-line ts/explicit-module-boundary-types
@@ -273,13 +311,14 @@ export class HAPFileStorage extends RecordStore {
    * after the file goes. It throws where a step fails, and the in-memory value is only dropped once the file is gone.
    *
    * A background write of the same key that is in flight is abandoned, its temporary file removed first, and a state of the key that is waiting for
-   * the background writer is taken as this call's own: every save of the key that waits settles once this removal returns. HAP-NodeJS itself calls
-   * neither this nor {@link setItemSync}.
+   * the background writer is taken as this call's own: every save of the key that waits settles once this removal returns. The removal of an accessory's
+   * data that waits or is in flight over the key is first finished within this call, and settles by its own outcome. HAP-NodeJS itself calls neither
+   * this nor {@link setItemSync}.
    *
-   * A step of that background write already on Node's file threads, the removal of the key's file or the set-aside of a file that did not parse,
-   * cannot be stopped, and changes nothing of the state this removal leaves. Where this call throws, the file of the value memory keeps can be lost to
-   * that step a moment later, and is written again once that write ends; at the process's exit the flush writes it, which a step still on the file
-   * threads can still take.
+   * A step of what was in flight already on Node's file threads, the removal of the key's file or the set-aside of a file that did not parse, cannot be
+   * stopped, and changes nothing of the state this removal leaves. Where this call throws, the file of the value memory keeps can be lost to that step a
+   * moment later, and is written again once that background work ends; at the process's exit the flush writes it, which a step still on the file threads
+   * can still take.
    */
   removeItemSync(key: string): void {
     HAPFileStorage.assertPlainKey(key)
@@ -366,9 +405,10 @@ export class HAPFileStorage extends RecordStore {
   }
 
   /* The steps of a background write, each on Node's file threads: the directory made where it is missing, a file of the record that did not parse
-   * set aside, the temporary files earlier processes left for the record removed at its first write in this process, then the removal of the record's
-   * file, or a new temporary file created exclusively at the store's mode, its bytes written and synced and the file closed before the rename over the
-   * record's file, and the directory synced last. The write's signal is checked between the steps: an aborted write removes its temporary file and stops.
+   * set aside, the temporary files earlier processes left for the record removed at its first write in this process and its first after an erase, then
+   * the removal of the record's file, or a new temporary file created exclusively at the store's mode, its bytes written and synced and the file closed
+   * before the rename over the record's file, and the directory synced last. The write's signal is checked between the steps: an aborted write removes
+   * its temporary file and stops.
    */
   protected async write(flight: Flight): Promise<void> {
     const { abort: { signal }, key, text } = flight
@@ -442,17 +482,48 @@ export class HAPFileStorage extends RecordStore {
     this.warnKeptAside(key, unusable, aside)
   }
 
-  /* Removes every temporary file an earlier process left for the key: its whole name matched, the dot, the key, a process id, a write count where the
-   * name carries one and the closing `.tmp`, never the dot and key alone, which a set-aside copy's name shares.
-   */
+  // Removes every temporary file an earlier process left for the key, never a copy kept of its file, whose name opens as a temporary file's does.
   private async removeLeftovers(key: string): Promise<void> {
-    const prefix = `.${key}.`
-    const leftover = /^\d+(?:\.\d+)?\.tmp$/
+    for (const file of this.besideRecord(key, [TEMPORARY_FILE], await fs.promises.readdir(this.dir))) {
+      await fs.promises.rm(file, { force: true })
+    }
+  }
 
-    for (const name of await fs.promises.readdir(this.dir)) {
-      if (name.startsWith(prefix) && leftover.test(name.slice(prefix.length))) {
-        await fs.promises.rm(path.join(this.dir, name), { force: true })
-      }
+  // The paths of the files the store keeps beside a record's own, among the names given and of the forms given: the whole of a name is matched, as the
+  // dot and the key alone also open the name of a file the store never made.
+  private besideRecord(key: string, forms: readonly RegExp[], names: readonly string[]): string[] {
+    const prefix = `.${key}.`
+
+    return names
+      .filter(name => name.startsWith(prefix) && forms.some(form => form.test(name.slice(prefix.length))))
+      .map(name => path.join(this.dir, name))
+  }
+
+  /* The steps of a background erase, each on Node's file threads: the removal of the record's file by its path, one listing of the directory, the removal
+   * of each temporary file of the record and each copy kept of it that the listing names, whichever process made them, and the directory's sync where
+   * anything was removed. The record's file goes first, which leaves no record beside removed leftovers where the process is ended in the middle, and is
+   * taken by its path because a file system that ignores case can hold it under a name the listing spells otherwise. No mark of a damaged record is read
+   * and no copy is made. A directory that does not stand keeps nothing of the record, and is not made. The erase's signal is checked between the steps.
+   */
+  protected async removeKept({ abort: { signal }, key }: Flight): Promise<void> {
+    this.written.delete(key)
+
+    let removed = await fs.promises.rm(path.join(this.dir, key)).then(() => true, orWhereMissing(false))
+
+    signal.throwIfAborted()
+
+    const names = await fs.promises.readdir(this.dir).catch(orWhereMissing<string[]>([]))
+
+    for (const file of this.besideRecord(key, BESIDE_A_RECORD, names)) {
+      signal.throwIfAborted()
+      await fs.promises.rm(file, { force: true })
+      removed = true
+    }
+
+    signal.throwIfAborted()
+
+    if (removed) {
+      await this.syncDirectory()
     }
   }
 
@@ -472,7 +543,7 @@ export class HAPFileStorage extends RecordStore {
     }
   }
 
-  // The synchronous form of the directory's sync, for the exit.
+  // The synchronous form of the directory's sync, for the released methods and the exit.
   private syncDirectoryNow(): void {
     try {
       const descriptor = fs.openSync(this.dir, 'r')
@@ -559,17 +630,63 @@ export class HAPFileStorage extends RecordStore {
     this.warnKeptAside(key, unusable, aside)
   }
 
-  /* Writes, at the process's exit, every record whose state is not on disk: the write in flight first, its temporary file removed, then each record
-   * waiting for the writer and each whose write failed. Each record's failure is warned of and the next is still written; nothing here throws.
+  /* The synchronous run of an erase's steps, in the order the background takes them. The directory is synced whatever this run removed, because a
+   * background run it takes over can have removed files it had not synced. It throws where a step fails.
+   */
+  private removeKeptNow(key: string): void {
+    this.written.delete(key)
+
+    fs.rmSync(path.join(this.dir, key), { force: true })
+
+    for (const file of this.besideRecord(key, BESIDE_A_RECORD, this.listedNow())) {
+      fs.rmSync(file, { force: true })
+    }
+
+    this.syncDirectoryNow()
+  }
+
+  // The names in the storage directory, none where it does not stand.
+  private listedNow(): string[] {
+    try {
+      return fs.readdirSync(this.dir)
+    } catch (error) {
+      return orWhereMissing<string[]>([])(error)
+    }
+  }
+
+  // Makes an erase of the record that waits for the writer on the calling thread, where one does, and ends it as the writer would: its waiters settle, and a
+  // failure is warned of and never thrown.
+  private finishErase(key: string): void {
+    const waiters = this.takeErase(key)
+    if (!waiters) {
+      return
+    }
+
+    try {
+      this.removeKeptNow(key)
+      this.erased(key, waiters)
+    } catch (error) {
+      this.eraseFailed(key, waiters, error)
+    }
+  }
+
+  /* Writes, at the process's exit, every record whose state is not on disk. What is in flight is abandoned first, and each erase that waits, one in flight
+   * among them, is made next. Then comes each record that still has a state to write: the one whose write was in flight, each waiting for the writer and
+   * each whose write failed. An erase leaves its record a place among them only where memory holds a state wanted since, which means a failed erase is
+   * neither made again nor warned of twice. Each record's failure is warned of and the next is still written; nothing here throws.
    */
   protected flushNow(): void {
     const flight = this.flight
     const keys = new Set<string>()
 
     if (flight && !flight.abort.signal.aborted) {
-      HAPFileStorage.removeQuietly(flight.temporary)
-      flight.abort.abort()
+      this.abandon(flight)
       keys.add(flight.key)
+    }
+
+    for (const key of this.erasing.keys()) {
+      this.finishErase(key)
+      keys.delete(key)
     }
 
     for (const key of this.queued.keys()) {
@@ -594,20 +711,38 @@ export class HAPFileStorage extends RecordStore {
     }
   }
 
-  /* Takes a record over for a released method: the temporary file of the record's write in flight is removed first, because an abort checked between
-   * steps cannot stop a rename already handed to the file threads, which would then put the older state over the released one; the write is aborted;
-   * and the record's state waiting for the writer is taken as the released method's own. Answers every waiter it took, which the released method settles,
-   * or nothing where it took no state: a state taken with no waiter is still a state taken, which a failed call hands back.
+  /* Abandons what is in flight, for a call that goes on from it on this thread. The temporary file of a write is removed before the abort, because an
+   * abort checked between steps cannot stop a rename already handed to the file threads, which would then put the older state over the call's own. An
+   * abandoned erase waits again with its waiters, for `finishErase` to make. Answers the waiters of an abandoned write, and nothing for an erase.
+   */
+  private abandon(flight: Flight): Waiter[] | undefined {
+    HAPFileStorage.removeQuietly(flight.temporary)
+    flight.abort.abort()
+
+    const waiters = flight.waiters.splice(0)
+    if (!flight.erases) {
+      return waiters
+    }
+
+    this.erasing.set(flight.key, waiters.concat(this.erasing.get(flight.key) ?? []))
+
+    return undefined
+  }
+
+  /* Takes a record over for a released method: the record's write or erase in flight is abandoned, an erase of it, that one or one that waits, is made and
+   * ended ahead of the method's own write, and the record's state waiting for the writer is taken as the released method's own. Answers every waiter it
+   * took, which the released method settles, or nothing where it took no state: a state taken with no waiter is still a state taken, which a failed call
+   * hands back. An erase's waiters are never among them.
    */
   private takeOver(key: string): Waiter[] | undefined {
     const flight = this.flight
     let taken: Waiter[] | undefined
 
     if (flight?.key === key && !flight.abort.signal.aborted) {
-      HAPFileStorage.removeQuietly(flight.temporary)
-      flight.abort.abort()
-      taken = flight.waiters.splice(0)
+      taken = this.abandon(flight)
     }
+
+    this.finishErase(key)
 
     const waiting = this.queued.get(key)
     if (waiting) {
@@ -643,11 +778,11 @@ export class HAPFileStorage extends RecordStore {
     this.queueBehindAbandoned(key)
   }
 
-  /* A released method's call has ended, by its return or its throw. Where a background write of the record that a released call abandoned is still in
-   * flight, a step of it already on Node's file threads, the removal of the record's file or its set-aside, can change the file after the call, as the
-   * abort is checked between the steps alone. The record then goes back to the writer, waiters or none, and what the store believes its file holds is
-   * dropped, which no wanted state matches. The pass awaits each write before it takes the next, so the writer reaches the record once the abandoned
-   * write has ended, and then puts memory's state on disk whatever the step left.
+  /* A released method's call has ended, by its return or its throw. Where a background write or erase of the record that a released call abandoned is
+   * still in flight, a step of it already on Node's file threads, the removal of the record's file or its set-aside, can change the file after the call,
+   * as the abort is checked between the steps alone. The record then goes back to the writer, waiters or none, and what the store believes its file holds
+   * is dropped, which no wanted state matches. The pass awaits each write and each erase before it takes the next, so the writer reaches the record once
+   * the abandoned one has ended, and then puts memory's state on disk whatever the step left.
    */
   private queueBehindAbandoned(key: string): void {
     if (this.flight?.key !== key) {

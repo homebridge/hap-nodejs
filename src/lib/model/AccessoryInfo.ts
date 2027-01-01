@@ -388,13 +388,15 @@ export class AccessoryInfo {
   }
 
   /**
-   * Removes the record in the background.
+   * Removes everything kept of the record in the background, whichever process saved it: in HAP-NodeJS's own files, its temporary files and the copies
+   * kept of a damaged one with it.
    *
-   * @returns The store's promise for the removal, settled once the record is removed, marked handled as every save's is.
+   * @returns The store's promise for the removal, settled once nothing of the record is kept and rejected where the removal failed, which the store warns
+   * of and does not try again. It is marked handled as every save's is.
    */
   static remove(username: MacAddress): Promise<void> {
     const key = AccessoryInfo.persistKey(username)
-    return HAPStorage.records().removeItem(key)
+    return HAPStorage.records().erase(key)
   }
 
   static assertValidUsername(username: MacAddress): void {

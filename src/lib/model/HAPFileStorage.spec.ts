@@ -1369,6 +1369,321 @@ describe('HAPFileStorage', () => {
     })
   })
 
+  describe('erase', () => {
+    let warn: Mock<(...args: any[]) => any>
+
+    beforeEach(() => {
+      storage.initSync({ dir })
+      warn = mock.method(console, 'warn', () => undefined)
+    })
+
+    afterEach(() => {
+      mock.reset()
+    })
+
+    // Writes files to the store's folder as another process would, which the store learns nothing of.
+    function leave(...names: string[]): void {
+      for (const name of names) {
+        fs.writeFileSync(path.join(dir, name), '{"a":1}')
+      }
+    }
+
+    it('should remove the record\'s file, its temporary files and the copies kept of it, whichever process made them, and leave every other file', async () => {
+      const others = [
+        '.key.json',
+        '.key.json.4242.json',
+        '.key.json.corrupt-',
+        '.key.json.corrupt-1700000000000.bak',
+        '.other.json.4242.tmp',
+        '.other.json.corrupt-1700000000000',
+        'other.json',
+      ]
+      leave(...others, '.key.json.4242.tmp', '.key.json.4243.7.tmp', '.key.json.corrupt-1700000000000', 'key.json')
+
+      assert.equal(await storage.erase('key.json'), undefined)
+
+      assert.deepEqual(fs.readdirSync(dir).sort(), others)
+    })
+
+    it('should refuse at the call a key which is no plain filename, before any removal', async () => {
+      leave('key.json')
+
+      for (const key of ['../key.json', '..', '.key.json', '']) {
+        assert.throws(() => storage.erase(key), { message: /plain filename/ })
+      }
+
+      await storage.idle()
+
+      assert.deepEqual(fs.readdirSync(dir), ['key.json'])
+    })
+
+    for (const [described, writtenOver] of [
+      ['a record that did not parse at the store\'s read', false],
+      ['a record that did not parse at the store\'s read, whose file another process has written over since', true],
+    ] as [string, boolean][]) {
+      it(`should remove ${described} without a copy, and warn of nothing at the erase or at a later read`, async () => {
+        fs.writeFileSync(path.join(dir, 'key.json'), '{"a"')
+        storage.initSync({ dir })
+
+        if (writtenOver) {
+          leave('key.json')
+        }
+
+        const rename = mock.method(fs.promises, 'rename')
+
+        await storage.erase('key.json')
+
+        assert.equal(storage.getItem('key.json'), undefined)
+        assert.deepEqual(fs.readdirSync(dir), [])
+        assert.equal(rename.mock.callCount(), 0)
+        assert.equal(warn.mock.callCount(), 0)
+      })
+    }
+
+    it('should open nothing for a record that was never there, and make no folder where the storage directory is gone', async () => {
+      const callsOfErase = async (): Promise<string[]> => {
+        const watch = watchFileCalls()
+
+        try {
+          await storage.erase('key.json')
+        } finally {
+          watch.restore()
+        }
+
+        return watch.calls()
+      }
+
+      leave('other.json')
+      const standing = await callsOfErase()
+      fs.rmSync(dir, { force: true, recursive: true })
+      const gone = await callsOfErase()
+
+      for (const calls of [standing, gone]) {
+        assert.ok(calls.includes('promises.readdir'))
+        assert.deepEqual(calls.filter(name => name === 'promises.open' || name === 'promises.mkdir'), [])
+      }
+
+      assert.equal(fs.existsSync(dir), false)
+    })
+
+    it('should sync the folder once, after its last removal and before it settles', async () => {
+      const { open, rm } = fs.promises
+      const steps: string[] = []
+      leave('.key.json.corrupt-1700000000000', 'key.json')
+      mock.method(fs.promises, 'rm', async (...[file, options]: Parameters<typeof rm>) => {
+        await rm(file, options)
+        steps.push(`removed ${path.basename(String(file))}`)
+      })
+      mock.method(fs.promises, 'open', async (...[file, flags, mode]: Parameters<typeof open>) => {
+        const handle = await open(file, flags, mode)
+        const sync = handle.sync.bind(handle)
+
+        // the step is listed as the sync ends, whether the platform syncs a directory or refuses to, as Windows does
+        handle.sync = () => sync().finally(() => {
+          steps.push(`synced ${path.basename(String(file))}`)
+        })
+
+        return handle
+      })
+
+      await storage.erase('key.json').then(() => steps.push('settled'))
+
+      assert.deepEqual(steps, [
+        'removed key.json',
+        'removed .key.json.corrupt-1700000000000',
+        `synced ${path.basename(dir)}`,
+        'settled',
+      ])
+    })
+
+    it('should sync the folder after its last removal where a released method makes it, ahead of that method\'s own removal', async () => {
+      leave('.key.json.4242.tmp', 'key.json')
+      const calls = listFileCalls(dir)
+
+      const erased = storage.erase('key.json')
+      storage.removeItemSync('key.json')
+
+      assert.deepEqual(calls, [
+        'remove key.json',
+        'remove temporary',
+        'open directory',
+        'sync directory',
+        'close directory',
+        'remove key.json',
+        'open directory',
+        'sync directory',
+        'close directory',
+      ])
+      assert.equal(await erased, undefined)
+    })
+
+    it('should be made before the write of a save that follows it in one turn, which leaves the value the store had read on disk', { timeout: 30000 }, async () => {
+      leave('key.json')
+      storage.initSync({ dir })
+      const { rename, rm } = fs.promises
+      const steps: string[] = []
+      mock.method(fs.promises, 'rm', async (...[file, options]: Parameters<typeof rm>) => {
+        steps.push(`rm ${path.basename(String(file))}`)
+
+        return rm(file, options)
+      })
+      mock.method(fs.promises, 'rename', async (...[from, to]: Parameters<typeof rename>) => {
+        steps.push(`rename ${path.basename(String(to))}`)
+
+        return rename(from, to)
+      })
+
+      const erased = storage.erase('key.json')
+      const saved = storage.setItem('key.json', { a: 1 })
+
+      assert.deepEqual(storage.getItem('key.json'), { a: 1 })
+      assert.deepEqual(await Promise.all([erased, saved]), [undefined, undefined])
+      assert.deepEqual(steps, ['rm key.json', 'rename key.json'])
+      assert.equal(storedText('key.json', dir), '{"a":1}')
+    })
+
+    it('should leave no file and no value where it follows a save in one turn, settling each', async () => {
+      const saved = storage.setItem('key.json', { a: 1 })
+      const erased = storage.erase('key.json')
+
+      assert.deepEqual(await Promise.all([saved, erased]), [undefined, undefined])
+      assert.equal(storage.getItem('key.json'), undefined)
+      assert.deepEqual(fs.readdirSync(dir), [])
+    })
+
+    it('should reject with its failure and warn of it each time, leave memory with no record, and be tried again by no settlement', async () => {
+      const file = path.join(dir, 'key.json')
+      const warning = [`HAP-NodeJS WARNING: The storage file '${file}' could not be erased (EIO: a synthetic failure, '${file}'). What is left of it stays `
+        + 'until it is erased again or saved over.']
+      leave('key.json')
+      storage.initSync({ dir })
+      const failing = failWrites('key.json', 'EIO')
+
+      try {
+        await assert.rejects(storage.erase('key.json'), { code: 'EIO' })
+
+        assert.equal(storage.getItem('key.json'), undefined)
+        assert.equal(await storage.settled('key.json'), undefined)
+        assert.equal(await storage.idle(), undefined)
+        assert.deepEqual(callArguments(warn), [warning])
+        assert.equal(failing.attempts(), 1)
+
+        await assert.rejects(storage.erase('key.json'), { code: 'EIO' })
+
+        assert.deepEqual(callArguments(warn), [warning, warning])
+        assert.equal(failing.attempts(), 2)
+      } finally {
+        failing.restore()
+      }
+
+      assert.equal(storedText('key.json', dir), '{"a":1}')
+    })
+
+    it('should owe nothing of a write that failed before it where it fails too, and leave a later failed write of the record to be warned of', async () => {
+      const failing = failWrites('key.json', 'EIO')
+
+      try {
+        await assert.rejects(storage.setItem('key.json', { a: 1 }), { code: 'EIO' })
+        await assert.rejects(storage.erase('key.json'), { code: 'EIO' })
+
+        assert.equal(await storage.settled('key.json'), undefined)
+        assert.equal(failing.attempts(), 2)
+
+        await assert.rejects(storage.setItem('key.json', { a: 1 }), { code: 'EIO' })
+
+        assert.deepEqual(callArguments(warn).map(([line]) => /could not be (\w+)/.exec(line)?.[1]), ['written', 'erased', 'written'])
+      } finally {
+        failing.restore()
+        await storage.settled('key.json')
+      }
+    })
+
+    it('should reject where it removed the record and failed at a copy kept of it, a save of the value the store had read then leaving that value on '
+      + 'disk', async () => {
+      const kept = '.key.json.corrupt-1700000000000'
+      leave(kept, 'key.json')
+      storage.initSync({ dir })
+      const failing = failWrites(kept, 'EIO')
+
+      try {
+        await assert.rejects(storage.erase('key.json'), { code: 'EIO' })
+      } finally {
+        failing.restore()
+      }
+
+      assert.deepEqual(fs.readdirSync(dir), [kept])
+
+      await storage.setItem('key.json', { a: 1 })
+
+      assert.equal(storedText('key.json', dir), '{"a":1}')
+    })
+
+    it('should reject where the folder could not be listed', async () => {
+      leave('key.json')
+      mock.method(fs.promises, 'readdir', async () => {
+        throw Object.assign(new Error('EACCES: permission denied, scandir'), { code: 'EACCES' })
+      })
+
+      await assert.rejects(storage.erase('key.json'), { code: 'EACCES' })
+    })
+
+    it('should keep an idle asked while it is in flight waiting for a save asked in its own turn', { timeout: 30000 }, async () => {
+      const held = holdFileSteps('key.json')
+      const settledOn: (string | undefined)[] = []
+      leave('key.json')
+
+      try {
+        const erased = storage.erase('key.json')
+        const saved = storage.setItem('key.json', { a: 2 })
+        await held.reached
+        const idle = storage.idle().then(() => settledOn.push(storedText('key.json', dir)))
+        await settle()
+
+        assert.deepEqual(settledOn, [])
+
+        held.release()
+        await idle
+
+        assert.deepEqual(settledOn, ['{"a":2}'])
+        assert.deepEqual(await Promise.all([erased, saved]), [undefined, undefined])
+      } finally {
+        held.restore()
+      }
+    })
+
+    it('should settle each of two asked in one turn', { timeout: 30000 }, async () => {
+      leave('key.json')
+      const first = storage.erase('key.json')
+      const second = storage.erase('key.json')
+
+      assert.deepEqual(await Promise.all([first, second]), [undefined, undefined])
+      assert.deepEqual(fs.readdirSync(dir), [])
+    })
+
+    for (const [moment, step] of [
+      ['is held at the record\'s removal', 'key.json'],
+      ['has listed the folder and is held at the removal of a temporary file', '.key.json.4242.tmp'],
+    ]) {
+      it(`should leave nothing another process wrote while an earlier erase ${moment}, asked again in that time, each settling`, { timeout: 30000 }, async () => {
+        const held = holdFileSteps(step)
+        leave('.key.json.4242.tmp', 'key.json')
+
+        try {
+          const first = storage.erase('key.json')
+          await held.reached
+          leave('.key.json.4243.tmp')
+          const second = storage.erase('key.json')
+          held.release()
+
+          assert.deepEqual(await Promise.all([first, second]), [undefined, undefined])
+          assert.deepEqual(fs.readdirSync(dir), [])
+        } finally {
+          held.restore()
+        }
+      })
+    }
+  })
+
   describe('setItemSync and removeItemSync over a background write of their record', () => {
     let warn: Mock<(...args: any[]) => any>
 
@@ -1405,6 +1720,12 @@ describe('HAPFileStorage', () => {
         warn.mock.callCount(),
       ]
     }
+
+    // The record's file and the copies kept of it, as the disk holds them at the call.
+    const standing = (): [string | undefined, string[]] => [
+      storedText('key.json', dir),
+      fs.readdirSync(dir).filter(name => name.startsWith('.key.json.corrupt-')),
+    ]
 
     // Keeps Node's file threads busy with key derivations, which leaves a step handed to them waiting behind those jobs, and settles once the jobs end.
     const keepFileThreadsBusy = async (): Promise<void> => {
@@ -1464,6 +1785,74 @@ describe('HAPFileStorage', () => {
         assert.deepEqual(await outcome(), [state, [], 0])
       })
     }
+
+    for (const [method, call, state] of released) {
+      it(`should have made an erase that waits for the writer, and left its own state, at the return of ${method}`, { timeout: 30000 }, async () => {
+        for (const name of ['.key.json.corrupt-1700000000000', 'key.json']) {
+          fs.writeFileSync(path.join(dir, name), '{"a":1}')
+        }
+
+        const erased = storage.erase('key.json')
+        call(storage)
+
+        assert.deepEqual(standing(), [state, []])
+        assert.equal(await erased, undefined)
+        assert.deepEqual(await outcome(), [state, [], 0])
+      })
+    }
+
+    for (const [method, call, state] of released) {
+      it(`should have made an erase held at the record's removal, and left its own state, at the return of ${method}`, { timeout: 30000 }, async () => {
+        const held = holdFileSteps('key.json')
+
+        for (const name of ['.key.json.corrupt-1700000000000', 'key.json']) {
+          fs.writeFileSync(path.join(dir, name), '{"a":1}')
+        }
+
+        try {
+          const erased = storage.erase('key.json')
+          await held.reached
+          call(storage)
+
+          // the erase settles with its background step still held
+          assert.deepEqual(standing(), [state, []])
+          assert.equal(await erased, undefined)
+
+          held.release()
+          await held.ended
+          await settle()
+
+          assert.deepEqual(await outcome(), [state, [], 0])
+        } finally {
+          held.restore()
+        }
+      })
+    }
+
+    it('should settle an erase held at the record\'s removal and a second that waits behind it, at a setItemSync called over them', { timeout: 30000 }, async () => {
+      const held = holdFileSteps('key.json')
+      const settled: string[] = []
+      fs.writeFileSync(path.join(dir, 'key.json'), '{"a":1}')
+
+      try {
+        void storage.erase('key.json').then(() => settled.push('first'))
+        await held.reached
+        void storage.erase('key.json').then(() => settled.push('second'))
+        storage.setItemSync('key.json', { a: 2 })
+        await settle()
+
+        // each has settled with the first's background step still held
+        assert.deepEqual(settled, ['first', 'second'])
+
+        held.release()
+        await held.ended
+        await settle()
+
+        assert.deepEqual(await outcome(), ['{"a":2}', [], 0])
+      } finally {
+        held.restore()
+      }
+    })
 
     it('should hand a save it took in that save\'s turn back to the writer where setItemSync fails, which settles it with memory\'s state on disk', async () => {
       let settled = false
@@ -1805,10 +2194,12 @@ describe('HAPFileStorage', () => {
      */
     const SCRIPT = [
       'import fs from \'node:fs\'',
+      'import path from \'node:path\'',
       'import { HAPFileStorage } from \'./dist-spec/lib/model/HAPFileStorage.js\'',
       'const failure = () => Object.assign(new Error(\'EIO: a synthetic failure\'), { code: \'EIO\' })',
       'const store = new HAPFileStorage()',
       'store.initSync({ dir: process.env.STORE_DIR })',
+      'const file = path.join(process.env.STORE_DIR, \'key.json\')',
       'switch (process.env.STORE_CASE) {',
       '  case \'now\':',
       '    store.setItem(\'key.json\', { a: 1 })',
@@ -1839,6 +2230,33 @@ describe('HAPFileStorage', () => {
       '  case \'unchanged\':',
       '    store.setItem(\'key.json\', { a: 1 })',
       '    process.exit(0)',
+      '  case \'erase\':',
+      '    fs.writeFileSync(file, \'{"a":0}\')',
+      '    store.erase(\'key.json\')',
+      '    process.exit(0)',
+      '  case \'erase-held\':',
+      '    fs.promises.rm = () => new Promise(() => undefined)',
+      '    store.erase(\'key.json\')',
+      '    setImmediate(() => process.exit(0))',
+      '    break',
+      '  case \'erase-failed\': {',
+      '    const rm = fs.promises.rm',
+      '    fs.promises.rm = async (path, ...rest) => path === file ? Promise.reject(failure()) : rm(path, ...rest)',
+      '    await store.erase(\'key.json\').catch(() => undefined)',
+      '    process.exit(0)',
+      '  }',
+      '  case \'erase-exit-fails\':',
+      '  case \'erase-held-exit-fails\': {',
+      '    const rmSync = fs.rmSync',
+      '    let tries = 0',
+      '    fs.rmSync = (path, ...rest) => { if (path === file) { tries++; throw failure() } return rmSync(path, ...rest) }',
+      '    process.on(\'exit\', () => console.log(tries))',
+      '    store.erase(\'key.json\')',
+      '    if (process.env.STORE_CASE === \'erase-exit-fails\') { process.exit(0) }',
+      '    fs.promises.rm = () => new Promise(() => undefined)',
+      '    setImmediate(() => process.exit(0))',
+      '    break',
+      '  }',
       '}',
     ].join('\n')
 
@@ -1911,6 +2329,52 @@ describe('HAPFileStorage', () => {
       assert.equal(nextStart('second.json'), 2)
       assert.deepEqual(temporaryFiles(dir), [])
     })
+
+    // The one warning a failed erase of the record prints in the child, its line's newline closing it.
+    const eraseWarning = (): string => `HAP-NodeJS WARNING: The storage file '${path.join(dir, 'key.json')}' could not be erased (EIO: a synthetic failure). `
+      + 'What is left of it stays until it is erased again or saved over.\n'
+
+    it('should make at an exit in its own turn an erase of a file written after the store\'s read', { timeout: 30000 }, async () => {
+      const { stderr } = await run('erase')
+
+      assert.equal(stderr, '')
+      assert.deepEqual(fs.readdirSync(dir), [])
+    })
+
+    it('should leave neither the record nor the copy kept of it at an exit with its erase held at the record\'s removal', { timeout: 30000 }, async () => {
+      for (const name of ['.key.json.corrupt-1700000000000', 'key.json']) {
+        fs.writeFileSync(path.join(dir, name), '{"a":0}')
+      }
+
+      const { stderr } = await run('erase-held')
+
+      assert.equal(stderr, '')
+      assert.deepEqual(fs.readdirSync(dir), [])
+    })
+
+    it('should not try an erase that failed before the exit again, the file standing', { timeout: 30000 }, async () => {
+      fs.writeFileSync(path.join(dir, 'key.json'), '{"a":0}')
+
+      const { stderr } = await run('erase-failed')
+
+      assert.equal(stderr, eraseWarning())
+      assert.equal(storedText('key.json', dir), '{"a":0}')
+    })
+
+    for (const [moment, name] of [
+      ['that waits', 'erase-exit-fails'],
+      ['in flight', 'erase-held-exit-fails'],
+    ]) {
+      it(`should try an erase ${moment} at the exit once and warn of its failure once`, { timeout: 30000 }, async () => {
+        fs.writeFileSync(path.join(dir, 'key.json'), '{"a":0}')
+
+        const { stderr, stdout } = await run(name)
+
+        assert.equal(stdout, '1\n')
+        assert.equal(stderr, eraseWarning())
+        assert.equal(storedText('key.json', dir), '{"a":0}')
+      })
+    }
 
     it('should write nothing at an exit where nothing waits', { timeout: 30000 }, async () => {
       fs.writeFileSync(path.join(dir, 'key.json'), '{"a":1}')
