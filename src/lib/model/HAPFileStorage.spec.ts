@@ -2230,6 +2230,12 @@ describe('HAPFileStorage', () => {
       '  case \'unchanged\':',
       '    store.setItem(\'key.json\', { a: 1 })',
       '    process.exit(0)',
+      '  case \'put-back\': {',
+      '    const rename = fs.promises.rename',
+      '    fs.promises.rename = async (...paths) => { await rename(...paths); store.setItem(\'key.json\', { a: 0 }); process.exit(0) }',
+      '    store.setItem(\'key.json\', { a: 1 })',
+      '    break',
+      '  }',
       '  case \'erase\':',
       '    fs.writeFileSync(file, \'{"a":0}\')',
       '    store.erase(\'key.json\')',
@@ -2309,6 +2315,16 @@ describe('HAPFileStorage', () => {
       await run('remove')
 
       assert.equal(fs.existsSync(path.join(dir, 'key.json')), false)
+    })
+
+    it('should write at the exit a record put back to the state the store had read, over a newer write of it that had renamed its file and not '
+      + 'ended', { timeout: 30000 }, async () => {
+      fs.writeFileSync(path.join(dir, 'key.json'), '{"a":0}')
+
+      await run('put-back')
+
+      assert.deepEqual(nextStart('key.json'), { a: 0 })
+      assert.deepEqual(temporaryFiles(dir), [])
     })
 
     it('should remove at the next process\'s first write of the record the temporary file an earlier one left', { timeout: 30000 }, async () => {

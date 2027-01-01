@@ -682,6 +682,10 @@ export class HAPFileStorage extends RecordStore {
     if (flight && !flight.abort.signal.aborted) {
       this.abandon(flight)
       keys.add(flight.key)
+
+      // what was in flight can have changed the record's file already, a write having renamed its own over it, which leaves what the store believes the
+      // file holds out of date: the record is written whatever that was, a state put back to the one last saved among them
+      this.saved.set(flight.key, null)
     }
 
     for (const key of this.erasing.keys()) {
